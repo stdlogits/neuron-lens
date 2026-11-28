@@ -91,9 +91,10 @@ def snapshot_cache(cache) -> list:
     snap = []
     for layer in cache.layers:
         if hasattr(layer, "recurrent_states"):
+            n = layer.number_of_states
             snap.append(("rec",
-                         [None if s is None else s.clone() for s in layer.conv_states],
-                         [None if s is None else s.clone() for s in layer.recurrent_states]))
+                         [None if layer.conv_states[i] is None else layer.conv_states[i].clone() for i in range(n)],
+                         [None if layer.recurrent_states[i] is None else layer.recurrent_states[i].clone() for i in range(n)]))
         else:
             snap.append(("kv", layer.keys, layer.values))
     return snap
