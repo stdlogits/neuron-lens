@@ -34,12 +34,13 @@ identity rule; no half rule), and in a parallel block (GPT-NeoX's) a layer's MLP
 are the earlier layers'. Where the norms are LayerNorms, the reads are centred and the scale is ``1 / std``.
 """
 from collections.abc import Callable
+from contextlib import contextmanager
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, experts, layers
+from neuron_lens import anatomy, arch, experts, layers, weights
 from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -81,7 +82,136 @@ def _per_head(w: torch.Tensor | None, r: torch.Tensor | None, head: int, pos, hd
 
 
 def _bias(mod, d: int, dev) -> torch.Tensor:
-    return torch.zeros(d, device=dev) if mod is None or mod.bias is None else mod.bias.float()  # (a sparse MLP: none)
+    return torch.zeros(d, device=dev) if mod is None or mod.bias is None else mod.bias.to(dev, torch.float32)  # (a sparse MLP: none)
+
+
+class Fp32Cast:
+    """Keep a decoder stack's layers in their checkpoint half dtype (in VRAM, or pinned host memory past ``offload``)
+    and upcast one layer at a time to fp32 on ``dev`` for its forward pass (``17_firings.py``, ``edges_in_context.py``).
+    Non-layer modules (embeddings, final norm, RoPE) stay in fp32 on ``dev``."""
+
+    def __init__(self, stack, dev: torch.device, offload: int | None = None):
+        self.stack, self.dev, self.offload = stack, torch.device(dev), offload
+        self.active: int | None = None
+        for child in stack.children():
+            if child is not stack.layers:
+                child.to(self.dev)
+                for t in (*child.parameters(), *child.buffers()):
+                    if t.is_floating_point() and t.dtype != torch.float32:
+                        t.data = t.data.to(torch.float32)
+        self.saved: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
+        self.hooks = []
+        for i, lay in enumerate(stack.layers):
+            if offload is None or i < offload:
+                lay.to(self.dev)
+            else:
+                for t in lay.buffers():
+                    if not t.is_floating_point():
+                        t.data = t.data.to(self.dev)
+                for t in (*lay.parameters(), *lay.buffers()):
+                    if t.is_floating_point() and self.dev.type == "cuda":
+                        t.data = t.data.pin_memory()
+            self.saved.append([(t, t.data) for t in (*lay.parameters(), *lay.buffers()) if t.is_floating_point()])
+            self.hooks.append(lay.register_forward_pre_hook(lambda m, a, i=i: self.enter(i)))
+            self.hooks.append(lay.register_forward_hook(lambda m, a, o, i=i: self.exit(i)))
+        stack._fp32_cast = self
+
+    def enter(self, i: int) -> None:
+        if self.active == i:
+            return
+        if self.active is not None:
+            self.exit(self.active)
+        for t, orig in self.saved[i]:
+            if orig.dtype != torch.float32 or orig.device != self.dev:
+                t.data = orig.to(device=self.dev, dtype=torch.float32, non_blocking=True)
+        self.active = i
+
+    def exit(self, i: int) -> None:
+        if self.active != i:
+            return
+        for t, orig in self.saved[i]:
+            t.data = orig
+        self.active = None
+
+    def restore(self) -> None:
+        if self.active is not None:
+            self.exit(self.active)
+
+    def remove(self) -> None:
+        self.restore()
+        for h in self.hooks:
+            h.remove()
+        self.hooks.clear()
+
+
+@contextmanager
+def fp32_layer(stack, i: int):
+    """Hold layer ``i`` upcast to fp32 on the stack's device for the duration of the block."""
+    c = getattr(stack, "_fp32_cast", None)
+    if c is None or c.active == i:
+        yield
+        return
+    c.enter(i)
+    try:
+        yield
+    finally:
+        c.exit(i)
+
+
+def restore_fp32(stack) -> None:
+    """Restore any layer left upcast after an early-exit pass (``edges_in_context.Stop``)."""
+    c = getattr(stack, "_fp32_cast", None)
+    if c is not None:
+        c.restore()
+
+
+def remove_fp32(stack) -> None:
+    """Restore any upcast layer and remove ``Fp32Cast``'s hooks."""
+    c = getattr(stack, "_fp32_cast", None)
+    if c is not None:
+        c.remove()
+
+
+def load_fp32_stack(model_id: str, device: str, offload: int | None = None, cast: bool | None = None):
+    """Load ``model_id``'s decoder stack for an exact fp32 pass (``17_firings.py``, ``edges_in_context.py``).
+
+    When ``cast`` is True (or auto-selected on CUDA because the fp32 stack exceeds 55% of VRAM, or ``offload`` is set),
+    decoder layers stay in their checkpoint half dtype (with any fp32 ``A_log`` scalars preserved from the checkpoint)
+    and ``Fp32Cast`` upcasts one layer at a time to fp32 during its forward pass, halving weight VRAM with bit-identical
+    weights. Otherwise the whole stack loads directly in fp32."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from neuron_lens.transport import decoder_stack
+
+    dev = torch.device(device)
+    if cast is None:
+        if offload is not None:
+            cast = True
+        elif dev.type == "cuda":
+            fp32_bytes = sum(p.numel() for p in anatomy.skeleton(model_id)[1].parameters()) * 4
+            cast = fp32_bytes > 0.55 * torch.cuda.get_device_properties(dev).total_memory
+        else:
+            cast = False
+    if not cast:
+        lm = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32).eval().requires_grad_(False)
+        stack = decoder_stack(lm).to(dev)
+        del lm
+        return stack
+    dt = arch.half_dtype(AutoConfig.from_pretrained(model_id))
+    lm = AutoModelForCausalLM.from_pretrained(model_id, dtype=dt).eval().requires_grad_(False)
+    stack = decoder_stack(lm)
+    del lm
+    pre = anatomy.stack_prefix(model_id)
+    # Restore any 1D checkpoint tensors stored in fp32 (e.g. Qwen3.5's A_log and linear_attn.norm.weight) that
+    # from_pretrained(dtype=half) downcast, so upcast layers match a plain fp32 load bit for bit.
+    small = {f"{pre}{name}": p for name, p in stack.named_parameters() if p.ndim == 1}
+    if small:
+        keys = weights.present(model_id, list(small))
+        if keys:
+            for k, v in weights.tensors(model_id, keys).items():
+                if v.dtype == torch.float32:
+                    small[k].data = v.clone()
+    Fp32Cast(stack, dev, offload=offload)
+    return stack
 
 
 def joined(parts: list[torch.Tensor]) -> torch.Tensor:
@@ -109,16 +239,17 @@ class Stream:
         first = stack.layers[0]
         self.parallel = anatomy.parts(first).parallel
         self.centred = any(is_centred(anatomy.module(first, n)) for n in anatomy.parts(first).norms)
-        heads = [arch.head_write(lay) for lay in self.layers]  # [d, H·hd], hd may differ by layer (Gemma 4's full-attention layers)
+        dev = self.embed.weight.device
+        heads = [arch.head_write(lay).to(dev) for lay in self.layers]  # [d, H·hd], hd may differ by layer (Gemma 4's full-attention layers)
         self.all_heads = joined(heads)  # a layer's sources are a prefix of these
         self.f = experts.stack_width(stack)  # a sparse layer's: its experts' neurons side by side, then its shared expert's
-        # a sparse stack's writes stay its experts' own weights (Qwen3.5-35B-A3B's side by side would be 43 GB): its reads
-        # are made a layer at a time (neuron_reads)
+        # a sparse stack's writes stay its experts' own weights (Qwen3.5-35B-A3B's side by side would be 43 GB), and a
+        # half-stored cast stack avoids a second full fp32 copy: its reads are made a layer at a time (neuron_reads)
         self.sparse = any(experts.sparse(lay) for lay in self.layers)
-        self.all_neurons = None if self.sparse else joined([arch.mlp_write(lay) for lay in self.layers])  # [d, L·f]
-        self.neurons = None if self.sparse else self.all_neurons.split(self.f, 1)  # per layer, views of it
+        self.cast = getattr(stack, "_fp32_cast", None) is not None
+        self.all_neurons = None if (self.sparse or self.cast) else joined([arch.mlp_write(lay) for lay in self.layers])  # [d, L·f]
+        self.neurons = None if self.all_neurons is None else self.all_neurons.split(self.f, 1)  # per layer, views of it
         self.rows = {}  # a sparse layer's gate and up rows (experts.layer_rows), by layer
-        dev = self.all_heads.device
         self.head_end = torch.tensor([w.shape[1] for w in heads]).cumsum(0).tolist()  # layer l's heads end at this column
         self.head_of = torch.cat([l * self.n_heads + torch.arange(w.shape[1], device=dev) // geo[l].head_dim
                                   for l, w in enumerate(heads)])  # the head each column of all_heads belongs to
@@ -173,11 +304,15 @@ class Stream:
 
     def layer_reads(self, r: torch.Tensor, l: int) -> torch.Tensor:
         """``[n, f]``: read rows ``r`` ``[n, d]`` against layer ``l``'s neurons' writes."""
-        return experts.layer_write_reads(self.layers[l], r) if self.sparse else times(r, self.neurons[l])
+        if self.sparse:
+            return experts.layer_write_reads(self.layers[l], r)
+        if self.neurons is not None:
+            return times(r, self.neurons[l])
+        return times(r, arch.mlp_write(self.layers[l]).to(r.device))
 
     def neuron_reads(self, r: torch.Tensor, M: int) -> torch.Tensor:
         """``[n, M·f]``: read rows ``r`` against the writes of every neuron of layers ``< M``."""
-        if not self.sparse:
+        if self.all_neurons is not None:
             return times(r, self.all_neurons[:, :M * self.f])
         return torch.cat([self.layer_reads(r, l) for l in range(M)], 1) if M else r[:, :0]
 
@@ -189,7 +324,10 @@ class Stream:
                 self.rows[l] = experts.layer_rows(lay)
             return self.rows[l]["gate"][neuron] * gamma, self.rows[l]["up"][neuron] * gamma, None
         gp, up = anatomy.module(lay, p.gate), anatomy.module(lay, p.up)
-        return gp.weight[neuron] * gamma, None if up is None else up.weight[neuron] * gamma, gp
+        idx = neuron.to(gp.weight.device)
+        g = gp.weight[idx].to(neuron.device, torch.float32) * gamma
+        u = None if up is None else up.weight[idx].to(neuron.device, torch.float32) * gamma
+        return g, u, gp
 
     def sources(self, cap: dict, M: int, neuron: torch.Tensor, u: torch.Tensor,
                 acts_raw: torch.Tensor | None = None) -> dict:
@@ -201,11 +339,11 @@ class Stream:
         xc = x - x.mean(-1, keepdim=True) if self.centred else x
         inv = torch.ones_like(x[:, :1]) if norm is None else torch.rsqrt(xc.pow(2).mean(-1) + norm_eps(norm))[:, None]
         mlp, p = lay.mlp, anatomy.parts(lay)
-        gamma = 1.0 if norm is None else norm_weight(norm)
+        gamma = 1.0 if norm is None else norm_weight(norm).to(x.device, torch.float32)
         rg, ru, gp = self.read_rows(lay, M, neuron, gamma)  # (a routed neuron's routing weight cancels in its shares)
-        b0 = torch.zeros(len(neuron), device=x.device) if gp is None or gp.bias is None else gp.bias[neuron].float()
+        b0 = torch.zeros(len(neuron), device=x.device) if gp is None or gp.bias is None else gp.bias[neuron.to(gp.bias.device)].to(x.device, torch.float32)
         if getattr(norm, "bias", None) is not None:  # W_in β
-            b0 = b0 + gp.weight[neuron].float() @ norm.bias.float()
+            b0 = b0 + gp.weight[neuron.to(gp.weight.device)].to(x.device, torch.float32) @ norm.bias.to(x.device, torch.float32)
         if self.centred:
             rg = rg - rg.mean(-1, keepdim=True)
             ru = None if ru is None else ru - ru.mean(-1, keepdim=True)
@@ -604,7 +742,7 @@ class HeadSources:
         z = torch.cat([reach("z", "attn", l) for l in range(M)], 1)
         C = self.flow.head_end[M - 1]
         heads = torch.zeros(M * self.H, device=self.dev).index_add_(0, self.flow.head_of[:C], ((R @ self.flow.all_heads[:, :C]) * z).sum(0))
-        if self.flow.sparse:  # a layer at a time: a sparse stack's [positions, M·f] tables would be gigabytes
+        if self.flow.all_neurons is None:  # a layer at a time: sparse or half-stored stacks don't materialize [d, L·f]
             parts = []
             for l in range(M):
                 a = reach("a", "mlp", l)
@@ -654,19 +792,23 @@ class HeadSources:
         at = 0
         for d, k in zip(uniq.tolist(), counts.tolist()):
             cap.clear()
-            self.stack(input_ids=docs[d].long().to(self.dev)[None])
-            maps = {}
+            try:
+                self.stack(input_ids=docs[d].long().to(self.dev)[None])
+            finally:
+                restore_fp32(self.stack)
+            by_layer: dict[int, list[tuple[int, int]]] = {}
             for t, r in zip(pos[at:at + k], row[at:at + k]):
-                M = r // self.H
-                if M not in maps:
+                by_layer.setdefault(r // self.H, []).append((t, r))
+            for M, items in by_layer.items():
+                with fp32_layer(self.stack, M):
                     y, ln = cap["y", M], _input_norm(flow.layers[M])
                     yc = y - y.mean(-1, keepdim=True) if flow.centred else y
                     inv = torch.ones_like(y[:, :1]) if ln is None else torch.rsqrt(yc.pow(2).mean(-1, keepdim=True) + norm_eps(ln))
                     lay, xn = flow.layers[M], layers._normed(ln, y)[0]
                     mix = (layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn[None]) if anatomy.parts(lay).deltanet
                            else layers.attention_map(self.stack, M, xn))
-                    maps[M] = (mix, inv)
-                self.firing(cap, *maps[M][:1], M, r, t, maps[M][1])
+                    for t, r in items:
+                        self.firing(cap, mix, M, r, t, inv)
             at += k
         for x in hooks:
             x.remove()

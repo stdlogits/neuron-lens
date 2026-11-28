@@ -61,7 +61,7 @@ def norm_weight(norm) -> torch.Tensor | None:
     """The norm's scale: its weight (``1 + weight`` for Qwen3.5's zero-centred norms), or
     ``None`` for a weightless one (Gemma 4's value norm)."""
     w = getattr(norm, "weight", None)
-    return 1.0 + w if w is not None and type(norm).__name__ in ZERO_CENTRED else w
+    return 1.0 + w.float() if w is not None and type(norm).__name__ in ZERO_CENTRED else w
 
 
 def act_factor(act_fn, g: torch.Tensor) -> torch.Tensor:

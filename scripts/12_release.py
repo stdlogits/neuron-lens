@@ -61,7 +61,7 @@ from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOpera
 from huggingface_hub.errors import RemoteEntryNotFoundError
 from huggingface_hub.utils import filter_repo_objects
 
-from neuron_lens import arch
+from neuron_lens import anatomy, arch, experts
 from neuron_lens.catalog import MODEL, TOP, TYPICAL, catalog_dir, kept
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS, ROOT, SUMMARY
 from neuron_lens.rules import HALF_RULE_BETA
@@ -81,8 +81,8 @@ OLMO = "allenai/Olmo-3-1025-7B"
 # arch.PLANS); each card has a section on those with a release record in data/summary/ (with ``configs``, a released catalog).
 OTHERS = PYTHIA + (OLMO,)
 # Models whose lenses go up alone, the cards as they are, until the cards cover them: Qwen3.5 and Qwen3-30B-A3B
-LENS_ONLY = tuple(f"Qwen/Qwen3.5-{s}" for s in ("0.8B", "2B", "4B", "9B", "35B-A3B")) + ("Qwen/Qwen3-30B-A3B",)
-PARTS = ("lenses", "scale", "neurons", "heads", "files")  # files: docs.parquet, token_counts.pt, the causal sample, media docs
+LENS_ONLY = tuple(f"Qwen/Qwen3.5-{s}" for s in ("0.8B", "2B", "4B", "9B", "27B", "35B-A3B")) + ("Qwen/Qwen3-30B-A3B",)
+PARTS = ("lenses", "r", "s", "scale", "neurons", "heads", "files")  # files: docs.parquet, token_counts.pt, the causal sample, media docs
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
 FIGURES = ROOT / "docs" / "figures"
@@ -155,52 +155,58 @@ def summary(name: str):
 
 # ---------------------------------------------------------------- building a model's files
 
-def write_lenses(model: str, out: Path) -> dict:
+def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> dict:
     """Write the model's lens files under ``out`` (text, and for Gemma 4 image and audio) from its fits
-    in ``data/fits/``; return what the card says about them."""
+    in ``data/fits/``; ``sides`` selects ``r``, ``s`` or both. Return what the card says about them."""
     stem, n_layers = arch.stem(model), arch.text_config(model).num_hidden_layers
     last = n_layers - 1
     facts = {}
     for sub, corpus in [("", "dclm")] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
         tag = arch.seq_tag(model) if corpus == "dclm" else ""  # Qwen3.5's text lenses: 512-token documents
-        r = torch.load(FITS / f"r-{stem}-L{n_layers}-{corpus}{tag}.pt", weights_only=False, map_location="cpu", mmap=True)
-        s = torch.load(FITS / f"s-{stem}-L{n_layers}-{corpus}{tag}.pt", weights_only=False, map_location="cpu", mmap=True)
-        r_acc, s_acc = Accumulator.from_state(r["state"]), Accumulator.from_state(s["state"])
-        (out / sub / "r-lens").mkdir(parents=True, exist_ok=True)
-        (out / sub / "s-lens").mkdir(parents=True, exist_ok=True)
-        J = r_acc.mean("out")  # [layers - 1, d, d]: sources 0 .. n-2
-        d = J.shape[-1]
-        jac = {layer: J[layer].clone() for layer in range(J.shape[0])} | {last: torch.eye(d)}
-        prov = provenance(r["meta"], r_acc, "out", target_layer=last)
-        torch.save({"J": jac, "n_prompts": sum(r_acc.n_docs), "source_layers": sorted(jac), "d_model": d}
-                   | ({"provenance": prov} if prov else {}), out / sub / "r-lens" / "lens.pt")
-        del J, jac
-        J = r_acc.mean("mid")  # [layers, d, d]: each layer's MLP input
-        prov = provenance(r["meta"], r_acc, "mid", target_layer=last)
-        torch.save({"J": {layer: J[layer].clone() for layer in range(J.shape[0])}, "n_prompts": sum(r_acc.n_docs),
-                    "source_layers": list(range(J.shape[0])), "d_model": d} | ({"provenance": prov} if prov else {}),
-                   out / sub / "r-lens" / "mid.pt")
-        del J
-        basis = s["state"].get("basis")
-        for target in ("mid", "out"):
-            K = s_acc.mean(target)
-            prov = provenance(s["meta"], s_acc, target)
-            torch.save({"K": {layer: K[layer].clone() for layer in range(K.shape[0])}, "n_prompts": sum(s_acc.n_docs),
-                        "layers": list(range(K.shape[0])), "d_model": d}
-                       | ({"basis": basis.clone()} if basis is not None else {}) | ({"provenance": prov} if prov else {}),
-                       out / sub / "s-lens" / f"{target}.pt")
-            del K
         key = sub.strip("/") or "text"
-        facts[key] = {"R_docs": sum(r_acc.n_docs), "S_docs": sum(s_acc.n_docs),
-                      "R": spread(r_acc.split_half("out")), "R_mid": spread(r_acc.split_half("mid")),
-                      "S_mid": spread(s_acc.split_half("mid")), "S_out": spread(s_acc.split_half("out"))}
-        if basis is not None:
-            facts[key]["basis"] = int(basis.shape[0])
-        if sub == "":
-            corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
-            facts[key] |= {"corpus": corpus_rec["repo"], "revision": corpus_rec["revision"],
-                           "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"]}
-        print(f"{time.strftime('%H:%M:%S')} {stem} {key} lenses written", flush=True)
+        info = {}
+        d = None
+        if "r" in sides:
+            r = torch.load(FITS / f"r-{stem}-L{n_layers}-{corpus}{tag}.pt", weights_only=False, map_location="cpu", mmap=True)
+            r_acc = Accumulator.from_state(r["state"])
+            (out / sub / "r-lens").mkdir(parents=True, exist_ok=True)
+            J = r_acc.mean("out")  # [layers - 1, d, d]: sources 0 .. n-2
+            d = J.shape[-1]
+            jac = {layer: J[layer].clone() for layer in range(J.shape[0])} | {last: torch.eye(d)}
+            prov = provenance(r["meta"], r_acc, "out", target_layer=last)
+            torch.save({"J": jac, "n_prompts": sum(r_acc.n_docs), "source_layers": sorted(jac), "d_model": d}
+                       | ({"provenance": prov} if prov else {}), out / sub / "r-lens" / "lens.pt")
+            del J, jac
+            J = r_acc.mean("mid")  # [layers, d, d]: each layer's MLP input
+            prov = provenance(r["meta"], r_acc, "mid", target_layer=last)
+            torch.save({"J": {layer: J[layer].clone() for layer in range(J.shape[0])}, "n_prompts": sum(r_acc.n_docs),
+                        "source_layers": list(range(J.shape[0])), "d_model": d} | ({"provenance": prov} if prov else {}),
+                       out / sub / "r-lens" / "mid.pt")
+            del J
+            info |= {"R_docs": sum(r_acc.n_docs), "R": spread(r_acc.split_half("out")), "R_mid": spread(r_acc.split_half("mid"))}
+            if sub == "":
+                corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
+                info |= {"corpus": corpus_rec["repo"], "revision": corpus_rec["revision"],
+                         "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"]}
+        if "s" in sides:
+            s = torch.load(FITS / f"s-{stem}-L{n_layers}-{corpus}{tag}.pt", weights_only=False, map_location="cpu", mmap=True)
+            s_acc = Accumulator.from_state(s["state"])
+            (out / sub / "s-lens").mkdir(parents=True, exist_ok=True)
+            basis = s["state"].get("basis")
+            for target in ("mid", "out"):
+                K = s_acc.mean(target)
+                d = d or K.shape[1]
+                prov = provenance(s["meta"], s_acc, target)
+                torch.save({"K": {layer: K[layer].clone() for layer in range(K.shape[0])}, "n_prompts": sum(s_acc.n_docs),
+                            "layers": list(range(K.shape[0])), "d_model": d}
+                           | ({"basis": basis.clone()} if basis is not None else {}) | ({"provenance": prov} if prov else {}),
+                           out / sub / "s-lens" / f"{target}.pt")
+                del K
+            info |= {"S_docs": sum(s_acc.n_docs), "S_mid": spread(s_acc.split_half("mid")), "S_out": spread(s_acc.split_half("out"))}
+            if basis is not None:
+                info["basis"] = int(basis.shape[0])
+        facts[key] = info
+        print(f"{time.strftime('%H:%M:%S')} {stem} {key} {'+'.join(sides)} lenses written", flush=True)
     return facts
 
 
@@ -1377,7 +1383,7 @@ def upload_tables(model: str, tables: list[str], branch: str) -> None:
                           operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in catalog_files(model)["files"] if src.exists()])
     if rest := [t for t in tables if t != "files"]:
         api.upload_folder(repo_id=DATASET, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
-                          allow_patterns=[p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"heads/{t}.parquet", f"neurons/{t}_optimised.parquet"])],
+                          allow_patterns=[p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"heads/{t}.parquet", f"experts/{t}.parquet", f"neurons/{t}_optimised.parquet"])],
                           commit_message=f"{stem}: {', '.join(rest)}")
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(tables)} on {DATASET}@{branch}", flush=True)
 
@@ -1399,7 +1405,7 @@ def main() -> None:
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")
     if MODEL not in MODELS + LADDER + OTHERS + LENS_ONLY:
         raise ValueError(f"{MODEL} is in none of MODELS, LADDER, OTHERS and LENS_ONLY")
-    if MODEL in LENS_ONLY and parts - {"lenses", "scale"}:
+    if MODEL in LENS_ONLY and parts - {"lenses", "r", "s", "scale"}:
         raise ValueError(f"{MODEL}'s catalog goes to a branch with --tables until the cards cover it")
     if args.from_branch and parts != {"neurons", "heads", "files"}:
         raise ValueError("--from-branch releases the model's whole catalog folder: --parts neurons,heads,files")
@@ -1408,19 +1414,30 @@ def main() -> None:
     facts = json.loads(facts_path.read_text()) if facts_path.exists() else {}
     cfg = arch.text_config(MODEL)
     facts |= {"model": MODEL, "dir": stem, "layers": cfg.num_hidden_layers, "d_model": cfg.hidden_size,
-              "neurons": cfg.intermediate_size, "heads": cfg.num_attention_heads}
+              "neurons": experts.stack_width(anatomy.skeleton(MODEL)[1]), "heads": cfg.num_attention_heads}
     api = HfApi()
 
     # The model's lens files, then the catalog's, staged as the repos lay them out.
     lens_root, data_root = DATA / "release", DATA / "release-data"
-    if "lenses" in parts:
-        facts["lenses"] = write_lenses(MODEL, lens_root / stem)
+    sides = ("r", "s") if "lenses" in parts else tuple(s for s in ("r", "s") if s in parts)
+    if sides:
+        written = write_lenses(MODEL, lens_root / stem, sides=sides)
+        prev = facts.get("lenses", {})
+        for k, v in written.items():
+            prev[k] = prev.get(k, {}) | v
+        facts["lenses"] = prev
     if parts & {"lenses", "scale"}:
         facts["scale"] = write_scale(MODEL, lens_root / stem)
-    if MODEL in LENS_ONLY:  # its lens files alone, the cards as they are
-        facts_path.write_text(json.dumps(facts, indent=1) + "\n")
-        lens_files = [f"{stem}/**"] if "lenses" in parts else [f"{stem}/scale.pt"]
+    if MODEL in LENS_ONLY or (parts and parts <= {"r", "s", "scale"}):  # lens files alone, the cards as they are
+        if MODEL in LENS_ONLY or ("lenses" in facts and {"R", "S_mid"} <= set(facts["lenses"].get("text", {})) and "scale" in facts):
+            facts_path.write_text(json.dumps(facts, indent=1) + "\n")
+        lens_files = ([f"{stem}/**"] if "lenses" in parts else
+                      ([f"{stem}/r-lens/**"] if "r" in parts else []) +
+                      ([f"{stem}/s-lens/**"] if "s" in parts else []) +
+                      ([f"{stem}/scale.pt"] if "scale" in parts else []))
         if not args.dry_run:
+            if args.branch:
+                api.create_branch(REPO, branch=args.branch, exist_ok=True)
             api.upload_folder(repo_id=REPO, folder_path=lens_root, revision=args.branch, allow_patterns=lens_files,
                               delete_patterns=lens_files, commit_message=f"{stem}: {' and '.join(sorted(parts))}")
             print(f"{time.strftime('%H:%M:%S')} {stem} on https://huggingface.co/{REPO}", flush=True)

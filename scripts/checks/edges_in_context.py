@@ -50,7 +50,6 @@ import time
 
 import pyarrow.parquet as pq
 import torch
-from transformers import AutoModelForCausalLM
 
 from causal_lens import CAUSAL, random_neurons
 from neuron_lens import anatomy, arch, experts, metric
@@ -66,9 +65,8 @@ from neuron_lens.catalog import (
     neuron_table,
 )
 from neuron_lens.paths import SUMMARY
-from neuron_lens.sources import Stream
+from neuron_lens.sources import Stream, load_fp32_stack, restore_fp32
 from neuron_lens.stats import spearman
-from neuron_lens.transport import decoder_stack
 
 STEM = arch.stem(MODEL)
 SIGNS = arch.signs(MODEL)
@@ -108,9 +106,10 @@ class Model:
     every layer's writes, and the typical scale of the norm after each layer's MLP (``16_edges.py``'s; 1 where none
     follows). Writes and reads meet in the residual's metric at the firing pole's MLP input, as ``16_edges.py``."""
 
-    def __init__(self, dev):
-        lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(dev).eval().requires_grad_(False)
-        self.stack, self.dev = decoder_stack(lm), dev
+    def __init__(self, dev, offload: int | None = None, cast: bool | None = None):
+        if str(dev).startswith("cuda"):
+            torch.set_float32_matmul_precision("high")
+        self.stack, self.dev = load_fp32_stack(MODEL, dev, offload=offload, cast=cast), dev
         self.flow = Stream(self.stack)
         self.L, self.f = len(self.stack.layers), self.flow.f  # a sparse layer's experts' neurons, then its shared expert's
         self.H = self.flow.n_heads  # heads on the grid (arch.max_heads), each layer's first
@@ -143,6 +142,7 @@ class Model:
         except Stop:
             pass
         finally:
+            restore_fp32(stack)
             for h in hooks:
                 h.remove()
         got = self.flow.sources(cap, M, neuron, torch.arange(B, device=dev))
@@ -152,7 +152,7 @@ class Model:
         pid = (torch.arange(M, device=dev)[:, None] * P * f + torch.arange(f, device=dev)).flatten() + f * (sign < 0)
         parts = anatomy.parts(lay)
         g_rows, u_rows, _ = self.flow.read_rows(lay, M, neuron, 1.0)  # (a sparse layer's: experts.Rows)
-        gamma = anatomy.norm_scale(lay, parts.n2, g_rows.shape[1])  # ones where the MLP reads the residual itself (OLMo)
+        gamma = anatomy.norm_scale(lay, parts.n2, g_rows.shape[1]).to(dev)  # ones where the MLP reads the residual itself (OLMo)
         s2 = metric.s2(MODEL, "mid", M, dev)
         def unit(r):  # a read row times the norm's scale, centred where it centres, at unit length in the metric
             c = arch.centre(r * gamma, MODEL)
@@ -165,12 +165,20 @@ class Model:
             c_b = torch.where(lobe < 0, -pole[:, None] * b_hat, a_hat + pole[:, None] * b_hat)  # as neurons.read_rows
             c_b = c_b / metric.cov_norm(c_b, s2)
         if self.flow.sparse:  # each write's length at M from the experts' own weights, a block of neurons at a time
-            norms = [torch.cat([metric.vec_norm(w, s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
+            norms = [torch.cat([metric.vec_norm(w.to(dev), s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
                      for l in range(M)]
             cos = torch.cat([self.flow.layer_reads(c_b, l) / norms[l] for l in range(M)], 1) * sign
-        else:
+        elif self.flow.neurons is not None:
             norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
             cos = torch.cat([c_b @ (w / n) for w, n in zip(self.flow.neurons[:M], norms)], 1) * sign
+        else:  # half-stored or offloaded dense stack: one layer's down_proj in fp32 at a time
+            norms, coss = [], []
+            for l in range(M):
+                w = arch.mlp_write(self.stack.layers[l]).to(dev)
+                n = metric.vec_norm(w.T, s2).squeeze(1)
+                norms.append(n)
+                coss.append(c_b @ (w / n))
+            cos = torch.cat(coss, 1) * sign
         size = self.act_top[:M] * torch.stack(norms).repeat(1, P)  # [M, P·f]
         gain = torch.stack([self.mlp_scale[l] * self.flow.scalars[l:M].prod() for l in range(M)])  # [M], as 16_edges.py
         push = cos * size.flatten()[pid] * gain[pid.div(P * f, rounding_mode="floor")]
@@ -196,7 +204,7 @@ def batches(rows: list, doc, pos, docs):
 
 
 def measure(args) -> None:
-    model = Model(args.device)
+    model = Model(args.device, offload=args.offload, cast=True if args.cast else None)
     dev, L, f = model.dev, model.L, model.f
     docs = documents()
     picks = random_neurons(L, f, PER_LAYER)
@@ -291,7 +299,7 @@ def score(args) -> None:
 
 def explain(args) -> None:
     M, n, p = int(args.pole[0]), int(args.pole[1]), 1 if args.pole[2] == "+" else -1
-    model = Model(args.device)
+    model = Model(args.device, offload=args.offload, cast=True if args.cast else None)
     dev, f, H = model.dev, model.f, model.H
     doc, pos, val = (t[0, 0 if p > 0 else 1] for t in firings(M, [n]))
     rows = [k for k in range(N_CONTEXTS) if val[k] > 0]
@@ -321,6 +329,10 @@ def main() -> None:
     ap.add_argument("--layers", default=None, help="measure only these layers (a,b,c)")
     ap.add_argument("--k", type=int, default=12, help="explain: neuron sources to list (and half as many heads)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    ap.add_argument("--offload", type=int, default=None,
+                    help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
+    ap.add_argument("--cast", action="store_true",
+                    help="keep decoder layers in checkpoint half dtype and upcast one layer at a time to fp32 (auto on CUDA when fp32 weights exceed 55% of VRAM)")
     args = ap.parse_args()
     {"measure": measure, "score": score, "explain": explain}[args.what](args)
 

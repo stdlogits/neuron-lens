@@ -600,8 +600,9 @@ Qwen3.5-35B-A3B, Qwen3-30B-A3B and OLMoE-1B-7B run through the catalog's neuron 
   device buffers a layer (11.6 GB for 40 layers beside 67 GB of weights and the heads' statistics) and runs in layer
   groups (`--layers a-b`; the group from layer 0 collects the heads, the others stop each pass after their last layer);
   `07` keeps 270 MB a layer and takes `--layers` too; `08` makes the unembedding products a chunk at a time past 2³²
-  entries; `17`'s state is 2.2 GB a site a layer on the CPU (run a few layers at a time) and its pass runs the model in
-  fp32, 140 GB for the 35B-A3B, more than one 80 GB GPU holds (no offload path is built for it yet).
+  entries; `17`'s state is 2.2 GB a site a layer on the CPU (run a few layers at a time), and its fp32 pass keeps
+  decoder layers in their checkpoint half dtype (or pinned host memory past `--offload N`) and upcasts one layer at a
+  time to fp32 (`sources.Fp32Cast`), fitting 27B–35B models on an 80 GB GPU without extra weight copies.
 
 ## Pythia (in progress)
 

@@ -40,40 +40,42 @@ def firing_plan(doc: torch.Tensor, pos: torch.Tensor, val: torch.Tensor) -> tupl
     return d[order].int(), pos[row, k][order].int(), row[order].int()
 
 
-def weights(lay) -> dict:
-    """What ``parallel`` and ``orthogonal`` need from a decoder layer's weights: the read rows (``gate``, ``up``, each times
-    ``norm``; centred where the norm is a LayerNorm, through each row's mean ``gm``, ``um``), the activation, and per neuron
-    the inner products of those rows and its write ``w``, in fp32. Ungated (GPT-NeoX): ``gate`` is the input row, ``up``
-    is None, and ``b`` the pre-activation's constant ``W_in β + b_in``."""
+def weights(lay, dev=None) -> dict:
+    """What ``parallel`` and ``orthogonal`` need from a decoder layer's weights: the read rows (``gate``, ``up``, kept as
+    references to the layer's parameters without fp32 copies; ``norm`` and centring means ``gm``, ``um``), the activation,
+    and per neuron the inner products of those rows and its write ``w``, in fp32 on ``dev``. Ungated (GPT-NeoX): ``gate``
+    is the input row, ``up`` is None, and ``b`` the pre-activation's constant ``W_in β + b_in``."""
     norm_m = arch.mid_norm(lay)  # None: the MLP reads the residual itself (OLMo 2 and 3)
     p, mlp = anatomy.parts(lay), lay.mlp
     if p.sparse:
-        return _sparse_weights(lay, p)
+        return _sparse_weights(lay, p, dev)
     gated = p.up is not None
-    gate = anatomy.module(lay, p.gate).weight.float()
-    norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]), is_centred(norm_m)
-    w = arch.mlp_write(lay).T
+    gate_p = anatomy.module(lay, p.gate).weight
+    dev = gate_p.device if dev is None else torch.device(dev)
+    gate = gate_p.to(dev, torch.float32)
+    norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]).to(dev), is_centred(norm_m)
+    w = arch.mlp_write(lay).to(dev).T
     dot = lambda a, b: (a * b).sum(1)
     rg = gate * norm
-    gm = rg.mean(1) if centred else torch.zeros(len(rg), device=rg.device)
+    gm = rg.mean(1) if centred else torch.zeros(len(rg), device=dev)
     rg = rg - gm[:, None]
-    out = {"gate": gate, "norm": norm, "gm": gm, "act": mlp_act(mlp), "gw": dot(rg, w), "gg": dot(rg, rg), "ww": dot(w, w),
+    out = {"gate": gate_p, "norm": norm, "gm": gm, "act": mlp_act(mlp), "gw": dot(rg, w), "gg": dot(rg, rg), "ww": dot(w, w),
            "centred": centred}
     if gated:
-        up = anatomy.module(lay, p.up).weight.float()
-        ru = up * norm
-        um = ru.mean(1) if centred else torch.zeros(len(ru), device=ru.device)
+        up_p = anatomy.module(lay, p.up).weight
+        ru = up_p.to(dev, torch.float32) * norm
+        um = ru.mean(1) if centred else torch.zeros(len(ru), device=dev)
         ru = ru - um[:, None]
-        return out | {"up": up, "um": um, "uw": dot(ru, w), "uu": dot(ru, ru), "gu": dot(rg, ru)}
+        return out | {"up": up_p, "um": um, "uw": dot(ru, w), "uu": dot(ru, ru), "gu": dot(rg, ru)}
     b = anatomy.module(lay, p.gate).bias
     beta = getattr(norm_m, "bias", None)
-    const = torch.zeros(len(gate), device=gate.device) if b is None else b.float().clone()
+    const = torch.zeros(len(gate), device=dev) if b is None else b.to(dev, torch.float32).clone()
     if beta is not None:
-        const += gate @ beta.float()
+        const += gate @ beta.to(dev, torch.float32)
     return out | {"up": None, "b": const}
 
 
-def _sparse_weights(lay, p) -> dict:
+def _sparse_weights(lay, p, dev=None) -> dict:
     """``weights`` for a sparse MLP: the rows as ``experts.Rows`` (gathered by neuron, no ``[f, d]`` copies), the inner
     products a block of neurons at a time, and ``rho``, the weight a neuron's activation carries at a normed residual
     (its expert's routing weight there, the shared expert's gate for a shared neuron), which multiplies its map."""
@@ -82,13 +84,15 @@ def _sparse_weights(lay, p) -> dict:
     rows = experts.layer_rows(lay)
     d = rows["gate"].d
     norm = anatomy.norm_scale(lay, p.n2, d)
+    dev = norm.device if dev is None else torch.device(dev)
+    norm = norm.to(dev)
     dot = lambda a, b: (a * b).sum(1)
     acc = {k: [] for k in ("gw", "gg", "ww", "uw", "uu", "gu")}
     for (_, g), (_, u), (_, w) in zip(rows["gate"].blocks(), rows["up"].blocks(), rows["write"].blocks()):
-        rg, ru = g * norm, u * norm
+        rg, ru, w = g.to(dev) * norm, u.to(dev) * norm, w.to(dev)
         for k, (a, b) in {"gw": (rg, w), "gg": (rg, rg), "ww": (w, w), "uw": (ru, w), "uu": (ru, ru), "gu": (rg, ru)}.items():
             acc[k].append(dot(a, b))
-    zeros = torch.zeros(len(rows["gate"]), device=norm.device)
+    zeros = torch.zeros(len(rows["gate"]), device=dev)
     shared_gate = getattr(mlp, "shared_expert_gate", None)
 
     def rho(xn: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
@@ -97,7 +101,7 @@ def _sparse_weights(lay, p) -> dict:
         out = torch.ones(len(n), device=xn.device)
         out[routed] = (top_w.float() * (idx == (n // I)[:, None])).sum(1)[routed]
         if shared_gate is not None and (~routed).any():
-            out[~routed] = torch.sigmoid(xn[~routed] @ shared_gate.weight.float().T)[:, 0]
+            out[~routed] = torch.sigmoid(xn[~routed] @ shared_gate.weight.to(xn.device, torch.float32).T)[:, 0]
         return out
     return {"gate": rows["gate"], "up": rows["up"], "norm": norm, "gm": zeros, "um": zeros, "act": mlp.experts.act_fn,
             "centred": False, "rho": rho, **{k: torch.cat(v) for k, v in acc.items()}}
@@ -152,14 +156,15 @@ class Accumulator:
         """``[n, 2]``: at firings of poles ``row`` with residual ``x`` and norm scale ``k``, ``parallel`` and ``orthogonal``."""
         w = self.weights[l]
         n = row % (len(w["ww"]))
+        gather = lambda m: m[n.to(m.device)].to(x.device, torch.float32) if isinstance(m, torch.Tensor) else m[n].to(x.device)
         xs = x.sum(-1)  # (the rows' means times it: their centring, where the norm centres)
-        g = ((w["gate"][n] * w["norm"] * x).sum(-1) - w["gm"][n] * xs) * k
+        g = ((gather(w["gate"]) * w["norm"] * x).sum(-1) - w["gm"][n] * xs) * k
         if w["up"] is None:  # ungated: the identity rule, c = φ(g) k r
             g = g + w["b"][n]
             c = w["act"](g) / g * k
             par = c * w["gw"][n]
             return torch.stack([par, (c.square() * w["gg"][n] * w["ww"][n] - par.square()).clamp_min(0).sqrt()], 1)
-        u = ((w["up"][n] * w["norm"] * x).sum(-1) - w["um"][n] * xs) * k
+        u = ((gather(w["up"]) * w["norm"] * x).sum(-1) - w["um"][n] * xs) * k
         s = w["act"](g) / g
         if "rho" in w:  # a sparse MLP's neuron: times its routing weight (or its shared expert's gate) there
             s = s * w["rho"](x * w["norm"] * k[:, None], n)
@@ -195,7 +200,7 @@ class Accumulator:
         for l in self.layers:
             lay = stack.layers[l]
             module, scalar = arch.mlp_output(lay)
-            self.weights[l] = weights(lay)
+            self.weights[l] = weights(lay, self.dev)
             out.append(arch.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
             out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar, lay=lay: self.mlp(l, o, s, arch.mlp_scale(lay, a[0]))))
         out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))

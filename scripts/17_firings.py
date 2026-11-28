@@ -61,8 +61,10 @@ their writes read a layer at a time from the experts' own weights (``sources.Str
 routing weight (``firings``); a routed pole's shares don't (it multiplies the activation and each source's part alike).
 The state grows with the neurons: per layer, ``P·f · d · 4`` bytes a site for the firings' sums (2.2 GB for each of
 Qwen3.5-35B-A3B's three sites a layer, 260 GB for its 40 layers) and about ``P·f · N_CONTEXTS · RANK · 8`` for the sources'
-candidates (2.7 GB a layer), on the CPU: run such a model a few layers at a time (``--layers``). The pass runs the model
-in fp32 (Qwen3.5-35B-A3B: 140 GB, more than one 80 GB GPU holds).
+candidates (2.7 GB a layer), on the CPU: run such a model a few layers at a time (``--layers``). On CUDA, when the fp32
+weights exceed 55% of VRAM (or with ``--cast`` / ``--offload N``), decoder layers stay in their checkpoint half dtype
+(or pinned host memory) and upcast one layer at a time to fp32 (``sources.load_fp32_stack``), fitting 27B–35B models on
+an 80 GB GPU with bit-identical weights.
 
     python scripts/17_firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts neurons,heads]
 
@@ -79,7 +81,6 @@ import time
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-from transformers import AutoModelForCausalLM
 
 from neuron_lens import arch, experts, metric
 from neuron_lens.catalog import (
@@ -99,8 +100,7 @@ from neuron_lens.firings import Accumulator, firing_plan
 from neuron_lens.neurons import softcap
 from neuron_lens.paths import DATA, LOGS, ROOT, SUMMARY
 from neuron_lens.readout import layer_reads, s_tops
-from neuron_lens.sources import HeadSources, Sources
-from neuron_lens.transport import decoder_stack
+from neuron_lens.sources import HeadSources, Sources, load_fp32_stack, remove_fp32, restore_fp32
 from neuron_lens.weights import tensors
 
 R_FIT, S_FIT = arch.fits(MODEL)
@@ -124,8 +124,7 @@ def save(name: str, meta: dict, state: dict, next_doc: int) -> None:
 def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumulator, Sources]:
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
-    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).eval().requires_grad_(False)
-    stack = decoder_stack(lm).to(args.device)  # the unembedding stays on the CPU: the pass reads the stream, not logits
+    stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     cfg = stack.config
     acc = Accumulator({l: layer_plan(l) for l in layers}, arch.n_poles(MODEL) * experts.stack_width(stack), cfg.hidden_size,
                       args.device)
@@ -152,7 +151,10 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
         acc.begin(a, b)
         src.locate(a, b, T)
         with torch.inference_mode():
-            stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device))
+            try:
+                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device))
+            finally:
+                restore_fp32(stack)
         acc.flush()
         src.split()
         tokens += int(mask.sum())
@@ -165,9 +167,10 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
             print(f"{time.strftime('%H:%M:%S')} batch {i + 1}/{len(batches)}, {tokens / (time.perf_counter() - t0):.0f} tokens/s", flush=True)
     for h in hooks:
         h.remove()
+    remove_fp32(stack)
     src.stack = src.flow = None
-    acc.weights, acc.map, acc.scale = {}, {}, {}  # the layers' gate and up rows (the stack's own in fp32: 29 GB for Qwen3-14B)
-    del lm, stack
+    acc.weights, acc.map, acc.scale = {}, {}, {}
+    del stack
     gc.collect()
     torch.cuda.empty_cache() if torch.cuda.is_available() else None
     return acc, src
@@ -231,17 +234,22 @@ def source_tables(src: Sources, smoke: bool) -> None:
     if smoke:
         src.table(src.layers[-1])  # the merge, on the partial data
     else:
-        (SUMMARY / f"sources_{STEM}.json").write_text(json.dumps(summary))
+        p = SUMMARY / f"sources_{STEM}.json"
+        prev = json.loads(p.read_text()) if p.exists() else {}
+        prev |= {str(k): v for k, v in summary.items()}
+        p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
 
 
 def head_sources(args, docs: list[torch.Tensor]) -> None:
     """``heads/sources.parquet``: what drives each head when it fires, by channel."""
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
-    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).eval().requires_grad_(False)
-    src = HeadSources(decoder_stack(lm).to(args.device), args.device, sum(len(d) for d in docs))
+    stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
+    src = HeadSources(stack, args.device, sum(len(d) for d in docs))
     t0 = time.perf_counter()
     src.run(docs)
+    remove_fp32(stack)
+    del stack
     print(f"{time.strftime('%H:%M:%S')} heads: {int(src.count.sum())} firings in {time.perf_counter() - t0:.0f}s", flush=True)
     summary = src.summary()
     for M in sorted(summary)[::max(1, len(summary) // 8)]:
@@ -265,6 +273,10 @@ def main() -> None:
                     help="0: never, the state kept in memory only (a crash reruns the pass): Qwen3-14B's is 91 GB on disk, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
     ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/sources)")
+    ap.add_argument("--offload", type=int, default=None,
+                    help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
+    ap.add_argument("--cast", action="store_true",
+                    help="keep decoder layers in checkpoint half dtype and upcast one layer at a time to fp32 (auto on CUDA when fp32 weights exceed 55% of VRAM)")
     args = ap.parse_args()
     parts = args.parts.split(",")
     if args.detach:

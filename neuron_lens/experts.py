@@ -203,13 +203,15 @@ class Rows:
         return self.n
 
     def __getitem__(self, n: torch.Tensor) -> torch.Tensor:
-        n = n.long()
-        out = torch.empty(len(n), self.d, device=self.experts.device)
-        ex = n < self.E * self.I
-        out[ex] = self.experts[n[ex] // self.I, n[ex] % self.I].float()
-        if self.shared is not None:
-            out[~ex] = self.shared[n[~ex] - self.E * self.I].float()
-        return out if self.scale is None else out * self.scale
+        dev = n.device
+        n_src = n.to(self.experts.device, torch.long)
+        out = torch.empty(len(n), self.d, device=dev, dtype=torch.float32)
+        ex = n_src < self.E * self.I
+        if ex.any():
+            out[ex.to(dev)] = self.experts[n_src[ex] // self.I, n_src[ex] % self.I].to(dev, torch.float32)
+        if self.shared is not None and (~ex).any():
+            out[(~ex).to(dev)] = self.shared[n_src[~ex] - self.E * self.I].to(dev, torch.float32)
+        return out if self.scale is None else out * self.scale.to(dev)
 
     def blocks(self, size: int = 2**14):
         """``(ids, rows)`` over every neuron, ``size`` at a time."""
@@ -240,11 +242,13 @@ def layer_write_reads(lay, r: torch.Tensor) -> torch.Tensor:
     from neuron_lens.arch import mlp_norm
     mlp = lay.mlp
     post = mlp_norm(lay)
-    r = r.float() if post is None else r.float() * post.weight.float()
+    dev = r.device
+    r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
     W = mlp.experts.down_proj  # [E, d, I]
-    out = torch.einsum("nd,edi->nei", r, W.float() if W.dtype != torch.float32 else W).flatten(1)
+    W = W if (W.device == dev and W.dtype == torch.float32) else W.to(dev, torch.float32)
+    out = torch.einsum("nd,edi->nei", r, W).flatten(1)
     sh = getattr(mlp, "shared_expert", None)
-    return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.float()], 1)
+    return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32)], 1)
 
 
 def factors(r: Routed, keep: torch.Tensor, act_fn) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
