@@ -88,6 +88,7 @@ from neuron_lens.catalog import (
     TOP,
     column,
     documents,
+    head_keys,
     head_table,
     kept,
     neuron_keys,
@@ -96,7 +97,7 @@ from neuron_lens.catalog import (
     write,
     write_heads,
 )
-from neuron_lens.firings import Accumulator, firing_plan
+from neuron_lens.firings import Accumulator, HeadAccumulator, firing_plan, head_firing_plan
 from neuron_lens.neurons import softcap
 from neuron_lens.paths import DATA, LOGS, ROOT, SUMMARY
 from neuron_lens.readout import layer_reads, s_tops
@@ -240,16 +241,153 @@ def source_tables(src: Sources, smoke: bool) -> None:
         p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
 
 
+def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccumulator:
+    """Collect ``before``, ``src``, ``attn`` and ``pred`` at every head's top firings over the unique documents that hold one."""
+    if args.device == "cuda":
+        torch.set_float32_matmul_precision("high")
+    geo = arch.layout(MODEL)
+    L = len(geo)
+    t = pq.read_table(head_table("acts"), columns=["layer", "head", "top_doc", "top_pos", "src_pos", "top_val"])
+    lay_col = t.column("layer").to_numpy()
+    hd_col = t.column("head").to_numpy()
+    td, tp, sp, tv = (column(t, k) for k in ("top_doc", "top_pos", "src_pos", "top_val"))
+    raw_plan = {}
+    used_docs: set[int] = set()
+    for l in range(L):
+        rows = (lay_col == l).nonzero()[0]
+        val = tv[rows].clone()
+        doc = td[rows].long()
+        val[doc >= len(docs)] = 0
+        d, p, s, r = head_firing_plan(doc, tp[rows].long(), sp[rows].long(), val)
+        h = torch.from_numpy(hd_col[rows]).int()[r.long()]
+        raw_plan[l] = (d, p, s, h)
+        used_docs.update(d.tolist())
+    u_docs = sorted(used_docs)
+    remap = torch.full((len(docs),), -1, dtype=torch.int32)
+    if u_docs:
+        remap[torch.tensor(u_docs, dtype=torch.long)] = torch.arange(len(u_docs), dtype=torch.int32)
+    plan = {l: (remap[d.long()], p, s, h) for l, (d, p, s, h) in raw_plan.items()}
+    heads_per_layer = {l: g.q_heads for l, g in enumerate(geo)}
+    own_stack = stack is None
+    if own_stack:
+        stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
+    acc = HeadAccumulator(plan, heads_per_layer, stack.config.hidden_size, args.device, centred=arch.centred(MODEL))
+    hooks = acc.hooks(stack)
+    sub_docs = [docs[d] for d in u_docs]
+    batches = list(range(0, len(sub_docs), args.batch_docs))
+    t0, tokens = time.perf_counter(), 0
+    for i, a in enumerate(batches):
+        b = min(a + args.batch_docs, len(sub_docs))
+        T = max(len(d) for d in sub_docs[a:b])
+        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
+        for j, d in enumerate(sub_docs[a:b]):
+            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        acc.begin(a, b)
+        with torch.inference_mode():
+            try:
+                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device))
+            finally:
+                restore_fp32(stack)
+        acc.flush()
+        tokens += int(mask.sum())
+        if i % 40 == 0 or i + 1 == len(batches):
+            print(f"{time.strftime('%H:%M:%S')} head firings batch {i + 1}/{len(batches)} ({len(u_docs)} docs), "
+                  f"{tokens / max(1e-6, time.perf_counter() - t0):.0f} tokens/s", flush=True)
+    for h in hooks:
+        h.remove()
+    if own_stack:
+        remove_fp32(stack)
+        del stack
+        gc.collect()
+        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    return acc
+
+
+def head_firings_table(acc: HeadAccumulator, dev) -> None:
+    """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses."""
+    geo = arch.layout(MODEL)
+    L, H = len(geo), arch.max_heads(MODEL)
+    keep = kept()
+    nm = arch.names(MODEL)
+    head = tensors(MODEL, sorted(set(nm.values())))
+    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
+    gamma = arch.final_scale(MODEL, dev)
+    emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    emb = (emb - emb.mean(0)).to(dev, torch.float16)
+    del head
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    NAMES = ("before_R", "before_R_z", "before_S", "before_S_z",
+             "src_R", "src_R_z", "src_S", "src_S_z",
+             "attn_R", "attn_R_z", "attn_S", "attn_S_z", "pred", "pred_z")
+    ids_out = {k: torch.full((L, H, TOP), -1, dtype=torch.int32) for k in NAMES}
+    val_out = {k: torch.full((L, H, TOP), float("nan"), dtype=torch.float32) for k in NAMES}
+    n_firings = torch.zeros((L, H), dtype=torch.int16)
+    t0 = time.perf_counter()
+    for l, g in enumerate(geo):
+        Hl = g.q_heads
+        cnt, scnt = acc.count[l].cpu(), acc.src_count[l].cpu()
+        n_firings[l, :Hl] = cnt.to(torch.int16)
+        means = acc.means(l)
+        fired, sfired = cnt > 0, scnt > 0
+
+        def store(name: str, mask: torch.Tensor, tok_ids: torch.Tensor, vals: torch.Tensor):
+            idx = mask.nonzero().squeeze(1)
+            ids_out[name][l, idx] = keep[tok_ids].to(torch.int32)
+            val_out[name][l, idx] = vals.float()
+
+        for site, mask in (("before", fired), ("src", sfired)):
+            if not mask.any():
+                continue
+            vec = means[site][mask].to(dev)
+            if l > 0:
+                r = layer_reads(vec.T, unembed, gamma, J_out[l - 1], signs=(1,), k=TOP, kz=TOP,
+                                softcap=CAP, centre=arch.centred(MODEL))
+                store(f"{site}_R", mask, r["ids"][1], r["probs"][1])
+                store(f"{site}_R_z", mask, r["zids"][1], r["z"][1])
+                K = K_out[l - 1].to(dev)
+                cov = vec @ (metric.polar(K) @ K)
+            else:
+                cov = vec
+            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
+            store(f"{site}_S", mask, s["raw", 1][0], s["raw", 1][1])
+            store(f"{site}_S_z", mask, s["z", 1][0], s["z", 1][1])
+        if fired.any():
+            vec = means["attn"][fired].to(dev)
+            r = layer_reads(vec.T, unembed, gamma, J_w[l], signs=(1,), k=TOP, kz=TOP,
+                            softcap=CAP, centre=arch.centred(MODEL))
+            store("attn_R", fired, r["ids"][1], r["probs"][1])
+            store("attn_R_z", fired, r["zids"][1], r["z"][1])
+            K = K_w[l].to(dev)
+            cov = vec @ (metric.polar(K) @ K)
+            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
+            store("attn_S", fired, s["raw", 1][0], s["raw", 1][1])
+            store("attn_S_z", fired, s["z", 1][0], s["z", 1][1])
+            r = layer_reads(means["pred"][fired].to(dev).T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP,
+                            softcap=CAP, renorm=False)
+            store("pred", fired, r["ids"][1], r["probs"][1])
+            store("pred_z", fired, r["zids"][1], r["z"][1])
+    cols = head_keys()
+    cols["n_firings"] = pa.array(n_firings.flatten().numpy())
+    for k in NAMES:
+        put(cols, k, ids_out[k].flatten(0, 1), val_out[k].flatten(0, 1))
+    write_heads(cols, head_table("firings"))
+    print(f"{time.strftime('%H:%M:%S')} heads/firings written in {time.perf_counter() - t0:.0f}s", flush=True)
+
+
 def head_sources(args, docs: list[torch.Tensor]) -> None:
-    """``heads/sources.parquet``: what drives each head when it fires, by channel."""
+    """``heads/sources.parquet`` and ``heads/firings.parquet``: what drives each head, and what the stream holds at its firings."""
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
+    acc = head_firings_collect(args, docs, stack=stack)
     src = HeadSources(stack, args.device, sum(len(d) for d in docs))
     t0 = time.perf_counter()
     src.run(docs)
     remove_fp32(stack)
     del stack
+    gc.collect()
+    torch.cuda.empty_cache() if torch.cuda.is_available() else None
     print(f"{time.strftime('%H:%M:%S')} heads: {int(src.count.sum())} firings in {time.perf_counter() - t0:.0f}s", flush=True)
     summary = src.summary()
     for M in sorted(summary)[::max(1, len(summary) // 8)]:
@@ -257,6 +395,7 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
     worst = {c: max(s[c]["err"] for s in summary.values()) for c in ("v", "q", "k")}
     print("largest error per channel:", worst, flush=True)
     if args.docs is None:
+        head_firings_table(acc, args.device)
         write_heads(src.table(), head_table("sources"))
         (SUMMARY / f"head_sources_{STEM}.json").write_text(json.dumps(summary))
     else:
@@ -272,7 +411,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass): Qwen3-14B's is 91 GB on disk, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/sources)")
+    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
@@ -309,6 +448,12 @@ def main() -> None:
                 p.unlink(missing_ok=True)
     if "heads" in parts:
         head_sources(args, docs)
+    elif "head_firings" in parts:
+        acc = head_firings_collect(args, docs)
+        if args.docs is None:
+            head_firings_table(acc, args.device)
+        else:
+            print(f"head_firings smoke: {sum(int(c.sum()) for c in acc.count.values())} firings across {len(acc.layers)} layers", flush=True)
     if args.docs is not None:
         print("smoke test done: no table written", flush=True)
 

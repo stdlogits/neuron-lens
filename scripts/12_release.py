@@ -111,6 +111,7 @@ TABLES = {"neurons": {"acts": "every pole's activation statistics and top firing
                     "reads": "every head's OV and QK circuits read per token",
                     "labels": "every head's labels, by Claude Haiku 5.5",
                     "edges": "every head's strongest direct weight edges with earlier and later poles and heads",
+                    "firings": "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
                     "sources": "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
                     "image": "every head in image contexts",
                     "audio": "every head in audio contexts"}}

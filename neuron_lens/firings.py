@@ -29,6 +29,7 @@ from neuron_lens import anatomy, arch, experts
 from neuron_lens.rules import final_norm, is_centred, mlp_act
 
 SITES = ("before", "mlp", "pred")
+HEAD_SITES = ("before", "src", "attn", "pred")
 
 
 def firing_plan(doc: torch.Tensor, pos: torch.Tensor, val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -38,6 +39,16 @@ def firing_plan(doc: torch.Tensor, pos: torch.Tensor, val: torch.Tensor) -> tupl
     d = doc[row, k]
     order = d.argsort(stable=True)
     return d[order].int(), pos[row, k][order].int(), row[order].int()
+
+
+def head_firing_plan(doc: torch.Tensor, pos: torch.Tensor, src: torch.Tensor,
+                     val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A layer's head firings from its ``[H, K]`` ``top_doc``, ``top_pos``, ``src_pos``, ``top_val``:
+    ``(doc, pos, src, head)``, flat, sorted by document, those with a positive value."""
+    row, k = (val > 0).nonzero(as_tuple=True)
+    d = doc[row, k]
+    order = d.argsort(stable=True)
+    return d[order].int(), pos[row, k][order].int(), src[row, k][order].int(), row[order].int()
 
 
 def weights(lay, dev=None) -> dict:
@@ -224,3 +235,105 @@ class Accumulator:
         self.sum = state["sum"]
         self.count = {l: v.to(self.dev) for l, v in state["count"].items()}
         self.gain = {l: v.to(self.dev) for l, v in state["gain"].items()}
+
+
+class HeadAccumulator:
+    """Running sums ``[Hl, d]`` per head site (``before``, ``src``, ``attn``, ``pred``) and layer, on CPU;
+    ``hooks`` adds to them during a forward pass over the unique documents that hold head firings.
+
+    - ``before``: the residual entering the layer's mixer at the query position ``pos``, scaled by ``1 / rms(before)``;
+    - ``src``: the residual entering the layer's mixer at the attended source position ``src_pos``, scaled by ``1 / rms(src)``;
+    - ``attn``: the full attention/DeltaNet layer's output as it reaches the residual at ``pos``, on ``before``'s scale;
+    - ``pred``: the final residual at ``pos``, normalized as the final norm does.
+    """
+
+    def __init__(self, plan: dict[int, tuple], heads_per_layer: dict[int, int], d: int, device, centred: bool = False):
+        self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
+        self.layers = sorted(plan)
+        self.dev = torch.device(device)
+        self.centred = centred
+        self.sum = {site: {l: torch.zeros(heads_per_layer[l], d) for l in self.layers} for site in HEAD_SITES}
+        self.count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
+        self.src_count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
+        self.scale, self.batch = {}, {}
+        self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
+
+    def begin(self, a: int, b: int) -> None:
+        self.batch = {}
+        self._buf = []
+        for l in self.layers:
+            doc, pos, src, row = self.plan[l]
+            lo, hi = torch.searchsorted(doc, a), torch.searchsorted(doc, b)
+            self.batch[l] = (doc[lo:hi] - a, pos[lo:hi], src[lo:hi], row[lo:hi].long())
+
+    def flush(self) -> None:
+        if not self._buf:
+            return
+        for site, l, r, v in self._buf:
+            self.sum[site][l].index_add_(0, r.cpu(), v.cpu())
+        self._buf.clear()
+
+    def _norm_vec(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        v = v.float()
+        if self.centred:
+            v = v - v.mean(-1, keepdim=True)
+        k = torch.rsqrt(v.pow(2).mean(-1, keepdim=True).clamp_min(1e-12))
+        return v * k, k
+
+    def before_and_src(self, l: int, x: torch.Tensor) -> None:
+        bi, p, sp, r = self.batch[l]
+        if not len(r):
+            self.scale[l] = None
+            return
+        vb, k = self._norm_vec(x[bi, p])
+        self.scale[l] = k
+        self._buf.append(("before", l, r, vb))
+        self.count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
+        ok = sp >= 0
+        if ok.any():
+            vs, _ = self._norm_vec(x[bi[ok], sp[ok]])
+            self._buf.append(("src", l, r[ok], vs))
+            self.src_count[l].index_add_(0, r[ok], torch.ones(int(ok.sum()), device=r.device))
+
+    def attn(self, l: int, out) -> None:
+        bi, p, _, r = self.batch[l]
+        if not len(r):
+            return
+        t = out[0] if isinstance(out, tuple) else out
+        v = t[bi, p].float()
+        if self.centred:
+            v = v - v.mean(-1, keepdim=True)
+        self._buf.append(("attn", l, r, v * self.scale[l]))
+
+    def pred(self, x: torch.Tensor) -> None:
+        xf = x.float()
+        if self.centred:
+            xf = xf - xf.mean(-1, keepdim=True)
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True).clamp_min(1e-12))
+        for l in self.layers:
+            bi, p, _, r = self.batch[l]
+            if not len(r):
+                continue
+            self._buf.append(("pred", l, r, xf[bi, p]))
+
+    def hooks(self, stack) -> list:
+        from neuron_lens import anatomy
+        out = []
+        for l in self.layers:
+            lay = stack.layers[l]
+            parts = anatomy.parts(lay)
+            n1 = anatomy.module(lay, parts.n1)
+            if n1 is not None:
+                out.append(n1.register_forward_pre_hook(lambda m, a, l=l: self.before_and_src(l, a[0])))
+            else:
+                out.append(lay.register_forward_pre_hook(
+                    lambda m, a, kw, l=l: self.before_and_src(l, a[0] if a else kw["hidden_states"]), with_kwargs=True))
+            attn_mod = anatomy.module(lay, parts.post1) if parts.post1 is not None else anatomy.module(lay, parts.mixer)
+            out.append(attn_mod.register_forward_hook(lambda m, a, o, l=l: self.attn(l, o)))
+        out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))
+        return out
+
+    def means(self, l: int) -> dict[str, torch.Tensor]:
+        n = self.count[l].cpu().clamp_min(1)[:, None]
+        ns = self.src_count[l].cpu().clamp_min(1)[:, None]
+        return {site: self.sum[site][l] / (ns if site == "src" else n) for site in HEAD_SITES}
