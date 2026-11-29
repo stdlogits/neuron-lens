@@ -243,8 +243,7 @@ def context(tok, ids, pos: int, src: int | None = None, after: int = CONTEXT_AFT
     """The text around ``pos`` with the token there in ``⟦ ⟧``, newlines as ``⏎``, ``after`` tokens
     after it. With ``src`` (a head's attended position), that token is in ``⟪ ⟫``; when it is more
     than ``CONTEXT_BEFORE`` tokens back, its own few tokens come first, then `` … ``."""
-    ids = [int(i) for i in ids]
-    dec = lambda a, b: tok.decode(ids[max(0, a):max(0, b)])
+    dec = lambda a, b: tok.decode(ids[max(0, a):max(0, b)].tolist() if hasattr(ids, "tolist") else [int(i) for i in ids[max(0, a):max(0, b)]])
     start = max(0, pos - CONTEXT_BEFORE)
     tail = f"⟦{dec(pos, pos + 1)}⟧{dec(pos + 1, pos + 1 + after)}"
     if src is None or src == pos:

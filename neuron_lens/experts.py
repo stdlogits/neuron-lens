@@ -83,6 +83,27 @@ class Picked:
 
     def __init__(self, r: Routed, rows: torch.Tensor):
         self.r, self.rows = r, rows
+        self._active: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
+
+    def active(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Compact active-expert view at the kept positions: ``(exp [U, k], act [U, k, I], shared [U, Is] | None)``."""
+        if self._active is None:
+            r, rows = self.r, self.rows
+            U, dev = len(rows), r.act.device
+            sh = None if r.shared is None else r.shared[rows]
+            if U == 0:
+                self._active = (torch.empty(0, 0, dtype=torch.long, device=dev),
+                                torch.empty(0, 0, r.I, dtype=r.act.dtype, device=dev), sh)
+            else:
+                pos = torch.full((r.n,), -1, dtype=torch.long, device=dev)
+                pos[rows] = torch.arange(U, device=dev)
+                p = pos[r.rows]
+                sel = p >= 0
+                p, exp_f, act_f = p[sel], r.expert[sel], r.act[sel]
+                order = p.argsort(stable=True)
+                k = len(order) // U
+                self._active = (exp_f[order].view(U, k), act_f[order].view(U, k, r.I), sh)
+        return self._active
 
     def __getitem__(self, u):
         if isinstance(u, int):
@@ -249,6 +270,42 @@ def layer_write_reads(lay, r: torch.Tensor) -> torch.Tensor:
     out = torch.einsum("nd,edi->nei", r, W).flatten(1)
     sh = getattr(mlp, "shared_expert", None)
     return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32)], 1)
+
+
+def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``(routed [N, k, I], shared [N, Is] | None)``: read rows ``r`` ``[N, d]`` against only the ``k`` active
+    experts ``exp`` ``[N, k]`` (and the shared expert, if any) of a loaded sparse layer, avoiding dense ``[N, E·I]``
+    products and full-layer weight upcasts."""
+    from neuron_lens.arch import mlp_norm
+    mlp = lay.mlp
+    post = mlp_norm(lay)
+    dev = r.device
+    r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
+    W = mlp.experts.down_proj  # [E, d, I]
+    E, _, I = W.shape
+    N, k = exp.shape
+    if N == 0 or k == 0:
+        dots = torch.empty(N, k, I, device=dev, dtype=torch.float32)
+    else:
+        flat_e = exp.reshape(-1)
+        order = torch.argsort(flat_e, stable=True)
+        counts = torch.bincount(flat_e, minlength=E).tolist()
+        r_idx = order // k
+        packed = torch.empty(N * k, I, device=dev, dtype=torch.float32)
+        s = 0
+        for e, c in enumerate(counts):
+            if c:
+                we = W[e]
+                if we.device != dev or we.dtype != torch.float32:
+                    we = we.to(dev, torch.float32)
+                packed[s:s + c] = r[r_idx[s:s + c]] @ we
+                s += c
+        dots = torch.empty_like(packed)
+        dots[order] = packed
+        dots = dots.view(N, k, I)
+    sh = getattr(mlp, "shared_expert", None)
+    sh_dots = None if sh is None else r @ sh.down_proj.weight.to(dev, torch.float32)
+    return dots, sh_dots
 
 
 def factors(r: Routed, keep: torch.Tensor, act_fn) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

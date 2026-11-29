@@ -100,7 +100,9 @@ for ``q_norm`` and ``k_norm``), and RoPE is per layer type.
     python scripts/08_reads.py [--parts neurons,heads,experts] [--layers 0-35]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import time
 
 import pyarrow as pa
@@ -435,6 +437,8 @@ EXPERT_BLOCK = 2**31  # entries of an expert block's token maps, A and B ([V, ex
 
 def experts_reads(layers: list[int], dev) -> None:
     """``experts/reads.parquet`` (module docstring), the rows of ``layers`` in place of the file's rows for them."""
+    if torch.device(dev).type == "cuda":
+        torch.set_float32_matmul_precision("high")
     keep = kept()
     V = len(keep)
     nm = arch.names(MODEL)
@@ -505,30 +509,52 @@ def experts_reads(layers: list[int], dev) -> None:
                 zt = (zs_s if sign == 1 else -zs_s).topk(TOP, dim=1)
                 put(scols, f"shared_S{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
             shared_out.append(pa.table(scols))
-        # the mean map: input footprints at the MLP input, at unit length, through the gate and up rows; the output side
-        # each token's readout through W_down at the mean factors
+        # the mean map: M_e = R (W_down_e (diag(cg_e) W_gate_e + diag(cu_e) W_up_e)) X^T = (R W_down_e)(X W_eff_e^T)^T,
+        # rank at most I (not 2I). Precompute R's mean, covariance and X^T R once per read per layer.
         w = directions(MODEL, layer, dev)
         X = E0 @ Km.T
         X = X / X.norm(dim=1, keepdim=True)
-        Jl = J_out[layer].to(dev) if layer < len(J_out) else torch.eye(X.shape[1], device=dev)
+        d = X.shape[1]
+        Jl = J_out[layer].to(dev) if layer < len(J_out) else torch.eye(d, device=dev)
         Ko = K_out[layer].to(dev)
         reads = {"ov_R": Wu @ Jl, "ov_S": E0 @ (Ko.T @ metric.polar(Ko))}  # [V, d]: each token's row on a write
+        W_eff = (cg[:, :, None] * w["gate"][:n_exp * I].view(n_exp, I, d)
+                 + cu[:, :, None] * w["up"][:n_exp * I].view(n_exp, I, d))  # [E, I, d]
+        W_down = w["write"][:, :n_exp * I].view(d, n_exp, I).permute(1, 0, 2).contiguous()  # [E, d, I]
+        del w
+        read_stats = {}
+        score = {}
+        for k, R in reads.items():
+            R_bar = R.mean(0)
+            Rc = R - R_bar
+            G_R = (Rc.T @ Rc) / V
+            del Rc
+            C_XR = X.T @ R
+            BA = torch.bmm(W_eff, torch.einsum("ab,ebi->eai", C_XR, W_down)).cpu().double()  # [E, I, I]
+            with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 1)) as pool:
+                lam = torch.stack(list(pool.map(torch.linalg.eigvals, BA.unbind(0))))
+            score[k] = (lam.real.sum(-1) / lam.abs().sum(-1)).float()
+            del BA, C_XR
+            read_stats[k] = (R, R_bar, G_R)
         z = {k: torch.zeros(n_exp, V, dtype=torch.float16) for k in reads}
-        score = {k: torch.zeros(n_exp) for k in reads}
-        step = max(1, EXPERT_BLOCK // (V * 2 * I))
+        step = max(1, EXPERT_BLOCK // (V * I))
         for e0 in range(0, n_exp, step):
-            es = range(e0, min(e0 + step, n_exp))
-            B = torch.stack([torch.cat([X @ w["gate"][e * I:(e + 1) * I].T, X @ w["up"][e * I:(e + 1) * I].T], 1)
-                             for e in es], 1)  # [V, eb, 2I]
-            Wd = torch.stack([torch.cat([w["write"][:, e * I:(e + 1) * I] * cg[e], w["write"][:, e * I:(e + 1) * I] * cu[e]], 1)
-                              for e in es])  # [eb, d, 2I]
-            for k, R in reads.items():
-                A = torch.einsum("vd,edj->vej", R, Wd)
-                z[k][e0:e0 + len(es)] = own_token_z(A, B).T.half().cpu()
-                score[k][e0:e0 + len(es)] = copy_score(A, B)
+            e1 = min(e0 + step, n_exp)
+            eb = e1 - e0
+            We, Wd = W_eff[e0:e1], W_down[e0:e1]
+            B = (X @ We.reshape(-1, d).T).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
+            Wd_flat = Wd.transpose(0, 1).reshape(d, eb * I)
+            for k, (R, R_bar, G_R) in read_stats.items():
+                A = (R @ Wd_flat).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
+                abar = torch.einsum("d,edi->ei", R_bar, Wd)  # [eb, I]
+                cov = torch.bmm(Wd.transpose(1, 2), torch.einsum("ab,ebi->eai", G_R, Wd))  # [eb, I, I]
+                var = (torch.bmm(B, cov) * B).sum(-1)  # [eb, V]
+                num = (A * B).sum(-1) - (B * abar[:, None, :]).sum(-1)
+                z[k][e0:e1] = (num / var.clamp_min(1e-30).sqrt()).half().cpu()
                 del A
-            del B, Wd
-        for k in reads:
+            del B, Wd_flat
+        del W_eff, W_down, read_stats, reads
+        for k in ("ov_R", "ov_S"):
             lists(cols, k, z[k][None].float(), keep, dev=dev)
             cols[f"{k}_copy"] = pa.array(score[k].numpy())
         out.append(pa.table(cols))

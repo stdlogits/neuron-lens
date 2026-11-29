@@ -96,6 +96,8 @@ try:
 except ImportError:
     kernels = None
 from neuron_lens.catalog import (
+    CONTEXT_AFTER,
+    CONTEXT_BEFORE,
     MODEL,
     N_CONTEXTS,
     TOP,
@@ -817,6 +819,7 @@ def neuron_tables(saved: dict, workers: int = 1) -> None:
             _neuron_layer(i)
         return
     import multiprocessing as mp
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
     with mp.get_context("fork").Pool(min(workers, L)) as pool:
         for _ in pool.imap_unordered(_neuron_layer, range(L)):
             pass
@@ -831,8 +834,10 @@ def _neuron_layer(li: int) -> None:
     layer = neuron_layers(saved)[li]
     tok = tokenizer()
     dec = functools.cache(lambda i: tok.decode([i]))
+    dec_r = functools.cache(lambda i: repr(dec(i)))
     st, top, extra = saved["state"]["total"], saved["state"]["top"], saved["state"]["extra"]
     flat, start = saved["tokens"], saved["doc_start"]
+    flat_np, start_np = flat.numpy(), start.numpy()
     n_s = st["n"].double()
     n = n_s.sum()
     grid = torch.cat([-EDGES[1:].flip(0), EDGES]).double()
@@ -866,14 +871,38 @@ def _neuron_layer(li: int) -> None:
         following = torch.where(after < start[docs + 1], flat[after.clamp_max(len(flat) - 1)].long(), -1)
         size = val.clamp_min(0)  # activation-weighted, so a pole's weak tail of top firings doesn't decide its side
         acc["neg_lobe"].append((size * (top["gate"][li, p] < 0)).sum(0).double() / size.sum(0).clamp_min(1e-9))
+        val_l, peak_l, foll_l = val.T.tolist(), peak.T.tolist(), following.T.tolist()
+        docs_l, poss_l = docs.T.tolist(), poss.T.tolist()
+        before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
         for nn in range(f):
-            fired = (val[:, nn] > 0).nonzero().squeeze(1).tolist()
-            c = Counter(int(peak[j, nn]) for j in fired)
-            acc["peak_tokens"].append(" | ".join(f"{dec(t)!r}×{k}" for t, k in c.most_common(5)))
-            c = Counter(int(following[j, nn]) for j in fired if following[j, nn] >= 0)
-            acc["next_tokens"].append(" | ".join(f"{dec(t)!r}×{k}" for t, k in c.most_common(5)))
+            vr, pr, fr, dn, pn = val_l[nn], peak_l[nn], foll_l[nn], docs_l[nn], poss_l[nn]
+            fired = [j for j, v in enumerate(vr) if v > 0]
+            c = Counter(pr[j] for j in fired)
+            acc["peak_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
+            c = Counter(fr[j] for j in fired if fr[j] >= 0)
+            acc["next_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
+            f5 = fired[:N_CONTEXTS]
+            ctx_n.append(len(f5))
+            for j in f5:
+                d0 = int(start_np[dn[j]])
+                d1 = int(start_np[dn[j] + 1])
+                pos = pn[j]
+                s0 = d0 + (pos - CONTEXT_BEFORE if pos > CONTEXT_BEFORE else 0)
+                e0 = d0 + pos
+                e1 = d0 + pos + 1 + CONTEXT_AFTER
+                if e1 > d1:
+                    e1 = d1
+                before_seqs.append(flat_np[s0:e0].tolist())
+                mid_toks.append(int(flat_np[e0]))
+                after_seqs.append(flat_np[e0 + 1:e1].tolist())
+        b_dec = tok.batch_decode(before_seqs) if before_seqs else []
+        a_dec = tok.batch_decode(after_seqs) if after_seqs else []
+        idx = 0
+        for cnt in ctx_n:
             acc["contexts"].append(" ‖ ".join(
-                context(tok, flat[start[docs[j, nn]]:start[docs[j, nn] + 1]], int(poss[j, nn])) for j in fired[:N_CONTEXTS]))
+                f"{b_dec[idx + j]}⟦{dec(mid_toks[idx + j])}⟧{a_dec[idx + j]}".replace("\n", "⏎")
+                for j in range(cnt)))
+            idx += cnt
     for k, v in acc.items():
         cols[k] = pa.array(v) if isinstance(v[0], str) else pa.array(torch.cat(v).float().numpy())
     none = torch.cat([top["val"][li, p].T for p in range(P)]) == -torch.inf  # a shorter list's padding
@@ -882,8 +911,9 @@ def _neuron_layer(li: int) -> None:
         cols[f"top_{k}"] = fixed(x.masked_fill(none, -1 if k in ("doc", "pos") else float("nan")))
     fv, ft = extra["first_val"][li], extra["first_tok"][li]  # [P, K, f]
     cols["first_max"] = pa.array(fv[:, 0].flatten().masked_fill(fv[:, 0].flatten() == -torch.inf, float("nan")).numpy())
-    cols["first_tokens"] = pa.array([" | ".join(f"{dec(int(ft[p, j, nn]))!r} {fv[p, j, nn]:.3g}" for j in range(FIRST_K)
-                                                if fv[p, j, nn] > -torch.inf)
+    fv_l, ft_l = fv.tolist(), ft.tolist()
+    cols["first_tokens"] = pa.array([" | ".join(f"{dec_r(ft_l[p][j][nn])} {fv_l[p][j][nn]:.3g}" for j in range(FIRST_K)
+                                                if fv_l[p][j][nn] > float("-inf"))
                                      for p in range(P) for nn in range(f)])
     cols["first_chat"] = pa.array(torch.cat([s * extra["first_chat"][li] for s in arch.signs(MODEL)]).numpy())
     cols |= {k: pa.array(v.float().numpy()) for k, v in neuron_modes(saved, li).items()}
