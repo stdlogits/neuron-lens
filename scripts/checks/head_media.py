@@ -35,6 +35,7 @@ the summary in ``data/summary/head_media_gemma-4-12b.{log,json}``, beside the te
 """
 import argparse
 import json
+import os
 import time
 
 import pyarrow as pa
@@ -49,7 +50,7 @@ from neuron_lens.media import labelled_images, processed, slot_token, sounds
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.readout import rms_norm_columns, transport
 
-MODEL = "google/gemma-4-12B"
+MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 PERMS = 200
 FDR = 0.05
 TOP = 6

@@ -42,7 +42,7 @@ from neuron_lens.media_sets import SHORT, audio_collection, image_collection
 from neuron_lens.paths import DATA
 from neuron_lens.transport import decoder_stack
 
-MODEL = "google/gemma-4-12B"
+MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 
 
 def auroc_rows(acts, pos):

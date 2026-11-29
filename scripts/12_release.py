@@ -1439,8 +1439,8 @@ def main() -> None:
         if MODEL in LENS_ONLY or ("lenses" in facts and {"R", "S_mid"} <= set(facts["lenses"].get("text", {})) and "scale" in facts):
             facts_path.write_text(json.dumps(facts, indent=1) + "\n")
         lens_files = ([f"{stem}/**"] if "lenses" in parts else
-                      ([f"{stem}/r-lens/**"] if "r" in parts else []) +
-                      ([f"{stem}/s-lens/**"] if "s" in parts else []) +
+                      ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in parts else []) +
+                      ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in parts else []) +
                       ([f"{stem}/scale.pt"] if "scale" in parts else []))
         if not args.dry_run:
             if args.branch:

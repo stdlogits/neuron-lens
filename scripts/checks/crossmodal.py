@@ -24,6 +24,7 @@ lists would have by chance. Every scored pole into ``data/catalog/gemma-4-12b/me
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -37,8 +38,9 @@ from neuron_lens.neurons import poles
 from neuron_lens.paths import DATA, FITS
 from neuron_lens.transport import Accumulator, decoder_stack
 
-MODEL = "google/gemma-4-12B"
-MEDIA = DATA / "catalog" / "gemma-4-12b" / "media"
+MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
+STEM = arch.stem(MODEL)
+MEDIA = DATA / "catalog" / STEM / "media"
 GENERIC = {"photo scene", "speech", "music", "noise", "text", "texture", "food", "car", "aircraft", "flower", "painting",
            "doodle", "satellite image", "chest X-ray", "handwritten digit", "app screen", "captioned photo", "captioned sound",
            "document", "chart", "anime", "anime face", "cartoon", "pixel-art sprite", "logo", "emoji", "single-panel cartoon",
@@ -58,10 +60,11 @@ def rank_of(scores, own):
 
 
 def main():
+    n_layers = arch.text_config(MODEL).num_hidden_layers
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--s-fit", default="s-gemma-4-12b-L48-dclm")
-    ap.add_argument("--r-fit", default="r-gemma-4-12b-L48-dclm")
+    ap.add_argument("--s-fit", default=f"s-{STEM}-L{n_layers}-dclm")
+    ap.add_argument("--r-fit", default=f"r-{STEM}-L{n_layers}-dclm")
     ap.add_argument("--min-z", type=float, default=0.0)
     ap.add_argument("--media", default=str(MEDIA), help="directory of the exemplar files")
     args = ap.parse_args()
@@ -117,8 +120,8 @@ def main():
             J_of = lambda l: (r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.n_docs)
         else:  # the released lenses (12_release.py): fp32 means
             from huggingface_hub import hf_hub_download
-            Ks = torch.load(hf_hub_download("stdlogits/rs-lenses", "gemma-4-12b/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]
-            Js = torch.load(hf_hub_download("stdlogits/rs-lenses", "gemma-4-12b/r-lens/lens.pt"), weights_only=True, mmap=True)["J"]
+            Ks = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{STEM}/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]
+            Js = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{STEM}/r-lens/lens.pt"), weights_only=True, mmap=True)["J"]
             K_of, J_of = (lambda l: Ks[l].float()), (lambda l: Js[l].float())
         Uf = model.embed_tokens.weight.float()[first] * model.norm.weight.float()  # tied W_U rows of the label tokens, final γ
         for p in (1, -1):
@@ -192,8 +195,9 @@ def main():
                   + "; ".join(f"L{a} n{b}{'+' if c > 0 else '-'} image {d!r} / audio {e!r}"
                               for a, b, c, d, e in tri[name]["poles"][:15]), flush=True)
         report["text_image_audio"] = {k: v | {"poles": v["poles"][:200]} for k, v in tri.items()}
-    torch.save(per_pole, MEDIA / "crossmodal_poles.pt")
-    out = DATA / "summary" / "gemma4_media" / "crossmodal.json"
+    torch.save(per_pole, Path(args.media) / "crossmodal_poles.pt")
+    out = DATA / "summary" / "gemma4_media" / ("crossmodal.json" if STEM == "gemma-4-12b" else f"crossmodal_{STEM}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=1, ensure_ascii=False))
     print(f"wrote {out} [{time.perf_counter() - t0:.0f}s]", flush=True)
 
