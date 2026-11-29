@@ -1420,8 +1420,12 @@ def main() -> None:
     facts_path = SUMMARY / f"release_{stem}.json"
     facts = json.loads(facts_path.read_text()) if facts_path.exists() else {}
     cfg = arch.text_config(MODEL)
+    geo = arch.layout(MODEL)
+    max_h, total_h = arch.max_heads(MODEL), sum(l.q_heads for l in geo)
     facts |= {"model": MODEL, "dir": stem, "layers": cfg.num_hidden_layers, "d_model": cfg.hidden_size,
-              "neurons": experts.stack_width(anatomy.skeleton(MODEL)[1]), "heads": cfg.num_attention_heads}
+              "neurons": experts.stack_width(anatomy.skeleton(MODEL)[1]), "heads": max_h}
+    if total_h != cfg.num_hidden_layers * max_h:
+        facts["total_heads"] = total_h
     api = HfApi()
 
     # The model's lens files, then the catalog's, staged as the repos lay them out.
