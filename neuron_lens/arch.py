@@ -144,9 +144,9 @@ def names(model_id: str) -> dict:
 
 
 def chat_model(model_id: str) -> str:
-    """The model whose chat template renders the chat slice (``05_act_corpus.py``): its own, except that a Qwen3 base
-    reads its post-trained sibling's transcripts, so the two meet the same text (the bases' own template differs)."""
-    return model_id.removesuffix("-Base") if model_id.startswith("Qwen/Qwen3-") else model_id
+    """The model whose chat template renders the chat slice (``05_act_corpus.py``): its own, except that a Qwen3 or
+    Qwen3.5 base reads its post-trained sibling's transcripts, so the two meet the same text (the bases' own template differs)."""
+    return model_id.removesuffix("-Base") if model_id.startswith(("Qwen/Qwen3-", "Qwen/Qwen3.5-")) else model_id
 
 
 def half_dtype(config) -> torch.dtype:
@@ -571,8 +571,11 @@ def chat_open(model_id: str, tok) -> int:
     """The token a chat transcript opens with: Qwen3's ``<|im_start|>``; for a model without a chat
     template, the first token of ``05_act_corpus.py``'s plain ``User:`` turns."""
     if tok.chat_template:
-        return tok.convert_tokens_to_ids("<|im_start|>") if "<|im_start|>" in tok.get_vocab() else \
-            tok.apply_chat_template([{"role": "user", "content": "a"}], tokenize=True)[len(bos(tok))]
+        if "<|im_start|>" in tok.get_vocab():
+            return tok.convert_tokens_to_ids("<|im_start|>")
+        out = tok.apply_chat_template([{"role": "user", "content": "a"}], tokenize=True)
+        ids = out["input_ids"] if hasattr(out, "keys") else out
+        return ids[1] if tok.bos_token_id is not None and ids[0] == tok.bos_token_id else ids[0]
     return tok("User:", add_special_tokens=False)["input_ids"][0]
 
 

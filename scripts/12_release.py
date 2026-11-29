@@ -80,8 +80,13 @@ OLMO = "allenai/Olmo-3-1025-7B"
 # Other families' models, in the cards' order, with lenses and catalogs without labels (labels need a reading plan,
 # arch.PLANS); each card has a section on those with a release record in data/summary/ (with ``configs``, a released catalog).
 OTHERS = PYTHIA + (OLMO,)
-# Models whose lenses go up alone, the cards as they are, until the cards cover them: Qwen3.5 and Qwen3-30B-A3B
-LENS_ONLY = tuple(f"Qwen/Qwen3.5-{s}" for s in ("0.8B", "2B", "4B", "9B", "27B", "35B-A3B")) + ("Qwen/Qwen3-30B-A3B",)
+# Models whose lenses go up alone, the cards as they are, until the cards cover them: Qwen3.5, Qwen3-30B-A3B,
+# Gemma 4 12B IT, and the OLMo 3 7B post-training ladder.
+LENS_ONLY = (
+    tuple(f"Qwen/Qwen3.5-{s}" for s in ("0.8B", "0.8B-Base", "2B", "2B-Base", "4B", "4B-Base", "9B", "9B-Base", "27B", "35B-A3B"))
+    + ("Qwen/Qwen3-30B-A3B", "google/gemma-4-12B-it")
+    + tuple(f"allenai/Olmo-3-7B-{s}" for s in ("Instruct-SFT", "Instruct-DPO", "Instruct", "Think-SFT", "Think-DPO", "Think"))
+)
 PARTS = ("lenses", "r", "s", "scale", "neurons", "heads", "files")  # files: docs.parquet, token_counts.pt, the causal sample, media docs
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
@@ -163,6 +168,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     facts = {}
     for sub, corpus in [("", "dclm")] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
         tag = arch.seq_tag(model) if corpus == "dclm" else ""  # Qwen3.5's text lenses: 512-token documents
+        if sub and not all((FITS / f"{side}-{stem}-L{n_layers}-{corpus}{tag}.pt").exists() for side in sides):
+            continue
         key = sub.strip("/") or "text"
         info = {}
         d = None

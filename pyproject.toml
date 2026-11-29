@@ -26,8 +26,8 @@ drowse = ["drowse.ai>=6.0.0"]
 plots = ["matplotlib"]
 # Gemma 4's image and sound collections (neuron_lens/media_sets.py).
 media = ["pillow", "scipy", "soundfile", "timm"]
-# Fast Triton kernels for Gated DeltaNet forward passes (Qwen3.5, Olmo Hybrid; CUDA).
-fla = ["flash-linear-attention>=0.6.0"]
+# Fast Triton/CUDA kernels for Gated DeltaNet forward passes (Qwen3.5, Olmo Hybrid; CUDA).
+fla = ["flash-linear-attention>=0.6.0", "causal-conv1d>=1.5.0"]
 
 [build-system]
 requires = ["hatchling"]
