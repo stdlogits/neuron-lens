@@ -1389,9 +1389,10 @@ def upload_tables(model: str, tables: list[str], branch: str) -> None:
         api.create_commit(DATASET, repo_type="dataset", revision=branch, commit_message=f"{stem}: files",
                           operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in catalog_files(model)["files"] if src.exists()])
     if rest := [t for t in tables if t != "files"]:
+        pats = [p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"heads/{t}.parquet", f"experts/{t}.parquet",
+                                                       f"neurons/{t}_optimised.parquet", *(["experts/shared.parquet"] if t == "reads" else [])])]
         api.upload_folder(repo_id=DATASET, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
-                          allow_patterns=[p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"heads/{t}.parquet", f"experts/{t}.parquet", f"neurons/{t}_optimised.parquet"])],
-                          commit_message=f"{stem}: {', '.join(rest)}")
+                          allow_patterns=pats, commit_message=f"{stem}: {', '.join(rest)}")
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(tables)} on {DATASET}@{branch}", flush=True)
 
 

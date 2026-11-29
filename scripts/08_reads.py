@@ -58,10 +58,11 @@ MLP input (``neuron_lens.heads``).
   in context (tokens seen as keys 10+ times); ``qk_ov_rho``: between ``qk_S`` and ``ov_R``'s z,
   whether a head attends to what it copies.
 
-- ``beta_S``, ``decay_S`` (a Gated DeltaNet's heads; empty for softmax heads): the head's write-strength row (``β =
-  σ(W_b x̂)``: the tokens whose footprint makes the head write its value into its memory harder) and decay row (the
-  tokens that make its memory forget faster; ``_neg``: slower), footprints at unit length as for ``qk_S``, each token's
-  z over the vocabulary.
+- ``beta_S``, ``decay_S``, ``beta_R``, ``decay_R`` (a Gated DeltaNet's heads; empty for softmax heads): the head's
+  write-strength row (``β = σ(W_b x̂)``: what makes the head write its value into its memory harder) and decay row
+  (what makes its memory forget faster; ``_neg``: slower), through the S-lens (footprints at unit length, as for
+  ``qk_S``) and from L1 through the R-lens at ``L − 1``'s output (the read covector as a vector in the metric, what the
+  model is about to say), each token's z over the vocabulary.
 
 **Gated DeltaNet heads** (Qwen3.5, Olmo Hybrid): a head is a value head, mixing through ``A`` (``o = A v``). Its OV
 map runs through the value rows times the four-tap convolution summed over its taps (a token held over the window),
@@ -84,7 +85,9 @@ the MLP input (at unit length, as the norm takes it) through ``M``, against the 
 output (``ov_R``) or the S-lens's footprints there (``ov_S``, through its polar factor), each token's z in its own column,
 the expert's copying score of each (``ov_R_copy``, ``ov_S_copy``). A mean over the routed positions, where a neuron's gate
 varies from position to position: what the expert does on average where it is chosen, as a head's OV map is what the head
-does per unit of attention.
+does per unit of attention. Where the layer has a gated shared expert (``mlp.shared_expert_gate``: Qwen3.5-35B-A3B),
+``experts/shared.parquet`` (a row per layer) reads its single gate row the same way on both signs (``shared_R``,
+``shared_S``, ``_neg``: what opens or closes the shared expert), z-scored against that layer's routed experts.
 
 Gemma 4 12B (``NEURON_LENS_MODEL=google/gemma-4-12B``) reads its released lenses. A neuron's write is
 what reaches the residual, ``s · γ_post ⊙ W_down[:, n]``, and its read rows are times the
@@ -132,7 +135,7 @@ from neuron_lens.neurons import (
     write_cosines,
 )
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.readout import layer_reads, s_tops, vocab_moments
+from neuron_lens.readout import _linear_stats, layer_logit_stats, layer_reads, rms_norm_columns, s_tops, transport, vocab_moments
 from neuron_lens.stats import auroc, spearman
 from neuron_lens.weights import tensors
 
@@ -274,7 +277,7 @@ def heads(dev) -> None:
     st, extra = saved["state"]["total"], saved["state"]["extra"]
     n_q, n_k = float(st["n_q"]), float(st["n_k"])
     z = {k: torch.full((L, H, V), float("nan"), dtype=torch.float16)
-         for k in ("ov_R", "ov_S", "qk_S", "qk_self_S", "qk_self_R", "beta_S", "decay_S")}
+         for k in ("ov_R", "ov_S", "qk_S", "qk_self_S", "qk_self_R", "beta_S", "decay_S", "beta_R", "decay_R")}
     score = {k: torch.full((L, H), float("nan")) for k in ("ov_R_copy", "ov_S_copy")}
     for layer, g in enumerate(geo):
         Hl, kvh, hd, kd = g.q_heads, g.kv_heads, g.head_dim, g.kd
@@ -341,10 +344,19 @@ def heads(dev) -> None:
             Qr = torch.einsum("hij,vhj->vhi", Aq, query(Ru).view(V, Hl, kd))
             z["qk_self_R"][layer, :Hl] = own_token_z(Kr, Qr).T.half().cpu()
             del Ru, Qr
-        if g.deltanet:  # the write strength's and the decay's rows, each token's footprint z over the vocabulary
-            for name, w in arch.delta_gates(MODEL, g, dev).items():
+        if g.deltanet:  # the write strength's and the decay's rows: footprint z through S, and (from L1) logit z through R
+            gates = arch.delta_gates(MODEL, g, dev)
+            for name, w in gates.items():
                 a = Xu @ w.T  # [V, H]
-                z[f"{name}_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0)).T.half().cpu()
+                z[f"{name}_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
+            if layer:
+                s2 = metric.s2(MODEL, "in", layer, dev)
+                Jl = J_out[layer - 1].to(dev)
+                for name, w in gates.items():
+                    v = metric.vector(w, s2)
+                    a = Wu @ (Jl @ v.T)  # [V, H]: R-lens logits (per-head norm factor cancels in z)
+                    z[f"{name}_R"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
+                del s2, Jl
         del Kr, X, Xu
         print(f"{time.strftime('%H:%M:%S')} heads L{layer}", flush=True)
     TOKEN_Z.parent.mkdir(parents=True, exist_ok=True)
@@ -375,7 +387,7 @@ def heads(dev) -> None:
         cols[k] = pa.array(v.flatten().numpy())
     cols["qk_ctx_rho"] = pa.array(ctx.flatten().numpy())
     cols["qk_ov_rho"] = pa.array(align.flatten().numpy())
-    for name in ("ov_R", "ov_S", "qk_S", "beta_S", "decay_S"):
+    for name in ("ov_R", "ov_S", "qk_S", "beta_S", "decay_S", "beta_R", "decay_R"):
         lists(cols, name, z[name].float(), keep, dev=dev)
     lists(cols, "qk_self_S", z["qk_self_S"].float(), keep, neg=False, dev=dev)
     lists(cols, "qk_self_R", z["qk_self_R"].float(), keep, neg=False, dev=dev)  # L0 has no R-lens input
@@ -437,7 +449,8 @@ def experts_reads(layers: list[int], dev) -> None:
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
     acts = pq.read_table(expert_table("acts"), columns=["layer", "expert", "mean_cg", "mean_cu"])
     geo = arch.layout(MODEL)
-    out = []
+    skel = anatomy.skeleton(MODEL)[1].layers
+    out, shared_out = [], []
     for layer in layers:
         t0 = time.perf_counter()
         rows = (acts.column("layer").to_numpy() == layer).nonzero()[0]
@@ -452,18 +465,50 @@ def experts_reads(layers: list[int], dev) -> None:
         cols = expert_keys([layer], n_exp)
         s2 = metric.s2(MODEL, "mid", layer, dev)
         v = metric.vector(router, s2)
-        r = layer_reads((v / v.norm(dim=1, keepdim=True)).T, unembed, gamma, J_mid[layer], signs=(1,), k=TOP, kz=TOP,
+        vn = v / v.norm(dim=1, keepdim=True)
+        r = layer_reads(vn.T, unembed, gamma, J_mid[layer], signs=(1,), k=TOP, kz=TOP,
                         softcap=CAP, centre=CENTRE)
         put(cols, "router_R", keep[r["ids"][1]], r["probs"][1])
         put(cols, "router_R_z", keep[r["zids"][1]], r["z"][1])
-        cs = router @ K_mid[layer].to(dev)
-        s = s_tops(cs / cs.norm(dim=1, keepdim=True), E0.half(), (1,), TOP)
+        Km = K_mid[layer].to(dev)
+        cs = router @ Km
+        csn = cs / cs.norm(dim=1, keepdim=True)
+        s = s_tops(csn, E0.half(), (1,), TOP)
         for kind, name in (("raw", "router_S"), ("z", "router_S_z")):
             put(cols, name, keep[s[kind, 1][0]], s[kind, 1][1])
+        if anatomy.module(skel[layer], "mlp.shared_expert_gate") is not None:
+            sg = arch._weights(MODEL, geo[layer], {"s": ("mlp.shared_expert_gate", "weight")}, dev)["s"]  # [1, d]
+            sg = sg if g is None else sg * g
+            scols = {"layer": pa.array([layer], pa.int16()), "shared_start": pa.array([n_exp * I], pa.int32())}
+            vs = metric.vector(sg, s2)
+            vsn = vs / vs.norm(dim=1, keepdim=True)
+            mean_r, std_r = layer_logit_stats(vn.T, unembed, gamma, J_mid[layer], centre=CENTRE)
+            ts = rms_norm_columns(transport(vsn.T, J_mid[layer]), gamma.to(dev, torch.float32), centre=CENTRE)
+            lgs = (ts.T.to(unembed.dtype) @ unembed.T).float()
+            if CAP:
+                lgs = torch.tanh(lgs / CAP) * CAP
+            zs_r = (lgs - mean_r) / std_r
+            for sign, tag in ((1, ""), (-1, "_neg")):
+                slg = lgs if sign == 1 else -lgs
+                top, idx = slg.topk(TOP, dim=1)
+                put(scols, f"shared_R{tag}", keep[idx.cpu()], (top - slg.logsumexp(1, keepdim=True)).exp().cpu())
+                zt = (zs_r if sign == 1 else -zs_r).topk(TOP, dim=1)
+                put(scols, f"shared_R{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
+            mean_s, std_s = _linear_stats(csn.T, E0.half(), floor=1e-12)
+            cs_sh = sg @ Km
+            cs_sh = cs_sh / cs_sh.norm(dim=1, keepdim=True)
+            sc_sh = (cs_sh.half() @ E0.half().T).float()
+            zs_s = (sc_sh - mean_s) / std_s
+            for sign, tag in ((1, ""), (-1, "_neg")):
+                top = (sc_sh if sign == 1 else -sc_sh).topk(TOP, dim=1)
+                put(scols, f"shared_S{tag}", keep[top.indices.cpu()], top.values.cpu())
+                zt = (zs_s if sign == 1 else -zs_s).topk(TOP, dim=1)
+                put(scols, f"shared_S{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
+            shared_out.append(pa.table(scols))
         # the mean map: input footprints at the MLP input, at unit length, through the gate and up rows; the output side
         # each token's readout through W_down at the mean factors
         w = directions(MODEL, layer, dev)
-        X = E0 @ K_mid[layer].to(dev).T
+        X = E0 @ Km.T
         X = X / X.norm(dim=1, keepdim=True)
         Jl = J_out[layer].to(dev) if layer < len(J_out) else torch.eye(X.shape[1], device=dev)
         Ko = K_out[layer].to(dev)
@@ -496,6 +541,15 @@ def experts_reads(layers: list[int], dev) -> None:
         table = pa.concat_tables([old.filter(pc.invert(pc.is_in(old.column("layer"), pa.array(layers, pa.int16())))),
                                   table]).sort_by([("layer", "ascending"), ("expert", "ascending")])
     pq.write_table(table, path)
+    if shared_out:
+        stable = pa.concat_tables(shared_out)
+        spath = expert_table("shared")
+        if spath.exists():
+            import pyarrow.compute as pc
+            old = pq.read_table(spath)
+            stable = pa.concat_tables([old.filter(pc.invert(pc.is_in(old.column("layer"), pa.array(layers, pa.int16())))),
+                                       stable]).sort_by([("layer", "ascending")])
+        pq.write_table(stable, spath)
 
 
 def main() -> None:
