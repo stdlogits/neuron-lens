@@ -218,6 +218,8 @@ def tables(acc: Accumulator, layers: list[int], dev) -> None:
         add("pred", r["ids"][1], r["probs"][1])
         add("pred_z", r["zids"][1], r["z"][1])
         write(cols, neuron_table("firings", l))
+        for site in acc.sum:
+            acc.sum[site].pop(l, None)
         print(f"{time.strftime('%H:%M:%S')} firings L{l} in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
@@ -232,6 +234,9 @@ def source_tables(src: Sources, smoke: bool) -> None:
         print(f"L{M}: {summary[M]}", flush=True)
         if not smoke:
             write(src.table(M), neuron_table("sources", M))
+            src.sparse.pop(M, None)
+            src.dense.pop(M, None)
+            gc.collect()
     if smoke:
         src.table(src.layers[-1])  # the merge, on the partial data
     else:
@@ -443,6 +448,8 @@ def main() -> None:
             source_tables(src, smoke=True)
         else:
             tables(acc, layers, args.device)
+            del acc
+            gc.collect()
             source_tables(src, smoke=False)
             for p in STATES.values():
                 p.unlink(missing_ok=True)
