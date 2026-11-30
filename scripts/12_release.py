@@ -1424,10 +1424,14 @@ def main() -> None:
     cfg = arch.text_config(MODEL)
     geo = arch.layout(MODEL)
     max_h, total_h = arch.max_heads(MODEL), sum(l.q_heads for l in geo)
+    _, stack = anatomy.skeleton(MODEL)
     facts |= {"model": MODEL, "dir": stem, "layers": cfg.num_hidden_layers, "d_model": cfg.hidden_size,
-              "neurons": experts.stack_width(anatomy.skeleton(MODEL)[1]), "heads": max_h}
+              "neurons": experts.stack_width(stack), "heads": max_h}
     if total_h != cfg.num_hidden_layers * max_h:
         facts["total_heads"] = total_h
+    if experts.sparse(stack.layers[0]):
+        facts["experts"] = int(stack.layers[0].mlp.experts.num_experts)
+        facts["expert_width"] = int(stack.layers[0].mlp.experts.intermediate_dim)
     api = HfApi()
 
     # The model's lens files, then the catalog's, staged as the repos lay them out.
