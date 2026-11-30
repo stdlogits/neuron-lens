@@ -1,0 +1,278 @@
+[
+ {
+  "LA": 12,
+  "LB": 8,
+  "train_keys": 3265,
+  "W:U": {
+   "peak": 0.003,
+   "peak>0": 0.0247,
+   "distinct": 0.676,
+   "bestcos": 0.0654
+  },
+  "W:R": {
+   "peak": 0.0019,
+   "peak>0": 0.0147,
+   "distinct": 0.849,
+   "bestcos": 0.0641
+  },
+  "W:null": {
+   "peak": 0.0031,
+   "peak>0": 0.0227,
+   "distinct": 0.779,
+   "bestcos": 0.0637
+  },
+  "W:key": {
+   "peak": 0.0042,
+   "peak>0": 0.0257,
+   "distinct": 0.921,
+   "bestcos": 0.0647
+  },
+  "W:text": {
+   "peak": 0.0215,
+   "peak>0": 0.1197,
+   "distinct": 0.902,
+   "bestcos": 0.0738
+  },
+  "W:rot": {
+   "peak": 0.0024,
+   "peak>0": 0.0163,
+   "distinct": 0.938,
+   "bestcos": 0.0628
+  },
+  "W:random": {
+   "peak": 0.0017,
+   "peak>0": 0.013,
+   "distinct": 0.942
+  },
+  "S:key": {
+   "peak": 0.0034,
+   "peak>0": 0.0253,
+   "distinct": 0.723,
+   "bestcos": 0.0581
+  },
+  "S:text": {
+   "peak": 0.0095,
+   "peak>0": 0.0583,
+   "distinct": 0.654,
+   "bestcos": 0.0566
+  },
+  "S:rot": {
+   "peak": 0.0035,
+   "peak>0": 0.025,
+   "distinct": 0.737,
+   "bestcos": 0.0565
+  },
+  "S:random": {
+   "peak": 0.0024,
+   "peak>0": 0.018,
+   "distinct": 0.94
+  }
+ },
+ {
+  "LA": 20,
+  "LB": 14,
+  "train_keys": 3265,
+  "W:U": {
+   "peak": 0.0149,
+   "peak>0": 0.1187,
+   "distinct": 0.872,
+   "bestcos": 0.0705
+  },
+  "W:R": {
+   "peak": 0.0165,
+   "peak>0": 0.1287,
+   "distinct": 0.814,
+   "bestcos": 0.0727
+  },
+  "W:null": {
+   "peak": 0.0151,
+   "peak>0": 0.1167,
+   "distinct": 0.717,
+   "bestcos": 0.0735
+  },
+  "W:key": {
+   "peak": 0.0138,
+   "peak>0": 0.1077,
+   "distinct": 0.903,
+   "bestcos": 0.065
+  },
+  "W:text": {
+   "peak": 0.0399,
+   "peak>0": 0.2433,
+   "distinct": 0.868,
+   "bestcos": 0.1269
+  },
+  "W:rot": {
+   "peak": 0.0126,
+   "peak>0": 0.0977,
+   "distinct": 0.938,
+   "bestcos": 0.0628
+  },
+  "W:random": {
+   "peak": 0.0127,
+   "peak>0": 0.099,
+   "distinct": 0.944
+  },
+  "S:key": {
+   "peak": 0.0203,
+   "peak>0": 0.153,
+   "distinct": 0.918,
+   "bestcos": 0.0633
+  },
+  "S:text": {
+   "peak": 0.0462,
+   "peak>0": 0.2997,
+   "distinct": 0.828,
+   "bestcos": 0.0971
+  },
+  "S:rot": {
+   "peak": 0.0185,
+   "peak>0": 0.1407,
+   "distinct": 0.935,
+   "bestcos": 0.0627
+  },
+  "S:random": {
+   "peak": 0.0188,
+   "peak>0": 0.1457,
+   "distinct": 0.948
+  }
+ },
+ {
+  "LA": 28,
+  "LB": 22,
+  "train_keys": 3265,
+  "W:U": {
+   "peak": 0.0453,
+   "peak>0": 0.3123,
+   "distinct": 0.795,
+   "bestcos": 0.0761
+  },
+  "W:R": {
+   "peak": 0.0479,
+   "peak>0": 0.326,
+   "distinct": 0.682,
+   "bestcos": 0.0831
+  },
+  "W:null": {
+   "peak": 0.0401,
+   "peak>0": 0.2857,
+   "distinct": 0.529,
+   "bestcos": 0.0804
+  },
+  "W:key": {
+   "peak": 0.0272,
+   "peak>0": 0.1973,
+   "distinct": 0.933,
+   "bestcos": 0.0636
+  },
+  "W:text": {
+   "peak": 0.056,
+   "peak>0": 0.3527,
+   "distinct": 0.885,
+   "bestcos": 0.1046
+  },
+  "W:rot": {
+   "peak": 0.0265,
+   "peak>0": 0.1953,
+   "distinct": 0.948,
+   "bestcos": 0.0628
+  },
+  "W:random": {
+   "peak": 0.0263,
+   "peak>0": 0.194,
+   "distinct": 0.935
+  },
+  "S:key": {
+   "peak": 0.0313,
+   "peak>0": 0.222,
+   "distinct": 0.349,
+   "bestcos": 0.0639
+  },
+  "S:text": {
+   "peak": 0.0501,
+   "peak>0": 0.303,
+   "distinct": 0.531,
+   "bestcos": 0.0729
+  },
+  "S:rot": {
+   "peak": 0.0275,
+   "peak>0": 0.209,
+   "distinct": 0.342,
+   "bestcos": 0.0637
+  },
+  "S:random": {
+   "peak": 0.0245,
+   "peak>0": 0.1813,
+   "distinct": 0.936
+  }
+ },
+ {
+  "LA": 36,
+  "LB": 28,
+  "train_keys": 3265,
+  "W:U": {
+   "peak": 0.0391,
+   "peak>0": 0.2527,
+   "distinct": 0.769,
+   "bestcos": 0.082
+  },
+  "W:R": {
+   "peak": 0.0396,
+   "peak>0": 0.2547,
+   "distinct": 0.633,
+   "bestcos": 0.0936
+  },
+  "W:null": {
+   "peak": 0.0247,
+   "peak>0": 0.1827,
+   "distinct": 0.119,
+   "bestcos": 0.0941
+  },
+  "W:key": {
+   "peak": 0.0205,
+   "peak>0": 0.1473,
+   "distinct": 0.934,
+   "bestcos": 0.0638
+  },
+  "W:text": {
+   "peak": 0.0404,
+   "peak>0": 0.2517,
+   "distinct": 0.9,
+   "bestcos": 0.0766
+  },
+  "W:rot": {
+   "peak": 0.0166,
+   "peak>0": 0.128,
+   "distinct": 0.94,
+   "bestcos": 0.063
+  },
+  "W:random": {
+   "peak": 0.0177,
+   "peak>0": 0.1313,
+   "distinct": 0.944
+  },
+  "S:key": {
+   "peak": 0.0275,
+   "peak>0": 0.184,
+   "distinct": 0.909,
+   "bestcos": 0.0642
+  },
+  "S:text": {
+   "peak": 0.0554,
+   "peak>0": 0.3367,
+   "distinct": 0.86,
+   "bestcos": 0.0808
+  },
+  "S:rot": {
+   "peak": 0.0203,
+   "peak>0": 0.1523,
+   "distinct": 0.934,
+   "bestcos": 0.0625
+  },
+  "S:random": {
+   "peak": 0.0198,
+   "peak>0": 0.146,
+   "distinct": 0.938
+  }
+ }
+]

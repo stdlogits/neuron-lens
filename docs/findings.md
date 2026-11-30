@@ -3,7 +3,7 @@
 What the catalog shows about the neurons and attention heads of Qwen3-8B, Gemma 4 12B (in text, images and sound) and the
 rest of the Qwen3 family to 14B, and how far each way of reading them goes. Each section gives its setup, its results
 against controls, and its limits; the methods are in [design.md](design.md) and the overview in the
-[README](../README.md). The sections run in nine parts:
+[README](../README.md). The sections run in ten parts:
 
 | | § | in one line |
 |---|---|---|
@@ -33,6 +33,7 @@ against controls, and its limits; the methods are in [design.md](design.md) and 
 | | [§24](#24-secondary-modes-weights-propose-contexts-check) | 15-33% of Qwen3-8B's poles have a weight-wired input from an unrelated domain at a third of their peak, 2-4% at half; weights propose them, but only contexts and labels say which are unrelated |
 | | [§25](#25-secondary-modes-over-training-pythia-and-olmo-3-7b) | over Pythia's checkpoints (160M-6.9B), half of the confirmed inputs look unrelated at the end, with no net drift (a noisy first look); in OLMo 3 7B a mixed pole's two jobs both respond by step 1k, at chance at initialization, the second weaker, and no bridge the measures see comes and goes as it rises |
 | **IX. Circuits by task** | [§26](#26-circuits-by-task-ten-kinds-of-question-traced) | ten kinds of question traced whole: the middle layers sort them by kind, the late by answer; choices travel where the readout is blind and attention reads |
+| **X. Across model families** | [§27](#27-units-across-families-matched-by-where-they-fire) | Gemma 4's and Qwen3-8B's units matched by shared top firings, no map: they agree in their tails, and a map of the states, which carries next-token content across, doesn't align them |
 
 Numbers are medians or means over a layer's poles unless stated. Each setup names its script: a pipeline stage
 (`scripts/NN_*.py`) or a check (`scripts/checks/`). Compact outputs are in `data/summary/`, and figures are drawn by
@@ -2695,6 +2696,141 @@ is, a large and steady share. Labels describe a unit's top firings, not the firi
 the final readout, not a layer's dark sector (§21); the swap and the patch use the 64 order prompts and 44 pairs of
 names.
 
+## X. Across model families
+
+Whether Gemma 4 12B's and Qwen3-8B's units can be matched one for one, and whether the matches or a map carry one
+model's residual into the other (§27). Exploratory.
+
+### §27. Units across families: matched by where they fire
+
+**Setup** (`checks/unit_match.py`, `checks/illuminate.py`; the released catalogs and both models' weights on a CPU; the
+paired passes in bf16 on an M5 Max). Qwen3-8B is post-trained, Gemma 4 12B the base model.
+- **Paired text** (`illuminate.py`): 264 DCLM documents through both models, read at the 40,187 positions where both
+  tokenizers end a token (positions 1+, sinks out). The *text rotation* is a Procrustes map with one scale between the
+  two residuals in each model's metric frame (§22's key transfer has the same form), fitted on even documents and scored
+  on odd ones. A part of the donor's residual (its deviation from the mean) is read by the donor's R-lens and, mapped,
+  by the recipient's: the median rank of the true next token among kept tokens, where reads against a shuffled next
+  token give 40-63k. Parts: §22's sectors and, basis-free, the *dark* part (the directions with the least readout per
+  unit variance, as much variance as d holds).
+- **Matching by firings** (`match`). Both catalogs ran the same DCLM, Chinese and code documents (the chat slice is
+  rendered for each model and left out, and so are the paired documents), so a top firing is a place in a text. A Gemma
+  firing (its token's last character) meets a Qwen firing when it falls inside the Qwen token. Each place is keyed by
+  the 48 characters of text ending at it, so repeated text such as licence boilerplate counts once, and a shared place
+  earns a pair `1/n`, where `n` is how many Qwen poles peak there (*credit*); *shared* counts the places. Every live
+  Gemma pole is matched against all 884,736 Qwen poles. Null: each Gemma firing moved to the next document of its slice
+  at the same character. A pair is *mutual* when each pole is the other's best partner by credit; 119,352 mutual pairs
+  share 5 or more of their 64 top firings.
+- **Maps judged by units** (`maps`): 3,000 Gemma poles at L12, L20, L28 and L36 each take the Qwen write (at L8, L14,
+  L22, L28) with the best |cos| to their mapped write, and the next layer's read rows likewise; a pair scores by whether
+  the two poles share one of their 5 peak tokens. Maps, in the metric frame: ridge least squares on the 71,921 shared
+  token strings' unembeddings or R-lens covectors, the latter with the tokens shuffled; Procrustes on §22's 3,265 train
+  keys (Plato's key); the text rotation; a random rotation.
+- **A map from the units** (`unitmap`): a rotation fitted on the mutual pairs within 3 layers of a layer pair, each
+  giving its writes and its read rows as unit vectors in the metric frame, weighted by credit; alone, summed with the
+  text fit's cross-covariance (each at unit norm), and with the pairs shuffled.
+- **The pairs in context** (`acts`, `corr`, `translate`): both models' activations of the mutual pairs' neurons at the
+  paired positions. Unit-wise translation takes the source's mutual-pair units in the 5 layers up to the source layer,
+  and reads their contribution `Σ aᵢ wᵢ` (Gemma's divided by the MLP output's rms, as its post-feedforward norm does)
+  with the source's R-lens; their activations sent through the partners' writes (`Σ aᵢ κᵢ w′ᵢ`, `κ` the ratio of the
+  poles' `act_top`) with the recipient's; the same through shuffled partners and through the text rotation; and the
+  partners' own contribution, from their own activations.
+
+**Through the text rotation, Gemma reads in Qwen.** Gemma's whole residual read by Qwen's R-lens does about as well as
+Qwen's own residual (median rank 2.4k against 2.3k from Gemma L20 into Qwen L8, 2.0k against 1.2k into L14, 613
+against 317 from L28 into L22, 29 against 60 from L36 into L28), and Gemma's d, which its own lens reads at 20-30k
+mid-depth, reads at 4.0-13.3k, better than Qwen's own d (8.9-34.2k). The other way always loses: Qwen's lens is the
+better next-token reader through the middle layers. The dark part reads at chance in the other model at every
+mid-depth pair (50-68k). The rotation aligns the recipient's core at ρ² 0.4-0.6 and d at 0.03-0.18 (`--grid`, every
+pair of five layers each).
+
+**Through a map, writes find few partners.**
+
+| shared peak token, Gemma → Qwen | random partner | random rotation | unembeddings / R-lens | shuffled tokens | Plato's key | text rotation |
+|---|---|---|---|---|---|---|
+| writes, L12 → L8 | 0.01 | 0.02 | 0.02 / 0.01 | 0.02 | 0.03 | 0.12 |
+| writes, L20 → L14 | 0.10 | 0.10 | 0.12 / 0.13 | 0.12 | 0.11 | 0.24 |
+| writes, L28 → L22 | 0.19 | 0.20 | 0.31 / 0.33 | 0.29 | 0.20 | 0.35 |
+| writes, L36 → L28 | 0.13 | 0.13 | 0.25 / 0.25 | 0.18 | 0.15 | 0.25 |
+| reads, L13 → L9 | 0.02 | 0.03 | – | – | 0.03 | 0.06 |
+| reads, L21 → L15 | 0.15 | 0.14 | – | – | 0.15 | 0.30 |
+| reads, L29 → L23 | 0.18 | 0.21 | – | – | 0.22 | 0.30 |
+| reads, L37 → L29 | 0.15 | 0.15 | – | – | 0.18 | 0.34 |
+
+- The token-footprint maps beat random partners late, but with the tokens shuffled they do nearly as well, and both
+  pick partners from a few hubs that fire on common tokens (with shuffled tokens, 3,000 poles go to about 360 Qwen poles
+  at L36; random partners are 94% distinct, the text rotation's 87-90%). The best |cos| of a mapped write, 0.06-0.09,
+  is close to a random rotation's (0.063), and the shuffled-token map's is the same.
+- Plato's key map is at chance for writes and reads. Fitted on 3,265 keys, its rotation is likely constrained only
+  where the keys vary (§22's key map keeps 92-93% of its transfer in the keys' top 256 principal components).
+- The text rotation is above chance at every pair, writes and reads (best |cos| 0.07-0.13), without hubs.
+
+**Matching by firings finds partners at every depth.** The share of live Gemma poles whose best partner has credit 2 or
+more is 0.11-0.62 by layer, against 0.0006 or less for the null (5+ shared top firings: 0.14-0.72, null 0.0013 or
+less). It peaks at L12-L13 (0.62), is lowest at L22-L28 (0.11-0.15) and rises again to 0.38 at L33. The mutual pairs'
+depths line up monotonically: Gemma L0-L13 meets Qwen L1-L5 (median partner layer), then about a layer for a layer
+(L20 meets L12, L28 L21, L36 L28) to L47, which meets L34. Read by their labels, 13 of 18 sampled mutual pairs at
+Gemma L12-L36 name the same thing (`show`: "-rrh- word splits" and "h in Myrrh, Catarrh"; television channels and TV
+networks; radiometric dating and dating rocks; Manchester in English and 曼彻斯特), 5 of the 6 with the most credit.
+
+**A map fitted on the matched units carries no states.** At illumination's five layer pairs (3,776-16,912 pairs each):
+
+| Gemma → Qwen | text rotation | units' rotation | both | shuffled pairs |
+|---|---|---|---|---|
+| ρ², whole residual | 0.15-0.24 | 0.00-0.05 | 0.12-0.20 | 0.00 |
+| ρ², d | 0.09-0.16 | 0.00-0.03 | 0.07-0.12 | 0.00 |
+| mean cos of the pairs' own directions | 0.00-0.09 | 0.23-0.40 | 0.16-0.38 | 0.00-0.03 |
+
+- The text rotation leaves the matched units nearly orthogonal; the units' rotation aligns them and loses the states.
+  Summed, the fit keeps most of each. Through it Qwen reads Gemma's d better at one pair (Gemma L12 into Qwen L8, 4.8k
+  against 8.6k) and worse at the others; through the middle layers the dark part stays at chance through every map.
+- From Gemma L20 the units do not sit in a quiet part of the residual: along their directions the states vary 0.65-1.13
+  times as much as along an average direction (random directions 0.95-1.00), with about a random direction's share of
+  the states' top 256 principal components (0.04-0.08 against 0.06-0.07). At the two early pairs Qwen's read rows sit
+  in quieter directions (0.50-0.59) and Gemma's writes in louder ones (1.21-1.35).
+
+**Matched units agree in their tails.** Over the 40,187 paired positions a mutual pair's two activations correlate at a
+median ρ of 0.10 (partners permuted within each layer pair: 0.001); 22% of pairs pass 0.3 (0.1%) and 9% pass 0.5, 29%
+and 14% in the tercile with the most credit. Their top 0.5% of positions overlap 5% (0.5%). The early pairs, the most
+numerous, correlate least: Gemma L0-L15 at 0.02-0.05, L16-L23 0.12, L24-L39 0.15-0.18, L40-L47 0.12.
+
+**Unit-wise translation carries less than the text rotation.** Median rank of the next token from the mutual-pair units'
+contribution (Gemma's units, read in Qwen):
+
+| Gemma → Qwen | Gemma's lens on its own | through the partners | shuffled partners | text rotation | the partners' own |
+|---|---|---|---|---|---|
+| L6 → L4 | 58.8k | 76.8k | 58.0k | 40.6k | 48.5k |
+| L12 → L8 | 58.1k | 47.6k | 61.5k | 44.5k | 30.8k |
+| L20 → L14 | 24.6k | 38.9k | 60.3k | 17.4k | 21.6k |
+| L28 → L22 | 29.2k | 40.8k | 54.6k | 30.5k | 27.1k |
+| L36 → L28 | 1.6k | 14.4k | 54.8k | 3.6k | 3.6k |
+
+- From L12 the partners carry next-token content that shuffled partners don't, but the text rotation of the same
+  content carries more at every pair. The units' activations sent across align only weakly with what the partners
+  themselves add (median cos 0.00-0.29).
+- The third of the units whose writes Gemma's lens reads least: through their partners at L12 → L8 they read at 47.8k,
+  against 59.6k for Gemma's own lens and 55.7k shuffled, but at 44.9k through the text rotation, which wins for them at
+  the later pairs too (16.9k against 32.7k at L36 → L28).
+- Qwen's units through their Gemma partners read at chance at every pair (49-64k).
+
+**What this suggests.** Gemma 4 and Qwen3-8B share many units, and the shared top firings name them without any map:
+past chance at every depth, most at Gemma's L11-L13 and around L33, least through the middle layers, where a broadly
+firing unit's 64 top firings also say less of it. Gemma's first fourteen layers meet Qwen's first six, and from there
+the two run about a layer for a layer. What a pair shares is its tail: over ordinary text a matched pair moves together
+weakly, and the early token and word-piece detectors, the most matched by their firings, least. A residual map and a matching of units then answer different questions: the text
+rotation aligns the bulk of the states, which carries next-token content across better than any route through the
+units, and leaves the units' directions unaligned; a rotation fitted to the units aligns them and loses the states. The
+units' directions carry about average variance from mid-depth, so there the two fits do not split the residual between
+them: they fit different statistics of it, ordinary positions against each unit's rarest. Which unit is which across models is a statement about
+rare events, which a linear map of ordinary states does not see. Through the middle layers the dark part stayed dark
+through every route.
+
+**Limits.** One pair of models, a post-trained Qwen against a base Gemma; paired text from 264 DCLM documents at
+character-aligned token ends; the catalog's 64 top firings per pole, which favour sparse units; mutual pairs from each
+pole's 10 best partners; the maps at four or five layer pairs, the units' rotation from pairs within 3 layers, κ from
+`act_top`, a partner's write read at the recipient's one layer; labels read for 18 pairs; next-token rank the only read.
+Compact outputs are `data/summary/unit_match_{match,maps,unitmap,corr,translate}.json` and
+`data/summary/illuminate_{reads,grid}.json`.
+
 ## Open questions
 
 - What the dark sector's ablations remove, if not what two prompts differ in (the kind of document, position, the
@@ -2739,3 +2875,6 @@ names.
   mode (§25).
 - What the readout's weakest directions carry besides a token's identity and the late routing, and whether a read of a
   write by its effect on later heads' queries and keys (an attention lens) names the units that build choices (§26).
+- Whether §27's matched units transfer where they fire: translation gated to a unit's tail, pairs weighted by their
+  correlation on held-out text, matches from the activations' full correlation rather than the top firings, heads,
+  and a third family; whether the lowest-matching layers are where the units fire broadly or where the models differ.

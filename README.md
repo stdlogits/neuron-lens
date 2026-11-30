@@ -459,6 +459,18 @@ queries and keys read them at 2-12 times chance, and swapping that 5% of the res
 answer the other name, where a random 5% never does. Exploratory
 ([§26](docs/findings.md#26-circuits-by-task-ten-kinds-of-question-traced)).
 
+### X. Across model families
+
+**27. Units across families.** Both catalogs ran the same documents, so Gemma 4's and Qwen3-8B's poles can be matched
+by where they fire hardest, with no map. A Gemma pole's top firings coincide with a Qwen pole's far past chance at every
+depth (11-62% of a layer's poles have a confident partner, against 0.06% or less for a shifted null), 119,352 pairs are
+each other's best partner, and their depths line up: Gemma's first fourteen layers meet Qwen's first six, then the two
+run a layer for a layer. Over ordinary text the pairs move together weakly (median ρ 0.10, 22% above 0.3): what they
+share is their tails. A rotation fitted on the two residuals carries Gemma's content into Qwen's lens, Gemma's mid-depth
+d reading better there than in either model's own, but leaves the matched units unaligned; a rotation fitted on the
+units aligns them and carries no states, and sending the units' activity through their partners carries less than the
+state map does. Exploratory ([§27](docs/findings.md#27-units-across-families-matched-by-where-they-fire)).
+
 ### Limits
 
 - Two models read in depth, and nine more Qwen3 models (the four post-trained ones labelled); one lens corpus for text
