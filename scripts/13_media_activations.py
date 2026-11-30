@@ -28,6 +28,7 @@ smaller pool changes every statistic here; ``--partial`` goes on without it.
 import argparse
 import os
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -105,7 +106,10 @@ def main():
         member_null = member[perm]  # document d gets document perm[d]'s labels
         print(f"{modality}: {n} documents, {len(names)} labels [{time.perf_counter() - t1:.0f}s load]", flush=True)
         stats = ("mean", "max", "min")
-        acts = {s: torch.empty(n, F, dtype=torch.float16) for s in stats}  # every document's activations (RAM)
+        # Back the [n, F] activation slabs with temp memmaps so large image pools (~220 GB) stay under container cgroup RAM limits.
+        tmp = tempfile.TemporaryDirectory(prefix=f".{modality}_acts_", dir=out_dir)
+        mm_paths = {s: Path(tmp.name) / f"{s}.fp16" for s in stats}
+        acts = {s: torch.from_numpy(np.memmap(mm_paths[s], dtype=np.float16, mode="w+", shape=(n, F))) for s in stats}
         sid = slot_token(proc, modality)
         while args.wait_free_gb and torch.cuda.mem_get_info(dev)[0] / 2 ** 30 < args.wait_free_gb:  # a shared GPU
             time.sleep(15)
@@ -177,6 +181,9 @@ def main():
                     f"L{a}-{b} {sig[a:b + 1].float().mean():.0%}/{entry['stable'][a:b + 1].float().mean():.0%}"
                     for a, b in ((0, 11), (12, 23), (24, 35), (36, 47)) if a < L), flush=True)
                 out.setdefault(s, {})[p] = entry
+            if s != "mean":
+                del acts[s]
+                mm_paths[s].unlink(missing_ok=True)
         # Top documents per pole (mean statistic), in chunks.
         tops = {p: ([], []) for p in (1, -1)}
         for c0 in range(0, F, chunk):
@@ -189,6 +196,7 @@ def main():
         torch.save(out, out_dir / f"{modality}_exemplars.pt")
         print(f"{modality}: wrote {out_dir / f'{modality}_exemplars.pt'} [{time.perf_counter() - t1:.0f}s]", flush=True)
         del acts
+        tmp.cleanup()
     for h in hooks:
         h.remove()
 
