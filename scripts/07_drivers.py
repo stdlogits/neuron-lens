@@ -96,7 +96,7 @@ def snapshot_cache(cache) -> list:
                          [None if layer.conv_states[i] is None else layer.conv_states[i].clone() for i in range(n)],
                          [None if layer.recurrent_states[i] is None else layer.recurrent_states[i].clone() for i in range(n)]))
         else:
-            snap.append(("kv", layer.keys, layer.values))
+            snap.append(("kv", layer.keys, layer.values, getattr(layer, "cumulative_length", None)))
     return snap
 
 
@@ -109,6 +109,8 @@ def restore_cache(cache, snap: list) -> None:
                 layer.recurrent_states[i] = None if r is None else r.clone()
         else:
             layer.keys, layer.values = entry[1], entry[2]
+            if entry[3] is not None:
+                layer.cumulative_length = entry[3]
 
 
 def pole_drivers(a: torch.Tensor) -> dict[str, torch.Tensor]:
