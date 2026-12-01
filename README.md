@@ -8,6 +8,11 @@ them. Gemma 4 also takes images and sound, so its neurons are read through image
 family up to 14B, post-trained and base, is catalogued the same way, to see what changes with size. The result is a
 public catalog, the lenses that produced it, and measurements of how far each way of reading goes.
 
+Use it to find out what a neuron or attention head does, find the units behind a concept or a behaviour, label neurons
+automatically, read a direction from the weights without running the model, or run the same pipeline on another model.
+[docs/for-ai-assistants.md](docs/for-ai-assistants.md) says which part does which, and the site's
+[Guide](https://neuron-lens.com/guide) walks through each.
+
 - **Lenses:** [`stdlogits/rs-lenses`](https://huggingface.co/stdlogits/rs-lenses), the R-lens and S-lens for Qwen3 from
   0.6B to 14B, post-trained and base, for Gemma 4 12B in text, images and sound, and for Pythia (14M to 6.9B), OLMo 3 7B
   and Qwen3.5-0.8B.
@@ -15,7 +20,8 @@ public catalog, the lenses that produced it, and measurements of how far each wa
   head's reads, activation statistics and token drivers; what the residual holds where each neuron fires, what drives it
   and how neurons are wired; labels in words; and for Gemma 4, what each neuron responds to in images and sound. Pythia
   (14M to 6.9B) and OLMo 3 7B are catalogued too, without labels.
-- **Browse it:** [neuron-lens.com](https://neuron-lens.com).
+- **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
+  `https://neuron-lens.com/mcp` (no sign-in; in Claude, a custom connector).
 - **Results:** [docs/findings.md](docs/findings.md). **Methods:** [docs/design.md](docs/design.md).
 
 By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree), with Claude.
@@ -653,6 +659,21 @@ python scripts/11_figures.py && python scripts/12_release.py
   suppression neurons; Stolfo et al., [Confidence regulation neurons in language models](https://arxiv.org/abs/2406.16254)
   (2024): entropy neurons.
 - The lens sources above; [docs/design.md](docs/design.md#related-work) has the full list.
+
+## Citing
+
+Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/n344`), and the project as [CITATION.cff](CITATION.cff)
+says:
+
+```bibtex
+@software{neuron_lens_2026,
+  title  = {neuron-lens: every MLP neuron and attention head of open language models},
+  author = {a9lim and treetown and Claude},
+  year   = {2026},
+  url    = {https://neuron-lens.com},
+  note   = {Code: https://github.com/stdlogits/neuron-lens; data: https://huggingface.co/datasets/stdlogits/neuron-lens}
+}
+```
 
 ## License
 
