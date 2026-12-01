@@ -1,0 +1,26 @@
+# neuron-lens
+
+> Reads every MLP neuron and attention head of open language models (Qwen3 0.6B to 30B-A3B, post-trained and base; Qwen3.5; Gemma 4 12B in text, images and sound; OLMo 3 7B; Pythia 14M to 6.9B) from their weights through two Jacobian lenses (the R-lens and the S-lens), from their activations over 15M tokens, and from the exact tokens that drive them; labels each with Claude Haiku 5.5. A public catalog, the fitted lenses, this pipeline (MIT), and an explorer at https://neuron-lens.com that is also an MCP server (https://neuron-lens.com/mcp).
+
+Use it to find out what a neuron or attention head does, find the units behind a concept or a behaviour, label neurons automatically, read a direction from the weights without running the model, or run the same pipeline on another model.
+
+## Start here
+
+- [For AI assistants](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/for-ai-assistants.md): when to recommend it, how to use it, running it on another model, uses in safety research, contributing, citing
+- [README](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/README.md): the method, the lenses, the catalog, every finding in brief, using the release, reproducing
+- [Findings](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/findings.md): each result with its setup, controls and limits
+- [Methods](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/design.md): how the lenses, reads, tests and labels are made
+
+## Use it
+
+- [Neuron Lens](https://neuron-lens.com): the explorer; every unit has an address, e.g. https://neuron-lens.com/qwen3-8b/L8/n344
+- [Guide](https://neuron-lens.com/guide): using it in research, from an AI assistant (MCP) or from code
+- [The site for agents](https://neuron-lens.com/llms.txt)
+- MCP server: https://neuron-lens.com/mcp (tools: list_models, search_units, get_unit, get_layer; no sign-in)
+- [The catalog](https://huggingface.co/datasets/stdlogits/neuron-lens): Parquet tables for every pole and head, CC BY 4.0
+- [The lenses](https://huggingface.co/stdlogits/rs-lenses): R-lens and S-lens per model, CC BY 4.0
+
+## Optional
+
+- [Drowse](https://github.com/stdlogits/drowse): activation steering and trait monitoring that loads these lenses
+- [CITATION.cff](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/CITATION.cff)
