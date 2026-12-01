@@ -291,13 +291,13 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
         if getattr(model, "_offload", None) is not None:
             raise ValueError("an offloaded stack needs the layer-major sweep (all d directions, dense MLPs)")
         step = _step(_s_full_step, dev)
-        X = [_seed(b, N, d, start, dev) if basis is None else
-             basis[start:start + b].to(dev, torch.float32)[:, None].expand(b, N, d).contiguous() for start, b in blocks]
-        if src is not None:
-            X = [x * src for x in X]
-        for i, (start, b) in enumerate(blocks):
+        for start, b in blocks:
+            x = (_seed(b, N, d, start, dev) if basis is None else
+                 basis[start:start + b].to(dev, torch.float32)[:, None].expand(b, N, d).contiguous())
+            if src is not None:
+                x = x * src
             for layer, m in enumerate(maps):
-                X[i], *ests = step(m, X[i], w)
+                x, *ests = step(m, x, w)
                 for kind, e in zip(("mid", "out"), ests):
                     if kind in kinds:
                         s = acc.sums[(kind, half)]
@@ -393,10 +393,12 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
         if getattr(model, "_offload", None) is not None:
             raise ValueError("an offloaded stack needs the layer-major sweep (all d directions, dense MLPs)")
         vjp = _step(layers.vjp, dev)
-        G = [_seed(b, N, d, start, dev) * (1 if seeds is None else seeds) for start, b in blocks]
-        for i, (start, b) in enumerate(blocks):
+        for start, b in blocks:
+            g = _seed(b, N, d, start, dev)
+            if seeds is not None:
+                g = g * seeds
             for layer in order:
-                G[i], mid, est = vjp(maps[layer], G[i], None, row_w)
+                g, mid, est = vjp(maps[layer], g, None, row_w)
                 if "mid" in kinds:
                     s = acc.sums[("mid", half)]
                     s[layer, start:start + b] += mid.to(s.device)
