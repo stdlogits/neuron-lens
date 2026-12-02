@@ -153,7 +153,7 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
         src.locate(a, b, T)
         with torch.inference_mode():
             try:
-                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device))
+                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device), use_cache=False)
             finally:
                 restore_fp32(stack)
         acc.flush()
@@ -290,7 +290,7 @@ def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccu
         acc.begin(a, b)
         with torch.inference_mode():
             try:
-                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device))
+                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device), use_cache=False)
             finally:
                 restore_fp32(stack)
         acc.flush()

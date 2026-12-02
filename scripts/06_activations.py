@@ -663,7 +663,7 @@ def collect(args, docs: list) -> dict:
 
     def run(**kw) -> None:
         try:
-            model(**kw)
+            model(**kw, use_cache=False)
         except _Stop:
             pass
     lengths_list = [len(r) for r in rows]
@@ -734,8 +734,8 @@ def collect(args, docs: list) -> dict:
         col.ctx.update(chat=True)
         run(input_ids=with_pre(torch.tensor([[arch.chat_open(MODEL, tok)]], device=device)))
         col.ctx["chat"] = False
-        for s in range(0, len(vocab_ids), 1024):
-            col.ctx["ids"] = vocab_ids[s:s + 1024].to(device)
+        for s in range(0, len(vocab_ids), 256):
+            col.ctx["ids"] = vocab_ids[s:s + 256].to(device)
             run(input_ids=with_pre(col.ctx["ids"][:, None]))
         col.extra["first_val"] = col._first_val.transpose(-2, -1).contiguous().cpu()
         col.extra["first_tok"] = col._first_tok.transpose(-2, -1).contiguous().cpu()
@@ -747,7 +747,7 @@ def collect(args, docs: list) -> dict:
             half = pool[torch.randint(len(pool), (REP_SEQS, REP_LEN), generator=torch.Generator().manual_seed(0))]
             rep = torch.cat([half, half], 1)
             for s in range(0, REP_SEQS, 16):
-                model(input_ids=with_pre(rep[s:s + 16].to(device)))
+                model(input_ids=with_pre(rep[s:s + 16].to(device)), use_cache=False)
             col.extra["induction"] /= REP_SEQS
             col.extra["duplicate"] /= REP_SEQS
     col.extra["inv_freq"] = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads

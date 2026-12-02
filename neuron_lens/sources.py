@@ -1011,7 +1011,7 @@ class HeadSources:
         for d, k in zip(uniq.tolist(), counts.tolist()):
             cap.clear()
             try:
-                self.stack(input_ids=docs[d].long().to(self.dev)[None])
+                self.stack(input_ids=docs[d].long().to(self.dev)[None], use_cache=False)
             finally:
                 restore_fp32(self.stack)
             by_layer: dict[int, list[tuple[int, int]]] = {}
