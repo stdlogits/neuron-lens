@@ -138,7 +138,7 @@ class Model:
             raise Stop
         hooks.append(lay.mlp.register_forward_pre_hook(stop))
         try:
-            stack(input_ids=ids.to(dev), attention_mask=mask.to(dev))
+            stack(input_ids=ids.to(dev), attention_mask=mask.to(dev), use_cache=False)
         except Stop:
             pass
         finally:

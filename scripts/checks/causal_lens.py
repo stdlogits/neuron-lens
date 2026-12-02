@@ -230,7 +230,7 @@ def measure(args) -> None:
             else:
                 hook = blk.mlp.register_forward_hook(lambda mod, a, o: o + rows * posmask)
             with torch.inference_mode():
-                hs = model(input_ids=ctx.repeat(len(delta), 1)).last_hidden_state[:, SKIP_FIRST:]
+                hs = model(input_ids=ctx.repeat(len(delta), 1), use_cache=False).last_hidden_state[:, SKIP_FIRST:]
                 hs = hs.reshape(len(delta), -1, hs.shape[-1])
                 mean = torch.zeros(len(delta), V, device=device)
                 for c in range(len(delta)):
@@ -276,7 +276,7 @@ def measure(args) -> None:
             neu_t = torch.tensor([picks[i][1] for i, *_ in part], device=device)
             hooks = _ablation(model.layers[layer], rows, pos_t, neu_t)
             with torch.inference_mode():
-                hs = model(input_ids=ids.to(device), attention_mask=attn.to(device)).last_hidden_state
+                hs = model(input_ids=ids.to(device), attention_mask=attn.to(device), use_cache=False).last_hidden_state
                 for r, (i, p, j, d, pos) in enumerate(part):
                     end = min(pos + 1 + WINDOW, len(seqs[r]))
                     lc = torch.log_softmax(arch.cap(MODEL, lm_head(hs[2 * r, pos:end]).float()), -1)
