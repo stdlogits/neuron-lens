@@ -1,0 +1,2 @@
+coordinates: each of 1024 qwen3.5-0.8b-base embedding columns' best |r| among Qwen/Qwen3.5-2B-Base's embed columns: q10/50/90 [0.178, 0.254, 0.387], second best (median) 0.102, distinct best 954
+coordinates: each of 1024 qwen3.5-0.8b-base embedding columns' best |r| among Qwen/Qwen3.5-2B-Base's unembed columns: q10/50/90 [0.178, 0.254, 0.387], second best (median) 0.102, distinct best 954

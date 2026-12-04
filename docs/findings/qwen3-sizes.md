@@ -180,6 +180,13 @@ the depth away.
   32B L32-L55 copy L8-L31): the 14B's L0-L7, its L8-L31 twice and its L32-L39 make the 32B's 64 layers. The copy that
   sits at its origin's relative depth (14B L31, 78% of the way up, at 32B L55, 86%) kept closer to it than the copy at
   32B L31 (48%).
+- **Qwen3.5 repeats the pattern** (`checks/lineage.py --parts coords`, weights only). Its 0.8B and 2B share 24 layers, 8
+  attention heads and 16 DeltaNet value heads, and its 4B and 9B share 32 layers, 16 and 32. Each pair differs in width,
+  with residuals of 1,024 against 2,048 and 2,560 against 4,096. 953 of the 0.8B's 1,024 embedding columns match distinct
+  columns of the 2B's (median |r| 0.25, 0.10 for the second best). The 4B's tied matrix descends from the 9B's
+  unembedding: 2,493 of its 2,560 columns match distinct columns of the 9B's `lm_head` (median |r| 0.39, 0.07 for the
+  second best), against 1,711 distinct at a median of 0.06 among its input embedding. The bases pair the same way
+  (0.8B-Base: 954, 0.25). Qwen3.5's dense models to 9B are two lineages, the 2B's and the 9B's.
 
 **What this suggests.** This is what width pruning by activation leaves (Muralidharan et al. 2024, Minitron: rank each
 layer's neurons, heads and embedding channels by their activations on calibration data, keep the top ones, then distill):
