@@ -3,11 +3,11 @@
 What the catalog shows about the neurons and attention heads of Qwen3-8B, Gemma 4 12B (in text, images and sound) and the
 rest of the Qwen3 family to 14B, and how far each way of reading them goes. Each section gives its setup, its results
 against controls, and its limits; the methods are in [design.md](design.md) and the overview in the
-[README](../README.md). The sections run in ten parts:
+[README](../README.md). The sections run in eleven parts:
 
 | | § | in one line |
 |---|---|---|
-| **I. The lenses and the corpus** | [§1](#1-the-lenses-stability-and-corpus-dependence) | both lenses' halves agree within 0.06; a chat-fitted lens changes tokens, not concepts or causal scores |
+| **I. The lenses and the corpus** | [§1](#1-the-lenses-stability-and-corpus-dependence) | both lenses' halves agree within 0.06; a chat-fitted lens changes tokens, not concepts or causal scores; both lenses read better one block in |
 | | [§2](#2-activations-over-15m-positions) | scale, near-silent L1, first-position L2-L3, language and code selectivity at the ends of the network |
 | **II. Reading a neuron from its weights** | [§3](#3-a-writes-lens-read-predicts-what-steering-it-does) | the R-lens read of a write predicts steering (r 0.45-0.50 at L4-L8, 0.9+ from L22), ahead of the J-lens |
 | | [§4](#4-one-firing-is-one-sample-of-a-write) | a write read is a pole's average push; before L21 a pole's firings don't predict each other |
@@ -34,6 +34,7 @@ against controls, and its limits; the methods are in [design.md](design.md) and 
 | | [§25](#25-secondary-modes-over-training-pythia-and-olmo-3-7b) | over Pythia's checkpoints (160M-6.9B), half of the confirmed inputs look unrelated at the end, with no net drift (a noisy first look); in OLMo 3 7B a mixed pole's two jobs both respond by step 1k, at chance at initialization, the second weaker, and no bridge the measures see comes and goes as it rises |
 | **IX. Circuits by task** | [§26](#26-circuits-by-task-ten-kinds-of-question-traced) | ten kinds of question traced whole: the middle layers sort them by kind, the late by answer; choices travel where the readout is blind and attention reads |
 | **X. Across model families** | [§27](#27-units-across-families-matched-by-where-they-fire) | Gemma 4's and Qwen3-8B's units matched by shared top firings, no map: they agree in their tails, and a map of the states, which carries next-token content across, doesn't align them |
+| **XI. End to end** | [§28](#28-token-rows-read-end-to-end) | every S-lens holds the end-to-end token map: through it a token reads as what it leads to, and post-training moved those reads from Chinese tokens to English ones |
 
 Numbers are medians or means over a layer's poles unless stated. Each setup names its script: a pipeline stage
 (`scripts/NN_*.py`) or a check (`scripts/checks/`). Compact outputs are in `data/summary/`, and figures are drawn by
@@ -111,6 +112,54 @@ carry the same noise:
   quotes under DCLM. Where a read's top probability is low, register tokens are the lens's, not the neuron's.
 
 ![A chat-fitted lens against the DCLM halves](figures/05_chat_lens.png)
+
+**Both lenses read better one block in** (Qwen3-1.7B; `02_fit.py --lens R --layers 27` and `--lens S --source 1`, each
+on the lens corpus of record, split-half 0.06 or less at every layer; `checks/lens_ends.py`). The *penultimate R-lens*
+targets layer 26's output, leaving out the last block, as the J-lens paper's penultimate variant does, and reads the last
+layer with the logit lens. The *S-lens from layer 1* is seeded at layer 1's input, leaving out block 0. Its pullbacks land
+there, not at the embeddings, so they are read against each kept token's *extended embedding*, its mean residual after
+block 0 over the activation documents (positions 1+; 98,435 of the 103,830 kept tokens occur). The catalog's tests ran
+under each lens (`08_reads.py` and `checks/reads_at_firings.py` with the variant's fits, `checks/causal_lens.py score`).
+Where the two estimators share a matrix they agree: the S-lens from layer 1 to the last output and the R-lens of record
+from layer 0's output are 0.2% apart (Frobenius), and 0.06% to the penultimate layer. Shares of poles passing, by band
+(the 1.7B's sensory L0-L9, association L10-L15, motor L16-L27), record → moved:
+
+| test | L0-L9 | L10-L15 | L16-L27 |
+|---|---|---|---|
+| `read_R`: the read direction's R read names its drivers | 0.16 → 0.38 | 0.22 → 0.28 | 0.26 → 0.42 |
+| `write_R`: the write's R read promotes what follows a firing | 0.00 → 0.00 | 0.00 → 0.01 | 0.24 → 0.30 |
+| steering, median r at 1× (§3) | 0.54 → 0.54 | 0.79 → 0.78 | 0.97 → 0.95 |
+| `read_S`: the S read names the firing token (L1+) | 0.66 → 0.76 | 0.15 → 0.18 | 0.20 → 0.24 |
+| `write_S` (L1+) | 0.17 → 0.21 | 0.02 → 0.03 | 0.04 → 0.04 |
+| Han characters in the R write reads (z, top 16) | 0.35 → 0.09 | 0.42 → 0.12 | 0.26 → 0.20 |
+
+- **The penultimate R-lens reads the same concepts in cleaner tokens.** By eye, over 48 sampled poles: where the record
+  reads a concept in Chinese, it reads it in English (L4 n1675 −, nobility: `殿下`, `陛下`, `宫廷`, `皇帝` against
+  `palace`, `Prince`, `throne`, `monarch`), and several record reads that are noise become legible (L12 n5409 −, hedges:
+  `may`, `especially`, `even`, `might`; L12 n2581 −, before `who`: `whom`, `Who`, `who`; L14 n3717 −: `doubts`,
+  `unpredictable`, `undecided`). From L16 the two mostly share 5-9 of their top 12. The record's z write reads hold
+  31-46% Han characters at L0-L18, against 20% of kept tokens; the penultimate lens's 5-12% through L14, 20% from L19.
+  Averaged over DCLM, the last block leans the record's reads toward Chinese tokens. Some of `read_R`'s gain may be
+  that shift, where a pole's drivers are English; the reads that turn legible are not.
+- **Steering ties** through L16 (within 0.02) and trails by 0.01-0.02 after (top-10 overlap 0.02-0.12 lower). Steering runs through
+  the last block, so late it favours the record by construction.
+- **The S-lens from layer 1 reads more at every layer** against the extended embeddings, 5-16 points at L1-L9 and 1-7
+  after, and by eye at least as well, often better: L1 n722 − (German name pieces) reads `uchen`, `esen`, `elden`,
+  `ellen`, `ischen` against `KEN`, `ritten`, `endon`; L4 n499 − (methods-text nouns) `chemistry`, `neuroscience`,
+  `biology` against `同事`, `cowork`, `业内人士`; L10 n1553 + (software setup) `.init`, `Initialize`, `Persistent`; L14
+  n5081 + (identifier suffixes) `_GET`, `_USE`, `_SET`, `_IS`. Against the raw embeddings it fails (0.00-0.22): its reads
+  are of layer 1's residual, not of tokens.
+- **The basis carries much of it.** A read direction read straight against the extended embeddings, no lens at all,
+  passes more poles than the S-lens of record through L10 (0.81-0.94 against 0.73-0.83 at L1-L4) and about as many as
+  the lens from layer 1 overall (0.39 against 0.40); the lens adds at L6-L13. By eye that read is noisier past L8, but
+  sometimes the best (L16 n1208 +, informal spellings: `wich`, `lenght`, `alot`, `seper`).
+
+So the first and last blocks are each a step of their own that an average Jacobian carries poorly. Block 0 turns a
+token into its extended embedding, a lookup a linear map can't hold but a per-token basis can, and the last block,
+averaged, tilts the output toward Chinese tokens. Neither variant is in the catalog: adopting one means refitting every
+model's lens, and for the S-lens shipping the extended embeddings beside it (`V × d` per model). Limits: one model, with
+tied embeddings; the extended embeddings are means over the same documents the firings come from (over all of a token's
+occurrences, not its firings); the penultimate lens reads the last block's units with the logit lens.
 
 **Limits.** One fitting corpus of record and 128-token documents. Split-half agreement measures stability within a
 corpus, not freedom from it; the chat lens is one alternative.
@@ -1563,7 +1612,8 @@ clearest directions of `ΔW_down`, read through the post-trained R-lens from L12
 (`maybe`, `perhaps`, `也许`, `可能`), contrast (`但`, `but`), consequence (`因此`, `thus`) and explanation (`也就是说`,
 `例如`), in both models; the 4B adds `Wait` (L34), `Let` and `让我们` (L29) and the chat template's `<think>` and
 `<|im_start|>` (L31-L33). That suggests the style of the models' reasoning traces; a direction's sign isn't fixed (both
-ends are listed), and each holds about 1% or less of a layer's change past L3.
+ends are listed), and each holds about 1% or less of a layer's change past L3. Through the end-to-end lens, what each token makes the
+model say moves more than the rows themselves, most of it from Chinese tokens to English ones (§28).
 
 **Limits.** One family, five sizes in three lineages (§20), and depth and width grow together; quarters average layers of
 different roles; the shares are token-level (§8), not judgments of coherence; the post-trained models' labels are checked
@@ -2830,6 +2880,65 @@ pole's 10 best partners; the maps at four or five layer pairs, the units' rotati
 `act_top`, a partner's write read at the recipient's one layer; labels read for 18 pairs; next-token rank the only read.
 Compact outputs are `data/summary/unit_match_{match,maps,unitmap,corr,translate}.json` and
 `data/summary/illuminate_{reads,grid}.json`.
+
+## XI. End to end
+
+What the model makes of a token, read through the one matrix that spans it: the S-lens's last target (§28).
+
+### §28. Token rows read end to end
+
+**Setup** (`checks/token_rows.py`; the released lenses, fp32 on an M5 Max). The S-lens's last `out` target is
+`T = (1/N) Σ_t Σ_{s≤t} ∂h_final(t)/∂e(s)`: the same double sum over valid position pairs that an R-lens seeded at
+`h_final` and read at the embeddings would take, so every released S-lens holds the model's end-to-end token map. Read
+forward, a token's centred embedding row goes through it and is read as the R-lens reads a write, `W_U (γ ⊙ norm(T x_v))`,
+z-scored per output token over every kept row: what the token makes the model say, at its position and later. Read
+backward, an output token's covector `γ ⊙ W_U[u]` is pulled back through `T` and read against the centred embeddings (z
+per input token over every kept output token): which input tokens make the model say it. The logit lens (`T = I`) is the
+comparison; `T − I`, the part through the blocks, reads like `T`. Qwen3-1.7B (tied embeddings) and Qwen3-8B (untied), 51
+rows and 30 output tokens chosen by hand.
+
+- **Through `T` a token reads as what it leads to.** In the 1.7B, where the logit lens returns a token's own spellings and
+  translations, ` Paris` reads `Philippe`, `France`, `François`, `Julien`; ` Trump` `Ivanka`, `Melania`, `Biden`, `Elon`;
+  ` God` `Almighty`, `Jesus`, `prayed`, `Bible`; `(` closing brackets (`%)`, `}):`, `++)`); ` because` `因为他们`,
+  `就是因为`. Backward, ` king` is made by `kingdom`, `throne`, `royal`, `crown`, ` doctor` by `medical`, `medicine`,
+  `patient`, `surgery`, and ` assistant`, through `T − I`, by `-ographer`, `reviewer`, `learner`, `guide`, `graduate`.
+- **In the untied 8B the logit lens reads an embedding row as noise, and `T` reads it:** ` dog` → `puppies`, `puppy`,
+  `sled`, `kennel`; ` cancer` → `leukemia`, `tumor`, `chemotherapy`; ` Python` → `Flask`, `Django`, `CentOS`, `MongoDB`;
+  `1` → the other digits; ` the` → `usual`, `opposite`, `longest`, `earliest`. Backward is noisier: ` money` ← `Dollar`,
+  `pays`, `bills`, `cash` and ` computer` ← `FPGA`, `hexadecimal`, `LAN`, `IBM`, but ` sorry` ← `Yeah`, `excuse` and
+  accented fragments (`’é`, `sé`, `qué`) that recur across output tokens.
+- **What doesn't read:** the chat template's tokens (noise past the template's own tokens), word pieces (`ing`, ` un`) and,
+  in the 8B, a few words (` honest`).
+- **A cut is no substitute for `T`.** The composite through layer `L`, `J_out[L] K_out[L]` (the R-lens from there after
+  the S-lens to there), sits 0.25-0.36 (relative Frobenius) from `T` at L1-L21 in the 1.7B and 0.15-0.48 in the 8B, and
+  0.06-0.08 next to the end. The lenses are fitted apart, and an average of products over positions isn't a product of
+  averages.
+
+**What post-training changed in these reads** (`checks/post_training.py --parts tokens`: each model through its own
+lenses; Pearson r between the two models' reads of a token, over output tokens forward and over input tokens backward,
+through `d × d` Grams).
+- **The rows barely move:** through the logit lens r is 0.99 at the median both ways, lowest for whitespace and the chat
+  template, whose unembedding rows move most (backward r 0.81-0.87 in the 8B).
+- **What the blocks make of them moves more:** forward through `T`, median r 0.88 in the 8B (0.53 at the 1st percentile)
+  and 0.89 in the 1.7B (0.73 at the 10th).
+- **By eye most of that move is language.** The bases' forward reads land on a concept's Chinese tokens (` dog` → `小狗`,
+  `犬`, `狗`; ` think` → `我觉得`, `好像`), the post-trained models' on its English ones (` dog` → `puppies`, `puppy`,
+  `dogs`). Han characters fill 58% of the 8B-Base's reads (top 16) of 2,000 frequent tokens without them and 63% of the
+  1.7B-Base's, against 10% and 16% after post-training (20% of kept tokens).
+- **A few words change sense.** In the 8B, ` sorry` reads sadness and discomfort in the base (`哭`, `伤心`, `感冒`, `疼`)
+  and apology after (`ashamed`, `apologize`, `apologized`); ` cannot` gains refusal (`refusal`, `barred`, `deny`,
+  `refuse`); ` delve` reads the register it is known for (`captivating`, `intricate`, `meticulous`, `Mastery`), which
+  the base reads in Chinese (`洞察`, `精湛`, `精通`).
+- **Backward, Chinese output tokens lose their sources.** More than a tenth of the 8B's frequent output tokens have negative r,
+  most of them Chinese characters. The base reads each from itself and its English counterpart (`尾` from `尾`, `tail`,
+  `.tail`; `底` from `-bottom`, `BOTTOM`; `算` from `算`, `.calc`, `计算`), and the post-trained model's reads of them
+  are noise.
+
+**Limits.** Two models' lenses of record, fitted on English DCLM; rows chosen by hand. `T` averages over positions and
+offsets, so a read is what a token tends to lead to over a document, not at the next position. The z-scores rank tokens
+by how specifically a row raises them, so a Han share describes the map, not what the model samples. An r between two
+models' reads compares their own lenses' maps. Compact outputs are `data/summary/token_rows_<model>.*` and
+`post_training_<model>.*` (`tokens`).
 
 ## Open questions
 
