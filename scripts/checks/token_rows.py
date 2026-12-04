@@ -17,11 +17,14 @@ Maps compared: the logit lens (``T = I``), ``T``, and ``T − I`` (the part thro
 how far the composite through a cut, ``J_out[L] K_out[L]`` (the R-lens from layer ``L``'s output after the S-lens to
 it), sits from ``T`` (relative Frobenius); the two lenses are fitted apart, so nothing forces it to 0.
 
-    NEURON_LENS_MODEL=Qwen/Qwen3-1.7B python scripts/checks/token_rows.py
+    NEURON_LENS_MODEL=Qwen/Qwen3-1.7B python scripts/checks/token_rows.py [--whole]
 
-Writes ``data/summary/token_rows_<model>.{json,log}``. What post-training changed in these reads is
+Writes ``data/summary/token_rows_<model>.{json,log}``; ``--whole`` reads through the whole model's map instead (the
+S-lens's last ``out``: ``T`` followed by the last block's averaged map, §28's comparison), without the cut consistency,
+into ``token_rows_<model>-whole.*``. What post-training changed in these reads is
 ``checks/post_training.py --parts tokens``.
 """
+import argparse
 import json
 
 import torch
@@ -55,6 +58,9 @@ def single(tok, words: list[str], pos: dict) -> list[tuple[str, int]]:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--whole", action="store_true")
+    whole = ap.parse_args().whole
     dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     tok, keep = tokenizer(), kept()
     words = [tok.decode([i]) for i in keep.tolist()]
@@ -72,9 +78,9 @@ def main() -> None:
     del w, E
     R_fit, S_fit = arch.fits(MODEL)
     K_out, J_out = arch.lens(MODEL, "S_out", S_fit), arch.lens(MODEL, "R_out", R_fit)
-    T = K_out[n - 2].float()  # embeddings → the penultimate layer's output, the R-lens's target
-    consistency = {L: round(((J_out[L].float() @ K_out[L].float() - T).norm() / T.norm()).item(), 3)
-                   for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 3})}
+    T = K_out[n - (1 if whole else 2)].float()  # embeddings → the penultimate layer's output, the R-lens's target
+    consistency = {} if whole else {L: round(((J_out[L].float() @ K_out[L].float() - T).norm() / T.norm()).item(), 3)
+                                    for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 3})}
     del K_out, J_out
     maps = {"logit": None, "E2E": T.to(dev), "E2E-I": (T - torch.eye(len(T))).to(dev)}
     rows, cols = single(tok, ROWS, pos), single(tok, COLS, pos)
@@ -91,8 +97,10 @@ def main() -> None:
         zb = (P[[j for _, j in cols]] @ X.T - mean_b) / std_b
         res["backward"][name] = {s: [words[j] for j in zb[r].topk(K).indices.tolist()] for r, (s, _) in enumerate(cols)}
         del P
-    lines = [f"{MODEL}: tied embeddings {tied}, lenses {R_fit} and {S_fit}; {len(keep)} kept tokens",
-             "cut consistency ‖J_out[L] K_out[L] − T‖ / ‖T‖: " + ", ".join(f"L{k} {v}" for k, v in consistency.items())]
+    lines = [f"{MODEL}: tied embeddings {tied}, lenses {R_fit} and {S_fit}; {len(keep)} kept tokens"
+             + ("; through the whole model's map" if whole else "")]
+    if consistency:
+        lines.append("cut consistency ‖J_out[L] K_out[L] − T‖ / ‖T‖: " + ", ".join(f"L{k} {v}" for k, v in consistency.items()))
     for side, items in (("forward: what an input token makes the model say", rows),
                         ("backward: which input tokens make the model say an output token", cols)):
         key = side.split(":")[0]
@@ -100,8 +108,9 @@ def main() -> None:
         for s, _ in items:
             lines.append(repr(s))
             lines += [f"  {m:6s} " + " | ".join(repr(x)[1:-1] for x in res[key][m][s][:12]) for m in maps]
-    (SUMMARY / f"token_rows_{STEM}.json").write_text(json.dumps(res, ensure_ascii=False))
-    (SUMMARY / f"token_rows_{STEM}.log").write_text("\n".join(lines) + "\n")
+    out = f"token_rows_{STEM}{'-whole' if whole else ''}"
+    (SUMMARY / f"{out}.json").write_text(json.dumps(res, ensure_ascii=False))
+    (SUMMARY / f"{out}.log").write_text("\n".join(lines) + "\n")
     print("\n".join(lines[:2]))
 
 

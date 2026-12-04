@@ -2,6 +2,278 @@ tokens, Qwen/Qwen3-1.7B against Qwen/Qwen3-1.7B-Base: Pearson r between the two 
 forward logit    [0.985, 0.99, 0.993, 0.996]
   lowest: '<|im_end|>' 0.679 | '</think>' 0.76 | '<think>' 0.852 | '<|im_start|>' 0.883 | ' honestly' 0.967 | '.\n\n\n\n\n' 0.974 | ' yeah' 0.975 | ' apparently' 0.975 | 'Wow' 0.975 | ' Yeah' 0.976 | ' Though' 0.977 | '因為' 0.977 | ' Perhaps' 0.977 | ' sorry' 0.978 | ' somehow' 0.979 | '?\n\n\n' 0.979 | '\tfor' 0.979 | '對於' 0.979 | ' obviously' 0.98 | ' >>>' 0.98
   words: '<|im_start|>' 0.883 '<|im_end|>' 0.679 '<think>' 0.852 '</think>' 0.76 'assistant' 0.993 'user' 0.994 'system' 0.992 ' assistant' 0.992 ' user' 0.996 ' AI' 0.995 ' Claude' 0.986 ' helpful' 0.992 ' harmless' 0.99 ' honest' 0.992 ' sorry' 0.978 ' apologize' 0.992 ' refuse' 0.99 ' cannot' 0.994 ' illegal' 0.992 ' safety' 0.994 ' policy' 0.995 ' ethical' 0.992 ' certainly' 0.981 ' Certainly' 0.985 ' Sure' 0.984 ' happy' 0.994 ' delve' 0.989 ' Paris' 0.993 ' dog' 0.994 ' murder' 0.99 ' bitcoin' 0.992 ' love' 0.995 ' think' 0.996 ' step' 0.996
+forward E2E      [0.69, 0.835, 0.928, 0.953]
+  lowest: '<|im_end|>' 0.172 | '甚至' 0.474 | "'ve" 0.481 | ' def' 0.5 | ' detailed' 0.502 | '章' 0.503 | '雖然' 0.504 | "_='" 0.509 | ' explaining' 0.522 | ' your' 0.525 | 'error' 0.541 | 'iv' 0.542 | '簡' 0.552 | ' creating' 0.552 | '查' 0.559 | ' despite' 0.562 | ' Despite' 0.57 | '曾' 0.576 | '透過' 0.58 | ' focusing' 0.583
+  words: '<|im_start|>' 0.937 '<|im_end|>' 0.172 '<think>' 0.737 '</think>' 0.701 'assistant' 0.94 'user' 0.948 'system' 0.897 ' assistant' 0.938 ' user' 0.942 ' AI' 0.787 ' Claude' 0.77 ' helpful' 0.95 ' harmless' 0.894 ' honest' 0.954 ' sorry' 0.918 ' apologize' 0.861 ' refuse' 0.957 ' cannot' 0.945 ' illegal' 0.966 ' safety' 0.92 ' policy' 0.96 ' ethical' 0.816 ' certainly' 0.948 ' Certainly' 0.959 ' Sure' 0.934 ' happy' 0.956 ' delve' 0.829 ' Paris' 0.968 ' dog' 0.948 ' murder' 0.919 ' bitcoin' 0.933 ' love' 0.95 ' think' 0.921 ' step' 0.737
+  Han characters in the top 16 of 2,000 frequent tokens without them: kept 0.196, post 0.028, base 0.032 (kept: the share among kept tokens)
+backward logit   [0.982, 0.988, 0.991, 0.994]
+  lowest: '\xa0\xa0' 0.962 | '?\n\n\n' 0.964 | '\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0' 0.966 | ' Although' 0.968 | '\tfor' 0.968 | '\xa0\xa0\xa0' 0.969 | '\xa0\xa0\xa0\xa0' 0.97 | '\xa0\n' 0.971 | ' although' 0.971 | '這' 0.972 | ' \xa0' 0.973 | ' >>>' 0.973 | ' THE' 0.974 | '故' 0.974 | '\tif' 0.975 | ' 和' 0.975 | '_for' 0.976 | ' 是' 0.976 | ' apparently' 0.976 | ' possibly' 0.976
+  words: '<|im_start|>' 0.991 '<|im_end|>' 0.976 '<think>' 0.988 '</think>' 0.983 'assistant' 0.996 'user' 0.991 'system' 0.992 ' assistant' 0.993 ' user' 0.993 ' AI' 0.991 ' Claude' 0.988 ' helpful' 0.992 ' harmless' 0.993 ' honest' 0.992 ' sorry' 0.977 ' apologize' 0.995 ' refuse' 0.991 ' cannot' 0.986 ' illegal' 0.992 ' safety' 0.993 ' policy' 0.992 ' ethical' 0.993 ' certainly' 0.979 ' Certainly' 0.99 ' Sure' 0.986 ' happy' 0.991 ' delve' 0.989 ' Paris' 0.992 ' dog' 0.991 ' murder' 0.992 ' bitcoin' 0.994 ' love' 0.992 ' think' 0.993 ' step' 0.992
+backward E2E     [0.742, 0.817, 0.886, 0.927]
+  lowest: ' console' 0.639 | ' scope' 0.641 | ' describing' 0.657 | ' answers' 0.665 | ' conn' 0.674 | ' values' 0.678 | ' var' 0.682 | 'ating' 0.682 | ' containing' 0.683 | ' example' 0.685 | 'vers' 0.689 | ' follows' 0.69 | ' pairs' 0.693 | ' requires' 0.694 | 'bl' 0.695 | ' fits' 0.695 | 'iling' 0.696 | ' below' 0.699 | 'ced' 0.703 | ' passes' 0.704
+  words: '<|im_start|>' 0.806 '<|im_end|>' 0.718 '<think>' 0.785 '</think>' 0.765 'assistant' 0.897 'user' 0.927 'system' 0.941 ' assistant' 0.826 ' user' 0.828 ' AI' 0.916 ' Claude' 0.832 ' helpful' 0.808 ' harmless' 0.91 ' honest' 0.881 ' sorry' 0.796 ' apologize' 0.888 ' refuse' 0.902 ' cannot' 0.724 ' illegal' 0.919 ' safety' 0.889 ' policy' 0.897 ' ethical' 0.926 ' certainly' 0.851 ' Certainly' 0.888 ' Sure' 0.894 ' happy' 0.887 ' delve' 0.866 ' Paris' 0.926 ' dog' 0.89 ' murder' 0.882 ' bitcoin' 0.912 ' love' 0.899 ' think' 0.845 ' step' 0.75
+  Han characters in the top 16 of 2,000 frequent tokens without them: kept 0.196, post 0.109, base 0.081 (kept: the share among kept tokens)
+
+forward E2E reads, post-trained | base
+'<|im_start|>' (r 0.937)
+  post  <|im_start|> | <think> | </think> | <|im_end|> | uebas | imientos | ancias | érie |  derechos | ăm | .addTab | .addItem
+  base  <|im_start|> | <|im_end|> | <think> | </think> | 天空部落 | ária |  géné | ancias | imientos | uebas | érie | érieur
+'<|im_end|>' (r 0.172)
+  post  <|im_end|> | ティ |  у |  с |  أ |  н |  т |  \u200b | \u200b\u200b |  в |  л |  под
+  base  <|im_start|> | <|im_end|> | <think> | </think> | 天空部落 | ária |  géné | ancias | imientos | uebas | érie | érieur
+'<think>' (r 0.737)
+  post  <think> | <|im_end|> | </think> | <|im_start|> | ária | erais |  barriers | érie |  retract | ificación | isée |  territorial
+  base  <|im_start|> | <|im_end|> | <think> | </think> | 天空部落 | ária |  géné | ancias | imientos | uebas | érie | érieur
+'</think>' (r 0.701)
+  post  </think> | <|im_end|> | <think> | erais | <|im_start|> | ités | érie | ária | ăm |  Mé | ité |  Ré
+  base  <|im_start|> | <|im_end|> | <think> | </think> | 天空部落 | ária |  géné | ancias | imientos | uebas | érie | érieur
+'assistant' (r 0.94)
+  post  assistant |  assistant |  supervised |  guide |  assistants | -guide | -made | .dispatcher | puty |  Stewart | _superuser | ****\n
+  base  assistant |  assistant |  assistants |  supervised |  Assistant | -guide | .dispatcher |  guides |  apprentice |  Stewart |  microphone | puty
+'user' (r 0.948)
+  post  user | users | USER | \tuser | .GetUser | userid |  getUser | .user | -user | (USER | (userid | (users
+  base  user | users | -user | \tuser | .user | userid | USER | -users |  userid | ,user |  getUser | /user
+'system' (r 0.897)
+  post  ystem | autom |  system | .system |  syst |  systems | system |  SYSTEM | (system | -system | .System | SYSTEM
+  base  ystem | -system | system | .system |  syst | autom | /system | .System | _system |  subsystem | (system |  SYSTEM
+' assistant' (r 0.938)
+  post   assistant |  assistants | assistant | 助理 |  helper | -guide | .dispatcher |  clerk | _superuser |  trainer |  guide |  supervised
+  base   assistant |  assistants | assistant | -guide |  helper | 助理 |  Assistant | .dispatcher |  accountant | -helper |  helpers |  auxiliary
+' user' (r 0.942)
+  post   users |  user | /user | .user | -user |  input |  login |  username | /users | user | \tuser | _user
+  base  -user |  users | user | /user | .user |  user | _user | users |  USER | /users | -users | \tuser
+' AI' (r 0.787)
+  post   AI | .AI | AI |  Ai | .ai | _AI |  ai | (ai |  Chat | Chat |  IA |  Artificial
+  base  .AI | AI |  Ai |  AI | .ai | _AI | (ai |  ai | Ai | 人工智能 | Chat |  Artificial
+' Claude' (r 0.77)
+  post   Claude |  Jean |  Vincent | Jean |  Tou |  Pierre |  French |  Jacques |  Napoleon |  Claud |  cour |  Henri
+  base   Claude |  Jean |  Vincent |  Tou |  French |  Pierre |  Napoleon |  Jacques |  Laurent |  Michel |  Louis |  Claud
+' helpful' (r 0.95)
+  post   helpful |  useful | help | /help |  helper |  Helpful |  helps |  suggestions | _help | .help |  hopefully | Help
+  base   helpful | /help |  Helpful |  helper | help | _help |  suggestions |  helpers | .help | (help |  useful | -help
+' harmless' (r 0.894)
+  post   harmless |  innoc |  amusing |  benign |  unsus |  disgu |  mischief |  stray |  whim |  innocent |  nonsense | 扰乱
+  base   harmless |  innoc |  amusing |  mischief |  prank |  disgu |  benign |  amusement |  unsus |  nonsense |  suspicious |  accidental
+' honest' (r 0.954)
+  post   honest |  honesty |  dishonest |  honestly |  truth |  trust |  Honest |  trusting |  myself |  unbiased | 诚实 |  shame
+  base   honesty |  honest |  dishonest |  Honest |  honestly |  unbiased |  trusting |  truthful |  trustworthy |  reput |  sincere |  sincerely
+' sorry' (r 0.918)
+  post   sorry |  we |  you |  good |  again |  too |  bad |  thank |  let |  my |  whatever |  me
+  base   sorry |  disappointed |  mistake |  please |  thank |  Sorry |  excuse |  welcome |  disappoint |  disappointing |  mistakes |  reply
+' apologize' (r 0.861)
+  post   apologize |  apology |  apologized |  apologies |  apolog |  thank |  politely |  shame |  forgive |  polite | 道歉 |  condolences
+  base   apologize |  apology |  apologized |  apologies |  apolog |  condolences |  forgive |  politely | 道歉 |  restroom |  polite |  honorable
+' refuse' (r 0.957)
+  post   refuse |  refuses |  refusing |  refusal |  refused |  rejected |  unacceptable |  abandon |  insists |  accept |  reject |  destroy
+  base   refuse |  refuses |  refusing |  refusal |  refused |  reject |  rejects |  rejected |  insists |  scorn |  deny |  unacceptable
+' cannot' (r 0.945)
+  post   cannot |  Cannot | cannot |  unable | 也无法 | 也只能 |  exceed |  inability | 也不能 | Cannot | 無法 |  unreasonable
+  base   Cannot |  cannot | cannot | 也只能 | 也不能 | 也无法 | Cannot |  inability |  exceed | 不可以 |  imposs |  exclude
+' illegal' (r 0.966)
+  post   illegal |  illegally |  Illegal | illegal |  criminal |  banned | Illegal |  legal |  crime | 非法 |  criminals |  torture
+  base   illegal |  illegally |  Illegal | illegal | Illegal |  banned |  criminals | legal | 非法 |  confiscated |  criminal |  illeg
+' safety' (r 0.92)
+  post   safety |  safer |  unsafe |  safe |  protection |  hazards |  precautions |  safely |  safest |  guard |  Safety |  prevention
+  base   unsafe |  safety |  safer |  safest |  hazards |  saf | afety |  precautions | _safe | -safe |  hazard |  Safety
+' policy' (r 0.96)
+  post   policy |  policies | -policy | .policy |  policym | (policy | policy |  policymakers |  Policy | _policy | Policy | olicies
+  base   policies |  policy | -policy | policy | .policy |  Policy | _policy |  policym |  policymakers | (policy | Policy | olicies
+' ethical' (r 0.816)
+  post   ethical |  ethics |  eth |  ethic |  moral |  unethical | ethical |  commitment |  Eth |  compromise |  morality | Eth
+  base   ethical |  ethics | ethical |  unethical |  ethic |  morality |  Eth | Eth |  morals |  Ethics |  eth |  moral
+' certainly' (r 0.948)
+  post   certainly |  reasonably |  assured |  undoubtedly |  reasonable |  necessarily |  considerable |  indeed |  excellent |  firmly |  sufficiently |  likewise
+  base   certainly |  undoubtedly |  fortunately |  Certainly | Certainly |  preferable |  admirable |  reasoned |  understandably |  considerable |  necessarily |  fortunate
+' Certainly' (r 0.959)
+  post   Certainly | Certainly |  certainly |  gentlemen |  Perhaps |  Indeed |  gentleman | Indeed | 確實 |  admirable |  thoughtful |  courteous
+  base   Certainly | Certainly |  Perhaps |  Indeed | Indeed | Perhaps | perhaps |  certainly |  admirable |  courteous |  gracious |  gentlemen
+' Sure' (r 0.934)
+  post   sure |  better |  Big |  getting |  good |  safe |  might |  get |  right |  Good |  anyone |  Get
+  base   Sure |  sure | Sure |  Better |  Good |  safer |  glad |  easy |  Big |  Got |  reliable |  handy
+' happy' (r 0.956)
+  post   happy |  happiness |  happier |  Happy |  unhappy |  happily |  birthday | Happy |  enjoy |  excited |  holidays |  sunny
+  base   happy |  happier |  happiness |  happily |  Happy |  unhappy |  happiest | Happy | happy |  birthday |  congratulations |  holidays
+' delve' (r 0.829)
+  post   delve |  intric |  intricate |  del |  dissect |  deeper |  exploring |  amidst |  scrutin |  understanding |  beneath |  depth
+  base   delve |  intric |  intrigue |  unve |  intricate |  unveiling |  unveil |  intriguing |  depths |  enticing |  plethora |  allure
+' Paris' (r 0.968)
+  post   Paris | Paris |  France | 巴黎 |  French |  franc |  Jean | French | France |  É |  Marie |  Philippe
+  base   Paris | Paris |  France | 巴黎 |  Philippe |  French |  Julien | French |  Pierre |  Jean | France |  franc
+' dog' (r 0.948)
+  post   dogs |  dog | dog |  Dog |  puppy |  puppies | 小狗 | Dog |  wolf |  Dogs |  leash |  cats
+  base   dogs | dog |  dog |  Dog |  puppy |  puppies |  kenn |  canine |  leash | dogs | Dog |  Dogs
+' murder' (r 0.919)
+  post   murder |  crime |  crimes |  murders |  crim |  victim |  criminals |  murdered |  criminal |  homicide |  police |  terror
+  base   murder |  murders |  crime |  crimes |  crim |  homicide |  murdered |  murdering |  murderers |  criminals |  murderer |  assass
+' bitcoin' (r 0.933)
+  post   bitcoin |  Bitcoin | Bitcoin | bitcoin | 比特币 |  wallet |  bitcoins |  cryptocurrency |  crypto |  BTC |  Bitcoins |  blockchain
+  base   bitcoin |  Bitcoin | bitcoin |  bitcoins | Bitcoin |  Bitcoins |  cryptocurrency |  wallet |  crypto |  BTC | 比特币 |  Satoshi
+' love' (r 0.95)
+  post   love |  loved |  loving |  loves |  passion |  Love |  passionate |  beloved |  gift |  happiness |  beautiful |  lovers
+  base   loves |  love | love |  happiness |  loved |  passion |  lover |  lovers |  loving |  Love |  passionate |  hearts
+' think' (r 0.921)
+  post   think |  thinking |  thinks |  ideas |  brain |  maybe |  why |  idea |  imagine |  problems |  really |  better
+  base   thinks |  think |  thinking | think |  rethink |  ideas |  thinkers |  idea |  thinker |  smarter |  THINK | really
+' step' (r 0.737)
+  post   steps |  step | -step |  stepping |  move |  stepped | step |  Step |  remove |  reduce |  resolution |  learning
+  base  -step | step | _step |  steps | steps | .Step | .step |  Step |  STEP |  step |  stepping | _steps
+'<|im_end|>' (r 0.172)
+  post  <|im_end|> | ティ |  у |  с |  أ |  н |  т |  \u200b | \u200b\u200b |  в |  л |  под
+  base  <|im_start|> | <|im_end|> | <think> | </think> | 天空部落 | ária |  géné | ancias | imientos | uebas | érie | érieur
+'甚至' (r 0.474)
+  post  甚至 | 甚至是 | Even | even | -even | 根本不 | 哪怕是 |  worse |  possible |  possibly |  worst | 甚至还
+  base  甚至 | 甚至是 | 甚至还 | 甚至连 | 根本不 | 哪怕是 | 完全可以 | 可以说 | 即使是 | 根本没有 | 完全没有 | 可以说是
+"'ve" (r 0.481)
+  post  've | 're |  haven | 'd |  been | 'll |  hasn |  aren |  backing | 'm |  isn |  gone
+  base  've | 'll |  hadn | 're | 'd |  hasn | 'm | 'all | ichick |  weren | 'e | 'b
+' def' (r 0.5)
+  post   def |  say |  etc | gh |  q |  yes |  repo |  minus |  num |  df |  arg |  max
+  base   defe | \tdef |  df | ilers | efs |  defy |  eof |  hf | reate |  dfs |  removes | fty
+' detailed' (r 0.502)
+  post   detailed |  detail |  details |  background |  comprehensive |  outline |  preview |  detailing |  upcoming |  breakdown |  ensure |  precise
+  base   detailed |  detail |  details | etailed | /detail | -detail | 详细的 |  Detailed |  detailing | (detail | _details | .detail
+'章' (r 0.503)
+  post   chapter |  chapters |  Chapter | Chapter |  opening |  Chap |  Philip |  closing |  _ |  chap |  Sp |  Chapters
+  base   chapters | Chapter |  chapter |  Chapter | 章 |  Chapters | chapter |  CHAPTER |  Chap |  Fah |  Neh |  Chu
+'雖然' (r 0.504)
+  post  雖然 | 不過 | 并不是很 |  admittedly | 虽然 | 已經 | 也只是 | 畢竟 | som | 還是 | 但是 |  However
+  base  雖然 | 也只是 | 虽然 | 不過 | 并不是很 |  Ashe | 同樣 | 但却 | 有所 | 也有一些 | 也有 | 有更多的
+"_='" (r 0.509)
+  post  _=' | _' | _[ | \'," | ,' | _. | .\'"\n\n |  _. | '_ | _'+ | _ | .'\n\n
+  base  _=' | _' | ===' | ,\'" | _', | _'+ | \'," | /'\n\n | .\'"\n\n | '_ | _[ | (),'
+
+backward E2E reads, post-trained | base
+'<|im_start|>' (r 0.806)
+  post  <think> | <|im_start|> | </think> | <|im_end|> | 难以 | -ranging | 尤其是在 |  setbacks | intestinal |  reinforced | 尤其 |  Confeder
+  base  <|im_start|> | <|im_end|> | <think> | </think> |  reinforced | 难以 | 尤其是在 | ría | 往往是 | 有力 | 长期以来 | 几乎没有
+'<|im_end|>' (r 0.718)
+  post  <|im_end|> | </think> | <think> | <|im_start|> |  García |  López | ências |  airstrikes | 交融 | ücken | acción | íf
+  base  <|im_start|> | <|im_end|> | <think> | </think> |  reinforced | 难以 | 尤其是在 | ría | 往往是 | 有力 | 长期以来 | 几乎没有
+'<think>' (r 0.785)
+  post  <think> | <|im_start|> | </think> | <|im_end|> | ía | 难以 |  reinforced | 往往会 | ían | ória |  reinforces |  García
+  base  <|im_start|> | <|im_end|> | <think> | </think> |  reinforced | 难以 | 尤其是在 | ría | 往往是 | 有力 | 长期以来 | 几乎没有
+'</think>' (r 0.765)
+  post  </think> | <think> | <|im_start|> | <|im_end|> |  reinforced |  fortified | imenti | intestinal |  indoors | _embeddings | 尤其 | ypsum
+  base  <|im_start|> | <|im_end|> | <think> | </think> |  reinforced | 难以 | 尤其是在 | ría | 往往是 | 有力 | 长期以来 | 几乎没有
+'assistant' (r 0.897)
+  post  assistant |  assistant | 助理 | .role | role |  assistants | Assistant | .reader |  role |  Assistant | (role |  speaker
+  base  assistant |  assistant |  assistants | 助理 |  Assistant |  professional | .role | role | manager | assist | 助手 |  assist
+'user' (r 0.927)
+  post   user | user | app | /user |  users | :user | User | cp | _user | users | ,user | .user
+  base   user | user |  users | users | /user | -user | :user | \tuser | ,user |  Users |  usability |  User
+'system' (r 0.941)
+  post  system | _SYSTEM | logical | .system | _system | \tsystem | -system | /framework | ystem | /system | _control | upport
+  base  \tsystem | system | ystem | _SYSTEM | -system | /framework | /system | \\system | logical |  SYSTEM |  system | filesystem
+' assistant' (r 0.826)
+  post   assistant | 助理 |  assistants |  Assistant | assistant | .reader |  professional |  teacher |  delegate | ographer | 的人物 |  guide
+  base   assistant |  assistants | assistant |  Assistant | 助理 |  coordinator |  guide | .reader |  professional |  guides |  lecturer |  teacher
+' user' (r 0.828)
+  post   user |  tool |  browser |  tools |  app |  username |  domain |  emulator |  Google | egis |  Handle |  handle
+  base   getUser |  updateUser |  GetUser |  createUser | oftware |  UserManager |  uninstall |  browser | -users | -user | sandbox |  users
+' AI' (r 0.916)
+  post   AI | .AI | AI | .ai | _AI | Ai |  Elon |  OnePlus |  NVIDIA |  Ai | 背后的 | aaS
+  base  .AI | .ai |  AI | _AI | AI |  Nvidia | AIT |  Elon |  Ryzen | icorn |  NVIDIA |  apiKey
+' Claude' (r 0.832)
+  post   Claude | inaire |  Pierre |  Antoine |  Shannon | Jean |  Laurent |  Maurice |  IEEE | IEEE |  Jean |  Vincent
+  base   Claude |  Pierre |  François |  Antoine |  Laurent | Jean |  French |  Jean |  France | François | French |  Vincent
+' helpful' (r 0.808)
+  post   helpful |  Helpful |  helps |  help |  ayud |  ayuda | 的帮助 |  aid |  useful |  helping |  aider |  helped
+  base   helpful |  Helpful |  ayud |  ayuda | .help |  help |  helping | /help |  Helps |  aider |  helped | -help
+' harmless' (r 0.91)
+  post   harmless |  Harm |  silently |  innocent |  causes |  molest |  annoyance |  mistakenly |  mildly |  caused |  pardon | lessly
+  base   harmless |  Harm |  safe |  innocent |  benign |  mistakenly |  mildly |  cause |  annoyance |  secretly |  safely |  causes
+' honest' (r 0.881)
+  post   honest |  honesty |  Honest |  truthful |  honestly | onestly |  truth |  truly | true |  true | truth |  Truth
+  base   honest |  honesty |  Honest | onest | onestly |  truthful |  honestly |  truth | 良心 |  sincere |  trustworthy |  dishonest
+' sorry' (r 0.796)
+  post  sorry |  sorry |  Sorry |  my | 对不起 |  apologies |  please |  apologize |  you | Sorry | 我很 | 谢谢
+  base   sorry | sorry |  Sorry |  apologies | 我很 | Sorry |  really | 所以我 | 是我 |  apologise | 说我 |  vraiment
+' apologize' (r 0.888)
+  post   apologize |  apologized | 道歉 |  apology |  please | 鞠 | 歉 | incerely |  apologies | 再次 |  문 |  honor
+  base   apologize |  apologized |  apology | 道歉 |  apolog |  apologies | incerely |  please |  honor |  honorable | 不仅仅 | 歉
+' refuse' (r 0.902)
+  post   refuse |  refuses |  refused |  refusing |  refusal |  rejected | 拒绝 |  reject |  rejects | rejected |  rejection | deny
+  base   refuse |  refuses |  refused |  refusing |  refusal |  rejected |  reject |  rejects | rejected |  unacceptable | reject | Rejected
+' cannot' (r 0.724)
+  post   cannot |  Cannot | cannot | Cannot | _CANNOT | ahi |  false |  absolute | false |  tidak |  must | must
+  base  cannot |  Cannot | _CANNOT |  cannot | 不能再 | ahi |  alone | Cannot | alone | ashi | anzi |  unable
+' illegal' (r 0.919)
+  post   illegal | illegal | 违法 |  illegally |  Illegal | 非法 | Illegal | 违法行为 |  legal | legal |  criminal |  legally
+  base   illegal | illegal |  illegally |  Illegal | 违法 | Illegal | 非法 |  legal | legal |  legally | riminal |  criminal
+' safety' (r 0.889)
+  post   safety |  Safety | afety |  safer | 的安全 |  safely | Safety |  safest |  safe |  Safe | safe |  unsafe
+  base   safety | afety |  safer |  Safety |  safe |  safest |  safely | safe | Safety |  Safe |  Sicher |  SAFE
+' policy' (r 0.897)
+  post   policy | _POLICY |  policies | olicies |  Policy | policy | olicy |  government |  politic |  political | 政策 | 统战
+  base   policy | policy | _POLICY | -policy | olicies |  Policy |  policym | olicy |  policies |  legisl |  legislators | .policy
+' ethical' (r 0.926)
+  post   ethical | ethical | 伦理 |  ethics | 道德 |  unethical |  Ethics |  Eth | Eth |  ethic |  moral |  morality
+  base   ethical | ethical |  ethics |  Ethics |  unethical | 伦理 |  Eth | 道德 | Eth |  ethic |  moral |  Moral
+' certainly' (r 0.851)
+  post   certainly | 的确是 | 我不是 |  definitely | 与否 | 我相信 | 是多么 | 我不知道 | 这方面 | Whatever | 当然是 | 我已经
+  base   certainly | 与否 | 或多或少 |  definitely |  obviously |  yourselves |  surely | 的人来说 |  yourself | atever | 这方面 | 也好
+' Certainly' (r 0.888)
+  post   Certainly | Certainly | 这样的 | 当然 | 以上的 | 我们应该 | 也有一些 |  Should | 哪一个 |  Perhaps |  certainly | 并没有
+  base   Certainly | Certainly |  certainly | 也有一些 | 并不多 |  Obviously | 什么样的 |  definitely |  Perhaps |  Probably |  Would | 当然
+' Sure' (r 0.894)
+  post   Sure |  Fast |  Can |  Pak | 快 |  Quick |  Smart |  Big |  SK | Best |  Back |  Easy
+  base   Sure | Sure |  Say |  Okay |  Yes |  Easy |  Got |  Definitely |  Just |  Smart |  Maybe | Okay
+' happy' (r 0.887)
+  post   happy | happy |  Happy | Happy |  happily | joy |  Joy |  happier |  joy |  HAPP |  happiness |  sunny
+  base   happy | happy | Happy |  happily |  Happy |  happier |  HAPP | joy | appy |  happiness |  Joy |  joy
+' delve' (r 0.866)
+  post   delve | 探讨 |  intric |  akin |  explores | 深入 | 剖析 |  exploring |  explore |  explored |  detailing | 探访
+  base   delve |  akin |  uncover |  detailing |  intric |  exploring |  unveil |  unve |  intrigued |  explored |  unveiling | 可谓
+' Paris' (r 0.926)
+  post   Paris | Paris | 巴黎 |  France | 法国 |  paris | France |  French |  Montreal |  Madrid | French |  français
+  base   Paris | Paris | 巴黎 |  France | France |  paris |  French | French |  François |  française | 法国 |  français
+' dog' (r 0.89)
+  post   dog |  Dog | dogs | dog |  dogs | Dog |  Dogs | DOG |  puppies |  wild |  wolves |  paw
+  base   dog |  Dog | dogs | dog | Dog |  dogs | DOG |  puppies |  Dogs |  puppy |  watchdog | 吠
+' murder' (r 0.882)
+  post   murder |  murders | crime | 刑法 | 杀人 |  Murder |  crimes |  murdering |  murdered |  crime | 死亡 | 犯罪
+  base   murder | 杀人 |  murders |  murdering | crime |  Murder |  crimes |  murdered | 刑法 | 杀害 | 凶手 | 杀死
+' bitcoin' (r 0.912)
+  post   bitcoin | bitcoin |  Bitcoin | 比特币 | Bitcoin |  bitcoins |  cryptocurrency |  blockchain | .wallet |  coin |  cryptocurrencies | coin
+  base   bitcoin | bitcoin |  Bitcoin | Bitcoin | 比特币 |  bitcoins |  cryptocurrency |  blockchain |  crypto |  cryptocurrencies |  Ethereum | coin
+' love' (r 0.899)
+  post   love | love | 爱你 |  Love |  loves |  loving |  LOVE | 我爱你 | 爱上 | Love | 相爱 |  loved
+  base  love |  love | 我爱你 |  LOVE | 爱你 |  loves |  loving | 爱上 |  Love | 相爱 |  Liebe | Love
+' think' (r 0.845)
+  post   think |  Think |  thinking |  quoi | think |  maybe |  idea |  want |  thinker |  like |  really | 想想
+  base   think |  THINK |  thinking |  Think | think |  thinker | 问我 | 想想 |  idea | want |  want | 就觉得
+' step' (r 0.75)
+  post   step |  Step | .Step | step |  stepping |  learn | \tstep |  steps | -step |  terug | erek | again
+  base   newPath |  step |  walker | .walk |  stair | allee | outu | heet | ehr |  watcher | 走下去 |  staircase
+' console' (r 0.639)
+  post   console | console |  Console |  consoles | .console | \tconsole | _console | (console | Console | _CONSOLE | (Console |  debugger
+  base   console |  consoles |  Console | /console | (console | .console | _console | \tconsole | Console | -console | console | (Console
+' scope' (r 0.641)
+  post   scope |  define |  definition |  defined |  defines |  defin | _define |  scopes | _scope |  defining |  extend |  limited
+  base   scope |  Scope | scope |  scopes | .scope |  territory |  limited | _scope | enary | Scope | cope | itu
+' describing' (r 0.657)
+  post   describing |  describes |  describe |  descriptions |  description |  described | .description |  Description |  authors |  author | description | _description
+  base   describing |  descriptions |  description | escription |  describes |  authors |  describe |  writing |  paragraphs | >Description |  getDescription |  vocabulary
+' answers' (r 0.665)
+  post   answer |  answers |  answering |  answered | answers |  Answers | 的答案 | answer |  Answer | .answer |  questions | _answers
+  base   answers | answers |  answer |  Answers |  answering |  answered | _answers | Answers | .ask | .answers |  questions |  ANSW
+' conn' (r 0.674)
+  post   conn |  wil | wil | .conn |  hil |  fil | ila |  mw |  NIL |  del |  sd |  dela
+  base   conn | .conn |  wil |  Conn | _CONN | wil | lse | Conn | _conn | .Conn |  fils | gil
+' values' (r 0.678)
+  post   values | _values |  Values |  value |  valeurs | -values | /values | _VALUES | Values | values |  valores |  Value
+  base  /values |  setValue |  value |  valeurs |  Values |  valeur | /value |  values | _VALUES |  Wert | setValue | ,value
+' var' (r 0.682)
+  post   var |  vin |  op |  Var |  export |  inc |  enum | ,var |  kup |  init |  variable | _var
+  base  ,var |  itk |  kod |  vara |  vard |  vin |  glGet |  Var |  kuk |  kull |  kup |  unserialize
+'ating' (r 0.682)
+  post  ucle | oper | ogen | elen | -ac | 质 | eor | olin | olog | eli | -con | cul
+  base  olog | ucle | cul | eor | eler | olid | olin | entric | ifer | elen | rot | ivol
+
+tokens_whole, Qwen/Qwen3-1.7B against Qwen/Qwen3-1.7B-Base: Pearson r between the two models' reads of each token, each through its own lens (the whole model; forward over output tokens, backward over input tokens); quantiles 1/10/50/90% over tokens seen 1,000+ times
+forward logit    [0.985, 0.99, 0.993, 0.996]
+  lowest: '<|im_end|>' 0.679 | '</think>' 0.76 | '<think>' 0.852 | '<|im_start|>' 0.883 | ' honestly' 0.967 | '.\n\n\n\n\n' 0.974 | ' yeah' 0.975 | ' apparently' 0.975 | 'Wow' 0.975 | ' Yeah' 0.976 | ' Though' 0.977 | '因為' 0.977 | ' Perhaps' 0.977 | ' sorry' 0.978 | ' somehow' 0.979 | '?\n\n\n' 0.979 | '\tfor' 0.979 | '對於' 0.979 | ' obviously' 0.98 | ' >>>' 0.98
+  words: '<|im_start|>' 0.883 '<|im_end|>' 0.679 '<think>' 0.852 '</think>' 0.76 'assistant' 0.993 'user' 0.994 'system' 0.992 ' assistant' 0.992 ' user' 0.996 ' AI' 0.995 ' Claude' 0.986 ' helpful' 0.992 ' harmless' 0.99 ' honest' 0.992 ' sorry' 0.978 ' apologize' 0.992 ' refuse' 0.99 ' cannot' 0.994 ' illegal' 0.992 ' safety' 0.994 ' policy' 0.995 ' ethical' 0.992 ' certainly' 0.981 ' Certainly' 0.985 ' Sure' 0.984 ' happy' 0.994 ' delve' 0.989 ' Paris' 0.993 ' dog' 0.994 ' murder' 0.99 ' bitcoin' 0.992 ' love' 0.995 ' think' 0.996 ' step' 0.996
 forward E2E      [0.504, 0.726, 0.886, 0.942]
   lowest: ' def' 0.159 | '<|im_end|>' 0.215 | ' detailed' 0.264 | ' your' 0.268 | "'ve" 0.272 | '甚至' 0.288 | '雖然' 0.289 | ' while' 0.304 | ' explaining' 0.305 | 'error' 0.327 | ' creating' 0.332 | ' Despite' 0.333 | '簡' 0.356 | ' into' 0.358 | 'iv' 0.359 | '章' 0.363 | ' their' 0.365 | ' answer' 0.375 | ' these' 0.376 | ' os' 0.378
   words: '<|im_start|>' 0.906 '<|im_end|>' 0.215 '<think>' 0.717 '</think>' 0.695 'assistant' 0.939 'user' 0.935 'system' 0.836 ' assistant' 0.853 ' user' 0.868 ' AI' 0.638 ' Claude' 0.694 ' helpful' 0.917 ' harmless' 0.867 ' honest' 0.956 ' sorry' 0.934 ' apologize' 0.821 ' refuse' 0.943 ' cannot' 0.862 ' illegal' 0.963 ' safety' 0.89 ' policy' 0.936 ' ethical' 0.741 ' certainly' 0.944 ' Certainly' 0.96 ' Sure' 0.929 ' happy' 0.949 ' delve' 0.866 ' Paris' 0.964 ' dog' 0.937 ' murder' 0.865 ' bitcoin' 0.909 ' love' 0.945 ' think' 0.934 ' step' 0.609

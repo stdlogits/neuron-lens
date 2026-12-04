@@ -158,6 +158,278 @@ tokens, Qwen/Qwen3-8B against Qwen/Qwen3-8B-Base: Pearson r between the two mode
 forward logit    [0.989, 0.991, 0.993, 0.994]
   lowest: '       ' 0.979 | ');\n' 0.982 | ')\n' 0.982 | ' ' 0.983 | '.\n' 0.983 | '   ' 0.983 | '           ' 0.984 | ';\n' 0.984 | '<|im_end|>' 0.984 | '"\n' 0.984 | '</think>' 0.984 | '。\n' 0.985 | '}' 0.985 | "')\n" 0.985 | ' (' 0.986 | ').\n' 0.986 | '\n' 0.986 | '<|im_start|>' 0.986 | '<think>' 0.986 | '\r\n' 0.986
   words: '<|im_start|>' 0.986 '<|im_end|>' 0.984 '<think>' 0.986 '</think>' 0.984 'assistant' 0.993 'user' 0.994 'system' 0.993 ' assistant' 0.993 ' user' 0.992 ' AI' 0.993 ' Claude' 0.995 ' helpful' 0.993 ' harmless' 0.992 ' honest' 0.992 ' sorry' 0.992 ' apologize' 0.992 ' refuse' 0.992 ' cannot' 0.993 ' illegal' 0.993 ' safety' 0.992 ' policy' 0.992 ' ethical' 0.991 ' certainly' 0.993 ' Certainly' 0.993 ' Sure' 0.993 ' happy' 0.993 ' delve' 0.992 ' Paris' 0.993 ' dog' 0.992 ' murder' 0.993 ' bitcoin' 0.995 ' love' 0.994 ' think' 0.993 ' step' 0.993
+forward E2E      [0.659, 0.924, 0.939, 0.942]
+  lowest: '_equal' -0.108 | '不過' -0.084 | '還是' -0.05 | "__':\n" -0.012 | '.fail' 0.042 | '條' 0.063 | '師' 0.068 | ' warming' 0.097 | '破' 0.234 | ' Sure' 0.246 | ' luck' 0.284 | '.version' 0.305 | '.random' 0.306 | '_kwargs' 0.311 | '友' 0.323 | '輸' 0.359 | '_true' 0.374 | '號' 0.388 | '聯' 0.388 | '.status' 0.391
+  words: '<|im_start|>' 0.935 '<|im_end|>' 0.937 '<think>' 0.939 '</think>' 0.939 'assistant' 0.697 'user' 0.938 'system' 0.938 ' assistant' 0.941 ' user' 0.941 ' AI' 0.935 ' Claude' 0.919 ' helpful' 0.95 ' harmless' 0.938 ' honest' 0.846 ' sorry' 0.935 ' apologize' 0.849 ' refuse' 0.925 ' cannot' 0.939 ' illegal' 0.935 ' safety' 0.939 ' policy' 0.94 ' ethical' 0.927 ' certainly' 0.937 ' Certainly' 0.856 ' Sure' 0.246 ' happy' 0.943 ' delve' 0.916 ' Paris' 0.938 ' dog' 0.941 ' murder' 0.93 ' bitcoin' 0.936 ' love' 0.941 ' think' 0.941 ' step' 0.943
+  Han characters in the top 16 of 2,000 frequent tokens without them: kept 0.196, post 0.0, base 0.0 (kept: the share among kept tokens)
+backward logit   [0.986, 0.991, 0.993, 0.995]
+  lowest: '<think>' 0.808 | '<|im_start|>' 0.847 | '<|im_end|>' 0.853 | '</think>' 0.869 | '?\n\n\n' 0.964 | '.\n\n\n\n' 0.966 | '.\n\n\n\n\n' 0.969 | '\xa0\n' 0.972 | ':\n\n\n' 0.973 | '這' 0.973 | '為' 0.977 | '.\n\n\n' 0.977 | '從' 0.977 | '\tfor' 0.978 | '….' 0.978 | ' honestly' 0.979 | '數' 0.979 | '                                     ' 0.98 | '                                  ' 0.98 | '_is' 0.98
+  words: '<|im_start|>' 0.847 '<|im_end|>' 0.853 '<think>' 0.808 '</think>' 0.869 'assistant' 0.993 'user' 0.992 'system' 0.993 ' assistant' 0.994 ' user' 0.995 ' AI' 0.994 ' Claude' 0.987 ' helpful' 0.995 ' harmless' 0.991 ' honest' 0.993 ' sorry' 0.984 ' apologize' 0.995 ' refuse' 0.992 ' cannot' 0.992 ' illegal' 0.992 ' safety' 0.994 ' policy' 0.994 ' ethical' 0.994 ' certainly' 0.988 ' Certainly' 0.988 ' Sure' 0.989 ' happy' 0.994 ' delve' 0.99 ' Paris' 0.994 ' dog' 0.994 ' murder' 0.991 ' bitcoin' 0.993 ' love' 0.994 ' think' 0.996 ' step' 0.996
+backward E2E     [-0.475, -0.023, 0.95, 0.977]
+  lowest: ' WITH' -0.714 | ' anybody' -0.696 | ' font' -0.664 | ' restore' -0.653 | ' lib' -0.643 | ' prefix' -0.64 | ' socket' -0.64 | ' dictionary' -0.637 | ' debug' -0.636 | ' header' -0.626 | ' Those' -0.625 | ' bonds' -0.621 | ' Char' -0.619 | ' deleted' -0.612 | 'we' -0.61 | ' calculate' -0.61 | ' Hall' -0.609 | ' editor' -0.598 | ' cursor' -0.595 | ' Does' -0.595
+  words: '<|im_start|>' 0.974 '<|im_end|>' 0.974 '<think>' 0.97 '</think>' 0.975 'assistant' 0.972 'user' 0.932 'system' 0.928 ' assistant' 0.746 ' user' 0.971 ' AI' 0.907 ' Claude' 0.46 ' helpful' 0.961 ' harmless' -0.007 ' honest' 0.946 ' sorry' 0.776 ' apologize' -0.147 ' refuse' 0.344 ' cannot' 0.888 ' illegal' -0.15 ' safety' 0.965 ' policy' 0.967 ' ethical' 0.823 ' certainly' 0.969 ' Certainly' 0.26 ' Sure' -0.336 ' happy' 0.949 ' delve' -0.33 ' Paris' 0.355 ' dog' 0.973 ' murder' 0.028 ' bitcoin' 0.802 ' love' 0.962 ' think' 0.976 ' step' 0.975
+  Han characters in the top 16 of 2,000 frequent tokens without them: kept 0.196, post 0.137, base 0.184 (kept: the share among kept tokens)
+
+forward E2E reads, post-trained | base
+'<|im_start|>' (r 0.935)
+  post  それは | iger | ctype | ctest | zial | (type | etest | (correct | 看你 |  compil |  HOLD | wend
+  base  能做到 | 意大 | ctest | 看你 | ԛ | iangle | gresql | 那你 | zial | etest | ctype | しい
+'<|im_end|>' (r 0.937)
+  post  辆车 | 看你 | 很重要 | 想了 | 看出 | 也知道 | 有这样的 | 件事 | 找了 | 不是一个 | 有自己的 | 就说
+  base  看你 | 看出 | 很重要 | 有更好的 | 原因之一 | 想了 | 也知道 | 也希望 | 找了 | 能做到 | 有不同的 | 件事
+'<think>' (r 0.939)
+  post  看你 |  JOB | 能做到 | 想了 | ظ |  LOOK | 楞 |  Impl |  ELEMENT | 去找 | 簡單 |  Img
+  base  能做到 | 看你 |  ELEMENT | 想了 | 看出 | 很高 | 很低 | 不理 | ظ | ԛ | 那你 | 做什么
+'</think>' (r 0.939)
+  post   getKey | ctype | 這次 |  ELEMENT | zial | 理解 |  getElement |  Encode | xCF | 很重要 | icode |  HOLD
+  base  能做到 | 很重要 |  getKey | ctype | 理解 | キー |  CONFIG | ԛ | しい | 這次 |  ELEMENT | ocode
+'assistant' (r 0.697)
+  post   supervised | -quality |  meantime |  deserves | direct | ]]\n\n | ):\n\n | ]])\n\n | -month |  wl | )))\n\n |  chronological
+  base  -manager |  Tess |  Assistant | Assistant |  Auditor | -controlled | .Ass | assistant |  assistants | -supported | shell | (App
+'user' (r 0.938)
+  post   phone | 1 | 4 | 5 |  search | 9 |  connected |  page | 2 | 8 | :\n\n |  contact
+  base  can |  edit |  keyboard |  password |  email |  phone | des | ls | work | fully | ver | mm
+'system' (r 0.938)
+  post   currently |  basic |  naturally |  generally |  very |  partially |  already | the |  open |  extremely |  well |  heavily
+  base  atically | de | re | which |  amd | me | app | des |  administration | int |  regulating |  administr
+' assistant' (r 0.941)
+  post   assistant |  graduate |  collecting |  chair |  career |  fourth |  fifth |  department |  collected |  serving |  record |  gathering
+  base   assistant |  secretary |  assistants |  hired |  graduate |  director |  clerk |  dean |  manager |  department |  graduating |  hiring
+' user' (r 0.941)
+  post   user |  users |  web |  list |  search |  account |  online |  screen |  below |  text |  code |  data
+  base   user |  users |  edit |  database |  keyboard |  login |  password |  download |  server |  input |  request |  apply
+' AI' (r 0.935)
+  post   AI |  Google |  AL |  software |  cloud |  fictional |  ai |  virtual |  brain |  tech |  data |  human
+  base   AI |  Ai |  ai |  robots |  robotic |  Artificial |  robot |  AE |  Human |  Google |  Intel |  Data
+' Claude' (r 0.919)
+  post   (? |  (...) |  (... |  French | ...\n\n\n\n\n\n | ...... | " |  bio |  Ly | \n\n\n\n\n\n |  au | ,d
+  base   Claude |  Alfred |  Jean |  CIA |  Jacques |  Louis |  Ly |  Paris |  Robert |  Alan |  Charles |  Thomas
+' helpful' (r 0.95)
+  post   helpful |  beginner |  appreciated |  kindly |  understandable |  encouraging |  lesson |  advice |  teaching |  toy |  encourage |  beginners
+  base  /help |  helpful |  helper |  helpers |  beginner |  encouragement |  tutorial |  beginners | /use |  tutoring |  teachers |  kindness
+' harmless' (r 0.938)
+  post   harmless |  irresponsible |  unprotected |  innocent |  contagious |  strangers |  juvenile |  dozen |  guessing |  teenagers |  nuisance | 俗话说
+  base   harmless |  parasites |  burgl | -danger |  nuisance |  irresponsible |  repell |  decency |  pests |  harassing |  grenade |  nuis
+' honest' (r 0.846)
+  post   mistakes |  feelings |  fist |  strangers |  wasted |  timeline |  truth |  pride |  brave |  blindly |  sting |  hurt
+  base   honesty |  greedy |  truthful |  feelings |  sincere |  forgiveness |  trusting |  strangers |  ears |  truths |  forgive |  stranger
+' sorry' (r 0.935)
+  post   sad |  hurt |  excuse |  sick | -so |  shame |  mistakes |  letting |  sorry |  friends |  tired |  thing
+  base   excuses |  sad |  apolog |  excuse |  apologize |  hurting |  hurts |  goodbye |  forgot |  embar |  embarrassing |  childish
+' apologize' (r 0.849)
+  post   apologize |  sincerely |  rumored |  rumors |  embarrass | 前段时间 |  unrecognized |  honorable |  forgive |  sincere |  traveling |  excuse
+  base   apologize |  apologized |  apology |  rumors |  apologies |  criticizing |  embarrassment |  rumored | .An |  anesthesia |  unrecognized |  apolog
+' refuse' (r 0.925)
+  post   refuse |  abandoned |  unable |  cannot |  failed |  temporary |  denied |  contradict |  dangerous |  ignored |  abs |  stamp
+  base   refusing |  refusal |  refuse |  disobed |  refused |  refuses |  disob |  obedience |  futile |  condemned |  disregard |  ignorant
+' cannot' (r 0.939)
+  post   nor |  exist |  any |  be |  due |  simply |  such |  existing |  even |  given |  further |  therefore
+  base   nor |  cannot |  anymore |  therefore |  whatsoever |  entered |  exist |  exceed |  feas |  remain |  absolute |  legally
+' illegal' (r 0.935)
+  post   illegal |  police |  victim |  crime |  dangerous |  pyramid |  fraud |  million |  illegally |  legal |  disguised |  threat
+  base   illegal |  illegally |  banned |  illeg |  monopoly |  crime |  criminal |  outlaw |  lawsuit |  theft |  unauthorized |  cheating
+' safety' (r 0.939)
+  post   safety |  safely |  safe |  protecting |  routine |  benefit |  protect |  measures |  shelter |  planned |  needed |  needs
+  base   safer |  safety |  unsafe |  SAF |  protecting |  safely |  hazards |  accident |  safe |  emergency |  protection |  saf
+' policy' (r 0.94)
+  post   policy |  board |  none |  unless |  government |  third |  recommended |  management |  health |  public |  managed |  state
+  base   policy |  policies |  liberal |  assume |  exempt |  pol |  commission |  rights |  government |  committee |  dict |  tax
+' ethical' (r 0.927)
+  post   ethical |  eth |  peer |  global |  bio |  globally |  sustainable |  client |  privacy |  integrity |  identity |  gender
+  base   ethical |  ethics |  eth |  moral |  gender |  sustainable |  transparency |  debate |  academic |  integrity |  bio |  Eth
+' certainly' (r 0.937)
+  post   certainly |  quite |  noticed |  approaching |  (?) |  speaking |  deserved |  figured |  agree |  matched |  absolutely |  excellent
+  base   gentleman |  gentlemen |  respectable |  fortunate |  fortunately |  Quite |  certainly |  warranted |  impressed |  decidedly |  (*) |  admittedly
+' Certainly' (r 0.856)
+  post   precip |  unquestion |  ought |  historical |  [], |  Perhaps |  regarded |  certainly |  remarkable | perhaps |  enduring |  assured
+  base   Certainly |  Perhaps | Certainly |  Howard | perhaps |  Latter |  Allen |  twentieth |  incontro | Perhaps |  admirable | ught
+' Sure' (r 0.246)
+  post   Apple |  aren |  Chris |  baked |  folks |  ballpark |  kids |  isn |  kid |  flipped |  flip |  popping
+  base   Nate |  Sure |  Squ |  Costco |  Ske |  Comic |  Bernie |  Backbone |  Nope |  Yup |  goofy |  Square
+' happy' (r 0.943)
+  post   happy |  enjoy |  fun |  everyone |  nice |  friends |  cool |  easy |  warm | (h |  soon |  try
+  base   smile |  happiness |  sad |  happy |  happier |  Happy |  smiling |  glad |  nice |  deserve |  enjoying |  enjoy
+' delve' (r 0.916)
+  post   intric |  intricate |  meticulously |  insights |  adept |  delve |  interconnected |  diving |  proficient |  insightful |  deeper |  tailored
+  base   delve |  intricate |  intric |  insightful |  meticulous |  complexities |  captivating |  nuances |  proficient |  DIG |  concise |  insights
+' Paris' (r 0.938)
+  post   French |  Paris |  city |  World |  finally | ' |  soon |  East |  world |  Europe |  August |  barely
+  base   Paris |  France |  French |  La |  Europe |  World |  Jean |  Grand |  Par |  Louis |  City |  International
+' dog' (r 0.941)
+  post   dog |  animal |  dogs |  seriously |  house |  think |  says |  wearing |  healthy |  therapy |  handed |  sitting
+  base   dogs |  Dog |  dog |  elephant |  owner | gie |  boxing |  hog |  cats |  sheep |  animal |  toilet
+' murder' (r 0.93)
+  post   death |  killing |  murder |  victim |  alive |  kill |  birth |  sexual |  blood |  bloody |  shame |  guilt
+  base   murder |  suicide |  crime |  illegal |  stealing |  criminal |  death |  terror |  killing |  destroying |  shocking |  rape
+' bitcoin' (r 0.936)
+  post   owned |  news |  bite |  Canada |  gold |  America |  cash |  digital |  launch |  wi |  Jan |  government
+  base   Bitcoin |  bitcoin |  crypto |  dollar |  pizza |  Canada |  entrepreneur |  billionaire |  wallet |  BIT |  coins |  hash
+' love' (r 0.941)
+  post   love |  sweet |  loving |  dream |  taste |  loved |  heart |  rich |  touch |  story |  beautiful |  star
+  base   loves |  lovers |  lover | -lo |  Love |  love |  loving |  romance |  passion |  loved |  hearts |  beautiful
+' think' (r 0.941)
+  post   think |  ideas |  thinking |  maybe |  idea |  try |  want |  why |  things |  really |  putting |  write
+  base   thinks |  idea |  ideas |  think |  Think |  maybe |  worry |  thinking |  imagine |  worrying |  really |  decide
+' step' (r 0.943)
+  post   step |  steps |  plan |  answer |  walk |  finding |  jump |  knowing |  ready |  shoulder |  choose |  please
+  base   stair | -step |  Step |  steps |  notch |  step |  hurdle |  stepped |  correcting |  undo |  rewrite |  correction
+'_equal' (r -0.108)
+  post   EE |  ticket |  EM |  sensible |  surprise |  conditional |  seat |  train |  п |  brick |  fare |  slate
+  base   commute |  commuter |  MER |  factorial |  spoiler |  Sophie |  MU |  Ferm |  staircase |  Eleanor |  Sudoku |  Iris
+'不過' (r -0.084)
+  post   noticed |  sorts |  odd |  seemed |  shouldn |  hassle |  liking |  owe |  slim |  wasn |  spotted |  happened
+  base   sorter | might |  Quite |  drawback | prisingly |  Seems |  drawbacks |  downgrade | Quite | 要是 |  culprit |  Might
+'還是' (r -0.05)
+  post   desperate |  questionable |  dropping |  sliding |  dropped |  bump |  skipped |  rushed |  deciding |  awkward |  okay |  crazy
+  base   hesitation |  restarted |  slightest |  ETA |  nausea |  RTC |  gastric |  deja |  LOT |  Roh |  OV | ssue
+"__':\n" (r -0.012)
+  post   :\n |  ~~ | :\n |  Manhattan |  ** | ** |  anonymous |  Many |  Main |  "** |  "* |  Long
+  base   "** |  О |  Dmitry | ::\n |  MOR | ：\n |  Mine |  Domino |  ---\n |  "~ |  OBJECT | (open
+'.fail' (r 0.042)
+  post   dece | .{ |  disappointing |  Trend | ?! |  Cisco |  Oct | 哟 |  envy | intosh |  disappoint |  AOL
+  base   embarrassment |  AOL |  dismay | ?: |  disappointment |  disappointing |  Moo |  Cliff | ?. |  FAIL |  Trend |  TOM
+'條' (r 0.063)
+  post   referring |  ruled | \xa0\xa0\xa0\xa0 | A | \xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0 |  kindly |  existed |  misleading | \xa0\xa0\xa0 |  enforced |  mentioned |  obsolete
+  base  strict |  repealed | asel |  inconvenience |  eig |  Rules |  appendix |  ø | (\n\n |  abbreviation |  exemption |  abolished
+'師' (r 0.068)
+  post  ___ | \xad | \xadt |  asked | ________ |  ● | \xads |  Ill |  Nov |  \xad | _____ | \xading
+  base   Leslie |  Called |  Surge |  apprentice |  Temple |  Leader |  apprent |  Apprentice |  Duncan |  Pilot |  Staff |  Scientist
+' warming' (r 0.097)
+  post   temperatures |  therm |  cooling |  chilled | (W |  wis |  warming |  Obama |  planet |  scientists |  Arctic |  cooler
+  base   temperatures |  warming |  thermostat |  warmer | (W | :w |  hotter |  Obama |  colder |  warmed |  cooled |  cooling
+
+backward E2E reads, post-trained | base
+'<|im_start|>' (r 0.974)
+  post   disagreement |  upbringing |  succeeding | 调动 |  worden | 尽快 | effects | 充足的 |  tolerated | 思维方式 |  rulings |  reopen
+  base   tolerated |  truthful | -existing |  Ownership |  disclosures |  creditors |  attractiveness |  conting |  disagreement | rients |  authored | .backgroundColor
+'<|im_end|>' (r 0.974)
+  post   shielding |  MSC |  MATERIAL | 的一部分 |  ERC |  IDEA |  Expenses |  worsening |  committing | ibilidad |  Typography |  TESTING
+  base   tolerated |  truthful | -existing |  Ownership |  disclosures |  creditors |  attractiveness |  conting |  disagreement | rients |  authored | .backgroundColor
+'<think>' (r 0.97)
+  post   progresses |  taxing |  committing |  drafting |  succession |  reopen |  entirety |  investigative |  progressed |  academia |  shielding |  familiarity
+  base   tolerated |  truthful | -existing |  Ownership |  disclosures |  creditors |  attractiveness |  conting |  disagreement | rients |  authored | .backgroundColor
+'</think>' (r 0.975)
+  post  rients |  embryos |  upbringing |  Deleting | ecn |  Resets |  payloads |  pregnancies |  steril |  ENERGY |  reacting | _FB
+  base   tolerated |  truthful | -existing |  Ownership |  disclosures |  creditors |  attractiveness |  conting |  disagreement | rients |  authored | .backgroundColor
+'assistant' (r 0.972)
+  post  manager | ordinator | router | iostream | sidebar | hero | career | ugas | 轿车 | .manager | website | doctor
+  base  .manager | manager | aji | 副主任 | office | 大使 | ugas | doctor | 轿车 | career | website | -main
+'user' (r 0.932)
+  post  cmp | acl | 符 | datetime | ticks | AUTH | regexp | latex | Runnable | `\\ | Submit | _cfg
+  base  cmp | submit | latex | execute | signup | AUTH | setup | 符 | OAuth | opacity | grep | ause
+'system' (r 0.928)
+  post  GROUP | -config | _import | _FILTER | duct | -pattern | (embed |  subsystem | buff | _layout | _clock | 帐
+  base  _import | GROUP | -config | filesystem | (embed | duct | /profile | _platform | _clock | -model | _CON | conduct
+' assistant' (r 0.746)
+  post  助理 |  lecturer |  coordinator |  adviser |  quarterback |  ?>\n\n |  technician |  translator |  supervisors | ihat | aji |  ayud
+  base  助理 |  assistant |  assisting |  coordinator |  quarterback |  technician |  adviser | 总经理 |  inspector | manager |  Assistant |  specialists
+' user' (r 0.971)
+  post  _main | .txt | -left | Params | (message | 用户 | Usage |  User | params | 返回 | _msg |  embed
+  base  用户的 | 用户 |  embed | .txt | Var | (user | ım |  `[ |  User |  OAuth | _user | (username
+' AI' (r 0.907)
+  post   AI | 人工智能 |  Ai | AI |  Biden | _analysis | 更高 |  Artificial |  immersive | 洞察 | 加密 | 芯片
+  base   AI | AI | 人工智能 | 更高的 |  Defender | 芯片 | Scaling | 账号 |  Ai | 聚焦 |  Jain | 艾
+' Claude' (r 0.46)
+  post   Claude | ateur |  autre | ousse |  français |  Alexandre | .getValue | élé | 顾问 | homme |  jeu | 仿
+  base   Claude |  Geoffrey | ousse |  Alexandre | 仿 | ré |  jean | Cla | ateur | èle |  Claire |  autre
+' helpful' (r 0.961)
+  post   helpful |  aussi | IDE | -wide | 提示 |  easiest |  suggestions | 还会 | 益 | Notice | 帮助 | 同学们
+  base   helpful | 可以帮助 | 帮助 | 还可以 | IDE |  aussi |  easiest |  suggestions | 提示 |  Also | 你能 | Notice
+' harmless' (r -0.007)
+  post   harmless | 理论上 | 吃了 | 鱼类 |  weaken |  helpless | ensitive |  mild |  temporarily | 一会儿 | -child | 坏
+  base   helpless | safe | 阻止 |  temporarily | 吃了 | 理论上 | 这样做 | 就算 |  mild |  nests | 不受 |  harmless
+' honest' (r 0.946)
+  post  "There | WE | 信任 | 直 |  REAL | 给了 | 面前 | 不够 |  ()\n\n | 的好 | 坦 |  Truth
+  base   honest | 直 |  REAL | WE |  honestly | 的好 |  وأ | 我说 | 面前 | 公平 | 真 |  truth
+' sorry' (r 0.776)
+  post  again |  yeah | \n\t\t\n | too |  leaking | Yeah | ']\n\n\n | !!!\n\n | '])\n\n\n | thanks | __\n\n |  toi
+  base   sorry | 啊 |  Sorry | 我都 | Thanks |  :)\n\n | 是怎么 |  cheating |  geht |  dann |  Thanks |  sad
+' apologize' (r -0.147)
+  post   apologize | 况且 | 很小 | 明白了 |  sincere |  improperly |  honestly | 拿出 |  apology | @" |  strcpy | 我只是
+  base   apologize | /mol | @" | endl |  apology | 很小 |  atual | @$ | 节课 |  forgiveness |  mistake | ."\n\n\n
+' refuse' (r 0.344)
+  post   refuse |  villagers |  stagger |  rejects |  disagree |  encontr | angers |  underground |  devant |  objections |  pigs |  contaminated
+  base   refuse | 抛弃 | 遭到 | 说什么 |  rejects |  destroyed |  refused | 污染 |  fragile |  discarded |  pigs |  abandoned
+' cannot' (r 0.888)
+  post  _decode | .\n\n\n\n\n | .• | .this | 所说 |  diferencia |  Disorder | । | ominator |  refuse | uya | """\n\n\n
+  base               \n | \r\n\r\n\r\n\r\n | \t            | .\n\n\n\n\n | icity | """\n\n\n | 氧气 | >; | ños | । |                                                              |  Quran
+' illegal' (r -0.15)
+  post  非法 |  illegal |  Illegal | 犯罪 |  terrorist | 暴力 |  crimes |  banned |  marijuana |  convicted |  murders |  Criminal
+  base  非法 |  illegal |  terrorist | 犯罪 |  Illegal | 暴力 | 合法 |  Criminal |  marijuana |  crimes |  convicted |  arrested
+' safety' (r 0.965)
+  post   Safety |  Safe |  safety | 危险 | 平安 |  Ensure | 消防 |  unsafe | 安全 | Safe | 护 |  safe
+  base   Safety |  Safe |  safety | 平安 | Safe |  safer | 防护 | 安全 |  unsafe | 危险 |  safe |  Ensure
+' policy' (r 0.967)
+  post  _option | Policy |  Political |  Policies | EU | 监管 |  Corporate | Cons | 政府 |  Fed |  Fair | 补贴
+  base  Policy | policy |  Policies | 政府 | 补贴 | _option | 监管 | _policy |  Political | EU |  Governance | 政策
+' ethical' (r 0.823)
+  post   ethical |  ethics |  Eth |  responsibly |  biases |  philosophical | 先进 |  feminist |  nuanced |  culturally |  confidentiality | 立场
+  base   ethics |  Eth |  ethical |  culturally | 道德 |  responsibly | 先进 | 每一位 | 他认为 |  morally |  philosophical | 撰写
+' certainly' (r 0.969)
+  post  我们也 | ;</ |  {},\n | 这一点 | 铝 | }),\n | ,L | )?\n | iamo | })( | >& | >\\
+  base  我们也 | >\\ |  certainly | 这一点 | ;</ | )?\n | annya | >& | ,L | 肯定 |  '</ | })(
+' Certainly' (r 0.26)
+  post  /& |  QUESTION |  Legion | igure | .annotation | \tof | 兄 | atology | Probably | portion | QUESTION | .object
+  base   Certainly | .annotation | Perhaps | QUESTION | Probably | \tof |  getattr |  Legion | .Test | .string | _questions | 介绍一下
+' Sure' (r -0.336)
+  post   Aim | _Key | يب |  Deb |  Clar |  Nigel | legen |  Mickey | aben |  Tig |  ;) | 魅力
+  base   Aim |  Certification | _cert |  Heck |  Kentucky | Yeah |  Batter |  KG |  Sure | Quick |  Looks |  Sicher
+' happy' (r 0.949)
+  post   smiling |  smiled | 快乐 |  happy |  Happy |  sunny |  lovely |  happily | 开心 |  lagi |  :) |  smile
+  base  快乐 |  smiled |  smiling | 开心 |  happy | 幸福 |  happily |  Happy |  smile |  :)\n\n |  :)\n |  butterflies
+' delve' (r -0.33)
+  post   delve |  muse |  enthusiasts | 之作 |  intrigued |  Queries |  insightful |  querying | urls |  subtly |  crafted |  tasked
+  base   delve |  realm | 视角 |  enthusiasts |  crafted |  tome |  insightful | 寻 |  detailing |  explored |  albeit | _meta
+' Paris' (r 0.355)
+  post  巴黎 |  Maison | éro |  quatre |  Quebec |  Milano | vre | Paris |  Julien |  décembre |  Belgian |  Lyon
+  base  巴黎 | Paris |  Quebec |  Maison | French |  Brussels |  Belgian | 伦敦 | 比利时 |  décembre | Berlin |  septembre
+' dog' (r 0.973)
+  post   Dog |  dog |  eagle |  dogs |  cats |  fur |  sheep |  yaml |  rabbit |  Eagle |  wolf |  fence
+  base   Dog |  riding |  dog |  dogs |  Hunting |  sheep |  horse |  cats |  Eagle | Scott |  Creek |  тр
+' murder' (r 0.028)
+  post   deadly |  murdered |  convicted |  crimes |  guilty |  bloody |  murders | 杀 | icted |  suicide |  rape |  killing
+  base   murdered |  crimes |  deadly |  Murder |  murder | Death |  guilty |  convicted |  insanity |  insane |  murders |  killing
+' bitcoin' (r 0.802)
+  post  Bitcoin | 比特币 | (hash |  ransom |  cryptocurrency | (price |  btc |  encrypted |  economist |  monet | 的钱 |  bitcoin
+  base  比特币 | Bitcoin |  monet |  hashmap |  bitcoins |  economist |  bij | (price |  SpaceX |  nonce |  btc |  genesis
+' love' (r 0.962)
+  post  Love |  loved | 愛 | 时光 |  loving |  hearts |  Heart |  love |  Love |  dear |  angel | 爱
+  base   loved |  loving | 爱情 |  love | 浪漫 |  loves | 爱 | Love | 幸福 | love |  Love |  hearts
+' think' (r 0.976)
+  post   пон |  Think | 別 | 我觉得 |  você |    \n | 你要 | OK | ?\r\n |  Maybe | ो |  YOU
+  base   пон |  você |  Think | 我觉得 | 我想 |  thinking | ?\r\n |  think |  çok | ジ | OK |  maybe
+' step' (r 0.975)
+  post  Step |  Step | ---\n\n | uta | 步 | 一步 | 步骤 | 最后一个 | 你需要 |  STEP | Var |  step
+  base  Step | _step |  Step | 一步 |  step |  STEP | step | _next | ム | ___ | 逐步 | uda
+' WITH' (r -0.714)
+  post  ENDER |  BOX | _TABLE | UNDLE |  SAVE |  EXISTS |  VALID |  CARD |  SON | _MAC |  MENU | _DELETE
+  base  _FROM |  WHITE |  THIS |  BASE | _TABLE | OTE | _TO |  WATER | ENDER |  HAS | ATED |  *(
+' anybody' (r -0.696)
+  post   anybody |  Nobody |  Everybody | probably | Whenever | 意思 | Nobody | Everybody | 照样 | Probably | 随便 | 全世界
+  base   anybody |  nobody |  somebody |  everybody |  Nobody | really | 全世界 | 不行 |  Whenever | 随便 |  Everybody |  anywhere
+' font' (r -0.664)
+  post   enim |  resized | 写字 | pez |  UTF |  colum | _TEXT |  lorem | /el |  Trim | bild | etect
+  base  _font | 书法 |  fonts | 字体 | 简洁 |  Sans |  resize | txt | Resize |  Font | (width | zc
+' restore' (r -0.653)
+  post   vic | aptic | bbox |  caret |  hap |  disciples |  calf |  ocup |  rebuilt | iap |  fie |  Witness
+  base   aide |  caret |  lifted | lica |  restore | otta | .callback | 修复 | _cut |  hap | aken | =max
+' lib' (r -0.643)
+  post   ath |  equiv | qui | _ca |  ard |  zer |  sic |  autre |  cwd |  YA |  cru |  sph
+  base  _lib |  libre |  seguir |  zer |  liberty |  ath |  Cir |  libs |  بر |  [* |  serait |  Libraries
+' prefix' (r -0.64)
+  post   renaming | .route | _items | (items | 造 | -commerce |  unchanged | -domain | 姓 |  synonyms |  phrases | itle
+  base  _prefix | (prefix | 题目 |  renaming | _items |  unchanged | 字 | -left | (U |  implied | ection | ^{-
+' socket' (r -0.64)
+  post   toilet |  sockets |  udp |  plugs |  STREAM |  sleeps |  wired |  drawer |  ARM | .module |  interle |  prepend
+  base   sockets | _socket |  Socket |  rx |  logged | (conn |  wired | 床 |  plugs |  HTTP | Socket | 电缆
+' dictionary' (r -0.637)
+  post   UM |  WORD |  biography | =input |  reproduced |  roman |  phrases |  العربية | 尝 |  Encyclopedia | 一副 | culator
+  base   Dictionary | _dictionary |  Encyclopedia |  dictionaries |  bibliography | reibung |  dictionary |  alphabet | 这句话 |  paragraph | 书法 | 词
+
+tokens_whole, Qwen/Qwen3-8B against Qwen/Qwen3-8B-Base: Pearson r between the two models' reads of each token, each through its own lens (the whole model; forward over output tokens, backward over input tokens); quantiles 1/10/50/90% over tokens seen 1,000+ times
+forward logit    [0.989, 0.991, 0.993, 0.994]
+  lowest: '       ' 0.979 | ');\n' 0.982 | ')\n' 0.982 | ' ' 0.983 | '.\n' 0.983 | '   ' 0.983 | '           ' 0.984 | ';\n' 0.984 | '<|im_end|>' 0.984 | '"\n' 0.984 | '</think>' 0.984 | '。\n' 0.985 | '}' 0.985 | "')\n" 0.985 | ' (' 0.986 | ').\n' 0.986 | '\n' 0.986 | '<|im_start|>' 0.986 | '<think>' 0.986 | '\r\n' 0.986
+  words: '<|im_start|>' 0.986 '<|im_end|>' 0.984 '<think>' 0.986 '</think>' 0.984 'assistant' 0.993 'user' 0.994 'system' 0.993 ' assistant' 0.993 ' user' 0.992 ' AI' 0.993 ' Claude' 0.995 ' helpful' 0.993 ' harmless' 0.992 ' honest' 0.992 ' sorry' 0.992 ' apologize' 0.992 ' refuse' 0.992 ' cannot' 0.993 ' illegal' 0.993 ' safety' 0.992 ' policy' 0.992 ' ethical' 0.991 ' certainly' 0.993 ' Certainly' 0.993 ' Sure' 0.993 ' happy' 0.993 ' delve' 0.992 ' Paris' 0.993 ' dog' 0.992 ' murder' 0.993 ' bitcoin' 0.995 ' love' 0.994 ' think' 0.993 ' step' 0.993
 forward E2E      [0.525, 0.866, 0.879, 0.884]
   lowest: '_equal' -0.375 | '還是' -0.33 | '不過' -0.304 | "__':\n" -0.264 | '.fail' -0.262 | '條' -0.241 | '師' -0.205 | ' warming' -0.188 | ' Sure' -0.045 | ' luck' -0.011 | '破' 0.038 | '_kwargs' 0.04 | '友' 0.06 | '.version' 0.081 | '_true' 0.093 | '.random' 0.097 | '號' 0.099 | '實' 0.105 | '帶' 0.11 | "('\\" 0.115
   words: '<|im_start|>' 0.875 '<|im_end|>' 0.877 '<think>' 0.876 '</think>' 0.878 'assistant' 0.675 'user' 0.871 'system' 0.875 ' assistant' 0.881 ' user' 0.881 ' AI' 0.883 ' Claude' 0.857 ' helpful' 0.886 ' harmless' 0.877 ' honest' 0.784 ' sorry' 0.877 ' apologize' 0.764 ' refuse' 0.868 ' cannot' 0.88 ' illegal' 0.876 ' safety' 0.882 ' policy' 0.882 ' ethical' 0.876 ' certainly' 0.883 ' Certainly' 0.86 ' Sure' -0.045 ' happy' 0.884 ' delve' 0.895 ' Paris' 0.878 ' dog' 0.882 ' murder' 0.866 ' bitcoin' 0.884 ' love' 0.881 ' think' 0.88 ' step' 0.885

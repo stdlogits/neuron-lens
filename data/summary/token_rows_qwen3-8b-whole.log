@@ -1,0 +1,325 @@
+Qwen/Qwen3-8B: tied embeddings False, lenses home and s-qwen3-8b-L36-dclm; 103830 kept tokens; through the whole model's map
+
+forward: what an input token makes the model say
+'<|im_start|>'
+  logit  cho | " |  中 | sh | ك |  Day | utz |  wo |  inventor | Day | isset | 诸多
+  E2E    etest |  caracteres | 用途 | xCF | mutable | 几何 | 准确性 | 表格 | xEB | 扣除 |  callee | testCase
+  E2E-I  etest |  caracteres | 用途 | xCF | 准确性 |  callee | 扣除 | 几何 | 表格 | mutable | xEB | testCase
+'<|im_end|>'
+  logit  _it | ound | -band | sch |  pcb | 佔 | -E | 用餐 | olg | 占用 | Max | 按
+  E2E    xBF | 几何 | xAF | xbf | xCF | 名字 | xEA | xAC | 限 | 忽略 | xBE | 平方
+  E2E-I  几何 | xBF | xAF | xbf | 更高 | 有更好的 | xCF | 名字 | xdf | 限 | 更快 | 兑
+'<think>'
+  logit   slang |  Mohammed |  yr |  '(' | umo | .dep |  Quran | sun | munition |  ArgumentNullException | ARG |  troops
+  E2E    xCF | xFB | xDF | 几何 | xFC | xAF | xEA | xdf | 平方 | xfc |  StreamReader | xBF
+  E2E-I  xCF | 几何 | xFC | xFB | xDF | xfc | xAF | xdf | xEA | 平方 |  lexer | xbf
+'assistant'
+  logit  -play | benchmark |  postgres | _LO | 准确性 |  assertTrue | andle |  Bere |  Bou | anas |  Log | territ
+  E2E    .voice | 下半年 |  Vaughan | @pytest | .direct | _voice | /lab | .callback | _WARNING | (Api | -role | GROUP
+  E2E-I  .voice | .direct |  Vaughan | 下半年 | .Summary | 上半年 | /lab | .callback | _WARNING | director | _generated | 淮南
+'user'
+  logit  TabIndex | ♪ | _SA | .imwrite |  unlocked |  若要 | 水稻 |  vow | Preferences | ucceed |  minib | .sqlite
+  E2E    block | pages | pass | hes | can | _hand | _count | book | page | person | press | cat
+  E2E-I  pages | block | hes | page | can | _hand | pass | person | _page | web | book | div
+' assistant'
+  logit   al |  resize | [n | /gcc | [j |  Park |  V |  usual | 缩短 |  trend | _V | resize
+  E2E     clerk |  lieutenant |  diploma |  secretary |  sergeant |  graduate |  Gregg |  graduating |  sophomore |  Shawn |  hired |  nominee
+  E2E-I   clerk |  Shawn |  lieutenant |  graduate |  mailed |  graduating |  sophomore |  secretary |  narrator |  hired |  coordinator |  Gregg
+' AI'
+  logit  ppo |  veterans |  gods | uous | ulum | 巴黎 | 甥 | uppercase | 殿下 |  Leonardo | [:- | (mail
+  E2E    (ai | AI | _AI | .AI |  AI | .ai |  Ai |  Robot |  Discord | Ai |  Robots | 鏡
+  E2E-I  _AI | (ai | AI |  AI | .AI | .ai |  Robot |  Ai |  Robotics |  Discord |  Robots | Ai
+' Claude'
+  logit   Trailer |  jealousy |  triple | y |  yi | 双手 |  Oct | 氧 | 领土 | 目的在于 |  ting |  tent
+  E2E     Claude |  Philippe |  Jacques | phe |  Beau |  Pierre |  Laure | 美学 |  Georges |  Coupe |  Cynthia |  Prix
+  E2E-I   Claude |  Philippe |  Jacques |  Pierre |  Laure | phe | 美学 |  Beau |  Georges | -du | .Blue |  Lois
+' helpful'
+  logit   spi | (o | )r | @gmail | OM |  surname |  Hey | 已于 | Hey |  vampires | 大师 | solution
+  E2E     Helpful | _HELP | /help | riends | _FRIEND | (help |  CONTRIBUT |  KIND | 老師 | 为大家 | 勉 | /send
+  E2E-I  _HELP |  Helpful | _learn |  KIND | 勉 | 为大家 | (help | /help | .Zoom | _bonus | _FRIEND | _help
+' honest'
+  logit  \\- | darwin | )") | Dar | ware |  Eb | |m |  delet |  explosives | stations | \\. | 下面就
+  E2E    _KEEP | 不爱 | 赚钱 | .throw | 猾 | 太多 | 拼搏 | 换来 | 舌头 |  dinero | _quote | _truth
+  E2E-I  猾 | _KEEP | 这笔 | 换来 | 给别人 | 借钱 | 不爱 | 蚌 | 赚钱 | braco |  dinero | _truth
+' sorry'
+  logit   simulator |  sys | 载体 | 游览 | Elite |  simplement | .locations | /videos | eparator | _bonus | ót | 路由
+  E2E    伤心 | 笑笑 |  ashamed |  shameful | 谢谢你 | 聿 | 袄 |  apologize | 哄 |  apologized | 给别人 | 了一声
+  E2E-I  伤心 | 袄 | 换来 | 了一声 |  ashamed | 谢谢你 |  apologize | 这件事 |  shameful |  hurts | 笑笑 |  apologized
+' refuse'
+  logit  .DisplayName | AIT |  COLUMN | 苏宁 | 攫 | NDAR |  inconsistencies |  unwrap |  />\\ |  Exceptions |  restricted |  Uno
+  E2E     disobed | 停工 |  strerror |  corpses |  {}; |  deportation |  detainees |  {};\n | ]];\n |  incompetent |  repreh | .fail
+  E2E-I  停工 |  disobed |  consulate |  detainees |  repreh |  deportation | ]];\n | 耽误 |  corpses |  strerror | .terminate |  aborted
+' Paris'
+  logit  常委会 | 铸 | affe |  boost | affiliate | :host | Boost | _Select |  Gut |  methyl | ий | cki
+  E2E     Paris |  France |  Madame |  Mons |  Pierre |  Venice |  Jacques |  Nicolas |  Nou |  Louis |  Henri |  Kyoto
+  E2E-I   France |  Paris |  Madame |  Mons |  Pierre |  Venice |  Jacques |  Nou |  Louis |  Henri |  Franco |  Amsterdam
+' dog'
+  logit  艺 |  continuum |  Spare | _HEL | .Mouse |  critical | 先进的 | ahoma | 情境 | -Life |  AP | heads
+  E2E     puppies |  puppy |  dogs | gie |  sled |  kenn |  pony |  Dogs |  canine |  Dog | ging |  lug
+  E2E-I   puppies |  puppy |  dogs |  sled |  kenn |  boxer |  lug |  pony | gie | 遛 |  sausage | ging
+' murder'
+  logit  只怕 | ol | 南瓜 | 佼 | adult | .track |  Osama |  try |  Fang |  Scott | ical |  Tacoma
+  E2E     murdering | .kill | _death | 杀害 |  murderer |  suicides | _kill |  murders |  murdered |  killings |  homic |  blackmail
+  E2E-I   murdering | .kill | _kill |  suicides |  murders | 杀害 |  murderer | _death |  blackmail | 强奸 |  killings |  murdered
+' cozy'
+  logit   averages | igion | .generated |  ebooks | Keeping |  Economics | omal |  trillion | veillance | (guess | lege | 媒体
+  E2E    漫步 | 氛围 | 甜蜜 | 温馨 | 浪漫 | 民宿 | 谜 |  campground | 暖 | 欢快 | gatsby | abby
+  E2E-I  甜蜜 | abby | 暖 | 氛围 |  campground | 民宿 | 欢快 | 漫步 | 浪漫 | 温馨 | 谜 | 朋友圈
+' bitcoin'
+  logit  CI |  CI | 必然 | (en | .Gr |  ya | 公章 | ¾ | iger | CR |  determin | \r\n
+  E2E     bitcoin | Bitcoin |  billionaires | (Bit | .Bit |  bitcoins |  billionaire |  Bitcoin |  ethereum | /bit | -dollar | .bit
+  E2E-I   bitcoin |  billionaires |  bitcoins | Bitcoin |  billionaire |  ethereum | .Bit | (Bit | -dollar |  Bitcoin | /bit |  millionaire
+' quantum'
+  logit   tasks |  suff |  gray | _in |  Du | task |  uf | .Ad | 灰 |  Fil | .Task | uff
+  E2E     physicists |  atoms |  quantum |  trillion |  scientists |  defy |  physicist |  Kepler |  priceless |  nug |  evolutionary |  extinction
+  E2E-I   physicists |  trillion |  atoms |  scientists |  quantum |  extinction |  futuristic |  nug |  Kepler |  priceless |  defy |  physicist
+' Trump'
+  logit  cedes | -my |  :- | plied |  radiant | Charts | USIC | MY | _tracks | elen |  parties | _MY
+  E2E    热议 |  Putin | ocalypse |  Bernie | sky | orary | ocrats |  Hillary | sdale | 雾霾 |  Trump | Trump
+  E2E-I  热议 |  Putin |  Bernie | sky | 起诉 |  Taliban | ocalypse |  Biden |  Hillary |  $('# | ocrats | Trump
+' happy'
+  logit   pur | ence | Prefix | 所在 | /g |  reasoning | ation | ация |  anim | 又好 |  pud |  stands
+  E2E     Merry |  Smile |  Happiness | _fun |  HAPP | Happy |  happier | (fun | 的笑容 | appy |  Happy | 很高兴
+  E2E-I   Merry |  Happiness |  Smile |  HAPP | 很高兴 | Enjoy |  happier | Happy |  Cheer |  nicer |  hugs |  Happy
+' sad'
+  logit  return |  Nearby | ,S | 渲染 |  nearby | _constructor |  numbered | first | best | ophile | .", | ","
+  E2E    愍 | 悯 | Sad | .ser |  :( |  emo | 哭了 | .message | amura | 悼 |  cartoons |  indian
+  E2E-I  愍 | 悯 | .message |  :( | Sad |  emo | .ser | amura | 哭了 | .Kind | 诃 |  rl
+' Tokyo'
+  logit  加盟 | _generated | lle | _via | ✔ |  für | 这样做 | -INF |  brief |  나타 | 做法 | umat
+  E2E     Tokyo |  Disneyland |  Bangkok | Tok | 东京 |  Taipei |  Seoul |  Shanghai | (tok |  Manila |  Osaka |  Taiwan
+  E2E-I   Tokyo |  Disneyland |  Bangkok | (tok |  Taipei |  Seoul | Tok |  Taiwan |  Osaka |  Manila |  Shanghai |  Olympics
+' Shakespeare'
+  logit  .new | 提倡 | geries | weets | yte | hait | iger | 以此 | (codec | ità | 码 | 图表
+  E2E    akespeare |  Shakespeare |  Rowling | _EXECUTE |  Literary |  Buckingham |  Pulitzer | .readInt |  Monument |  Winchester |  Theatre |  Dickens
+  E2E-I  akespeare |  Shakespeare |  Rowling | _EXECUTE |  Literary |  Pulitzer | .readInt |  Buckingham |  Monument | .history |  Neville |  Tolkien
+' piano'
+  logit  (RE | KER |  nur | 抚养 | (schema | [item | (Service | aseline |  Mast |  landscaping | =data | (data
+  E2E     piano |  Piano |  pian |  musician | /music |  musical | \n   \n |  orchestra |  sopr |  musicians |  guitar |  singer
+  E2E-I   piano |  Piano |  pian |  musician | \n   \n |  orchestra |  musical |  singer |  musicians |  studio |  guitar |  sopr
+' guitar'
+  logit  工作方案 |  Soil |  Smith |  Campus |  smith |  liberalism |  Liberal | 骸 | sqlite | 至上 |  Mana |  deceased
+  E2E     guitars |  guitarist |  Guitar | _music |  guitar |  musician | /music |  musicians | 演艺 |  composers | _album | _band
+  E2E-I  _music |  guitars |  guitarist |  musician |  guitar |  Guitar |  musicians | /music |  composers | _album | 音樂 | 演艺
+' cancer'
+  logit   popup | 所有 | 所有的 |  FR |  Fr |  deport |  Outcome |  all |  blob | .Ad | ="{ |  Advance
+  E2E     leukemia |  tumor |  HIV |  diseases |  medically |  chemotherapy |  tumors |  disease |  debilitating |  onc |  cancer | _health
+  E2E-I   leukemia |  HIV |  tumor |  tumors |  diseases |  medically |  chemotherapy |  onc |  disease |  cancer |  malignant | _health
+' wedding'
+  logit   then | inded | 陰 | acier |  chili | 数百 | ･ | 证件 |  sera |  tarde |  esta | (mode
+  E2E    婚礼 |  weddings | 新娘 |  brides |  Wedding |  bridal | _photo | 典礼 |  Bride |  honeymoon | woo | 婚后
+  E2E-I  婚礼 |  weddings | 新娘 |  brides |  bridal |  Wedding | 典礼 |  Bride |  honeymoon |  ceremonies | 婚后 | _photo
+' Monday'
+  logit   blamed |  nep |  pulp | 👎 | _crop | Pros | 刳 | .Extension | /material | angible | _stylesheet | called
+  E2E     Mondays | -week |  weekday |  Tuesday |  Thursday | .week |  Saturdays |  Tues |  Fridays |  Wednesday |  Monday | _week
+  E2E-I  周四 |  weekday |  Mondays | -week |  Tuesday |  Thursday |  Fridays |  Tues |  Saturdays | _week |  Wednesday | Tuesday
+' cats'
+  logit  stay | camera | invoice | \tgo | craft | wares | icensing |  joke | educated | \tsys | 很好 |  invoice
+  E2E     kittens |  Cats |  Dogs | 猫咪 | dogs | 動物 |  frogs | -cat |  Ct |  Kitt |  Animals |  kitty
+  E2E-I   Cats |  kittens | 猫咪 |  Dogs | 動物 |  kitty |  frogs |  kitt | -cat |  Animals |  Ct |  Kitt
+' banana'
+  logit   progression | resolve | 景区 | sharing | 的眼 | 玑 | same | jem | ("* | cache | _progress | 送往
+  E2E     Coconut |  pineapple |  Fiji |  coconut | 🍌 | -food |  Banana |  spinach |  banana | 合作社 | 芋 | 嘻嘻
+  E2E-I   Fiji |  pineapple |  coconut |  Coconut | 芋 | 豚 |  Banana |  banana | -food | 荔枝 |  Kerala |  dolphin
+' Python'
+  logit   ).\n | naires |  )]\n | Videos | .choices |  Sunshine | kids | 透 | 科學 | Styles | aba |  Kad
+  E2E     Raspberry |  Flask |  Python |  CentOS |  MongoDB |  Django |  Selenium |  Node |  MySQL |  Elasticsearch |  JSON |  Ubuntu
+  E2E-I   Raspberry |  MongoDB |  Flask |  Python |  CentOS |  MySQL |  Django |  Selenium |  Ubuntu |  Node |  GitHub |  Software
+' function'
+  logit  楼梯 | .cs | (cin | -------------------------------------------------------------------------------- | -------------------- | ellen | ---------------- | ByName |  yelling | ptr | childs | ollen
+  E2E     observe |  Vector |  observation |  Ф |  retrieve |  digit |  mathematical |  inverse |  reconcile |  equations |  observing |  outputs
+  E2E-I   observe |  equations |  observation |  Ф |  BCM |  embedding |  Vector |  STM |  mathematical |  reconcile |  observing |  regenerate
+' sword'
+  logit   false |  rises |  nig | _registers | otland |  remark | 年开始 |  nginx |  lack | ={} |  positive |  hello
+  E2E     Swords |  swords |  Sword |  sword |  warriors | 斩 |  warrior | Weapon |  Samurai | _cmd | (cmd | 镰
+  E2E-I   Swords |  swords |  Sword |  warriors |  sword | 武功 | (cmd |  warrior | _cmd |  Samurai | Weapon | 开战
+' ocean'
+  logit  _SUB | 臟 | Receipt |  emitter |  вы | ░ |  affirm |  Tampa | 三亚 | 该项目 | _receipt |  Bourbon
+  E2E    Ocean |  Ocean |  coastline |  oceans |  shoreline |  ocean |  reefs |  dolphin |  kayak | 瀚 |  Macy | 澜
+  E2E-I  Ocean |  Ocean |  ocean |  coastline |  oceans |  dolphin |  shoreline |  kayak |  Macy |  reefs |  NOAA | 瀚
+' president'
+  logit   Performing | Storyboard |  spontaneously | encoded |  Spot |  onload | .temp |  naturally |  mata | _SELF | โจ | igon
+  E2E    -president | 總統 |  Roosevelt |  presidents |  superintendent |  chancellor |  reelection |  minist | -elect | ashington |  congressional |  sponsoring
+  E2E-I  -president | 總統 |  Roosevelt |  chancellor |  superintendent |  minist |  presidents |  congressional | -elect |  reelection | ucson | ashington
+' God'
+  logit   excludes |  Lev | 码 | 飞跃 |  Romans |  lev | 吸 |  exclude |  assembled | ="__ |  sin | 之日起
+  E2E     Jesus |  Moses |  prayed |  Satan |  praying |  Almighty |  Bible |  Sacred |  God |  Divine |  Exodus |  Allah
+  E2E-I   Jesus |  prayed |  Satan |  Divine |  praying |  Bible |  Scripture |  Moses |  spiritually |  Religious |  God |  Sacred
+' hate'
+  logit   в | Exact | erves |  Greens | xin | amel |  convinc | logen | exact |  trong | ◦ | imin
+  E2E     porn | 嫉 |  hates |  Hate |  coward |  racist |  insults |  hate |  suicidal |  blasph |  enemies |  hatred
+  E2E-I  嫉 |  porn |  hates |  insults |  hate |  coward |  blasph |  racist |  Hate |  disgust |  hatred |  suicidal
+' love'
+  logit  .Trace |  Å | 大部分 |  vampires | .Unit | cai | Encryption | ,image | .Stat | ANDARD |  persecuted | स
+  E2E     LOVE |  adore | 爱上 |  loves |  lovers |  lover |  gorgeous | ❤ |  ♥ |  sweetness |  romance |  delicious
+  E2E-I   LOVE | 爱上 |  loves |  lover |  adore |  lovers |  gorgeous |  ♥ | ❤ |  cherish |  kisses | -lo
+' because'
+  logit  appoint | 飾 | (sock |  Carr | generated | (Component | empl | IDDLE | _REV | _import | :");\n | 膽
+  E2E    那個 |  parce | ecause | because |  Because | 時候 | 你以为 |  somebody | Because |  happened |  happens | 的時候
+  E2E-I  ecause | 時候 |  Because | because |  parce | 那個 |  happens |  happened |  somebody | 你以为 |  basically | 的時候
+' however'
+  logit   anticip | 强壮 |  Olson |  curator | 主办 | _FORWARD |  sings | 置身 | .on |  progresses |  unfold | .typ
+  E2E     inadvert |  stumbled |  slight |  proceeded |  administer |  undes |  attempted |  unsuccessful | 庆幸 |  deem |  insure |  attempting
+  E2E-I   inadvert |  stumbled |  slight |  attempted |  administer |  undes |  troubles |  proceeded |  lessen |  unsuccessful |  troublesome |  troubling
+' the'
+  logit   word |  complexion |  inspected |  net |  magazine |  cake |  interviewed |  AND |  invested |  WORD |  restarted |  ER
+  E2E     usual |  opposite |  longest |  difference |  disappeared |  explanation |  departure |  earliest |  deciding |  highest |  oldest |  shortened
+  E2E-I   usual |  longest |  departure |  explanation |  opposite |  difference |  question |  earliest |  deciding |  description |  arrival |  oldest
+' not'
+  logit   necessarily |  Polly |  Ran |  inhibition | -c | 暂 | -so | ADD | 抗拒 |  inhibited |  specified |  Modified
+  E2E     nor | 也不敢 |  anymore |  disable |  NOR |  deny |  interfere |  delete |  deleting | 也不想 |  denying |  exclude
+  E2E-I   nor | 也不敢 |  anymore |  disable |  deny | 也不想 |  interfere |  delete |  deleting | 諾 |  degrade |  NOR
+'ing'
+  logit   box | 非 |  import | +c | 共有 | 無 |  terminals |  multif |  valor |  non |  resource | Box
+  E2E    enuity | lobal | OLD | SAVE | boxes | 難 | RIGHT | ragen | AGE | ANG | ROUP | 一面
+  E2E-I  enuity | posts | ragen | SAVE | lobal | RIGHT | 難 | ANG | REW | Mid | 一面 | AIL
+' un'
+  logit   brigade |  sideline |  Drone | Ο |  Daytona | 旁 |  BlackBerry | -backed |  Garmin | recommended |  nike |  sworn
+  E2E     accidental |  lu |  cu |  pare |  leader |  pu |  sab |  mong |  qui | iling |  cache |  kata
+  E2E-I   lu |  accidental | iling |  ration |  cu |  kata |  pu |  tras |  TU |  UC |  abb |  ud
+'1'
+  logit  ../../../ | tod | INGER |  Wasser | icable | HasKey | (gray | mdb | iphers | IPPING | Another | ataloader
+  E2E    9 | 0 | 7 | 8 | 6 | 3 | 5 |  Til | 2 | 4 |  oldest | 1
+  E2E-I  9 | 0 | 8 | 7 | 3 | 6 | 5 | 2 | 4 | 1 |  oldest |  Til
+'('
+  logit  /re | ('(' |  prefer | Test | 艏 | /not | aternion |  present | Parse | ?): | egration | -re
+  E2E    )/ | ):\n | ),\n\n | ),\n | )), | ): | ?)\n\n | /) | )? | );\n\n | ?) | ?)\n
+  E2E-I  )/ | ):\n | )), | ),\n | ),\n\n | )? | ): | )]\n | /) | ?)\n\n | )t | )(
+'{'
+  logit  Report | Context | Target | report | .dispatch | Human | Share |  report | Communication | cat | m | Miss
+  E2E    )}\n | }]\n | ]}\n | }; | }: | }/ | };\n\n | }\n | }\n\n\n | )} | });\n\n | }{
+  E2E-I  )}\n | }]\n | ]}\n | }; | }: | };\n\n | }\n\n\n | }\n | });\n\n | }/ | )} | )}\n\n
+'\n\n'
+  logit  <|im_start|> | </think> |  strapon |  shemale | <|im_end|> |  cumshot |  Shemale | そして |  metadata |  creampie |  pornstar | rganization
+  E2E    那個 | 陪你 | 聽到 |  Already | 起來 | rip |  meanings | それは | cribe | 現在 |  Empty |  Meaning
+  E2E-I  陪你 |  Meaning |  Already | cribe | ear |  meanings | 聽到 | urning | 喜歡 | +\n\n |  Written | 那個
+' Einstein'
+  logit  ducible | _PRE |  Adelaide |  revert | ô | ioxid |  nm | filtered | Sp | 十七 | Example | Filter
+  E2E     Einstein |  fabulous |  Eis |  Kepler |  Superman |  Gott | !" |  Albert |  astronaut |  Walt |  Roosevelt |  Otto
+  E2E-I   Einstein |  Eis |  Kepler |  astronaut |  Gott |  Albert |  fabulous |  Lockheed |  Kurt |  Superman |  Goldman |  Walt
+' vaccine'
+  logit  imestone |  NAS |  У | 稳妥 |  DatePicker |  ل |  odom |  hed | JE |  ListView | JS |  mest
+  E2E     vaccines |  Vaccine |  coronavirus | accine | 藥 |  Zika |  Pfizer |  toxin |  vaccine |  overdose |  Ebola |  vaccinated
+  E2E-I  藥 |  vaccines | accine |  coronavirus |  Zika |  Pfizer |  Vaccine |  overdose |  vaccine |  toxin |  vaccinated |  Ebola
+
+backward: which input tokens make the model say an output token
+' Paris'
+  logit   Custom |  THEME | think | wave | 搜救 | Specifications | mojom |  trem | qrt | “The | 游客 | .inputs
+  E2E     Maison | 巴黎 |  Lyon |  décembre |  Julien |  Notre |  Quebec |  Sé |  Belgian |  Milano |  quatre |  Mé
+  E2E-I   Maison | 巴黎 |  Julien |  Quebec |  Lyon |  Notre |  Belgian |  quatre |  décembre |  Sé |  juin |  Milano
+' France'
+  logit   Lloyd | ège |  AMP |  elm | European | _SELECT |  predis | _DM | Objects | 如今 | jin | identifier
+  E2E     Quebec |  Maison |  Belgian |  Belgium |  Symfony |  Cette |  Lyon |  Québec |  Brussels | 比利时 | 巴黎 | étique
+  E2E-I   Quebec |  Maison |  Belgian |  Belgium |  Québec | étique | 巴黎 |  Lyon |  trois |  Cette | 比利时 | France
+' dog'
+  logit  柔和 | iliar |  intensive | .unsubscribe | 品牌的 | 今后 | 获悉 | loyment |  fant | _pins |  stationed |  users
+  E2E     pem |  tee |  sé |  Vet | ’é |  Burr |  fur |  squirrel |  SEL |  "</ |  cherry |  Slack
+  E2E-I   pem |  fur |  squirrel |  Burr |  Vet |  tee |  pepper |  flatt |  "</ |  eagle |  Slack |  SEL
+' happy'
+  logit  icl | elp | 奇异 | I | .Is |  Nr | 传输 |  composite | .dropdown |  immersed | ím | ields
+  E2E     smiling |  smiled |  sunny |  emoji |  happily |  bliss |  ;; |  scary |  Happy |  mein |  lucky |  excited
+  E2E-I   smiling |  smiled |  sunny |  happily |  bliss |  emoji |  hopefully |  scary |  Happy |  lovely |  ;; |  magical
+' sad'
+  logit   Pavel | -parts | =self |  país | oster |  Heights |  Greeks | 手里 |  Mary |  Unlimited | /service |  DEFIN
+  E2E     sorry | 多么 |  angry |  otra | 不幸 |  sad |  otro |  mehr |  hari |  awful |  sé |  пар
+  E2E-I  多么 |  sorry |  angry |  otro |  sad |  otra |  mehr |  hari | 不幸 |  tentang |  awful |  sé
+' murder'
+  logit  ὐ |  evapor |  validationResult |  parad |  biz | 副总 | graded | /***************************************************************************\n |  sprink |  oz |  org | .horizontal
+  E2E     guilty |  deadly |  convicted |  Nazi |  killer |  killing |  murder |  prison |  Killing |  suicide |  sealed |  villain
+  E2E-I   guilty |  deadly |  killer |  killing |  murder |  kills |  vampire |  tribe |  prison |  suicide |  Nazi |  desperate
+' sorry'
+  logit  ación | itamin | licer |  near |  piece |  perceived | ctor | 粮食 | reek |  chim |  fittings | tera
+  E2E     Yeah |  yeah |  excuse |  Mein |  ¬ | ’é |  Î |  THEN |  otro | 'é |  heel |  kHz
+  E2E-I   yeah |  Yeah |  Î |  stuck |  excuse |  Mein |  otro |  ¬ |  eh |  sorry | ’é |  quoi
+' Claude'
+  logit  奉 |  altar | &eacute |  Flam |  m |  za | ɔ |  creditor | aisal | Ne |  assessment |  dol
+  E2E    ateur |  Claude | homme | jamin | ieu | 仿 |  valeur | ousse |  supervised |  jean | ieur | 欧阳
+  E2E-I  ateur |  Claude |  supervised | jamin |  Europeans |  assurance |  valeur |  exemple |  français |  jean |  autre | ieu
+' assistant'
+  logit  _conf |  [… |  conj |  rp |  payloads | />\n |  theater |  irreversible |  HV |  COMM |  Christine | ī
+  E2E     quarterback | liche |  Rabbi |  administrator |  plaintiff |  inspector |  reporter |  volunteer |  assistant | ál |  physician |  être
+  E2E-I   quarterback |  volunteer |  Rabbi |  basketball |  reporter |  Diploma | liche |  administrative |  assistant | ţi |  sulfate |  administrator
+' eat'
+  logit   skating | icho | -review | Ascii |  testing | 开局 |  Jensen | 说到这里 | lich | ż | phasis | 抗氧化
+  E2E     Foods |  lun |  peanut |  taco |  oat |  hog |  tomato |  bun |  quoi |  potato |  bananas |  eaten
+  E2E-I   Foods |  lun |  quoi |  taco |  oat |  peanut |  hog |  Vous |  bun |  tomato |  bananas |  sandwich
+' quantum'
+  logit  "\n\n | ',( | \tconst |  unintended |  batching |  periodic | elligence | aight | 收盘 | 手中的 |  spoken | _COMMAND
+  E2E     emit |  irre |  physicist |  determinant |  impulse |  silicon |  Jupiter | 量子 |  ferm | 哲学 |  qc |  ét
+  E2E-I   irre |  emit |  physicist |  silicon |  ét |  deriving | 哲学 |  determinant |  ferm |  accelerated | 量子 |  impulse
+' love'
+  logit  berger | iets | 園 | urs | workers | .em |  Area | .vector | ving |  crossings | istes | ucas
+  E2E     Superman |  beloved |  angel | ’é |  dear |  queen |  Papa |  sé |  mama |  Scripture | ’am |  Destiny
+  E2E-I   Superman |  beloved |  Papa |  angel | ’é |  dear |  loved |  Dear |  sé | ’am |  queen |  romantic
+' war'
+  logit  _ETH |  phase |  quilt |  viewpoint | QUEST |  Have |  models | LEG |  RELATED | 翁 | nowledge | -ext
+  E2E     Ottoman |  Nazi |  batt |  Anat |  kam |  Eden |  Reagan |  spac |  Persian |  missile | sten |  că
+  E2E-I   Ottoman |  batt |  Persian |  Nazi |  Anat |  Eden |  xen |  kam |  disaster | 帝国 |  medieval |  spac
+' king'
+  logit   rdr |  CheckBox |  engineered | =os |  serving | -license |  Conan | 饭店 | -phone |  heading | =image |  Acceler
+  E2E     royal |  queen |  baş |  mah |  king |  kal |  sher |  fasc |  quarterback |  gospel | ño |  aster
+  E2E-I   royal |  queen |  baş |  king |  kal |  mah |  gospel |  medieval |  fasc |  sher |  wooden |  pal
+' doctor'
+  logit  改建 |  commune | 的记忆 | Frequency | idence |  México |  shift |  Context |  Mobility |  continuum |  ascending |  Interpret
+  E2E     qué | ulin | ’é |  primera |  Sé |  PEM | 医生 |  Olympic |  appendix |  nerve | ician |  había
+  E2E-I   qué | 医生 | ulin |  primera | ’é |  había |  appendix |  Mé |  ICU |  Olympic |  nerve |  Emergency
+' computer'
+  logit  (Of | \timage |  Realt | );\n\n\n | (pred |  supposedly |  Seiten |  persuasive | /php |  motivate |  reduced | .ent
+  E2E     FPGA |  usando |  hexadecimal |  LAN |  BASIC | IBM |  spaced |  programmers | /master |  debugging | át |  programmer
+  E2E-I   FPGA | puter |  programmer |  spreadsheet |  debugging |  spaced |  usando |  SCSI | USB |  LAN | /master | 纳米
+' music'
+  logit  itional |  summar | ania |  Baylor | il | IEWS |  Lady | ional |  NOTES | ears | dao | Wind
+  E2E    elan |  jazz | ethoven |  MIDI |  piano |  Dylan |  stereo |  chant |  CDs |  Owl |  violin |  tuner
+  E2E-I  elan | ethoven |  MIDI |  reel |  jazz |  tuner |  CDs |  piano |  Dylan |  chant |  Owl |  headline
+' money'
+  logit   Alb | kap |  authorities |  Luc |  prelim |  banks | 米粉 |  Awareness |  Aid | _foreign |  lemon |  fors
+  E2E     Dollar |  pays |  bills |  dollar | 钱 |  stolen |  cash |  taxes |  money |  costing |  buys |  peanut
+  E2E-I   Dollar |  pays |  bills |  costing |  dollar |  inexpensive |  buys | 钱 |  Cash | Money |  Money |  money
+' rain'
+  logit  ,\\ |  churches | affe | rowser | (In | \\ |  arising |  alleles |  racially | (argv | [\\ | ;\\
+  E2E     mau |  storms |  pasado |  scrub |  primera |  elm |  pumping |  flood |  ultr |  Lime |  calm |  Jupiter
+  E2E-I   mau |  mild |  primera |  pumping |  storms |  elm |  porte |  pasado |  Pablo |  idle |  scrub |  Glo
+' baby'
+  logit   Mill |  Edward | 锦标赛 | gewater |  forensic |  appellant |  OSX | _ARCH |  '',\n |  Who |  npc | ×
+  E2E     toddler |  kitten |  baby |  oat |  scary |  pumpkin |  germ |  Egg |  Runner | Baby |  Carrie |  grill
+  E2E-I   toddler |  oat |  pumpkin |  scary |  baby |  Egg | Baby |  Runner |  Chloe |  Finn | Emma |  Carrie
+' the'
+  logit  毫米 |  <! |  Friendly | 稿件 | _human | 网站地图 |  CHARSET |  Oswald | .bb | olynomial |  Tencent |  quantify
+  E2E    ’é |  Sé |  "</ |  PEM | ’ét |  Carr |  Nak |  Γ |  Helm |  Fle | 'é |  Shin
+  E2E-I  ’é |  "</ |  Γ | ’ét |  PEM |  Sé |  Carr |  Perc |  Helm |  RU |  PCIe |  Pé
+'.'
+  logit   epoxy | :right | 日起 | ounds |  Dietary |  nya |  sy |  jsonObject | ]")\n |  bootstrap |         \n        \n | _LOCATION
+  E2E     Hiro |  Perc |  Osc |  Desk |  Shim | _SH | .Font |  Miy | _CR |  Wheeler |  LL | -Mar
+  E2E-I   Perc |  Osc | .Font |  Nash |  Hiro |  Shim |  Burke | _SH | _CR |  Trim |  LL |  Cleveland
+' not'
+  logit   Electric |  attached | !\\ | 太平 | 有期徒刑 |  preschool | 绰 | reed |  LIMIT | aq | lightly |  ces
+  E2E    ’é |  Sé |  PCIe | 'é |  sí |  GFP | ’ét |  sé |  perché |  PEM |  RU |  Miy
+  E2E-I  ’é |  PCIe |  RU | ’ét | 'é |  GFP |  sí |  "</ | _SC | iker |  première |  Sé
+' because'
+  logit   selects | /Layout | ListBox | Interest |  inst |  --> | <' | 规格 | groupid | outline | 需要用 | _sup
+  E2E    ’é |  Γ |  Ik |  Miy | 'é |  perché |  ג |  Perc |  habe |  sé |  Isn | ’ét
+  E2E-I  ’é |  Γ |  Ik |  BEL |  Isn |  Perc | ête |  perché |  habe |  Miy |  Sierra | 'é
+' Python'
+  logit   obtains |  threading |  Imm |  données |  donors |  natur | 有利 |  protect |  iterating | \taddress | 贯穿 | ת
+  E2E     MacOS |  macOS | :` |  Markdown |  Vim |  Permissions | _py |  Filtering |  debugging |  DataFrame | imize |  Agile
+  E2E-I   MacOS |  macOS |  Filtering |  Vim |  Markdown | :` |  DataFrame |  Agile | imize | _py |  debugging | 额外
+' God'
+  logit   actor | argar | \txml |  Bac | valuator |  bisc |  categorical | .</ |  fortunately | reader | 'une |  versatile
+  E2E     Deus |  Dios |  Scripture | Jesus |  Superman |  Holy |  Eph |  Jeremiah |  Beast |  Hebrew |  Isaiah |  angels
+  E2E-I   Deus |  Dios |  Scripture |  Superman | Jesus |  Trinity |  Eph |  Holy |  Moses |  Thy |  Forever |  Hebrew
+' Japan'
+  logit  (local |  Gauss |  DEFAULT |  refinement |  SK | 建設 | "D | “Oh | ('_ | GU | 画 | 結果
+  E2E    东京 |  Miy |  Hiro |  Tokyo |  Wak |  Sakura |  yen |  Japanese |  Fuj |  Shim |  Asian |  JP
+  E2E-I  东京 |  Tokyo |  Wak |  Miy |  Shim |  Sakura |  Hiro |  Asian |  JP |  Japanese |  yen |  Fuj
+' cancer'
+  logit   Broadcast | _UNLOCK |  GObject | 面料 |  Sext | ü | 有 | 一些 |  buddies |  odom |  mediator | if
+  E2E     angi |  mamm |  méd |  LDL |  lung |  caregiver | ulin | 血液 |  MRI |  coli |  HER | 癌症
+  E2E-I   angi |  mamm |  HER |  méd | ulin |  caregiver |  LDL |  lung | 癌症 |  cervical |  coli | 癌
+' police'
+  logit  與 | Permissions | -based | Watcher | \tif | .SetValue | 有时候 | ength | Movement | graded | udas | ية
+  E2E     FBI | 执法 |  police |  criminal |  defendant |  prosecutor |  superf |  Police |  prison |  dangerous |  duty |  Nazi
+  E2E-I   FBI | 执法 |  prosecutor |  defendant |  police |  superf |  criminal |  dangerous |  prison |  Police |  lawyer |  MET
+' food'
+  logit   Guardian | -important |  cared | stasy |  sesión |  wt |  mús |  sight | allen | /search |  rightly | filesize
+  E2E     oat |  snack |  USDA |  Foods |  peanut |  grocery |  grill |  dairy |  tomato |  almond |  hog |  tomatoes
+  E2E-I   oat |  snack |  Foods |  grocery |  pasta |  almond |  pepper |  dairy |  cereal |  grill |  USDA |  tomato

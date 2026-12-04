@@ -25,8 +25,10 @@ the base's drivers too (its catalog if local, else the Hub dataset).
   and through the identity (the logit lens: what changed in the rows themselves). Quantiles over tokens seen 1,000+
   times, the lowest, named words, and both models' reads side by side; and the share of Han characters in the reads
   (top 16) of 2,000 frequent tokens without them.
+- ``tokens_whole``: the same through the whole model's map (the S-lens's last ``out``: ``T`` followed by the last
+  block's averaged map), for §28's comparison.
 
-    NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/checks/post_training.py [--base-drivers] [--parts weights,reads,tokens]
+    NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/checks/post_training.py [--base-drivers] [--parts weights,reads,tokens,tokens_whole]
 
 Writes ``data/summary/post_training_<model>.{json,log}``.
 """
@@ -261,17 +263,17 @@ FREQUENT, VCHUNK, N_LOW, N_HAN = 1000, 16384, 40, 2000
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
-def token_maps(model: str, dev) -> dict:
+def token_maps(model: str, dev, end: int) -> dict:
     nm = arch.names(model)
     w = tensors(model, sorted(set(nm.values())))
     E = w[nm["embed"]][KEEP].float() * arch.embed_scale(model)
-    T = arch.lens(model, "S_out", arch.fits(model)[1])[L - 2].float()  # to the penultimate output, as 18_tokens.py
+    T = arch.lens(model, "S_out", arch.fits(model)[1])[L - end].float()  # 2: the penultimate output, as 18_tokens.py
     return {"X": (E - E.mean(0)).to(dev), "U": w[nm["unembed"]][KEEP].float().to(dev),
             "g": arch.final_scale(model, dev).float(), "T": T.to(dev)}
 
 
-def tokens(dev) -> tuple[list[str], dict]:
-    M = {m: token_maps(ID[m], dev) for m in ID}
+def tokens(dev, whole: bool = False) -> tuple[list[str], dict]:
+    M = {m: token_maps(ID[m], dev, 1 if whole else 2) for m in ID}
     sel = [(s, KIDX[ids[0]].item()) for s in WORDS
            if len(ids := TOK.encode(s, add_special_tokens=False)) == 1 and KIDX[ids[0]] >= 0]
     frequent = torch.load(arch.counts_path(POST), weights_only=False)["counts"][KEEP] >= FREQUENT
@@ -314,9 +316,9 @@ def tokens(dev) -> tuple[list[str], dict]:
                     res["han_share"][m] = round(han[top].float().mean().item(), 3)
             out[f"{side} {name}"] = res
             del A
-    lines = [f"tokens, {POST} against {BASE}: Pearson r between the two models' reads of each token, each through its own "
-             f"lens (forward over output tokens, backward over input tokens); quantiles 1/10/50/90% over tokens seen "
-             f"{FREQUENT:,}+ times"]
+    lines = [f"tokens{'_whole' if whole else ''}, {POST} against {BASE}: Pearson r between the two models' reads of each "
+             f"token, each through its own lens ({'the whole model' if whole else 'to the penultimate layer'}; forward over "
+             f"output tokens, backward over input tokens); quantiles 1/10/50/90% over tokens seen {FREQUENT:,}+ times"]
     for k, v in out.items():
         lines += [f"{k:16s} {v['quantiles']}", "  lowest: " + " | ".join(f"{s!r} {x}" for s, x in v["lowest"][:20]),
                   "  words: " + " ".join(f"{s!r} {x}" for s, x in v["words"].items())]
@@ -339,9 +341,10 @@ def main() -> None:
     path = SUMMARY / f"post_training_{STEM}.json"
     table = json.loads(path.read_text()) if path.exists() else {}
     for part in args.parts.split(","):
-        lines, table[part] = {"weights": weights, "reads": lambda d: reads(d, args.base_drivers), "tokens": tokens}[part](args.device)
+        lines, table[part] = {"weights": weights, "reads": lambda d: reads(d, args.base_drivers), "tokens": tokens,
+                              "tokens_whole": lambda d: tokens(d, whole=True)}[part](args.device)
         table[f"{part}_log"] = lines
-        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("weights", "reads", "tokens") if f"{p}_log" in table)
+        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("weights", "reads", "tokens", "tokens_whole") if f"{p}_log" in table)
         (SUMMARY / f"post_training_{STEM}.log").write_text(text + "\n")
         path.write_text(json.dumps(table, ensure_ascii=False))
     print(text)
