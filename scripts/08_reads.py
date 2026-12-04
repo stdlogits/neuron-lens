@@ -6,11 +6,12 @@ that z-scores each token's score across the layer's poles or heads, which remove
 top most raw reads (findings §7).
 
 A lens takes vectors or covectors as it was built: the R-lens transports a vector, the S-lens pulls back a
-covector. A read row (what a unit applies to the residual) is a covector, a write a vector, so a read that feeds
-a read row to the R-lens goes through the residual's metric (``neuron_lens.metric``: ``v = s² ⊙ c``,
-``s² = σ / |γ|``), which keeps the read free of the units each residual coordinate carries; one that sets a vector
-against the S-lens's footprints goes through the lens's polar factor (``metric.polar``: ``w · U ē``, the footprints
-with the lens's stretch removed), which asks which input token would put it there (findings §15).
+covector. A read row (what a unit applies to the residual) is a covector, a write a vector. A read that feeds a read
+row to the R-lens goes through the R-lens's polar factor in the residual's metric (``metric.read_metric``:
+``v = (S # Q⁻¹) c``, ``S = diag(σ / |γ|)`` the norm's frame, ``Q`` the lens's readout Gram), which keeps the read free
+of the units each residual coordinate carries and whitens it under the lens; one that sets a vector against the
+S-lens's footprints goes through the S-lens's polar factor (``metric.polar``: ``w · U ē``, the footprints with the
+lens's stretch removed), which asks which input token would put it there (findings §15).
 
 **Neurons** (``neurons/reads/L<layer>.parquet``), no forward pass:
 
@@ -23,8 +24,8 @@ with the lens's stretch removed), which asks which input token would put it ther
   patterns, so that neither row reads it (``neurons.orthogonal_write``), what it adds beyond anything it reads (§6);
 - ``read_R``: the read covector ``c = â ± b̂`` (gate and up rows times the MLP input norm's weight, each at
   unit length in the metric; the up row alone, ``∓b̂``, for the poles on SiLU's negative lobe, ``acts``'
-  ``neg_lobe`` past a half, §7) as a vector, ``s² ⊙ c`` (the raw rows times the residual's scale), through the
-  R-lens from the layer's MLP input (``J^mid_L``): what the residual says when it drives the pole (§15);
+  ``neg_lobe`` past a half, §7) as a vector, ``(S # Q⁻¹) c`` (``metric.read_metric``, each row at unit length in it),
+  through the R-lens from the layer's MLP input (``J^mid_L``): what the residual says when it drives the pole (§15);
 - ``read_S``: the read covector through the S-lens to the MLP input, ``c · K^mid_L (e_v − ē)``:
   input tokens that drive the pole (legible at L0-L8);
 - weights: ``w_norm`` (``‖W_down[:, n]‖``), ``cos_gate_up``, ``cos_write_gate``, ``cos_write_up`` (cosines in the metric
@@ -182,7 +183,7 @@ def neurons(layers: list[int], dev) -> None:
     for layer in layers:
         t0 = time.perf_counter()
         lobe = lobe_signs(layer)
-        p = poles(MODEL, layer, lobe, dev)  # the write as the residual sees it; read covectors and vectors in the metric
+        p = poles(MODEL, layer, lobe, dev, J=J_mid[layer])  # the write as the residual sees it; read covectors and vectors
         wd, a, b, s2 = p["write"], p["a"], p["b"], p["s2"]
         f = wd.shape[1]
         cols = neuron_keys(layer, f)
@@ -352,13 +353,13 @@ def heads(dev) -> None:
                 a = Xu @ w.T  # [V, H]
                 z[f"{name}_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
             if layer:
-                s2 = metric.s2(MODEL, "in", layer, dev)
                 Jl = J_out[layer - 1].to(dev)
+                G = metric.read_metric(MODEL, Jl, metric.s2(MODEL, "in", layer, dev))
                 for name, w in gates.items():
-                    v = metric.vector(w, s2)
+                    v = metric.to_vector(w, G)
                     a = Wu @ (Jl @ v.T)  # [V, H]: R-lens logits (per-head norm factor cancels in z)
                     z[f"{name}_R"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
-                del s2, Jl
+                del G, Jl
         del Kr, X, Xu
         print(f"{time.strftime('%H:%M:%S')} heads L{layer}", flush=True)
     TOKEN_Z.parent.mkdir(parents=True, exist_ok=True)
@@ -467,9 +468,8 @@ def experts_reads(layers: list[int], dev) -> None:
         g = arch.norm_scale(MODEL, geo[layer], p.n2, dev)
         router = router if g is None else router * g
         cols = expert_keys([layer], n_exp)
-        s2 = metric.s2(MODEL, "mid", layer, dev)
-        v = metric.vector(router, s2)
-        vn = v / v.norm(dim=1, keepdim=True)
+        G = metric.read_metric(MODEL, J_mid[layer].to(dev), metric.s2(MODEL, "mid", layer, dev))
+        vn = metric.to_vector(router, G)
         r = layer_reads(vn.T, unembed, gamma, J_mid[layer], signs=(1,), k=TOP, kz=TOP,
                         softcap=CAP, centre=CENTRE)
         put(cols, "router_R", keep[r["ids"][1]], r["probs"][1])
@@ -484,8 +484,7 @@ def experts_reads(layers: list[int], dev) -> None:
             sg = arch._weights(MODEL, geo[layer], {"s": ("mlp.shared_expert_gate", "weight")}, dev)["s"]  # [1, d]
             sg = sg if g is None else sg * g
             scols = {"layer": pa.array([layer], pa.int16()), "shared_start": pa.array([n_exp * I], pa.int32())}
-            vs = metric.vector(sg, s2)
-            vsn = vs / vs.norm(dim=1, keepdim=True)
+            vsn = metric.to_vector(sg, G)
             mean_r, std_r = layer_logit_stats(vn.T, unembed, gamma, J_mid[layer], centre=CENTRE)
             ts = rms_norm_columns(transport(vsn.T, J_mid[layer]), gamma.to(dev, torch.float32), centre=CENTRE)
             lgs = (ts.T.to(unembed.dtype) @ unembed.T).float()
