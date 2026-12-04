@@ -1,0 +1,9 @@
+{
+ "model": "Qwen/Qwen3.5-0.8B",
+ "dir": "qwen3.5-0.8b",
+ "layers": 24,
+ "d_model": 1024,
+ "neurons": 3584,
+ "heads": 16,
+ "total_heads": 336
+}

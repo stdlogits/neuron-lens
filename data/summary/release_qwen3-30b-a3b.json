@@ -1,0 +1,28 @@
+{
+ "model": "Qwen/Qwen3-30B-A3B",
+ "dir": "qwen3-30b-a3b",
+ "layers": 48,
+ "d_model": 2048,
+ "neurons": 98304,
+ "heads": 32,
+ "scale": {
+  "docs": 1000,
+  "split": "0.01-0.03"
+ },
+ "lenses": {
+  "text": {
+   "R_docs": 1000,
+   "R": "0.00-0.04",
+   "R_mid": "0.00-0.04",
+   "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
+   "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
+   "rows_sha": "ca09a4d8081c7a07",
+   "t_max": 128,
+   "S_docs": 1000,
+   "S_mid": "0.00-0.03",
+   "S_out": "0.00-0.03"
+  }
+ },
+ "experts": 128,
+ "expert_width": 768
+}
