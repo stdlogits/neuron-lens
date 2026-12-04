@@ -44,7 +44,7 @@ from neuron_lens.weights import readout_names, tensors
 STEM = MODEL.split("/")[-1].lower()
 ACTS = acts_path()
 CLASSES = {"prev": 0.5, "induction": 0.3, "duplicate": 0.3, "sink": 0.9}
-R_FIT, S_FIT = "r-qwen3-8b-L36-dclm", "s-qwen3-8b-L36-dclm"
+R_FIT, S_FIT = arch.fits(MODEL)  # the lenses of record (local fit files)
 VARIANTS = ("S→S", "S→R", "R→S", "R→R")
 BANDS = [(max(lo, 1), hi) for lo, hi in arch.bands(MODEL)] + [(1, arch.text_config(MODEL).num_hidden_layers - 1)]  # from L1
 

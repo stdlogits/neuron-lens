@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from neuron_lens import arch
 from neuron_lens.catalog import kept
 from neuron_lens.corpus import lens_docs
 from neuron_lens.lenses import load_fits
@@ -28,7 +29,7 @@ from neuron_lens.layers import jvp, linearize
 from neuron_lens.transport import SKIP_FIRST
 
 MODEL = "Qwen/Qwen3-8B"
-S_FIT = "s-qwen3-8b-L36-dclm"
+S_FIT = arch.fits(MODEL)[1]  # the S-lens of record (a local fit file)
 N_TOKENS, N_DOCS, SEQ = 96, 4, 128
 LAYERS = (0, 1, 2, 5, 10, 15, 25)
 EPS = 0.01
