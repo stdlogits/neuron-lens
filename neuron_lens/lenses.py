@@ -4,6 +4,7 @@ imported only where a Drowse lens is read or written."""
 import contextlib
 import hashlib
 import os
+import re
 from pathlib import Path
 
 import torch
@@ -66,19 +67,23 @@ def merge(lenses: list):
 def load_lens(spec: str, model_id: str) -> dict | None:
     """A lens spec's Jacobians by layer: ``logit`` (``None``, the identity), ``J`` (Neuronpedia's
     J-lens), ``R`` (the default Drowse home's R-lens), ``R:<fit>`` (``data/lenses/<fit>``),
-    ``R:<fit1>+<fit2>`` (their prompt-weighted merge) or ``fit:<stem>[@mid]`` (an R-lens fit file
-    ``data/fits/<stem>.pt`` itself, both halves: its ``out`` target, from each layer's output, or
-    with ``@mid`` from each layer's MLP input, keyed by that layer) or ``hub[@mid]`` (the released
-    R-lens in ``stdlogits/rs-lenses``, ``12_release.py``: from each layer's output, the last
-    layer the identity, or from each MLP input) or ``record[@mid]`` (the R-lens of record, ``arch.fits``: the local fit
-    when it is here, else the release). ``logit``, ``J``, ``fit:``, ``hub`` and ``record`` need no Drowse."""
+    ``R:<fit1>+<fit2>`` (their prompt-weighted merge) or ``fit:<stem>[@mid][#even|#odd]`` (an R-lens fit file
+    ``data/fits/<stem>.pt`` itself, both halves or with ``#even`` / ``#odd`` one half of its documents, for a
+    split-half comparison: its ``out`` target, from each layer's output, or with ``@mid`` from each layer's MLP
+    input, keyed by that layer) or ``hub[@mid]`` (the released R-lens in ``stdlogits/rs-lenses``, ``12_release.py``:
+    from each layer's output, the last layer the identity, or from each MLP input) or ``record[@mid][#even|#odd]``
+    (the R-lens of record, ``arch.fits``: the local fit when it is here, else the release, which holds no halves).
+    ``logit``, ``J``, ``fit:``, ``hub`` and ``record`` need no Drowse."""
     if spec == "logit":
         return None
-    if spec.partition("@")[0] == "record":
+    base = re.split("[@#]", spec)[0]
+    if base == "record":
         from neuron_lens.arch import fits
         r = fits(model_id)[0]
         return load_lens(("hub" if r == "hub" else f"fit:{r}") + spec.removeprefix("record"), model_id)
-    if spec.partition("@")[0] == "hub":
+    if base == "hub":
+        if "#" in spec:
+            raise ValueError("the released R-lens holds no halves: fit it (02_fit.py) for a split-half comparison")
         from neuron_lens.arch import stem
         f = "r-lens/mid.pt" if spec.endswith("@mid") else "r-lens/lens.pt"
         return torch.load(hf_hub_download("stdlogits/rs-lenses", f"{stem(model_id)}/{f}"), map_location="cpu",
@@ -88,9 +93,10 @@ def load_lens(spec: str, model_id: str) -> dict | None:
                              map_location="cpu", weights_only=True)
         return payload["J"]
     if spec.startswith("fit:"):
-        stem, _, target = spec.removeprefix("fit:").partition("@")
+        spec, _, half = spec.removeprefix("fit:").partition("#")
+        stem, _, target = spec.partition("@")
         metas, acc = load_fits([FITS / f"{stem}.pt"], "R", model_id)
-        J = means(acc, metas[0], target or "out")
+        J = means(acc, metas[0], target or "out", HALVES[half])
         return {l: J[l] for l in range(J.shape[0])}
     if spec == "R":
         return load_r_lens(model_id, None)[0].jacobians
@@ -122,12 +128,15 @@ def load_fits(paths: list[Path], lens: str, model_id: str | None = None) -> tupl
     return metas, acc
 
 
-def means(acc: Accumulator, meta: dict, target: str) -> torch.Tensor:
-    """A fit's mean at ``target`` (``acc.mean``) by the model's layers, with the layers a lens moved in from its
-    fixed end doesn't reach read through the identity: past an R-lens's lower target (``02_fit.py --layers``,
-    the penultimate lens) the logit lens, up to the residual that follows; below an S-lens's later source
-    (``--source``) the embeddings. A whole fit is its mean."""
-    J = acc.mean(target)
+HALVES = {"": None, "even": 0, "odd": 1}
+
+
+def means(acc: Accumulator, meta: dict, target: str, half: int | None = None) -> torch.Tensor:
+    """A fit's mean at ``target`` (``acc.mean``, of one half of its documents if ``half``) by the model's layers,
+    with the layers a lens moved in from its fixed end doesn't reach read through the identity: past an R-lens's
+    lower target (``02_fit.py --layers``, the penultimate lens) the logit lens, up to the residual that follows;
+    below an S-lens's later source (``--source``) the embeddings. A whole fit is its mean."""
+    J = acc.mean(target, half)
     eye = torch.eye(J.shape[1], J.shape[2])
     want = meta["model_layers"] - (target == "out") if meta["lens"] == "R" else len(J)
     if len(J) < want:

@@ -10,8 +10,8 @@ catalog's kept tokens (with a fit's even and odd documents, exported with
 neurons and the persona experiment's known neurons, both poles, plain and layer-contrastive
 (z-scored) reads.
 
-    python scripts/checks/lens_compare.py --lenses logit,J,R:dclm [--layers 2,8,14,20,26,32] [--samples 4]
-    python scripts/checks/lens_compare.py --lenses R:dclm-even,R:dclm-odd,R:dclm,J
+    python scripts/checks/lens_compare.py --lenses logit,J,record [--layers 2,8,14,20,26,32] [--samples 4]
+    python scripts/checks/lens_compare.py --lenses record#even,record#odd,record,J
 """
 import argparse
 import itertools
@@ -31,7 +31,7 @@ MODEL = "Qwen/Qwen3-8B"
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lenses", default="logit,J,R:dclm")
+    ap.add_argument("--lenses", default="logit,J,record")
     ap.add_argument("--layers", default="2,8,14,20,26,32")
     ap.add_argument("--samples", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
