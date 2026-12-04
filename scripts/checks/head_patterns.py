@@ -26,7 +26,7 @@ sequences of ``REP_LEN`` (64) random kept tokens (``catalog.kept`` without speci
   ``HELPS``.
 
 Outputs: ``data/heads/<model>-ablate-copy.pt`` (``ablate_copy`` ``[layers, heads]``, ``base``, the
-clean loss, and ``meta``), read by ``head_circuits.py`` and ``head_media.py``; the summary in
+clean loss, and ``meta``), read by ``head_media.py``; the summary in
 ``data/summary/head_patterns_<model>.{log,json}``. Qwen3-8B on an M5 Max (MPS): 0.05-0.09 s a
 replayed layer, 1,152 heads in about 25 minutes (45 with the GPU shared); ``--heads`` takes a few
 seconds a head.
