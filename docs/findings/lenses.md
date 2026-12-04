@@ -121,6 +121,61 @@ Selective: the pole's rate in that slice is at least 10× every other slice's, a
 DCLM slice is a uniform sample; the zh slice is largely traditional script, code is Python only, and chat is one
 synthetic dataset.
 
+### §30. Where the R-lens ends
+
+**Setup.** On Qwen3-1.7B (28 layers), three R-lenses on the same 1,000 DCLM documents: the *whole-model* lens of the
+earlier releases (`02_fit.py --layers 28`, its target the last layer's output), the *penultimate* lens (`--layers 27`,
+its target the residual entering the last block, read by the model's own final norm and unembedding; split-half 0.06 or
+less at every layer), and the *composite*, the penultimate lens followed by the whole-model lens's map from that residual
+to the last layer's output, `J_whole[26] @ J_pen[L]` (the unembedding pulled back through the last block's averaged map;
+`checks/lens_ends.py`). Each ran the catalog's tests: `checks/reads_at_firings.py`, `checks/causal_lens.py score` (§3) and
+the share of Han characters in each pole's R reads, under the read metric `s² ⊙ c`; and 48 sampled poles were read by eye
+(`data/summary/lens_ends_sample_qwen3-1.7b.json`). Bands as the 1.7B's reads-at-firings summaries cut them (L0-L9,
+L10-L15, L16-L27).
+
+**The whole-model lens is the penultimate lens through one averaged map.** Averaging over positions factors across the
+last block: the composite sits 0.5-5.5% (Frobenius) from the whole-model lens at every layer, against 23-38% for the
+penultimate lens. It also scores as the whole-model lens does on every test below (`read_R` within 0.03 and `write_R`
+within 0.005 at every layer, steering's median r within 0.01, the same pooled shares, as much Han: 0.36-0.48 in
+`write_R_z` at L0-L15), and shares 7-10 of each sampled pole's top 10 write reads with it. So the last block's averaged map carries what tells the two apart, and no
+linear hybrid keeps the penultimate lens's reads with the whole-model lens's late steering.
+
+**By eye, the penultimate lens reads the same concepts in cleaner tokens,** and some noise reads turn legible (write and
+read reads, `_z`):
+
+| pole (fires on) | read | whole-model | penultimate |
+|---|---|---|---|
+| L4 n1675 − (titles of nobility) | write | 殿下, 陛下, 宫廷, 皇帝, 大臣, Duchess | 殿下, palace, lord, Prince, emperor, Baron |
+| L12 n5409 − (hedges: maybe, might) | read | basics, 等方面的, FAQs, 还有很多, Besides | basic, may, AM, include, especially |
+| L12 n2581 − (before `who`) | read | istrator, stown, incompetent, (handler | whom, Who, who, civilian |
+| L14 n3717 − (unclear, technical nouns) | read | 最佳, 因果, 維, 歐, _unc | Amb, Unc, sensible, doubts, pragmatic |
+
+From L16 the two mostly share 5-9 of their top 12.
+
+**The tests,** whole-model → penultimate (`data/summary/reads_at_firings_qwen3-1.7b-{whole,penultimate,composite}`,
+`causal_lens_ends_qwen3-1.7b`, `lens_ends_qwen3-1.7b`):
+
+| test | L0-L9 | L10-L15 | L16-L27 |
+|---|---|---|---|
+| `read_R` names the pole's exact drivers (share at 5% FDR) | 0.16 → 0.38 | 0.22 → 0.28 | 0.26 → 0.42 |
+| `write_R` promotes what follows a firing (share at 5% FDR) | 0.00 → 0.00 | 0.00 → 0.01 | 0.24 → 0.30 |
+| steering at 1×, median over layers of the median r (§3) | 0.55 → 0.55 | 0.80 → 0.78 | 0.97 → 0.96 |
+| Han characters in `write_R_z`'s top 16 (kept tokens: 0.20) | 0.35 → 0.09 | 0.42 → 0.12 | 0.26 → 0.20 |
+
+- **`write_R`'s gain sits where the motor band starts,** L17-L20 (0.01-0.22 → 0.09-0.35 of poles).
+- **Steering ties through L16** (within 0.02) and trails by 0.01-0.02 after; pooled over layers, the share of poles whose
+  read predicts their steering is 0.25 → 0.24 at 1× and 0.33 → 0.30 at 4× (the logit lens: 0.09). Steering runs through
+  the whole model, last block included, so late layers favour the whole-model lens by construction.
+- **The Han lean is in the layer-contrastive reads.** Raw `write_R` holds 0.18-0.35 Han under either lens; `write_R_z`
+  and `read_R_z` hold 0.31-0.46 under the whole-model lens at L0-L18 and 0.05-0.20 under the penultimate one, near the
+  kept tokens' 0.20 from L18.
+
+**Limits.** One model so far; the lenses of record are refitted to the penultimate layer for every model, and the same
+comparison on the larger ones goes here. Some of `read_R`'s gain may be the language shift where a pole's drivers are
+English; the reads that turn legible are not that. The S-lens is unchanged (seeded at the embeddings); an S-lens seeded
+at layer 1 and read against each token's mean residual there was tested beside it and not adopted (its gains rest mostly
+on that basis, and the footprints of every S read would need it).
+
 ## Open questions
 
 - What L2-L3 compute at position 0 (§2).
