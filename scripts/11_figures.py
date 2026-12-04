@@ -547,7 +547,7 @@ def fig_depth_map() -> None:
            "findings §3, §4, §7, §8; data/summary/reads_at_firings_qwen3-8b.json, causal_lens_qwen3-8b.json (steering)",
            f"The S-lens names the firing token for {100 * rows[0]['read_S']:.0f}% of L0's poles and {span('read_S', 1, 8)} at L1-L8. "
            f"The R-lens read of the input direction names exact drivers for {span('read_R', 13, 20)} of L13-L20's poles and "
-           f"{span('read_R', 21, 35)} from L21. The R-lens write predicts steering for 94-100% of random poles from L5. The token "
+           f"{span('read_R', 21, 35)} from L21. The R-lens write predicts steering for 95-100% of random poles from L5. The token "
            f"after a firing is a narrower target: at most {100 * max(r['write_R'] for r in rows[:23]):.0f}% of poles before L23 and "
            f"{span('write_R', 28, 30)} at L28-L30.")
 
@@ -655,8 +655,8 @@ def fig_steering() -> None:
            "log-probabilities; 32 random neurons a layer, both poles. Band: the R-lens's interquartile range.",
            "findings §3, §4; data/summary/causal_lens_qwen3-8b.json",
            "Median r between each lens's write read and the measured effect, by layer. Left, steering at 1× the "
-           "pole's typical activation: the R-lens reaches 0.45-0.50 at L4-L8 and 0.9 or more from L22, leads the "
-           "J-lens by up to 0.13 from L4 to L23, and the logit lens trails until about L20 (L8: 0.49 against 0.12). "
+           "pole's typical activation: the R-lens reaches 0.42-0.48 at L4-L8 and 0.9 or more from L23, leads the "
+           "J-lens by up to 0.13 from L3 to L17, and the logit lens trails until about L20 (L8: 0.48 against 0.12). "
            "Right, ablating the pole where it fires: far lower before L21, partly because this ran in bf16 and partly "
            "because a firing's effect depends on its context (figure 9).")
 
@@ -681,7 +681,7 @@ def fig_amplified() -> None:
            "steering effect. "
            "In context: of all poles, the share whose write promotes the token after their top firings, net of chance.",
            "findings §4; data/summary/causal_lens_qwen3-8b.json (steering), reads_at_firings_qwen3-8b.json (in context)",
-           "From L5, 94-100% of random poles' writes predict their steering effect; before L22, at most 4% of poles "
+           "From L5, 95-100% of random poles' writes predict their steering effect; before L22, at most 4% of poles "
            "promote what follows their own firings, rising to 31-32% at L28-L29. The same reads pass one test and not the "
            "other: a write's average push is what steering shows, and one firing's context decides the rest (figure 9).")
 
