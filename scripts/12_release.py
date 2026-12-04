@@ -68,17 +68,7 @@ from neuron_lens.rules import HALF_RULE_BETA
 from neuron_lens.lenses import means
 from neuron_lens.transport import SKIP_FIRST, Accumulator
 
-REPO = "stdlogits/rs-lenses"
-DATASET = "stdlogits/neuron-lens"
-V3 = "v3"  # the branch of REPO and DATASET that holds the Qwen3 family's 3.0 files until those repos become its own
-
-
-def homes(model: str) -> tuple[str, str, str | None]:
-    """``(lens repo, dataset, branch)`` the model's 3.0 files go to: its family's repos (``arch.family``), new and private
-    until the release; the Qwen3 family's are REPO and DATASET themselves at ``V3`` (they become its repos at the
-    release, so its unchanged files never move)."""
-    fam = arch.family(model)
-    return (REPO, DATASET, V3) if fam == "qwen3" else (f"{REPO}-{fam}", f"{DATASET}-{fam}", None)
+REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x repos; each model's 3.0 home (arch.homes)
 MODELS = ("Qwen/Qwen3-8B", "google/gemma-4-12B")  # the released models, in the cards' order
 # The Qwen3 family in the cards' order. Those not in MODELS (the ladder) have lenses and catalogs without labels; each card
 # has a section on them, listing those with a release record in data/summary/ (with ``configs``, a released catalog).

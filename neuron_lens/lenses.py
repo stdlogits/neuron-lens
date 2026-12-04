@@ -70,23 +70,25 @@ def load_lens(spec: str, model_id: str) -> dict | None:
     ``R:<fit1>+<fit2>`` (their prompt-weighted merge) or ``fit:<stem>[@mid][#even|#odd]`` (an R-lens fit file
     ``data/fits/<stem>.pt`` itself, both halves or with ``#even`` / ``#odd`` one half of its documents, for a
     split-half comparison: its ``out`` target, from each layer's output, or with ``@mid`` from each layer's MLP
-    input, keyed by that layer) or ``hub[@mid]`` (the released R-lens in ``stdlogits/rs-lenses``, ``12_release.py``:
-    from each layer's output, the last layer the identity, or from each MLP input) or ``record[@mid][#even|#odd]``
-    (the R-lens of record, ``arch.fits``: the local fit when it is here, else the release, which holds no halves).
-    ``logit``, ``J``, ``fit:``, ``hub`` and ``record`` need no Drowse."""
+    input, keyed by that layer) or ``hub[@mid]`` (the 2.x release's R-lens in ``stdlogits/rs-lenses``, the whole model:
+    from each layer's output, the last layer the identity, or from each MLP input) or ``home[@mid]`` (the R-lens of record
+    in the model's 3.0 home, ``arch.homes``: to the penultimate layer's output) or ``record[@mid][#even|#odd]`` (the
+    R-lens of record, ``arch.fits``: the local fit when it is here, else ``home``, which holds no halves). ``logit``,
+    ``J``, ``fit:``, ``hub``, ``home`` and ``record`` need no Drowse."""
     if spec == "logit":
         return None
     base = re.split("[@#]", spec)[0]
     if base == "record":
         from neuron_lens.arch import fits
         r = fits(model_id)[0]
-        return load_lens(("hub" if r == "hub" else f"fit:{r}") + spec.removeprefix("record"), model_id)
-    if base == "hub":
+        return load_lens((r if r in ("home", "hub") else f"fit:{r}") + spec.removeprefix("record"), model_id)
+    if base in ("hub", "home"):
         if "#" in spec:
-            raise ValueError("the released R-lens holds no halves: fit it (02_fit.py) for a split-half comparison")
-        from neuron_lens.arch import stem
+            raise ValueError("a released R-lens holds no halves: fit it (02_fit.py) for a split-half comparison")
+        from neuron_lens.arch import REPO, homes, stem
+        repo, _, rev = (REPO, None, None) if base == "hub" else homes(model_id)
         f = "r-lens/mid.pt" if spec.endswith("@mid") else "r-lens/lens.pt"
-        return torch.load(hf_hub_download("stdlogits/rs-lenses", f"{stem(model_id)}/{f}"), map_location="cpu",
+        return torch.load(hf_hub_download(repo, f"{stem(model_id)}/{f}", revision=rev), map_location="cpu",
                           weights_only=True, mmap=True)["J"]
     if spec == "J":
         payload = torch.load(hf_hub_download(NEURONPEDIA_REPO, NEURONPEDIA_FILES[model_id]),

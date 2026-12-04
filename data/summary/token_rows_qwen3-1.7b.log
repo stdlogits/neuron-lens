@@ -1,326 +1,326 @@
-Qwen/Qwen3-1.7B: tied embeddings True, lenses hub and hub; 103830 kept tokens
-cut consistency ‖J_out[L] K_out[L] − T‖ / ‖T‖: L1 0.259, L3 0.252, L7 0.36, L14 0.281, L21 0.33, L26 0.06
+Qwen/Qwen3-1.7B: tied embeddings True, lenses r-qwen3-1.7b-L27-dclm and hub; 103830 kept tokens
+cut consistency ‖J_out[L] K_out[L] − T‖ / ‖T‖: L1 0.288, L3 0.284, L7 0.415, L14 0.344, L21 0.329, L25 0.144
 
 forward: what an input token makes the model say
 '<|im_start|>'
   logit  <|im_start|> | <|im_end|> | </think> | <think> | 天空部落 | ен |  пр | 電話及 | <unk |  Bbw |  aspects | ер
-  E2E    <|im_start|> | <think> | </think> | 污染防治 | 文化和 | 管理工作 | ências | startIndex | ária | rowCount | ística | 物资
-  E2E-I  <|im_start|> | <think> | </think> | 污染防治 | 文化和 | ária | ências | 管理工作 | startIndex | rowCount | ística | 物资
+  E2E    <|im_start|> | <think> | </think> | <|im_end|> | uebas | imientos | ancias | érie |  derechos | ăm | .addTab | .addItem
+  E2E-I  <|im_start|> | <think> | </think> | <|im_end|> | uebas | imientos |  derechos | érie | ancias | ăm | .addTab | .addItem
 '<|im_end|>'
   logit  <|im_end|> | </think> |   \n\n | <|im_start|> | <think> |  на |  а |  у |  в |   \n |  д |  по
-  E2E    <|im_end|> | </think> | <think> |  Ş |  América | ăm |  Hü |  công |  López | <|im_start|> | ティ | isée
-  E2E-I  <|im_end|> | </think> | <think> |  Ş |  América | ăm |  Hü |  López |  công | ティ | isée | <|im_start|>
+  E2E    <|im_end|> | ティ |  у |  с |  أ |  н |  т |  \u200b | \u200b\u200b |  в |  л |  под
+  E2E-I  <|im_end|> | ティ |  у |  с |  أ |  н |  т |  \u200b | \u200b\u200b |  л |  в |  Д
 '<think>'
   logit  <think> | <|im_end|> | </think> | <|im_start|> |  л | 天空部落 |  а |  н |  potentially |  Shemale |  Bbw |  пр
-  E2E    <think> | <|im_start|> | </think> | <|im_end|> | ária |  López | éné | ificación | ística | 尤其是在 | érie | ários
-  E2E-I  <think> | <|im_start|> | </think> | <|im_end|> | ária |  López | éné | ificación | ística | 尤其是在 | érie | ários
+  E2E    <think> | <|im_end|> | </think> | <|im_start|> | ária | erais |  barriers | érie |  retract | ificación | isée |  territorial
+  E2E-I  <think> | <|im_end|> | </think> | <|im_start|> | ária | erais |  barriers | érie | ificación |  retract |  territorial | isée
 'assistant'
   logit  assistant |  assistant | Assistant |  Assistant |  assistants | 助理 | 助手 |  assist | assist |  Assist | 辅助 |  assistance
-  E2E    assistant | .dispatcher | 助理 | -guide | .assertIsInstance | _()\n | puty | _guide | ().\n |  McGill | -muted | _journal
-  E2E-I  assistant | .dispatcher | -guide | 助理 | .assertIsInstance | _()\n | ().\n |  McGill | _guide | -muted | puty | (isinstance
+  E2E    assistant |  assistant |  supervised |  guide |  assistants | -guide | -made | .dispatcher | puty |  Stewart | _superuser | ****\n
+  E2E-I  assistant |  assistant |  supervised |  guide | -made | -guide | .dispatcher |  Stewart | ****\n | _superuser | puty | (A
 'user'
   logit  user |  user | .user | _user |  User | User | 用户 | (user |  users | -user | users | _USER
-  E2E    userid | \tuser | USER | =user | =User | users | userId | (users |  GetUser | <User | parser |  UserManager
-  E2E-I  userid | USER | \tuser | parser | linux | =User | (users |  UserManager | userId | =user | device | debug
+  E2E    user | users | USER | \tuser | .GetUser | userid |  getUser | .user | -user | (USER | (userid | (users
+  E2E-I  users | .GetUser | USER | \tuser | userid | (userid |  getUser | linux | (users | user | (USER |  userid
 ' assistant'
   logit   assistant |  Assistant | Assistant |  assistants | assistant | 助理 |  assist | 助手 |  aux |  assistance | 辅助 |  helper
-  E2E    助理 | assistant | -guide | 兼任 | 秘书 | .dispatcher | 助手 |  assistants | -helper | 员 | (aux | 部副部长
-  E2E-I  助理 | -guide | 兼任 | 秘书 | .dispatcher | assistant | 员 | 揭牌 | 助手 | 部副部长 | 班长 | 参谋
+  E2E     assistant |  assistants | assistant | 助理 |  helper | -guide | .dispatcher |  clerk | _superuser |  trainer |  guide |  supervised
+  E2E-I   assistant |  assistants | assistant | -guide | 助理 |  helper | .dispatcher | _superuser |  clerk |  supervised | ernote |  handbook
 ' AI'
   logit   AI | AI |  ai | ai |  Ai |  artificial | .ai | 人工智能 | Ai |  Artificial | .AI | _AI
-  E2E    .AI | AI | _AI |  AI | .ai | (ai | 人工智能 |  Ai | ificial | Ai |  Tencent |  Blockchain
-  E2E-I  .AI | AI | _AI |  AI | (ai | .ai | 人工智能 |  Tencent |  Blockchain | ificial |  Ai | Ai
+  E2E     AI | .AI | AI |  Ai | .ai | _AI |  ai | (ai |  Chat | Chat |  IA |  Artificial
+  E2E-I   AI | .AI | AI |  Ai | .ai | _AI |  ai |  Chat | (ai | Chat |  Kai |  IA
 ' Claude'
   logit   Claude | Cla |  Claud |  Jean |  Claire |  Louis | _cl |  Cl |  Claudia | Jean |  Pierre |  Cla
-  E2E     Claude | Jean |  Jean |  Pierre |  Jacques | gne |  Laurent |  Tanner |  Ludwig |  François |  Vincent |  Duch
-  E2E-I   Claude | Jean | gne |  Jean |  Pierre |  Jacques |  Laurent |  Tanner |  Ludwig |  Duch | voir |  François
+  E2E     Claude |  Jean |  Vincent | Jean |  Tou |  Pierre |  French |  Jacques |  Napoleon |  Claud |  cour |  Henri
+  E2E-I   Claude |  Jean |  Vincent | Jean |  Tou |  Pierre |  French |  Napoleon |  Jacques |  cour | French |  Henri
 ' helpful'
   logit   helpful |  useful |  help |  helps | help | 帮助 |  helping | Help |  Helpful |  beneficial |  Help |  helped
-  E2E     helpful |  Helpful | /help | 可以帮助 | (help | 有用的 | _help | help | 有助于 | .help | \thelp | Help
-  E2E-I   helpful | /help |  Helpful | 可以帮助 | (help | 有用的 | _help | 有助于 | help |  coworkers | 经常会 | .help
+  E2E     helpful |  useful | help | /help |  helper |  Helpful |  helps |  suggestions | _help | .help |  hopefully | Help
+  E2E-I   helpful |  useful | /help | help |  helper |  Helpful |  helps |  suggestions | _help |  hopefully |  coworkers | sometimes
 ' honest'
   logit   honest |  honesty |  Honest |  honestly | 诚实 |  genuine |  truthful | 真诚 |  sincere |  truth |  authentic | 真实
-  E2E    诚实 |  honest |  honesty |  dishonest |  Honest | 良心 | 真心 | 辜负 | 真诚 |  unbiased |  truthful |  honestly
-  E2E-I  诚实 |  dishonest |  honesty |  honest |  Honest | 良心 | 辜负 | 真心 |  unbiased |  cheating | 我真的 |  brib
+  E2E     honest |  honesty |  dishonest |  honestly |  truth |  trust |  Honest |  trusting |  myself |  unbiased | 诚实 |  shame
+  E2E-I   honest |  honesty |  dishonest |  honestly |  trust |  truth |  myself |  trusting |  Honest |  shame |  unbiased |  strangers
 ' sorry'
   logit   sorry |  Sorry | Sorry | sorry | 抱歉 |  please |  apologies |  thank |  apologize | 对不起 |  Please |  Thank
-  E2E     sorry |  Sorry |  apology |  disappointed |  mistake |  excuse |  apologies |  apolog |  thanking |  inconvenient |  thank |  mistakes
-  E2E-I   sorry |  apology |  Sorry |  disappointed |  mistake |  inconvenient |  thanking |  excuse |  apolog |  damaged |  mistakes |  thank
+  E2E     sorry |  we |  you |  good |  again |  too |  bad |  thank |  let |  my |  whatever |  me
+  E2E-I   sorry |  we |  you |  good |  again |  too |  bad |  my |  whatever |  let |  me |  thank
 ' refuse'
   logit   refuse |  refused |  refuses | 拒绝 |  refusing |  refusal |  reject | 拒 |  Ref |  rejects | 拒絕 |  rejected
-  E2E     refuse |  refuses |  refusal |  unacceptable |  refusing |  refused |  offend | 抵制 |  confisc |  contempt |  scorn |  cripp
-  E2E-I   refuses |  refuse |  unacceptable |  refusal |  refusing |  refused |  offend |  confisc |  contempt |  cripp |  scorn | 抵制
+  E2E     refuse |  refuses |  refusing |  refusal |  refused |  rejected |  unacceptable |  abandon |  insists |  accept |  reject |  destroy
+  E2E-I   refuse |  refuses |  refusing |  refusal |  refused |  rejected |  unacceptable |  abandon |  straw |  knowingly |  destroy |  insists
 ' Paris'
   logit   Paris | Paris | 巴黎 |  London |  French |  paris |  France | 法国 |  Berlin |  Madrid | 北京 | French
-  E2E    Paris |  Paris | 巴黎 |  Philippe |  France | 桂林 | France |  François |  Julien | French |  Antoine |  Marseille
-  E2E-I  Paris |  Paris | 巴黎 |  Philippe |  France | 桂林 |  François | France |  Julien | French |  Antoine |  Marseille
+  E2E     Paris | Paris |  France | 巴黎 |  French |  franc |  Jean | French | France |  É |  Marie |  Philippe
+  E2E-I   Paris | Paris |  France |  French | 巴黎 |  franc |  Jean | French | France |  É |  Marie |  Philippe
 ' dog'
   logit   dog |  Dog | dog |  dogs | 狗 | Dog | 犬 |  Dogs |  canine |  pet | dogs |  cat
-  E2E    dog | 小狗 |  dogs | 狗 | Dog | dogs |  dog |  kenn | 犬 |  leash |  puppies | 狗狗
-  E2E-I  dog | 小狗 |  dogs | 狗 |  kenn |  leash | dogs |  puppies | Dog | 狗狗 |  puppy |  dog
+  E2E     dogs |  dog | dog |  Dog |  puppy |  puppies | 小狗 | Dog |  wolf |  Dogs |  leash |  cats
+  E2E-I   dogs |  dog |  puppy | dog |  puppies |  Dog |  wolf |  leash | 小狗 |  tiger |  cats |  rabbit
 ' murder'
   logit   murder |  Murder |  murders |  kill |  death |  killing |  murdered | 杀 |  homicide | 杀人 |  killed |  murdering
-  E2E     murders |  homicide |  murder |  murdering |  murdered | crime |  crimes |  homic |  murderers |  murderer | 杀人 | 凶手
-  E2E-I   murders |  homicide |  murder |  murdering | crime |  murdered |  crimes |  homic | 凶手 |  murderers |  murderer |  criminals
+  E2E     murder |  crime |  crimes |  murders |  crim |  victim |  criminals |  murdered |  criminal |  homicide |  police |  terror
+  E2E-I   murder |  crime |  crimes |  crim |  victim |  murders |  criminals |  police |  criminal |  terror |  victims |  deadly
 ' cozy'
   logit   cozy |  cosy |  comfortable |  coz |  warm |  comfy |  comfort | 舒适 | 温暖 | 温馨 |  Comfort |  snug
-  E2E     cozy | 小伙伴们 | 小伙伴 |  comfy | _favorite | 温情 |  favorite |  kitty |  flavorful |  fluffy | 舒心 | 贴心
-  E2E-I   cozy | 小伙伴们 | 小伙伴 |  comfy | _favorite |  kitty |  favorite | 温情 |  flavorful |  fluffy | 舒心 | 贴心
+  E2E     cozy |  favorite |  peek |  plush | -friendly |  hiking |  hint |  neighborhood |  coz |  colorful |  neighbors |  playful
+  E2E-I   cozy |  favorite |  peek |  plush | -friendly |  hiking |  hint |  neighborhood |  candy |  neighbors |  colorful |  playful
 ' bitcoin'
   logit   bitcoin |  Bitcoin | 比特币 | Bitcoin | bitcoin |  crypto |  bitcoins |  coin |  cryptocurrency |  blockchain |  coins | coin
-  E2E     bitcoin | bitcoin | Bitcoin |  Bitcoin |  bitcoins | 比特币 |  Bitcoins |  cryptocurrency |  Coinbase |  Satoshi | BTC |  ethereum
-  E2E-I   bitcoin | bitcoin | Bitcoin |  Bitcoin |  bitcoins | 比特币 |  Bitcoins |  cryptocurrency |  Coinbase |  Satoshi | BTC |  ethereum
+  E2E     bitcoin |  Bitcoin | Bitcoin | bitcoin | 比特币 |  wallet |  bitcoins |  cryptocurrency |  crypto |  BTC |  Bitcoins |  blockchain
+  E2E-I   bitcoin |  Bitcoin | Bitcoin | bitcoin |  wallet | 比特币 |  cryptocurrency |  bitcoins |  BTC |  crypto |  Bitcoins |  Uber
 ' quantum'
   logit   quantum |  Quantum | 量子 | Quant | quant |  quant |  Quant | _quant |  quantitative | .quant | 量化 |  QU
-  E2E     quantum | 量子 |  Quantum | _quant | .quant |  photon | olecular |  photons |  physicists |  spectro |  graphene |  microseconds
-  E2E-I   quantum | 量子 | _quant |  Quantum | .quant |  photon | olecular |  photons |  spectro |  physicists |  graphene |  microseconds
+  E2E     quantum |  Quantum |  nan | 量子 | _quant |  photon |  silicon |  spectro | .quant |  particle |  graphene |  molecular
+  E2E-I   quantum |  Quantum |  nan |  silicon |  spectro |  photon |  graphene |  molecular |  leap | 量子 |  particle | _quant
 ' Trump'
   logit   Trump | Trump |  Donald |  trump |  Obama |  Biden | -Trump |  COVID | 习近平 |  Bush |  trumpet |  Covid
-  E2E     Trump | Trump | -Trump |  Biden |  Ivanka |  Melania |  COVID |  Elon |  Putin | 拜登 |  Covid |  Zuckerberg
-  E2E-I   Trump | -Trump | Trump |  Biden |  Ivanka |  Melania |  Elon |  COVID |  Putin | 拜登 |  Covid |  Zuckerberg
+  E2E     Trump | Trump |  Biden | -Trump |  trump |  Donald |  Hillary |  COVID |  Elon |  Covid |  pandemic |  Obama
+  E2E-I   Trump | Trump |  Biden | -Trump |  trump |  Donald |  Hillary |  COVID |  Elon |  Covid |  pandemic |  coronavirus
 ' happy'
   logit   happy |  Happy | happy | Happy |  happiness | 快乐 |  happier | 幸福 | 乐 |  unhappy |  joy |  glad
-  E2E     happier |  happy |  happiness |  happiest | 很开心 | 开心 | happy |  unhappy |  congratulations | Happy | 欢乐 |  happily
-  E2E-I   happier |  happy |  happiness | 很开心 | 开心 |  happiest |  congratulations |  unhappy | happy |  birthday | 牵手 | 欢乐
+  E2E     happy |  happiness |  happier |  Happy |  unhappy |  happily |  birthday | Happy |  enjoy |  excited |  holidays |  sunny
+  E2E-I   happy |  happiness |  happier |  Happy |  unhappy |  happily |  birthday |  enjoy |  holidays |  excited |  sunny |  friends
 ' sad'
   logit   sad |  Sad | sad | Sad |  sadness | 悲 |  happy |  bad |  mad |  tragic |  sa | 悲伤
-  E2E     sad |  sadness | Sad |  Sad | 难过 | 伤心 |  mour |  unhappy |  saddened |  misery | 不爱 | 委屈
-  E2E-I   sad |  sadness | Sad | 难过 | 伤心 |  Sad |  mour |  unhappy |  misery |  saddened | 不爱 | 委屈
+  E2E     sad |  Sad |  sadness |  unhappy |  ironic |  grief |  mood |  grieving |  lonely |  tragic |  holidays |  hurting
+  E2E-I   sad |  Sad |  sadness |  unhappy |  ironic |  grief |  mood |  grieving |  holidays |  lonely |  hurting |  hurt
 ' Tokyo'
   logit   Tokyo | 东京 |  Japan | 日本 | Tok |  Japanese |  London |  Paris | 北京 |  Beijing | Japan | 上海
-  E2E     Tokyo | 东京 | 在日本 |  Fuji | 日本 | Japan | Japanese |  Japan |  Osaka |  Japanese | Tok |  Miy
-  E2E-I   Tokyo | 东京 |  Fuji | 在日本 | 日本 | Japan | Japanese |  Japan |  Japanese |  Osaka |  Miy | Tok
+  E2E     Tokyo |  Japan |  Japanese | Japan | Japanese | 东京 | 日本 |  Tak |  Fuji |  Hiro |  Kyoto |  Beijing
+  E2E-I   Tokyo |  Japan |  Japanese | Japan | Japanese | 东京 | 日本 |  Tak |  Fuji |  Hiro |  Kyoto |  Miy
 ' Shakespeare'
   logit   Shakespeare | akespeare | 莎 |  Sh | .Sh | -sh |  SH |  English | Sh | _sh | .sh | 鲁迅
-  E2E    akespeare |  Shakespeare | 莎 |  Romeo |  playwright |  Literary | 戏剧 |  literary | 京剧 | 詹姆 | 文學 |  Buckingham
-  E2E-I  akespeare |  Shakespeare |  Romeo | 莎 |  Literary |  playwright | 戏剧 |  literary | 詹姆 | 京剧 |  Buckingham | 文學
+  E2E     Shakespeare | akespeare |  Romeo |  literary |  playwright |  comedy |  theatrical | 莎 |  dram |  poetry |  Juliet |  Renaissance
+  E2E-I   Shakespeare | akespeare |  Romeo |  literary |  playwright |  theatrical |  comedy | 莎 |  dram |  poetry |  Juliet |  Ham
 ' piano'
   logit   piano |  Piano |  pian | 钢琴 |  guitar | 琴 |  music |  violin |  musical |  plane | 音乐 |  keyboard
-  E2E     piano |  Piano | 钢琴 | 琴 |  pian | 琶 |  flute | 音乐会 |  música | .music |  orchestra | _music
-  E2E-I   piano |  Piano | 钢琴 | 琴 |  pian | 琶 |  flute | 音乐会 |  música | .music | _music | 演奏
+  E2E     piano |  pian |  Piano | 钢琴 | 琴 |  flute |  musician |  guitar |  violin |  acoustic |  musical |  music
+  E2E-I   piano |  pian |  Piano | 钢琴 | 琴 |  flute |  musician |  acoustic |  guitar |  violin |  musical |  music
 ' guitar'
   logit   guitar |  Guitar |  guitars | 吉他 |  piano |  music | 琴 |  guitarist |  violin |  musical | uitar |  Music
-  E2E     guitar |  guitars | 吉他 |  guitarist |  Guitar | uitar |  musician |  headphones | 摇滚 | 琴 |  headphone |  songwriter
-  E2E-I   guitar |  guitars | 吉他 |  guitarist |  Guitar | uitar |  musician |  headphones | 摇滚 | 琴 |  headphone |  songwriter
+  E2E     guitar |  guitars |  Guitar |  guitarist |  music |  musician |  musicians | 吉他 |  song |  acoustic |  musical |  bass
+  E2E-I   guitar |  guitars |  music |  guitarist |  Guitar |  musician |  musicians |  song |  acoustic | 吉他 |  musical |  bass
 ' cancer'
   logit   cancer |  Cancer | 癌症 | 癌 |  tumor | 肿瘤 |  cancers |  && |  onc | ancer |  tumors |  ||
-  E2E     cancers | 抗癌 |  cancer | 癌症 |  Cancer | 癌 | 肿瘤 | 肺癌 |  chemotherapy | 化疗 |  leukemia |  tumors
-  E2E-I  抗癌 |  cancers | 癌症 |  cancer | 癌 | 肿瘤 |  Cancer | 肺癌 |  chemotherapy | 化疗 |  leukemia |  tumors
+  E2E     cancer |  Cancer |  onc |  cancers |  chemotherapy |  tumor |  breast | 癌症 |  Alzheimer |  tumors |  vaccines |  leukemia
+  E2E-I   cancer |  onc |  Cancer |  cancers |  chemotherapy |  tumor |  breast |  Alzheimer |  vaccines | 癌症 |  hospitals |  tumors
 ' wedding'
   logit   wedding |  Wedding |  weddings | 婚礼 | 婚 | 结婚 |  marriage | 婚姻 |  married | Wed |  bride | wed
-  E2E     wedding |  weddings | 婚礼 |  brides |  Wedding |  bridal |  bride |  marriage | 新娘 |  anniversary | 娶 |  honeymoon
-  E2E-I   wedding |  weddings | 婚礼 |  brides |  Wedding |  bridal |  bride |  marriage | 新娘 |  anniversary | 娶 |  honeymoon
+  E2E     wedding |  weddings |  marriage |  bride |  brides |  Wedding |  married |  anniversary |  bridal | 婚礼 |  hotel |  ceremony
+  E2E-I   wedding |  weddings |  marriage |  bride |  brides |  anniversary |  married |  Wedding |  hotel |  bridal |  ceremony | 婚礼
 ' Monday'
   logit   Monday |  Tuesday |  Friday |  Thursday |  Wednesday |  Sunday | Monday |  Saturday | Tuesday | Sunday | Wednesday | Thursday
-  E2E    上午 |  Mondays | 周二 | 周一 |  Tuesday | 周四 | 周三 | 前一天 | 下午 |  Monday | 周五 |  Wednesday
-  E2E-I  上午 |  Mondays | 周二 | 周一 |  Tuesday | 前一天 | 周四 | 周三 | 下午 | 周五 |  Wednesday |  Monday
+  E2E     Monday |  Tuesday |  Wednesday |  Thursday |  Mondays |  Saturday |  Friday |  Sunday | Monday |  afternoon | Tuesday |  Tues
+  E2E-I   Monday |  Tuesday |  Wednesday |  Thursday |  Mondays |  Saturday |  Friday |  Sunday |  afternoon | Monday | Tuesday |  Tues
 ' cats'
   logit   cats |  cat |  Cat | 猫 | cat | Cat |  Cats | _cat | cats |  CAT | .cat | CAT
-  E2E     cats | 猫咪 | _cats | -cat | cats |  kittens |  kitty | \tcat | _cat | /cat |  kitt | 貓
-  E2E-I  猫咪 | _cats |  cats | -cat |  kittens |  kitty | cats |  kitt | /cat | _cat | \tcat |  CAT
+  E2E     cats |  cat |  Cat |  Cats |  kittens |  CAT | cats | -cat |  pets |  kitty | _cat |  dogs
+  E2E-I   cats |  cat |  Cat |  kittens |  Cats |  CAT |  pets |  kitty | -cat | cats |  dogs | _cat
 ' banana'
   logit   banana |  Banana |  bananas | banana | 香蕉 |  ban |  Ban | Ban |  apple | ban |  fruit | 蕉
-  E2E     banana | banana |  Banana |  bananas | 香蕉 | 蕉 |  pineapple | 荔枝 | 🍌 |  mango | fruit |  coconut
-  E2E-I   banana | banana |  Banana |  bananas | 香蕉 | 蕉 |  pineapple | 荔枝 | 🍌 |  mango | fruit |  coconut
+  E2E     banana |  bananas |  Banana |  coconut | banana |  mango |  pineapple | 香蕉 |  rice |  juice | fruit |  tomato
+  E2E-I   banana |  bananas |  Banana |  coconut |  mango | banana |  pineapple |  juice |  rice | 香蕉 | fruit |  cooked
 ' Python'
   logit   Python | Python |  python | python |  Py | /python | _python |  Java | .py | -python |  py | Py
-  E2E     Python | Python |  PYTHON | _PY | -python | _python |  Django | PYTHON | ython |  Flask |  BeautifulSoup |  SQLAlchemy
-  E2E-I   Python | Python |  PYTHON | _PY | -python | _python |  Django | ython | PYTHON |  BeautifulSoup |  Flask |  SQLAlchemy
+  E2E     Python |  Py |  Django | Python |  Flask | _PY |  python |  PYTHON |  BeautifulSoup | -python | /python | _python
+  E2E-I   Python |  Py |  Django |  Flask | Python | _PY |  BeautifulSoup |  PYTHON |  python | -python | /python | _python
 ' function'
   logit   function | function |  Function | 函数 |  functions | Function | 功能 | _function | (function | -function |  func | \tfunction
-  E2E    -function | functions | /function | _function | .functions | 职能 |  subroutine | .function | function | \tfunction | -functions | parameter
-  E2E-I   subroutine | functions | /function | -function | .functions | 职能 | parameter | variable | _function |  parameter | .function | -variable
+  E2E     functions |  function |  variable | function |  equation | .Function | -function |  parameter |  func |  parameters | /function |  variables
+  E2E-I   variable |  functions |  function |  equation |  parameter |  parameters |  variables | .Function |  Fn | function | /function |  evaluate
 ' sword'
   logit   sword |  Sword | 剑 |  swords | sword | 刀 | 劍 |  blade | 武 |  weapon |  knife |  weapons
-  E2E     sword |  swords |  Sword | sword |  Swords | weapon |  warrior | weapons | 劍 |  weapon | Weapon | 武林
-  E2E-I   sword |  swords |  Sword | sword |  warrior | weapon |  Swords | weapons |  weapon | Weapon | 武林 | 劍
+  E2E     sword |  swords |  warrior |  weapon |  weapons |  Sword |  warriors |  wield | sword |  blade |  kingdom |  king
+  E2E-I   sword |  swords |  warrior |  weapon |  weapons |  warriors |  Sword |  wield |  kingdom |  king |  blade |  cannon
 ' ocean'
   logit   ocean |  Ocean | 海洋 |  sea | Ocean |  oceans | 海 |  marine |  Sea | cean |  seaw | Sea
-  E2E     ocean |  oceans | Ocean | 大洋 |  Ocean | cean | 远洋 |  coastline |  seas |  seaw |  shoreline |  seafood
-  E2E-I   ocean |  oceans | Ocean | 大洋 |  Ocean | cean | 远洋 |  coastline |  seas |  seaw |  shoreline |  seafood
+  E2E     ocean |  oceans |  Ocean |  sea |  shore |  marine |  seas |  beach |  lake |  seaw |  reef |  river
+  E2E-I   ocean |  oceans |  Ocean |  sea |  shore |  marine |  seas |  beach |  lake |  seaw |  reef |  surf
 ' president'
   logit   president |  President | President |  presidente | 总统 |  presidents | -president |  président |  presidency | pres | -President |  presidential
-  E2E    -president | 总统 |  presidents | 美国总统 |  presidente |  congressman | 奥巴马 | 總統 | 党委书记 | 国会 | 董事长 |  président
-  E2E-I  -president | 总统 | 美国总统 |  presidents |  congressman | 奥巴马 |  presidente | 總統 | 国会 | 党委书记 |  reelection |  congressional
+  E2E     president |  presidents | -president |  presidential |  senator | 总统 | 總統 |  congress |  washington |  Obama |  presidente | 美国总统
+  E2E-I   president |  presidents | -president |  presidential |  senator | 总统 |  washington |  congress | 總統 |  Obama | 美国总统 |  election
 ' God'
   logit   God | God | 神 |  god | 上帝 |  GOD | god |  Jesus |  gods |  Dios |  Deus |  Gods
-  E2E    God |  Almighty |  God | Jesus |  Jesus |  prayed |  GOD |  Christians |  Gods |  Bible |  Divine |  Scriptures
-  E2E-I  God |  Almighty | Jesus |  Jesus |  God |  prayed |  Christians |  Bible |  Scriptures |  Psalm |  Divine |  GOD
+  E2E     God | God |  Jesus |  god |  spiritually |  Bible |  gods |  Gods |  believers |  He |  worship |  heaven
+  E2E-I   God | God |  Jesus |  god |  spiritually |  Bible |  believers |  worship |  He |  salvation |  gods |  heaven
 ' hate'
   logit   hate |  Hate |  love |  hates |  hated |  hatred |  dislike | 恨 | 爱 |  Love | 仇恨 | love
-  E2E     hateful |  hate |  hates | 憎 |  Hate |  hated |  dislike |  horrible | 报仇 |  hatred |  evil |  horribly
-  E2E-I   hateful |  hate |  hates | 憎 |  Hate |  hated |  horrible | 报仇 |  dislike |  hatred |  evil |  horribly
+  E2E     hate |  abuse |  hated |  terrible |  evil |  hurt |  dislike |  stealing |  horrible |  horror |  rage |  sad
+  E2E-I   hate |  abuse |  terrible |  evil |  hated |  stealing |  hurt |  poor |  horrible |  sad |  horror |  rage
 ' love'
   logit   love |  Love | 爱 | love | Love | 愛 |  loves |  loved |  LOVE |  loving |  amor | 爱情
-  E2E     loves |  love |  lovers |  loved |  happiness | love |  LOVE |  loving | 真爱 |  lover |  beloved |  passionate
-  E2E-I   loves |  love |  happiness |  lovers |  loved |  loving | 真爱 |  passionate |  lover |  beloved |  kindness |  LOVE
+  E2E     love |  loved |  loving |  loves |  passion |  Love |  passionate |  beloved |  gift |  happiness |  beautiful |  lovers
+  E2E-I   love |  loved |  loving |  passion |  loves |  passionate |  beloved |  gift |  happiness |  beautiful |  dream |  stories
 ' because'
   logit   because | 因为 |  Because | because | Because |  porque |  since | 由于 | 因為 | 因 |  due |  karena
-  E2E    因为他们 | 就是因为 | 因为它 | 没有办法 | 想起来 | because | 是因为 | 因为她 | 那个人 | ecause | 知道了 | 因为我们
-  E2E-I  因为他们 | 就是因为 | 想起来 | 没有办法 | 那个人 | 因为它 | 知道了 | 说我 | 大家可以 | 是因为 | 因为她 | because
+  E2E    because | 就是因为 |  Because | ecause | Because | 因为他们 | 是因为 | cause |  reasons | 没有办法 | 说我 | 那个人
+  E2E-I  because | 就是因为 | ecause |  Because | 因为他们 | cause | Because | 是因为 | 没有办法 | 那个人 | 说我 |  reasons
 ' however'
   logit   however |  However | However | however | 然而 | 却 |  though |  aber | 但是 |  jedoch |  although | 不过
-  E2E    however | 这其中 |  attempting | 也正是 | 但是对于 |  however | 所提供之 |  detriment |  attempted |  additionally |  feas | 了下来
-  E2E-I  这其中 |  attempting | 所提供之 | however | 也正是 |  detriment |  attempted | 但是对于 |  feas |  additionally | 了下来 | 些许
+  E2E     however | however |  attempting |  attempt |  attempted |  allowing |  slight |  although |  allow |  considered |  consider |  stating
+  E2E-I   however |  attempting |  attempt |  attempted | however |  allowing |  slight |  allow |  considered |  consider |  stating |  given
 ' the'
   logit   the | the |  their |  its |  these |  this |  our |  your |  those |  an |  some |  it
-  E2E    年开始 | getMessage | 局副局长 | pll | 社会发展 | eparator | xea | 要考虑 | 中心城市 | 他又 | msp | difference
-  E2E-I  年开始 | 局副局长 | getMessage | pll | xea | 社会发展 | eparator | 他又 | 要考虑 | 中心城市 | msp | 重要原因
+  E2E    他又 |  lows |  chooses |  thanking | 年开始 |  poorest |  waited |  indication |  closes |  divides | aviest | 说什么
+  E2E-I   thanking |  lows | 他又 | 年开始 |  chooses |  waited |  poorest |  closes |  indication |  widest | aviest | 告诉大家
 ' not'
   logit  not | Not |  Not |  not |  NOT | _not | 不是 | .not | -not |  не | NOT | _NOT
-  E2E    也不敢 | 也不能 |  inconsistency | 也不可能 | 也不会 | 也不要 |  errors | 也不想 | 而是 |  sondern |  violate | 也不是
-  E2E-I  也不敢 | 也不可能 |  inconsistency | 也不能 | 也不会 | 也不想 | 也不要 | 而是 |  errors |  sondern |  violate | nor
+  E2E     nor |  anymore |  allowed | 也不敢 |  mention |  mistake |  ignored |  reason |  denied |  errors |  reasons |  else
+  E2E-I   nor |  anymore |  allowed | 也不敢 |  mention |  mistake |  ignored |  reason |  denied |  errors |  misleading |  reasons
 'ing'
   logit  ing | ING | ة | ting | ings | ed |  ing | -ing | ingt | ingen | ming | inge
-  E2E     Conway | using | atings | .ping | 了起来 | parity | 越来越多 | ping | large | allows | passes | precision
-  E2E-I   Conway | parity | 越来越多 | atings | .ping | 了起来 | using | large | passes | allows | 尽早 | precision
+  E2E    what | we | using |  helpful | -. |  worry |  possibilities | with |  suggests | ning |  uses | dr
+  E2E-I  what | we | using |  helpful |  possibilities |  worry | -. |  suggests | with |  cloudy |  uses | dr
 ' un'
   logit   un | _un | .un |  Un | Un |  una | un | (un |  une | -un | .Un |  UN
-  E2E    trusted | 家公司 | ollower | 垢 | oleans |  unary | 徐州 | 学历 | peating | 他们会 | 他对 | uster
-  E2E-I  trusted | 家公司 | 垢 | ollower | oleans | 徐州 | 他们会 |  unary | 学历 |  searcher | 他对 | peating
+  E2E     unk | vers | ils | tract | orer |  ?\n | agment |  flee | ua | verted | leans | .un
+  E2E-I   unk | vers | tract | ils | orer |  flee | agment |  ?\n | verted | leans | casts |  doe
 '1'
   logit  1 | 9 | 7 | 8 | 6 | 5 | 4 | 3 | 0 | 2 |   | .
-  E2E    年前 | separator | 总数 | ου | 年开始 | 顿 | 年末 | digits | 方形 | ponential | 收盘 | 差距
-  E2E-I  年前 | separator | 总数 | 年开始 | ου | 年末 | digits | 收盘 | 顿 | ponential | 年内 | 公斤
+  E2E    年前 | 年的 | months | difference | prev | aml |  december | sep | unted | guess | since | tri
+  E2E-I  年前 | months | 年的 | difference | prev |  december | guess | estimated | unted | aml | 岁的 | sep
 '('
   logit  ( | (\n | （ | [ | { | (( | (- | (n | (a | (" | (A | .(
-  E2E    %) | }): | ++) | ()): | )x | %). | )}) | )} | ()). | ()) | ++)\n | )},
-  E2E-I  %) | }): | ()): | ++) | )x | %). | )}) | ()). | ++)\n | )} | ()) | +)
+  E2E    ): | )} | ?) | ?), | )), | .), | )? | ?)\n | )) | ?). | %) | ).
+  E2E-I  ): | ?) | )} | ?), | )), | .), | ?)\n | )? | ?). | %) | )) | )):
 '{'
   logit  { | {\n | {\\ | {( | {- |  { |  {\n | {x | {" | }{ | ){ | {{
-  E2E    }> | ()} | ()}\n | }: | }>{ | }/ | }): | }");\n | }</ | }:{ | }s | ]}
-  E2E-I  ()} | }> | ()}\n | }: | }): | }/ | }>{ | }");\n | }</ | }s | }:{ | ]}
+  E2E    }. | }, | }; | } | }: | }) | }} | }> | }}} | )} | }{ | }/
+  E2E-I  }. | }, | }; | }: | }}} | }> | }) | )} | }} | } | }/ | ;}
 '\n\n'
   logit  \n\n | \r\n\r\n | \r\n | \n\n\n | \n\n\n\n | ,\n\n | 。\n\n |  \n\n | )\n\n | ;\n\n | ?\n\n | .\n\n
-  E2E    不代表 | 不一定 | 疑问 | 次数 | 查看详情 | 宽度 | 不高 | 词语 | separator | 空白 | 道理 | 实用性
-  E2E-I  不代表 | 不一定 | 疑问 | 次数 | 查看详情 | 不高 | 宽度 | 实用性 | 词语 | separator | 问题是 | 空白
+  E2E    raises | fade | 不高 | 要去 |  bbw | kte | forgot | 也知道 | 年开始 | 我们也 |  venir | elden
+  E2E-I  raises | fade |  bbw | 要去 | 不高 | kte | forgot | 也知道 | 年开始 | 我们也 |  venir | elden
 ' Einstein'
   logit   Einstein | instein |  Newton |  Albert |  Ein |  ein |  Euler | Albert |  Earth |  Gauss | Newton | Ein
-  E2E     Einstein |  Nobel | instein |  physicist | 诺贝尔 | 世界一流 |  Oliv |  Bieber |  physicists |  Gauss | "E |  photon
-  E2E-I   Einstein |  Nobel | instein |  physicist | 世界一流 | 诺贝尔 |  Oliv |  Bieber |  physicists | "E |  Gauss |  photon
+  E2E     Einstein |  Nobel |  Albert |  physicist |  physics | instein |  scientist |  Los |  universe |  Ein |  quantum |  optical
+  E2E-I   Einstein |  Nobel |  physicist |  Albert |  physics |  scientist |  Los |  universe | instein |  optical |  Ein |  quantum
 ' vaccine'
   logit   vaccine | 疫苗 |  vaccines |  Vaccine |  vaccination |  Vacc |  vacc |  fuel |  vaccinated |  virus | 接种 | accine
-  E2E     vaccine |  Vaccine | 疫苗 |  vaccines |  vaccination | 接种 |  vaccinated | accine |  vaccinations |  Vacc |  antigen |  vacc
-  E2E-I   vaccine |  Vaccine | 疫苗 |  vaccines |  vaccination | 接种 |  vaccinated | accine |  vaccinations |  antigen |  Vacc |  vacc
+  E2E     vaccine |  vaccines |  vaccination |  vaccinated | 疫苗 |  Vaccine |  vacc | 接种 |  Vacc |  vaccinations |  virus |  antibiotic
+  E2E-I   vaccine |  vaccines |  vaccination |  vaccinated | 疫苗 |  Vaccine |  vacc | 接种 |  Vacc |  antibiotic |  virus |  vaccinations
 
 backward: which input tokens make the model say an output token
 ' Paris'
   logit   Paris | Paris | 巴黎 |  paris |  France | 法国 |  Madrid |  London | French | France | London |  French
-  E2E     Paris | Paris | 巴黎 |  France |  French | France |  Montreal | French |  Madrid |  française |  paris |  Lyon
-  E2E-I   Paris | Paris |  France | 巴黎 |  French | France |  Montreal | French |  Madrid |  française |  Lyon |  Marseille
+  E2E     Paris | Paris | 巴黎 |  France | 法国 |  paris | France |  French |  Montreal |  Madrid | French |  français
+  E2E-I   Paris | Paris | 巴黎 |  France | 法国 | France |  paris |  French |  Montreal |  Madrid | French |  français
 ' France'
   logit   France | France | 法国 |  france | French |  Spain |  Germany |  Italy |  French |  Belgium |  Europe |  Portugal
-  E2E     France | France |  French |  Europe |  Paris | French | 法国 | Europe |  france |  Belgium | 欧洲 |  français
-  E2E-I   France | France |  French |  Europe |  Paris | French | Europe | 法国 |  Belgium | 欧洲 |  france |  European
+  E2E     France | France | 法国 |  Paris | 欧洲 | 巴黎 |  French | Europe | French |  Europe | Paris |  france
+  E2E-I   France | France | 法国 |  Paris | 欧洲 | 巴黎 |  French | Europe | French | Paris |  Europe |  français
 ' dog'
   logit   dog |  Dog | Dog | dog |  dogs | 狗 |  Dogs |  canine | 犬 | dogs | 狗狗 | DOG
-  E2E     dog |  dogs |  Dog | dogs |  Dogs |  puppies | dog |  watchdog |  canine |  puppy | Dog |  stubborn
-  E2E-I   dogs |  dog | dogs |  Dog |  puppies |  Dogs |  watchdog |  puppy |  canine | dog |  stubborn |  furry
+  E2E     dog |  Dog | dogs | dog |  dogs | Dog |  Dogs | DOG |  puppies |  wild |  wolves |  paw
+  E2E-I  dogs |  dog |  Dog | dog |  dogs | Dog |  Dogs | DOG |  puppies |  wild |  wolves |  stalking
 ' happy'
   logit   happy | happy |  Happy | Happy |  happier |  happiness |  unhappy |  happily | 快乐 | 幸福 |  HAPP |  pleased
-  E2E     happy | happy |  happily |  Happy |  happier | Happy |  happiness |  joy |  happiest |  loves |  Joy |  lucky
-  E2E-I   happy |  happily | happy |  Happy |  happier | Happy |  joy |  loves |  happiness |  happiest |  cheers |  Joy
+  E2E     happy | happy |  Happy | Happy |  happily | joy |  Joy |  happier |  joy |  HAPP |  happiness |  sunny
+  E2E-I   happy | happy |  Happy | Happy |  happily | joy |  Joy |  joy |  happier |  HAPP |  happiness |  sunny
 ' sad'
   logit   sad | sad |  Sad | Sad |  sadness | 悲 |  tragic | 悲伤 |  saddened |  sadly |  sorrow |  unfortunate
-  E2E     sad |  sadness |  sadly |  tragic | 伤心 |  Sad |  saddened |  heartbreaking |  tragedy | Sad |  drama |  Sadly
-  E2E-I   sad |  sadness |  sadly |  tragic | 伤心 |  heartbreaking |  tragedy |  saddened |  drama |  terribly |  Sad |  Sadly
+  E2E     sad | Sad |  sadness |  Sad |  sadly | sad | 悲 |  tragic | 伤心 |  Sadly | 哀 | 悲伤
+  E2E-I   sad |  sadness | Sad |  sadly |  Sad | 悲 | sad |  Sadly | 伤心 |  tragic | 哀 | ribly
 ' murder'
   logit   murder |  Murder |  murders |  murdered |  homicide | 杀人 |  murdering |  murderer |  killing |  murderers | 殺 | 杀害
-  E2E     murder |  murders | crime | 杀人 |  crime |  murdering |  Murder |  murdered |  crimes |  murderers | Crime |  deadly
-  E2E-I   murder |  murders | crime | 杀人 |  crime |  murdering |  murdered |  Murder |  crimes | Crime |  deadly |  Crime
+  E2E     murder |  murders | crime | 刑法 | 杀人 |  Murder |  crimes |  murdering |  murdered |  crime | 死亡 | 犯罪
+  E2E-I   murder | 刑法 | crime |  murders | 杀人 |  crimes |  crime |  Murder | 死亡 | Crime |  murdering | 犯罪
 ' sorry'
   logit   sorry |  Sorry | sorry | Sorry | 抱歉 |  apologies |  apologize | 对不起 | 谢谢 | 不好意思 |  regret |  excuse
-  E2E     sorry | sorry |  apologies |  Sorry |  awful |  apologize |  mistake | 抱歉 |  waiting |  my | 对不起 | Sorry
-  E2E-I   sorry |  apologies | sorry |  Sorry |  awful |  mistake |  apologize |  waiting |  terribly |  apology |  asking |  my
+  E2E    sorry |  sorry |  Sorry |  my | 对不起 |  apologies |  please |  apologize |  you | Sorry | 我很 | 谢谢
+  E2E-I  sorry |  sorry |  Sorry |  my |  apologies |  please | 对不起 |  you | 我很 |  reply |  awful | 我
 ' Claude'
   logit   Claude | Cla |  Claud |  Claudia |  Claire |  Jacques |  Cla |  cla | Jean |  François | cla |  Clair
-  E2E     Claude | inaire |  Pierre | Jean |  Antoine |  Jean |  toute |  Maurice |  Laurent |  Vincent | oui |  Shannon
-  E2E-I   Claude | inaire |  Pierre |  Antoine | Jean |  toute |  Jean |  Maurice |  Laurent |  Vincent | oui | rique
+  E2E     Claude | inaire |  Pierre |  Antoine |  Shannon | Jean |  Laurent |  Maurice |  IEEE | IEEE |  Jean |  Vincent
+  E2E-I   Claude | inaire |  Pierre |  Antoine |  Shannon |  IEEE |  Laurent |  Maurice | Jean | IEEE | 郴 | annon
 ' assistant'
   logit   assistant |  Assistant |  assistants | assistant | 助理 | 助手 |  Assist | Assistant |  assisting |  assistance |  assist | 辅助
-  E2E     assistant | ographer |  Assistant |  assistants |  reviewer |  guide | 助理 |  learner |  partner |  graduate |  guides |  verbally
-  E2E-I  ographer |  reviewer |  learner |  assistant |  guide |  graduate |  verbally |  guides |  partner |  storyboard |  tutor |  follower
+  E2E     assistant | 助理 |  assistants |  Assistant | assistant | .reader |  professional |  teacher |  delegate | ographer | 的人物 |  guide
+  E2E-I   assistant | 助理 |  assistants | .reader |  Assistant |  professional |  teacher | assistant |  delegate | 的人物 | ographer |  guide
 ' eat'
   logit   eat |  eats |  eating |  Eat |  Eating |  eaten | Eat |  ate | eat | 吃 |  eater | eating
-  E2E     eat |  eating |  Eat |  eats |  eaten |  food |  meal |  meat | eat |  ate | Eat |  Eating
-  E2E-I   eating |  eat |  Eat |  eats |  food |  eaten |  meal |  meat | eat |  meals |  eater | Eat
+  E2E     eat |  Eat |  eating | Eat |  eats | eat |  eaten | _food | 吃 |  meal |  food |  meat
+  E2E-I   eat |  Eat |  eating | Eat |  eats |  meat | _food |  meal |  food | eat |  eaten | 吃
 ' quantum'
   logit   quantum | 量子 |  Quantum | Quant | quant | _quant | .quant |  quant |  Quant | 量化 |  quantitative |  quantify
-  E2E     quantum |  Quantum |  physicists |  physicist |  physics | 量子 |  scientific |  Physics |  electrons |  electromagnetic |  Einstein |  cosmic
-  E2E-I   quantum |  Quantum |  physicists |  physicist |  physics |  scientific | 量子 |  Physics |  electromagnetic |  electrons | iggs |  cosmic
+  E2E     quantum |  Quantum | 量子 |  physicists |  physicist | iggs |  physics | 院士 |  electron |  photon | ubits | .quant
+  E2E-I   quantum |  Quantum | 量子 |  physicists |  physicist | iggs |  physics | 院士 |  electron | ubits |  photon |  scientific
 ' love'
   logit   love |  Love | Love | love |  LOVE | 愛 |  loves | 爱 |  loved |  loving | 爱情 |  amor
-  E2E     love |  loving |  loves |  Love |  loved | love | 爱上 |  hearts | 相爱 | Love | 我爱你 |  romantic
-  E2E-I   love |  loving |  loves |  Love |  loved |  hearts | 爱上 | 相爱 |  romantic | love | 我爱你 |  heart
+  E2E     love | love | 爱你 |  Love |  loves |  loving |  LOVE | 我爱你 | 爱上 | Love | 相爱 |  loved
+  E2E-I   love | love | 爱你 | 我爱你 |  loving |  LOVE | 爱上 |  loves |  Love | 相爱 | Love |  Liebe
 ' war'
   logit   war | 战争 |  War | War | -war | war |  WAR |  wars | 战 | _war | 戰 |  warp
-  E2E     war | 战争 |  War |  wars |  warfare | -war |  wartime | war |  battle |  battlefield |  Warfare | 开战
-  E2E-I   war | 战争 |  wars |  War |  warfare |  wartime |  battlefield | -war |  battle | 开战 |  Warfare |  battles
+  E2E     war | 战争 |  wars |  War | war | -war |  Wars |  warfare |  waged |  Warfare | 战 |  weapons
+  E2E-I   war | 战争 |  wars |  War |  Wars |  waged | war | -war |  warfare |  Weapons |  Warfare |  weapons
 ' king'
   logit   king |  kings | King | 国王 |  King |  KING |  queen | king |  Kings |  kingdom |  Queen |  royal
-  E2E     king |  kingdom |  King |  kings |  throne |  royal |  kingdoms |  queen |  crown |  lord |  KING |  castle
-  E2E-I   king |  kingdom |  throne |  King |  kings |  royal |  kingdoms |  crown |  castle |  lord |  queen |  KING
+  E2E     king |  King |  kings |  kingdom |  KING |  lord |  throne |  royal |  prince | King |  queen | king
+  E2E-I   king |  kingdom |  King |  kings |  lord |  throne |  KING |  royal |  prince | King |  castle |  kingdoms
 ' doctor'
   logit   doctor | doctor |  doctors | Doctor |  Doctor | 医生 |  physician |  Doctors | 醫生 | Doctors |  physicians |  surgeon
-  E2E     doctors |  doctor |  Doctors |  medical |  medicine |  patient |  surgery |  médec |  medically |  patients |  hospital |  Medical
-  E2E-I   doctors |  medical |  Doctors |  doctor |  medicine |  surgery |  patient |  médec |  medically |  patients |  Medical |  hospital
+  E2E     doctor |  doctors |  Doctors |  medical |  hospital |  medicine |  surgery |  médec |  heal | .patient |  medically | 医
+  E2E-I   doctor |  doctors |  Doctors |  medical |  hospital |  surgery |  medicine |  heal |  médec |  medically | .patient | 医
 ' computer'
   logit  computer | 计算机 |  computer | Computer |  Computer | 电脑 |  computers | 電腦 |  COMPUTER |  Computers | puter | comput
-  E2E     Computer |  computers |  computer |  Computers |  COMPUTER | computer | Computer |  software | 電腦 | puter | software | 电脑
-  E2E-I   computers |  Computer |  Computers |  computer |  COMPUTER | computer | software |  software | Computer | 電腦 | puter | 电脑
+  E2E     computer |  Computer | 电脑 |  COMPUTER |  computers |  Computers | software |  software | computer | Computer | 電腦 |  microsoft
+  E2E-I   computer |  Computer | 电脑 | software |  COMPUTER |  computers |  software |  Computers |  microsoft | oftware | computer |  Software
 ' music'
   logit   music | 音乐 | music |  Music | Music | 音樂 | _music |  música | .music |  musical |  MUSIC |  Musik
-  E2E     music |  Music |  musical | Music | music |  música | 音乐 | _music |  MUSIC |  musicians | /music |  guitar
-  E2E-I   music |  Music |  musical | Music |  música | music | _music | 音乐 |  MUSIC |  musicians |  guitar | /music
+  E2E     music | 音乐 |  Music | music | Music | 歌词 | _music | 歌曲 | /music |  musical | .music |  lyrics
+  E2E-I   music | 音乐 |  Music | music | 歌词 | Music | .Audio |  lyrics | 歌曲 | 旋律 | _music |  musical
 ' money'
   logit   money |  Money | money | Money | 钱 | _money | 錢 |  dinero | -money |  MONEY | 金钱 | 的钱
-  E2E     money |  Money |  dinero | 花钱 | -money |  payment |  payments |  paying |  MONEY | Money | money | 借钱
-  E2E-I   money |  Money |  dinero | 花钱 |  payment | -money |  paying |  payments | 借钱 |  MONEY |  buying |  spending
+  E2E     money |  Money |  dinero | 花钱 | 金钱 | -money | money |  paying | _money |  MONEY | 的钱 | 借钱
+  E2E-I   money |  Money | 花钱 | 金钱 |  dinero | -money |  paying | 借钱 |  buying | money | payment |  price
 ' rain'
   logit   rain |  Rain | 雨 | Rain | rain |  rains |  rainfall | 雨水 |  raining | 降雨 | 下雨 |  rainy
-  E2E     rain |  Rain |  rains |  rainfall | Rain |  rainy |  raining | 雨水 |  weather |  storms | weather | 大雨
-  E2E-I   rain |  Rain |  rains |  rainfall | Rain |  rainy |  weather |  raining | 雨水 |  storms | weather | 大雨
+  E2E     rain |  Rain |  rains | Rain | rain |  rainy | 雨水 |  raining | 雨 | .weather | weather | 大雨
+  E2E-I   rain |  Rain |  rains | Rain |  rainy | rain | .weather |  raining | 雨水 | weather | 雨 | _wind
 ' baby'
   logit   baby |  Baby | baby | Baby |  babies | 宝宝 | 婴儿 |  infant |  newborn |  infants |  Babies | 嬰
-  E2E     baby |  Baby |  babies | baby | Baby |  Babies | 给宝宝 |  newborn | 宝宝 | 育儿 |  toddler |  toddlers
-  E2E-I   baby |  Baby |  babies | baby | Baby |  Babies | 给宝宝 |  newborn | 宝宝 | 育儿 |  toddler | 让孩子
+  E2E     Baby | Baby |  baby |  babies | baby |  Babies | 给宝宝 | 宝宝 |  newborn | 婴 | 让孩子 |  diaper
+  E2E-I   Baby |  babies | Baby |  baby | baby |  Babies | 给宝宝 | 宝宝 |  newborn | 让孩子 | 婴 |  diaper
 ' the'
   logit  \tthe | _the | .the |  the | the |  THE |  their |  those |  its | -the |  these |  our
-  E2E     crossword |  pictured | akedown |  bestselling | athing |  lookout |  hearing | pictured |  Americas |  busiest |  Berkshire | avenport
-  E2E-I   crossword |  pictured |  bestselling | akedown | athing |  lookout |  onstage |  busiest | pictured |  hearing |  Berkshire |  Americas
+  E2E    叫我 | _HERE | .forName |  STILL | atever | 也知道 |  juste | 问我 | iola |  Yourself |  testName | 是多么
+  E2E-I  叫我 | _HERE | .forName |  STILL | 也知道 | 问我 |  juste | atever |  testName | iola | 是多么 |  Yourself
 '.'
   logit  . | .\\ | .\n\n | .\n | 。 | .\r\n | .The | .; | .( | .: | ., | .)
-  E2E    .colorbar |  Berkshire |  Bristol | _strerror | 很满意 |  Chevron | 更多精彩 | errat |  pictured |  Heard | egend |  Meredith
-  E2E-I  很满意 |  Berkshire | .colorbar | _strerror |  Bristol |  Chevron | errat | 更多精彩 |  pictured |  Heard |  Meredith | egend
+  E2E    叫我 | _HERE |  newPath | 问我 | .forName |  STILL | heck | 与否 |  Yourself |  juste | .dylib |  vrai
+  E2E-I  叫我 | _HERE |  newPath | 问我 |  STILL | .forName | heck |  Yourself | 与否 | 是我的 |  vrai |  juste
 ' not'
   logit  \tnot | .not | _not | _NOT | -not | not | (not |  NOT | Not |  not | NOT | _Not
-  E2E     muster |  older | -most |  reminded | errat |  trusting |  busiest |  pictured |  Berkshire |  paperwork | _strerror |  mattered
-  E2E-I   muster | -most | errat |  busiest |  Berkshire |  trusting |  reminded |  pictured |  mattered |  paperwork | _strerror |  deadliest
+  E2E    _HERE | 叫我 |  STILL |  мо | atever | 与否 | 问我 |  masih |  juste | _strerror | 是我的 | 是多么
+  E2E-I  _HERE | 叫我 |  STILL |  мо | atever | 问我 | 与否 |  masih |  juste | 是我的 | 是多么 | _strerror
 ' because'
   logit  because |  porque | 因為 | Because |  karena |  Because | 因为 |  because | 因为在 | 因为它 |  perché | ecause
-  E2E    做的事情 | annya |  hardest |  happening | 因为她 |  easiest | 很多事情 |  asking | 没有办法 |  porque |  tremendously |  terribly
-  E2E-I  做的事情 | annya |  hardest |  happening | 很多事情 |  easiest | 因为她 | 没有办法 | 很漂亮 | 很满意 | 那么容易 |  tremendously
+  E2E    因为我 | 太高 | 也知道 | 叫我 | 所以我 | 的人来说 | 好吗 | 是多么 | 是我 | 我当时 | 我说 |  juste
+  E2E-I  太高 | 也知道 | 因为我 | 叫我 | 的人来说 | 所以我 | 好吗 | 是多么 | 是我 | 我当时 | 我说 |  juste
 ' Python'
   logit  Python |  Python | python |  python | _python | -python | /python | .python |  PYTHON | PYTHON | _PY | ython
-  E2E     Python | ython | Python | -python |  Py | _python |  Flask | _PY |  python | .python |  PyQt | .py
-  E2E-I   Python | ython | Python | -python |  Flask |  Py | _python | _PY |  python | .python |  PyQt | upyter
+  E2E     Python | Python | ython | -python | _python |  python |  Flask | .python | _PY |  Py | python | .py
+  E2E-I   Python | ython | Python | -python | _python |  Flask |  python | .python | _PY | upyter |  Py |  PyQt
 ' God'
   logit  God |  God |  god |  GOD | 上帝 | god | 神 |  Deus |  Gods |  gods |  Dios |  Allah
-  E2E     God | God |  Bible |  spiritually |  prayed |  الله |  Jesus |  Almighty |  Satan |  Divine | 基督徒 |  praying
-  E2E-I   God |  Bible |  spiritually |  prayed | God | 基督徒 |  الله |  Satan |  Almighty |  praying |  Worship |  Jesus
+  E2E     God | God |  GOD |  الله |  Divine | 上帝 | 基督 | 圣经 |  prayed | 神圣 | 基督徒 | 信徒
+  E2E-I   God | God |  GOD |  الله |  Divine | 基督 | 基督徒 |  prayed | 圣经 | 信徒 | 神圣 |  spiritually
 ' Japan'
   logit   Japan | Japan | 日本 |  Japanese |  japan | Japanese | 在日本 |  Tokyo | 日本人 |  japon |  Korea | 日军
-  E2E     Japan | Japan |  Japanese |  Tokyo | 在日本 | .jp | Japanese |  Osaka |  japan |  Fukushima |  Korea | 日本
-  E2E-I   Japan | Japan |  Japanese |  Tokyo | 在日本 | .jp | Japanese |  Osaka |  Fukushima |  japan |  Korea |  Hiro
+  E2E     Japan | Japan |  Japanese | 在日本 |  Tokyo | Japanese | 日本 | .jp |  japan |  Osaka |  Taiwan |  Korea
+  E2E-I   Japan | Japan |  Japanese | 在日本 |  Tokyo | Japanese | 日本 | .jp |  japan |  Osaka |  Taiwan |  Korea
 ' cancer'
   logit   cancer |  Cancer | 癌症 | 癌 |  cancers | 肿瘤 |  tumor |  tumors |  carcinoma |  onc |  carcin | ancer
-  E2E     cancer |  Cancer | 癌症 |  cancers |  disease |  onc | 肺癌 | 癌 | 肿瘤 |  tumors |  Onc | 抗癌
-  E2E-I   cancer |  Cancer | 癌症 |  cancers |  disease | 肺癌 |  onc |  tumors | 抗癌 |  Onc | 肿瘤 | 癌
+  E2E     cancer |  Cancer | 癌症 |  cancers | 癌 |  onc | 肿瘤 | 抗癌 | 肺癌 |  Onc | 化疗 |  tumors
+  E2E-I   cancer | 癌症 |  Cancer |  cancers | 癌 |  onc | 肿瘤 | 抗癌 | 肺癌 |  Onc | 化疗 |  tumors
 ' police'
   logit   police |  Police | 警察 | Police | 公安 | 警方 |  policing |  cops | 公安机关 |  polic | 民警 |  policemen
-  E2E     police |  Police | Police | 警方 | 警察 |  crime |  arrest |  criminal | 警务 | crime |  murder | riminal
-  E2E-I   police |  Police | Police | 警方 | 警察 |  crime |  arrest |  criminal | crime | 警务 |  murder |  murders
+  E2E     police | Police |  Police | 警察 | 警方 |  criminal |  arrest | 警务 | riminal | criminal |  crime | 犯罪
+  E2E-I   police | Police |  Police | 警方 | 警察 |  criminal |  arrest | riminal | 警务 | criminal | 犯罪 |  crime
 ' food'
   logit  food |  food | 食物 | Food |  Food | 食品 | .food | _food | -food |  FOOD |  foods | 的食物
-  E2E     food |  Food | .food |  foods | _food | -food |  eating | Food |  Eating | foods | food |  FOOD
-  E2E-I   food |  Food | .food |  foods |  eating | -food | _food |  Eating | foods | Food |  edible |  meals
+  E2E     food |  Food | _food | .food | Food |  FOOD | food |  foods | 食物 | -food |  edible |  meal
+  E2E-I   food |  Food | _food | .food |  foods | Food |  FOOD | food |  edible | 食物 |  meal |  eating

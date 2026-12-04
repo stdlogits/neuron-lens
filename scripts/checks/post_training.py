@@ -18,7 +18,7 @@ the base's drivers too (its catalog if local, else the Hub dataset).
   against its score on 16 other poles' (from its half, + or −, with enough drivers), passing when it beats all 16 (1/17
   by chance). And ``tail``: the share of the pooled null's 99%-point exceedances (each pole on its 16 partners) that come
   from the 1% of poles with the highest mean score on others' drivers.
-- ``tokens`` (§28): each token's end-to-end read (``token_rows.py``: its embedding row through the S-lens's last ``out``
+- ``tokens`` (§28): each token's end-to-end read (``token_rows.py``: its embedding row through the S-lens's penultimate ``out``
   target ``T``, read by the unembedding; an output token's covector pulled back the same way) in both models, each
   through its own lens. The Pearson r over output tokens between the two models' forward reads, through ``d × d`` Grams
   of the centred readouts (no ``V × V`` matrix), and likewise the backward read's r over input tokens; through ``T``
@@ -265,7 +265,7 @@ def token_maps(model: str, dev) -> dict:
     nm = arch.names(model)
     w = tensors(model, sorted(set(nm.values())))
     E = w[nm["embed"]][KEEP].float() * arch.embed_scale(model)
-    T = arch.lens(model, "S_out", arch.fits(model)[1])[L - 1].float()
+    T = arch.lens(model, "S_out", arch.fits(model)[1])[L - 2].float()  # to the penultimate output, as 18_tokens.py
     return {"X": (E - E.mean(0)).to(dev), "U": w[nm["unembed"]][KEEP].float().to(dev),
             "g": arch.final_scale(model, dev).float(), "T": T.to(dev)}
 
