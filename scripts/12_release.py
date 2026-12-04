@@ -143,8 +143,13 @@ TABLES = {"neurons": {"acts": "every pole's activation statistics and top firing
                     "sources": "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
                     "image": "every head in image contexts",
                     "audio": "every head in audio contexts"},
-          "experts": {"acts": "every expert's routing statistics and top firings",
+          "experts": {"acts": "every expert's routing and output statistics and top firings",
+                      "drivers": "every expert's 64 token drivers, of its output and of its routing",
                       "reads": "every expert's router row and mean map read through both lenses",
+                      "labels": "every expert's labels, by Claude Haiku 5.5",
+                      "edges": "every expert's strongest direct weight edges into its output and router and out of its write",
+                      "firings": "what the residual holds, what the MLP layer and the expert write and what the model predicts at every expert's top firings",
+                      "sources": "what drives every expert when it fires, through its output and its router, and the poles that fire with it",
                       "shared": "the shared expert's gate row, a row per layer"},
           "tokens": {"reads": "every kept token's embedding and unembedding rows read end to end"}}
 OPTIMISED = {"image": "the patch that most raises each of the best-labelled poles",
@@ -1167,7 +1172,8 @@ def tables_table(fam: str, f: dict) -> str:
         extra.append("`attn-neurons-<table>`: a gated attention's output channels, attention neurons, with every neuron table "
                      "but `labels` and `lineage` (below)")
     if sparse(f):
-        extra.append("`experts-acts`, `experts-reads` (and `experts-shared`): a sparse model's experts")
+        extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
+                     "head's own, and `experts-shared` (below)")
     extra.append("`tokens-reads`: every kept token's embedding and unembedding rows read end to end")
     return out + "\n\nBeside them: " + "; ".join(extra) + "."
 
@@ -1327,15 +1333,38 @@ def experts_text(f: dict) -> str:
     return """
 ## Experts
 
-A sparse model's `experts-acts` and `experts-reads` have a row per layer and expert. `experts-acts`: the positions routed
-to the expert (`rate`, `rate_<slice>`), its mean routing weight (`weight`), its top firings (`top_doc`, `top_pos`,
-`top_val`, `peak_tokens`, `contexts`) and its neurons' mean RelP factors over the routed positions (`mean_cg`,
-`mean_cu`). `experts-reads`: the router's row for the expert times the MLP input norm's scale, read as a pole's read
-direction (`router_R` through the metric and the R-lens from the MLP input, `router_S` through the S-lens there: where
-the router chooses it), and the expert's mean map, its neurons' maps added at their mean factors, read as a head's OV map
-(`ov_R`, `ov_S`, each token's z in its own column, and the copying scores `ov_R_copy`, `ov_S_copy`): what the expert does
-on average where it is chosen. Where the layer has a gated shared expert, `experts-shared` (a row per layer) reads its
-gate row the same way on both signs (`shared_R`, `shared_S`, `_neg`).
+Experts are to neurons as heads are to attention neurons: the expert holds what its neurons share (its routing, its
+mean map). Each sparse layer's experts are units with every table a head has, `<model>-experts-<table>`, a row per layer
+and expert, keyed `layer`, `expert`. An expert's activation is the norm of its output, `|ρ · W_down,e (act(g) ⊙ u)|`
+where the router chooses it (`ρ` the routing weight) and 0 elsewhere, from position 1 as a neuron's.
+
+- **`acts`:** `routed` (the share of positions routed to it; `routed_<slice>`) and `weight` (its mean routing weight
+  there); `out_top`, `out_max`, `rate` (the share of positions past `out_top / 4`; `rate_<slice>`), `q50`-`q999`,
+  `mean`, `std` of its output's norm; its top firings by that norm (`top_doc`, `top_pos`, `top_val`, `top_weight`,
+  `peak_tokens`, `next_tokens`, `contexts`, `cur_mode`, `next_mode`); and its neurons' mean RelP factors over the routed
+  positions (`mean_cg`, `mean_cu`), the routing weight included.
+- **`drivers`:** `drivers` (the tokens at which its output is largest) and `routes` (at which the router weighs it
+  most).
+- **`reads`:** the router's row for the expert times the MLP input norm's scale, less the experts' mean row (the margin
+  that alone sets the routing: the mean is 0.6-0.8 of a row's length), read as a pole's read direction (`router_R`
+  through the metric and the R-lens from the MLP input, `router_S` through the S-lens there: what the router chooses it
+  for); and its mean map, its neurons' maps added at their mean factors, read as a head's OV map (`ov_R`, `ov_S`, each
+  token's z in its own column, `_neg` the bottom, and the copying scores `ov_R_copy`, `ov_S_copy`): what the expert does
+  on average where it is chosen.
+- **`labels`:** `fires`, `routed` and `writes`, each with a confidence, and a note.
+- **`firings`:** at the top firings, `before_R`, `before_S` (the residual entering the MLP), `mlp_R`, `mlp_S` (the whole
+  MLP's write there), `out_R`, `out_S` (the expert's own) and `pred` (the model's next-token logit), each with `_z`.
+- **`sources`:** the exact split of the output's (`o_`) and the router margin's (`r_`) drive at the first 5 top
+  firings over the embedding, heads, neurons, attention neurons and constant terms, with the units driving each most
+  (`*_driven_*`, `*_driven_head_*`), and the poles firing with it (`with_*`).
+- **`edges`:** direct weight edges into the output (`o_in_*`, from the mean map's input side, as into a head's value)
+  and the router (`r_in_*`, rank one, signed from a pole) from earlier poles, heads (`*_in_head_*`) and experts
+  (`*_in_expert_*`), and out of its write to later poles (`out_*`), heads (`{v,q,k}_out_head_*`) and experts
+  (`{o,r}_out_expert_*`), scored as heads' edges are; the neuron and head tables carry the reverse lists (`in_expert_*`,
+  `{v,q,k}_in_expert_*`, `{o,r}_out_expert_*`).
+
+Where the layer has a gated shared expert, `experts-shared` (a row per layer) reads its gate row the same way on both
+signs (`shared_R`, `shared_S`, `_neg`).
 """
 
 

@@ -34,7 +34,8 @@ a GLU across positions, `z_n(t) = σ(g_n · x̂_t) Σ_s p_ts (v_n · x̂_s)` (De
 `silu(z_n)`, with `o = A v`). It reads its value row at the positions its head attends to and its gate row at its own,
 and writes its column of the output projection; its poles are the activation's signs, which the value sets. Heads are to
 attention neurons as experts are to neurons: the head keeps what its channels share (the pattern, the QK reads, the
-gate's shared direction), the attention neuron what is its own, and the catalog lists each as it lists a neuron.
+gate's shared direction), the attention neuron what is its own, and the catalog lists each as it lists a neuron. An
+expert is listed as a head is (Sparse MLPs in the catalog).
 
 **Tokens.** Each kept token's embedding and unembedding rows, read end to end (Reading tokens; §28).
 
@@ -672,15 +673,34 @@ Qwen3.5-35B-A3B, Qwen3-30B-A3B and OLMoE-1B-7B run through the catalog's neuron 
   carry the routing weight at the firing: the neuron's map is `x → ρ w (c · x)`.
 - **Edges** are computed a block of source neurons at a time where a layer pair's cosines pass 2³¹ entries: a dense
   model's pairs stay whole. Qwen3.5-35B-A3B's 780 pairs of 263,168 poles take about 26,000 blocks.
-- **Experts.** `experts/acts.parquet` (06), a row per layer and expert: the share of positions routed to it (`rate`, per
-  slice too), its mean routing weight there (`weight`), its top 64 documents by routing weight with their tokens and
-  contexts, and its neurons' mean RelP factors over its routed positions (`mean_cg`, `mean_cu`, the routing weight
-  included). `experts/reads.parquet` (08): the router's row for the expert (times the MLP input norm's scale), a read
-  covector, read as a pole's read is (`router_R`, `router_S`: what the residual says, and which input tokens are there,
-  where the router chooses it); and its mean map `W_down (diag(cg) W_gate + diag(cu) W_up)`, the expert's linear map at
-  its neurons' mean factors, read as a head's OV map (`ov_R`, `ov_S`, each token's z in its own column; `ov_R_copy`,
-  `ov_S_copy`). The mean averages over gates that vary from position to position: it says what the expert does on
-  average where it is chosen, as OV says what a head does per unit of attention.
+- **Experts** are units as heads are, with every table a head has, collected where the heads are (06 and 07 in the
+  pass from layer 0, `17 --parts experts`, `16 --site experts`, `10 --side experts`). An expert's activation is the norm
+  of its output, `|ρ · W_down,e (act(g) ⊙ u)|` where the router chooses it and 0 elsewhere (its outputs add up to the
+  MLP's to fp32 rounding), counted from position 1 on the grid a head's output norm is.
+  - `experts/acts` (06): its output statistics as a head's (`out_top`, `out_max`, `rate` past `out_top / 4`, quantiles,
+    its top 64 documents by that norm with the routing weight there, `top_weight`), its routing (`routed`, the share of
+    positions routed to it, and `weight`, its mean routing weight there), and its neurons' mean RelP factors over its
+    routed positions (`mean_cg`, `mean_cu`, the routing weight included). `experts/drivers` (07): the tokens at which its
+    output is largest (`drivers`) and at which the router weighs it most (`routes`).
+  - `experts/reads` (08): the router's row for the expert (times the MLP input norm's scale) less the rows' mean, read
+    as a pole's read is (`router_R`, `router_S`). Adding a vector to every row changes no choice, so the margin over the
+    mean is what routes; the mean is not small (in Qwen3-30B-A3B and Qwen3.5-35B-A3B it is 0.6-0.8 of a row's length and
+    each row sits at cosine 0.6-0.8 with it), and an uncentred read is mostly that shared part. And its mean map
+    `M = W_down (diag(cg) W_gate + diag(cu) W_up)`, the expert's linear map at its neurons' mean factors, read as a
+    head's OV map (`ov_R`, `ov_S`, each token's z in its own column; `ov_R_copy`, `ov_S_copy`). The mean averages over
+    gates that vary from position to position: it says what the expert does on average where it is chosen, as OV says
+    what a head does per unit of attention.
+  - `experts/firings`, `experts/sources` (17): at its top firings the residual entering the MLP, the MLP's write and the
+    expert's own, and the prediction; and at its first 5 the exact split of two drives over the embedding, heads,
+    neurons and constant terms, its output's norm (`o`: `|o| = Σ_i λ_i ρ a_i` over its neurons, `λ_i = ⟨w_i, o⟩ / |o|²`,
+    each `a_i` by its RelP factors, the routing weight cancelling from the shares) and its router's margin (`r`).
+  - `experts/edges` (16): the mean map factored as a head's OV is, at full rank (a write factor with `src srcᵀ = M S_in²
+    Mᵀ` and a receiving factor with `oᵀ o = Mᵀ S_w⁻² M`, from Cholesky factors of the `I × I` Grams, jittered where a
+    neuron never contributes), into the output and the router from earlier poles, heads and experts and out of the write
+    to later ones, scored as heads' edges are; the neuron and head tables gain the reverse lists. The mean maps'
+    effective ranks in the metrics, `(Σσ²)² / Σσ⁴`, go to `data/summary/edges_experts_<model>.log`.
+  - `experts/labels` (10): `fires`, `routed` and `writes`, from a card with its router read at a neuron's input depth and
+    its OV read at a head's.
 - **Scale.** The neuron stages grow with the neurons, twelve times Qwen3-8B's for the 35B-A3B. `06` keeps 290 MB of
   device buffers a layer (11.6 GB for 40 layers beside 67 GB of weights and the heads' statistics) and runs in layer
   groups (`--layers a-b`; the group from layer 0 collects the heads, the others stop each pass after their last layer);
