@@ -106,10 +106,10 @@ an 8B model); an Apple-silicon Mac runs the rest.
   ([§20](findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
 - **Trace how a model answers:** ten kinds of question, among them self-knowledge, knowing what it knows and theory of
   mind, traced exactly through Qwen3-8B's neurons and heads; removing the top units flips the answers where random units
-  don't ([§26](findings/task-circuits.md#26-circuits-by-task-ten-kinds-of-question-traced)).
+  don't ([§26](https://github.com/stdlogits/task-circuits-experiment/blob/main/docs/findings.md#26-circuits-by-task-ten-kinds-of-question-traced)).
 - **Steer and monitor** with directions read from the weights first ([§3](findings/reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does));
   Drowse steers models and monitors traits with these lenses.
-- **Know the limits:** some directions the R-lens barely reads ([§21](findings/residual-geometry.md#21-the-dark-sector-what-the-r-lens-barely-reads));
+- **Know the limits:** some directions the R-lens barely reads ([§21](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md#21-the-dark-sector-what-the-r-lens-barely-reads));
   lenses are averages over contexts, so a write read is a pole's average push, not what one firing does
   ([§4](findings/reading-neurons.md#4-one-firing-is-one-sample-of-a-write)); labels are a model's reading of the evidence.
 

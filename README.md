@@ -394,91 +394,19 @@ neurons cut were the parent's least active. This is what width pruning by activa
 the catalog's `lineage` table holds them
 ([§20](docs/findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
 
-### VII. What the lenses miss
+### VII. Experiments built on the catalog
 
-**21. The dark sector.** At each layer of Qwen3-8B a few directions carry 90% of what the R-lens reads from the layer's
-neurons (60-200 of 4,096 at L0-L3); the rest, the dark sector, holds 87-95% of the residual early and 71-81% at L4-L15.
-Removing one layer's dark sector moves the predictions 300-5,700 times more than the lens predicts, and breaks something
-different at each depth: word forms, the kind of document and syntax early, facts and the use of context in the middle,
-the pieces that finish a word late. Yet what two prompts differ in (which country, the answer's language, story or
-small talk) moves with the bright sector from L4-L12, and the dark part of the difference changes nothing: the dark
-sector likely holds what prompts share. About 3,000 directions are quieter than chance to both lenses, and this doubly
-dark sector carries a half to two thirds of the dark sector's cost
-([§21](docs/findings/residual-geometry.md#21-the-dark-sector-what-the-r-lens-barely-reads)).
+Three lines of work rest on their own checks and data more than on the catalog's tables, so they live in their own
+repositories, under the same section numbers:
 
-**22. Coordinate sectors.** In Qwen3-8B and Gemma 4, as Briggs (2026) found in a larger Gemma, the R-lens reads the
-residual mostly off a block of its raw coordinates: the top 11% carry 0.74-0.97 of the readout through the middle
-layers, against 0.17-0.33 for the best 11% of a random basis, and the layers' writes avoid them. Inside the block the
-features are rotated, so single coordinates are not units. Where the R-lens's block meets the S-lens's lies a
-persistent core of 190-365 coordinates; removing it at L8-L12 adds 3 nats a token and dissolves the text into function
-words. Late, the prediction moves to the remaining coordinates and spreads over them. Per-coordinate scales set the
-layout (the residual's in Qwen, the norms' weights in Gemma): units read and write the sectors near chance, apart from
-a few sink, duplicate-token and spelling units. Swapped between the two models as in Plato's Key, a factual prompt's
-subject key transfers in 0.54-0.57 of swaps once the map is fitted in each model's metric frame (in raw coordinates it
-fails into Gemma). It rides on the coordinates outside the lenses' blocks, spread over most of them within a few
-hundred directions; the core carries it only for one-token subjects
-([§22](docs/findings/residual-geometry.md#22-coordinate-sectors-where-the-residual-keeps-what-the-lenses-read)).
+- [residual-geometry-experiment](https://github.com/stdlogits/residual-geometry-experiment): what the lenses miss, the
+  dark sector (§21) and coordinate sectors (§22), and units matched across model families by where they fire (§27);
+- [relict-experiment](https://github.com/stdlogits/relict-experiment): two mixed units and their fossils, relict
+  generalization (§23), and secondary modes in Qwen3-8B (§24) and over training in Pythia and OLMo 3 7B (§25);
+- [task-circuits-experiment](https://github.com/stdlogits/task-circuits-experiment): ten kinds of question traced
+  through Qwen3-8B's neurons and heads (§26).
 
-### VIII. Mixed units
-
-**23. Two mixed units and their fossils: relict generalization.** Qwen3-32B is Qwen3-14B grown, its layers matching
-the 14B's neuron for neuron, and its well-known Colorado neuron, which also fires on code using the Tornado web
-framework, is the 14B's L31 n11703, Tornado mode included. The mode enters at L11, in a unit that fires as hard on
-Tornado code as on Bolivia's Altiplano; the Colorado units after it read its write as a plateau signal and inherit a
-weaker copy. That unit keeps fossils of MongoDB (its read still predicts ` bson`, 6th of 124k, and Motor, MongoDB's
-driver for Tornado, drives it), yet MongoDB code doesn't drive it and removing MongoDB's directions leaves its Tornado
-firing intact. This suggests relict generalization: a chain of related steps (Tornado, MongoDB, Mongolia, high
-plateaus) whose middle training pruned, leaving the ends joined. A second 14B unit, L33 n4648, fires on baseball and on
-blood glucose and nothing between. One of its inputs, a baseball unit at L29, fires as hard on SSH and reads a halo of
-baseball's other senses (brewing, banks, `bash`, credentials), and the glucose units' reads carry the same credentials;
-only SSH, and weakly yeast, still drive anything. Qwen3-8B has none of these mixes. The two cases suggest a limited
-superposition: unrelated concepts that each stay legible, left side by side when later training cuts the steps between
-([§23](docs/findings/relict.md#23-two-mixed-units-and-their-fossils-relict-generalization)).
-
-**24. Secondary modes: weights propose, contexts check.** For 2,000 of Qwen3-8B's poles, each pole's strongest weight
-inputs were checked on those inputs' own top contexts and a judge said whether what they share is the pole's job. 13% of
-proposed inputs drive their pole, at a median 0.35 of its peak, below its top firings. 15-33% of poles by band have an
-input the judge calls unrelated (10-22% net of its false calls), 2-4% one that drives them to half their peak, and such
-modes rarely spread to the units that share the pole's job. No weight-only score tells unrelated inputs from related ones
-(AUROC 0.52-0.61), but the similarity of the two units' catalog labels does (0.74)
-([§24](docs/findings/relict.md#24-secondary-modes-weights-propose-contexts-check)).
-
-**25. Secondary modes over training: Pythia and OLMo 3 7B.** On four Pythia sizes (160M-6.9B) and 13 checkpoints of
-three of them, a judge calls about half of the confirmed inputs unrelated to the neuron's main job at the end (59% at
-160M, 50% at 1.4B and 6.9B), most of them unrelated when the link formed too, with no net drift; the verdicts are noisy,
-most of all early, so these numbers need manual review. OLMo 3 7B keeps a checkpoint every 1,000 steps. 1,268 of its
-704,508 firing poles have top documents in two unrelated groups, and the two jobs reach the top 64 one at a time far more
-often than two halves of one topic do. Fixed documents run at every checkpoint show neither job above chance at initialization,
-both by step 1k, and the second, weaker, strengthening steadily until it reaches the top: its arrival is mostly a change in
-prominence. No shared token or string falls away around it; the one trace of a common root is that a topic pole's two
-groups share slightly more firing tokens in the first 8k steps than at the end. A relict path could still hide before
-step 1k ([§25](docs/findings/relict.md#25-secondary-modes-over-training-pythia-and-olmo-3-7b)).
-
-### IX. Circuits by task
-
-**26. Ten kinds of question, traced.** 120 questions of ten kinds (recall, arithmetic, two-hop recall, logic, theory of
-mind, self-knowledge, knowing what it knows, IOI, translation, sentiment) were traced exactly from the answer's margin
-over a distractor back through Qwen3-8B's neurons and heads, without a replacement model. The graphs recover known
-circuits (IOI's name movers and S-inhibition head, two-hop recall resolving its bridge at the landmark), and removing
-their top units flips the answers where random units don't. The middle layers sort questions by kind and the late ones
-by their answer. The choice among candidates travels largely in directions the output readout can't see: attention's
-queries and keys read them at 2-12 times chance, and swapping that 5% of the residual between two names makes the model
-answer the other name, where a random 5% never does. Exploratory
-([§26](docs/findings/task-circuits.md#26-circuits-by-task-ten-kinds-of-question-traced)).
-
-### X. Across model families
-
-**27. Units across families.** Both catalogs ran the same documents, so Gemma 4's and Qwen3-8B's poles can be matched
-by where they fire hardest, with no map. A Gemma pole's top firings coincide with a Qwen pole's far past chance at every
-depth (11-62% of a layer's poles have a confident partner, against 0.06% or less for a shifted null), 119,352 pairs are
-each other's best partner, and their depths line up: Gemma's first fourteen layers meet Qwen's first six, then the two
-run a layer for a layer. Over ordinary text the pairs move together weakly (median ρ 0.10, 22% above 0.3): what they
-share is their tails. A rotation fitted on the two residuals carries Gemma's content into Qwen's lens, Gemma's mid-depth
-d reading better there than in either model's own, but leaves the matched units unaligned; a rotation fitted on the
-units aligns them and carries no states, and sending the units' activity through their partners carries less than the
-state map does. Exploratory ([§27](docs/findings/residual-geometry.md#27-units-across-families-matched-by-where-they-fire)).
-
-### XI. End to end
+### VIII. End to end
 
 **28. Token rows read end to end.** Every S-lens's last target is its model's end-to-end token map, so embedding and
 unembedding rows read through it with no new fit. Through it a token reads as what it leads to (` Paris` → `Philippe`,

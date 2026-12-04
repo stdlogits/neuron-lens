@@ -169,7 +169,7 @@ the depth away.
   one: their weights have shrunk toward a shared direction (best and second-best scores within 0.005, even with up to 64
   shared components removed), and their activations are noise. Pearson agrees with the weights most often (96.6-99.6% at
   the 4B's L8-L28); the write reads add most at the last layers, where the activations agree least.
-- **Qwen3-32B is the 14B grown** (`checks/colorado_tornado.py lineage`, weights only). The two share the residual (5,120
+- **Qwen3-32B is the 14B grown** ([relict-experiment](https://github.com/stdlogits/relict-experiment)'s `colorado_tornado.py lineage`, weights only). The two share the residual (5,120
   wide) in the same basis, so neurons compare directly. 32B L55's neurons match 14B L31's index for index: over a sample
   of the layer the same-index cosines have medians of 0.69 (gate rows), 0.68 (up rows) and 0.75 (down columns), against
   0.01 with the index shuffled, and §23's neuron, n11703, matches at 0.74, 0.74 and 0.91, its best match among every 14B

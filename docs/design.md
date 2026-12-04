@@ -758,7 +758,7 @@ composed from `layers.py`'s components and run through every stage but the label
 (`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of
 all four against brute-force Jacobians, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's lenses are
 released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its checkpoints
-(`checks/mixed_units.py`).
+([relict-experiment](https://github.com/stdlogits/relict-experiment)).
 
 - **Norms on the outputs.** OLMo 2 and 3 norm only their sublayers' outputs (`h + norm(attn(h))`), so each sublayer
   reads the residual itself, the third layout `anatomy.parts` knows, and `post_attention_layernorm` is the attention
