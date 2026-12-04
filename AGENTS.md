@@ -73,7 +73,7 @@ covering every model.
   exact drivers describe the input side better; write reads say what a pole does on average before the motor band and
   what one firing does late. `arch.PLANS` holds each model's reading plan (which input, write and head reads a label
   card shows at each depth), and its edges cut the depth bands every summary uses (`python -m neuron_lens.arch`
-  rewrites `data/summary/depth.json` after a change). A base model takes its post-trained model's plan. The plan is a
+  rewrites `data/summary/depth.json` after a change). A base model and its post-trained model share one plan. The plan is a
   prior: a description weighs a unit's reads, contexts and drivers together and says which side it rests on.
 - **The lenses of record** are fitted on DCLM-shuffled by `02_fit.py` (the R-lens with `--layers <n − 1>`) with a
   scale fit beside them; split-half agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the

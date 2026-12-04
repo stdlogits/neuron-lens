@@ -437,8 +437,9 @@ ROLES = ("sensory", "association", "workspace", "motor")
 
 
 def plan(model_id: str) -> Plan | None:
-    """The model's reading plan; a base model takes its post-trained model's (§19: the same neurons, close reads)."""
-    return PLANS.get(stem(model_id).removesuffix("-base"))
+    """The model's reading plan; a base model and its post-trained model share one (§19: the same neurons, close reads),
+    keyed by the name without ``-base`` (Qwen3) or ``-it`` (Gemma 4, whose base was labelled first)."""
+    return PLANS.get(stem(model_id).removesuffix("-base").removesuffix("-it"))
 
 
 def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
