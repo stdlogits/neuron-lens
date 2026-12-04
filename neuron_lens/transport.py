@@ -270,9 +270,12 @@ def _fp8_seed(model, device) -> torch.Tensor:
 def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                dim_batch: int = DIM_BATCH, basis: torch.Tensor | None = None,
                source_rows: torch.Tensor | None = None, target_rows: torch.Tensor | None = None,
-               **linearize_kw) -> None:
+               source: int = 0, **linearize_kw) -> None:
     """Add one document's S-lens estimate to ``acc`` (targets ``mid`` and ``out``, as present):
-    tangents seeded at the embeddings, pushed up through every layer.
+    tangents seeded at the embeddings, pushed up through every layer. ``source`` > 0 seeds them
+    at that layer's input instead (the output of layer ``source − 1``) and leaves the layers below
+    it at zero: the S-lens without its first blocks, as the R-lens fitted to a lower target is
+    without its last ones.
 
     For documents with image or audio tokens: ``source_rows`` and ``target_rows`` (``[N]`` bool
     over the valid positions) restrict the seeds and the mean over targets to those positions;
@@ -297,6 +300,8 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
             if src is not None:
                 x = x * src
             for layer, m in enumerate(maps):
+                if layer < source:
+                    continue
                 x, *ests = step(m, x, w)
                 for kind, e in zip(("mid", "out"), ests):
                     if kind in kinds:
@@ -319,6 +324,8 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     fp8 = bool(getattr(model, "_fp8", False))
     seed = _fp8_seed(model, dev) if fp8 else None
     for layer, m in enumerate(maps):
+        if layer < source:
+            continue
         layers.resident(model, layer)
         if layer + 1 < len(maps):
             layers.prefetch(model, layer + 1)

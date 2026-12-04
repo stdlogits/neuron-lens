@@ -85,6 +85,8 @@ def test_estimates_match_brute_force(n_valid, moe):
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
     s_lens_doc(model, ids, s, 0, dim_batch=7)
+    s1 = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
+    s_lens_doc(model, ids, s1, 0, dim_batch=7, source=1)
     with relp_rules(model):
         for layer in range(N_LAYERS - 1):  # J_L = mean_t Σ_t' ∂final(t')/∂h_L(t)
             J = exact_from(model, ids, layer, lambda outs: outs[N_LAYERS - 1][0, valid].sum(0))
@@ -104,3 +106,6 @@ def test_estimates_match_brute_force(n_valid, moe):
                 K = exact(model, ids, lambda mids, outs, layer=layer, kind=kind:
                           (mids if kind == "mid" else outs)[layer][0, valid].mean(0))
                 assert torch.allclose(s.mean(kind)[layer], K[:, valid].sum(1), atol=1e-4), (kind, layer)
+        for layer in range(1, N_LAYERS):  # seeded at layer 1's input: mean_t Σ_s ∂h_L(t)/∂h_0(s)
+            K = exact_from(model, ids, 0, lambda outs, layer=layer: outs[layer][0, valid].mean(0))
+            assert torch.allclose(s1.mean("out")[layer], K[:, valid].sum(1), atol=1e-4), ("from 1", layer)
