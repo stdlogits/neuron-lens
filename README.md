@@ -171,7 +171,10 @@ means over a layer's poles unless stated. Each links to its findings section, wi
 **1. The lenses are stable, and their corpus changes tokens, not concepts.** Lenses fitted on two halves of their corpus
 differ by at most 6% at every layer, and the halves' reads of a write share their top token for 89-99% of neurons. An
 R-lens fitted on chat conversations instead shares the top token with the web-text lens for only 31-51% of neurons
-through L16, yet reads the same concepts in another order and scores the same on every causal test
+through L16, yet reads the same concepts in another order and scores the same on every causal test. Moved one block in
+(the R-lens's target to the penultimate layer, the S-lens's seed to layer 1), both lenses read better on Qwen3-1.7B: the
+same concepts in cleaner tokens, far fewer of them Chinese, and more poles whose reads name their drivers, with steering
+tied; the lenses of record keep their ends until a refit
 ([§1](docs/findings.md#1-the-lenses-stability-and-corpus-dependence)).
 
 ![Split-half reliability of the lenses](docs/figures/04_lens_reliability.png)
@@ -476,6 +479,16 @@ share is their tails. A rotation fitted on the two residuals carries Gemma's con
 d reading better there than in either model's own, but leaves the matched units unaligned; a rotation fitted on the
 units aligns them and carries no states, and sending the units' activity through their partners carries less than the
 state map does. Exploratory ([§27](docs/findings.md#27-units-across-families-matched-by-where-they-fire)).
+
+### XI. End to end
+
+**28. Token rows read end to end.** Every S-lens's last target is its model's end-to-end token map, so embedding and
+unembedding rows read through it with no new fit. Through it a token reads as what it leads to (` Paris` → `Philippe`,
+`France`; ` Trump` → `Ivanka`, `Melania`; ` cancer` → `leukemia`, `tumor`), where the logit lens returns its own
+spellings, or in the untied 8B noise. Post-training barely moves the rows (r 0.99) and moves what the blocks make of them
+more (median r 0.88), mostly in language: the bases read a concept in Chinese (58-63% of their top reads are Han,
+against 10-16% after), and a few words change sense (` sorry` from sadness to apology, ` cannot` gains refusal).
+Exploratory ([§28](docs/findings.md#28-token-rows-read-end-to-end)).
 
 ### Limits
 

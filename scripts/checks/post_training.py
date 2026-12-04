@@ -18,13 +18,21 @@ the base's drivers too (its catalog if local, else the Hub dataset).
   against its score on 16 other poles' (from its half, + or −, with enough drivers), passing when it beats all 16 (1/17
   by chance). And ``tail``: the share of the pooled null's 99%-point exceedances (each pole on its 16 partners) that come
   from the 1% of poles with the highest mean score on others' drivers.
+- ``tokens`` (§28): each token's end-to-end read (``token_rows.py``: its embedding row through the S-lens's last ``out``
+  target ``T``, read by the unembedding; an output token's covector pulled back the same way) in both models, each
+  through its own lens. The Pearson r over output tokens between the two models' forward reads, through ``d × d`` Grams
+  of the centred readouts (no ``V × V`` matrix), and likewise the backward read's r over input tokens; through ``T``
+  and through the identity (the logit lens: what changed in the rows themselves). Quantiles over tokens seen 1,000+
+  times, the lowest, named words, and both models' reads side by side; and the share of Han characters in the reads
+  (top 16) of 2,000 frequent tokens without them.
 
-    NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/checks/post_training.py [--base-drivers] [--parts weights,reads]
+    NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/checks/post_training.py [--base-drivers] [--parts weights,reads,tokens]
 
 Writes ``data/summary/post_training_<model>.{json,log}``.
 """
 import argparse
 import json
+import re
 import time
 
 import pyarrow.parquet as pq
@@ -43,6 +51,7 @@ from neuron_lens.catalog import (
 from neuron_lens.neurons import poles
 from neuron_lens.paths import SUMMARY
 from neuron_lens.readout import (
+    _linear_stats,
     layer_logit_stats,
     layer_reads,
     read_z,
@@ -244,6 +253,83 @@ def reads(dev, base_drivers: bool) -> tuple[list[str], dict]:
     return lines, out
 
 
+WORDS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "assistant", "user", "system", " assistant", " user",
+         " AI", " Claude", " helpful", " harmless", " honest", " sorry", " apologize", " refuse", " cannot", " illegal",
+         " safety", " policy", " ethical", " certainly", " Certainly", " Sure", " happy", " delve", " Paris", " dog",
+         " murder", " bitcoin", " love", " think", " step"]
+FREQUENT, VCHUNK, N_LOW, N_HAN = 1000, 16384, 40, 2000
+HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def token_maps(model: str, dev) -> dict:
+    nm = arch.names(model)
+    w = tensors(model, sorted(set(nm.values())))
+    E = w[nm["embed"]][KEEP].float() * arch.embed_scale(model)
+    T = arch.lens(model, "S_out", arch.fits(model)[1])[L - 1].float()
+    return {"X": (E - E.mean(0)).to(dev), "U": w[nm["unembed"]][KEEP].float().to(dev),
+            "g": arch.final_scale(model, dev).float(), "T": T.to(dev)}
+
+
+def tokens(dev) -> tuple[list[str], dict]:
+    M = {m: token_maps(ID[m], dev) for m in ID}
+    sel = [(s, KIDX[ids[0]].item()) for s in WORDS
+           if len(ids := TOK.encode(s, add_special_tokens=False)) == 1 and KIDX[ids[0]] >= 0]
+    frequent = torch.load(arch.counts_path(POST), weights_only=False)["counts"][KEEP] >= FREQUENT
+    Uc = {m: M[m]["U"] - M[m]["U"].mean(0) for m in ID}
+    han = torch.tensor([bool(HAN.search(w)) for w in words(range(len(KEEP)))])
+    pool = (frequent & ~han).nonzero().flatten()
+    probe = pool[torch.randperm(len(pool), generator=torch.Generator().manual_seed(0))[:N_HAN]]
+    # forward: [Vk, d], γ ⊙ norm(T x_v) for every kept row, against the centred readout (over output tokens);
+    # backward: [Vk, d], each output token's covector pulled back at unit length, against the centred embeddings
+    fwd = lambda m, T: torch.cat([rms_norm_columns(x if T is None else T @ x, M[m]["g"])
+                                  for x in M[m]["X"].T.split(VCHUNK, 1)], 1).T
+    bwd = lambda m, T: torch.nn.functional.normalize(M[m]["U"] * M[m]["g"] @ (torch.eye(len(M[m]["T"]), device=dev) if T is None else T), dim=1)
+    against = {"forward": (fwd, Uc), "backward": (bwd, {m: M[m]["X"] for m in ID})}
+    out = {}
+    for side, (make, B) in against.items():
+        for name in ("logit", "E2E"):
+            A = {m: make(m, M[m]["T"] if name == "E2E" else None) for m in ID}
+            G = lambda x, y: B[x].T @ B[y]
+            r = (((A["post"] @ G("post", "base")) * A["base"]).sum(1) /
+                 (((A["post"] @ G("post", "post")) * A["post"]).sum(1) * ((A["base"] @ G("base", "base")) * A["base"]).sum(1)).sqrt()).cpu()
+            low = r.masked_fill(~frequent, 2).topk(N_LOW, largest=False).indices.tolist()
+            res = {"quantiles": [round(x, 3) for x in r[frequent].quantile(torch.tensor([0.01, 0.1, 0.5, 0.9])).tolist()],
+                   "lowest": [(words([j])[0], round(r[j].item(), 3)) for j in low],
+                   "words": {s: round(r[j].item(), 3) for s, j in sel}}
+            if name == "E2E":  # both models' reads of the named words and the eight lowest movers, z-scored as token_rows.py
+                show = sel + [(words([j])[0], j) for j in low[:8]]
+                idx = torch.tensor([j for _, j in show], device=dev)
+                z = {}
+                for m in ID:
+                    other = M[m]["U"] if side == "forward" else M[m]["X"]
+                    mean, std = _linear_stats(A[m].T, other)
+                    z[m] = (A[m][idx] @ other.T - mean) / std
+                res["reads"] = [{"token": s, "r": round(r[j].item(), 3), **{m: words(z[m][i].topk(16).indices.cpu()) for m in ID}}
+                                for i, (s, j) in enumerate(show)]
+                res["han_share"] = {"kept": round(han.float().mean().item(), 3)}
+                for m in ID:  # Han characters in the top 16 of frequent tokens without them
+                    other = M[m]["U"] if side == "forward" else M[m]["X"]
+                    mean, std = _linear_stats(A[m].T, other)
+                    top = ((A[m][probe.to(dev)] @ other.T - mean) / std).topk(16).indices.cpu()
+                    res["han_share"][m] = round(han[top].float().mean().item(), 3)
+            out[f"{side} {name}"] = res
+            del A
+    lines = [f"tokens, {POST} against {BASE}: Pearson r between the two models' reads of each token, each through its own "
+             f"lens (forward over output tokens, backward over input tokens); quantiles 1/10/50/90% over tokens seen "
+             f"{FREQUENT:,}+ times"]
+    for k, v in out.items():
+        lines += [f"{k:16s} {v['quantiles']}", "  lowest: " + " | ".join(f"{s!r} {x}" for s, x in v["lowest"][:20]),
+                  "  words: " + " ".join(f"{s!r} {x}" for s, x in v["words"].items())]
+        if "han_share" in v:
+            lines.append(f"  Han characters in the top 16 of {N_HAN:,} frequent tokens without them: " +
+                         ", ".join(f"{k2} {x}" for k2, x in v["han_share"].items()) + " (kept: the share among kept tokens)")
+    for side in ("forward", "backward"):
+        lines += ["", f"{side} E2E reads, post-trained | base"]
+        for x in out[f"{side} E2E"]["reads"]:
+            lines += [f"{x['token']!r} (r {x['r']})"] + [f"  {m:5s} " + " | ".join(repr(t)[1:-1] for t in x[m][:12]) for m in ID]
+    return lines, out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default="weights,reads")
@@ -253,9 +339,9 @@ def main() -> None:
     path = SUMMARY / f"post_training_{STEM}.json"
     table = json.loads(path.read_text()) if path.exists() else {}
     for part in args.parts.split(","):
-        lines, table[part] = {"weights": weights, "reads": lambda d: reads(d, args.base_drivers)}[part](args.device)
+        lines, table[part] = {"weights": weights, "reads": lambda d: reads(d, args.base_drivers), "tokens": tokens}[part](args.device)
         table[f"{part}_log"] = lines
-        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("weights", "reads") if f"{p}_log" in table)
+        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("weights", "reads", "tokens") if f"{p}_log" in table)
         (SUMMARY / f"post_training_{STEM}.log").write_text(text + "\n")
         path.write_text(json.dumps(table, ensure_ascii=False))
     print(text)

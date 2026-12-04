@@ -1,0 +1,107 @@
+"""Embedding and unembedding rows read end to end, through the S-lens's last ``out`` target (findings §28).
+
+The S-lens's ``out`` at the last layer is ``T = (1/N) Σ_t Σ_{s≤t} ∂h_final(t)/∂e(s)``, the same double sum over valid
+position pairs as an R-lens seeded at ``h_final`` and read at the embeddings, so it is the end-to-end token map, already
+fitted: the R-lens at the embedding point and the S-lens at the unembedding point at once.
+
+- **forward** (embedding rows): token ``v``'s centred row ``x_v = e_v − ē`` through ``T``, read as the R-lens reads a
+  write, ``W_U (γ ⊙ norm(T x_v))``, z-scored per output token over every kept row: what token ``v`` makes the model
+  say, at its own position and later.
+- **backward** (unembedding rows): output token ``u``'s covector ``c_u = γ ⊙ W_U[u]`` at ``h_final``, pulled back,
+  ``c_u T``, at unit length against the centred embeddings (as 08's ``read_S``), z-scored per input token over every
+  kept output token: which input tokens, here or earlier, make the model say ``u``.
+
+Maps compared: the logit lens (``T = I``), ``T``, and ``T − I`` (the part through the blocks). The cut consistency is
+how far the composite through a cut, ``J_out[L] K_out[L]`` (the R-lens from layer ``L``'s output after the S-lens to
+it), sits from ``T`` (relative Frobenius); the two lenses are fitted apart, so nothing forces it to 0.
+
+    NEURON_LENS_MODEL=Qwen/Qwen3-1.7B python scripts/checks/token_rows.py
+
+Writes ``data/summary/token_rows_<model>.{json,log}``. What post-training changed in these reads is
+``checks/post_training.py --parts tokens``.
+"""
+import json
+
+import torch
+
+from neuron_lens import arch
+from neuron_lens.catalog import MODEL, kept, tokenizer
+from neuron_lens.paths import SUMMARY
+from neuron_lens.readout import _linear_stats, layer_logit_stats, rms_norm_columns
+from neuron_lens.weights import tensors
+
+STEM = arch.stem(MODEL)
+K = 16
+ROWS = ["<|im_start|>", "<|im_end|>", "<think>", "assistant", "user", " assistant", " AI", " Claude", " helpful",
+        " honest", " sorry", " refuse", " Paris", " dog", " murder", " cozy", " bitcoin", " quantum", " Trump",
+        " happy", " sad", " Tokyo", " Shakespeare", " piano", " guitar", " cancer", " wedding", " Monday", " cats",
+        " banana", " Python", " function", " sword", " ocean", " president", " God", " hate", " love", " because",
+        " however", " the", " not", "ing", " un", " 1", "1", "(", "{", "\n\n", " Einstein", " vaccine"]
+COLS = [" Paris", " France", " dog", " happy", " sad", " murder", " sorry", " Claude", " assistant", " eat",
+        " quantum", " love", " war", " king", " doctor", " computer", " music", " money", " rain", " baby",
+        " the", ".", " not", " because", " Python", " God", " Japan", " cancer", " police", " food"]
+
+
+def single(tok, words: list[str], pos: dict) -> list[tuple[str, int]]:
+    """The words that are one kept token, with their index among the kept tokens."""
+    out = []
+    for s in words:
+        ids = tok.encode(s, add_special_tokens=False)
+        if len(ids) == 1 and ids[0] in pos:
+            out.append((s, pos[ids[0]]))
+    return out
+
+
+def main() -> None:
+    dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    tok, keep = tokenizer(), kept()
+    words = [tok.decode([i]) for i in keep.tolist()]
+    pos = {t: j for j, t in enumerate(keep.tolist())}
+    n = arch.text_config(MODEL).num_hidden_layers
+    nm = arch.names(MODEL)
+    w = tensors(MODEL, sorted(set(nm.values())))
+    tied = w[nm["embed"]].shape == w[nm["unembed"]].shape and torch.equal(w[nm["embed"]], w[nm["unembed"]])
+    E = w[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    X = (E - E.mean(0)).to(dev)  # [Vk, d]: centred embeddings
+    U = w[nm["unembed"]][keep].float().to(dev)
+    g = arch.final_scale(MODEL, dev).float()
+    readout = arch.centre(U * g, MODEL)  # W_U diag(γ), as the residual's readers see it
+    centre = arch.centred(MODEL)
+    del w, E
+    R_fit, S_fit = arch.fits(MODEL)
+    K_out, J_out = arch.lens(MODEL, "S_out", S_fit), arch.lens(MODEL, "R_out", R_fit)
+    T = K_out[n - 1].float()
+    consistency = {L: round(((J_out[L].float() @ K_out[L].float() - T).norm() / T.norm()).item(), 3)
+                   for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 2})}
+    del K_out, J_out
+    maps = {"logit": None, "E2E": T.to(dev), "E2E-I": (T - torch.eye(len(T))).to(dev)}
+    rows, cols = single(tok, ROWS, pos), single(tok, COLS, pos)
+    res = {"model": MODEL, "tied": tied, "fits": [R_fit, S_fit], "consistency": consistency, "forward": {}, "backward": {}}
+    for name, Tm in maps.items():
+        mean, std = layer_logit_stats(X.T, U, g, Tm, centre=centre)  # per output token, over every kept row
+        sel = X[[j for _, j in rows]].T
+        t = rms_norm_columns(sel if Tm is None else Tm @ sel, g, centre=centre)
+        z = ((U @ t).T - mean) / std
+        res["forward"][name] = {s: [words[j] for j in z[r].topk(K).indices.tolist()] for r, (s, _) in enumerate(rows)}
+        P = readout if Tm is None else readout @ Tm  # [Vk, d]: every kept output token's covector, pulled back
+        P = P / P.norm(dim=1, keepdim=True)
+        mean_b, std_b = _linear_stats(P.T, X)  # per input token, over every kept output token
+        zb = (P[[j for _, j in cols]] @ X.T - mean_b) / std_b
+        res["backward"][name] = {s: [words[j] for j in zb[r].topk(K).indices.tolist()] for r, (s, _) in enumerate(cols)}
+        del P
+    lines = [f"{MODEL}: tied embeddings {tied}, lenses {R_fit} and {S_fit}; {len(keep)} kept tokens",
+             "cut consistency ‖J_out[L] K_out[L] − T‖ / ‖T‖: " + ", ".join(f"L{k} {v}" for k, v in consistency.items())]
+    for side, items in (("forward: what an input token makes the model say", rows),
+                        ("backward: which input tokens make the model say an output token", cols)):
+        key = side.split(":")[0]
+        lines += ["", side]
+        for s, _ in items:
+            lines.append(repr(s))
+            lines += [f"  {m:6s} " + " | ".join(repr(x)[1:-1] for x in res[key][m][s][:12]) for m in maps]
+    (SUMMARY / f"token_rows_{STEM}.json").write_text(json.dumps(res, ensure_ascii=False))
+    (SUMMARY / f"token_rows_{STEM}.log").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines[:2]))
+
+
+if __name__ == "__main__":
+    main()

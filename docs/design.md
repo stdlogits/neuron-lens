@@ -62,6 +62,12 @@ outputs. A read anywhere else extrapolates, and the catalog ships none.
   an even and an odd half.
 - **Summed over offsets,** as in the J-lens: a read mixes "this token" with "an earlier token". The
   far offsets are noisy but may hold interesting behaviour, and the sum keeps them at no extra cost.
+- **The ends.** The R-lens's target is the last layer's output and the S-lens's seed the embeddings. Either can move a
+  block in: `02_fit.py --lens R --layers <n − 1>` targets the penultimate layer's output (the layers past it read with
+  the logit lens), and `--lens S --source 1` seeds at layer 1's input (layer 0 reads with the embeddings), whose reads
+  need a token basis there, each token's mean residual after block 0 (its extended embedding). On Qwen3-1.7B both read
+  better than the ends of record (findings §1). Where the two lenses span the same pair of points they are one matrix:
+  the S-lens's last `out` target is the R-lens's read at the embeddings, the model's end-to-end token map (§28).
 - **RelP's rules** (Rezaei Jafari et al. 2025) instead of the true derivative: decoder RMSNorms hold
   their `rsqrt` constant (LN rule), `silu(g)` is linearized as `sigmoid(g)·dg` (identity rule), and
   `silu(g)·up` passes half of each factor's change (half rule, β = 0.5). Attention, the q/k norms and
@@ -151,7 +157,8 @@ Fused projections and CUDA graphs gave nothing more.
 - **Scale:** the same documents, `02_fit.py --lens scale` (forward passes only, a minute or two on an M5 Max): the
   residual's per-coordinate σ at every norm's input, the metric that turns a covector into a vector (Reading
   neurons); split-half 0.01-0.04.
-- **For comparison:** an R-lens fitted on 500 UltraChat conversations (`data/lenses/chat`, §1), and,
+- **For comparison:** an R-lens fitted on 500 UltraChat conversations (`data/lenses/chat`, §1); Qwen3-1.7B's lenses
+  moved one block in (`r-qwen3-1.7b-L27-dclm`, `s-qwen3-1.7b-L28-from1-dclm`; `checks/lens_ends.py`, §1); and,
   in `checks/lens_compare.py`, the logit lens and Neuronpedia's J-lens. Borrowed lenses stay in checks;
   the catalog ships only the lenses of record.
 
@@ -519,7 +526,9 @@ been run on a full model yet.
   `lrp.py`, preset `r+moe`, for Qwen3.6-35B-A3B, the same architecture). Its estimator reads the
   penultimate layer from 25 Pile prompts, skipping 4 positions, with an `out` target only; ours
   reads the last layer from 1,000 DCLM documents of 512 tokens, skipping 16, with `out` and `mid`
-  targets and an S-lens. Its rule scope is by module: the token mixers (softmax attention and
+  targets and an S-lens. Moved to the penultimate layer, ours reads better on Qwen3-1.7B (findings §1): cleaner tokens, more
+  poles whose reads name their drivers, steering tied; the lenses of record keep the last layer until the models are
+  refitted. Its rule scope is by module: the token mixers (softmax attention and
   DeltaNet, everything inside them) keep plain autograd. The rules then differ in:
 
   | operation | published R-lens | here |
