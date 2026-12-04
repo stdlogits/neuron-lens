@@ -3,41 +3,41 @@ median Pearson r over the vocabulary (matched / control: next sampled neuron's r
 
 steer 1x
 layer                 record
-L0      0.88 /-0.04 ov 0.32
-L1      0.87 / 0.01 ov 0.30
-L2      0.91 /-0.06 ov 0.40
-L3      0.92 /-0.02 ov 0.43
-L4      0.97 /-0.01 ov 0.65
+L0      0.70 /-0.01 ov 0.12
+L1      0.68 /-0.01 ov 0.09
+L2      0.69 /-0.03 ov 0.13
+L3      0.67 /-0.04 ov 0.10
+L4      0.64 /-0.02 ov 0.14
 L5      1.00 / 0.01 ov 0.92
 
 steer 4x
 layer                 record
-L0      0.74 /-0.03 ov 0.15
-L1      0.70 / 0.02 ov 0.11
-L2      0.76 /-0.04 ov 0.18
-L3      0.79 /-0.01 ov 0.24
-L4      0.90 /-0.01 ov 0.42
+L0      0.60 /-0.03 ov 0.09
+L1      0.57 /-0.02 ov 0.05
+L2      0.61 /-0.01 ov 0.10
+L3      0.63 /-0.00 ov 0.10
+L4      0.71 /-0.03 ov 0.19
 L5      0.98 / 0.00 ov 0.82
 
 ablate pos
 layer                 record
-L0      0.33 /-0.00 ov 0.01
-L1      0.39 / 0.01 ov 0.01
-L2      0.39 /-0.05 ov 0.03
-L3      0.60 / 0.00 ov 0.11
-L4      0.79 /-0.01 ov 0.24
+L0      0.30 /-0.00 ov 0.01
+L1      0.34 /-0.02 ov 0.01
+L2      0.30 /-0.00 ov 0.01
+L3      0.48 /-0.04 ov 0.05
+L4      0.53 /-0.04 ov 0.12
 L5      1.00 / 0.03 ov 0.86
 
 ablate win
 layer                 record
-L0      0.53 /-0.02 ov 0.07
-L1      0.53 /-0.00 ov 0.03
-L2      0.48 /-0.03 ov 0.03
-L3      0.61 /-0.01 ov 0.10
-L4      0.83 /-0.03 ov 0.30
+L0      0.40 /-0.03 ov 0.03
+L1      0.45 /-0.02 ov 0.03
+L2      0.40 /-0.01 ov 0.01
+L3      0.49 /-0.03 ov 0.06
+L4      0.54 /-0.03 ov 0.12
 L5      1.00 / 0.03 ov 0.86
 
-steer 1x: share of poles whose read predicts it (r past the control's 99% point, pooled over layers: record 0.33; control pairs in brackets)
+steer 1x: share of poles whose read predicts it (r past the control's 99% point, pooled over layers: record 0.27; control pairs in brackets)
 layer         record
 L0      1.00 [0.00]
 L1      0.97 [0.03]
@@ -46,9 +46,9 @@ L3      1.00 [0.03]
 L4      1.00 [0.00]
 L5      1.00 [0.00]
 
-steer 4x: share of poles whose read predicts it (r past the control's 99% point, pooled over layers: record 0.34; control pairs in brackets)
+steer 4x: share of poles whose read predicts it (r past the control's 99% point, pooled over layers: record 0.30; control pairs in brackets)
 layer         record
-L0      0.97 [0.00]
+L0      1.00 [0.00]
 L1      0.97 [0.03]
 L2      1.00 [0.00]
 L3      1.00 [0.03]
