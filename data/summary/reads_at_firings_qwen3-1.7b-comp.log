@@ -1,7 +1,0 @@
-neurons, Qwen/Qwen3-1.7B: 344,064 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
-
-band             silent  token_detector   next_detector          read_R          read_S         write_R         write_S    write_orth_R    write_orth_S
-L0-9               0.01            0.29            0.07     0.15 [0.15]     0.68 [0.50]     0.00 [0.02]     0.19 [0.19]     0.00 [0.01]     0.07 [0.09]
-L10-15             0.00            0.12            0.05     0.22 [0.21]     0.13 [0.15]     0.00 [0.01]     0.02 [0.05]     0.00 [0.01]     0.00 [0.02]
-L16-27             0.00            0.25            0.11     0.26 [0.23]     0.19 [0.19]     0.24 [0.21]     0.04 [0.06]     0.21 [0.19]     0.03 [0.05]
-L0-27              0.00            0.24            0.09     0.21 [0.20]     0.36 [0.29]     0.10 [0.10]     0.09 [0.10]     0.09 [0.09]     0.04 [0.05]

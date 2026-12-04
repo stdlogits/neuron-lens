@@ -171,10 +171,7 @@ means over a layer's poles unless stated. Each links to its findings section, wi
 **1. The lenses are stable, and their corpus changes tokens, not concepts.** Lenses fitted on two halves of their corpus
 differ by at most 6% at every layer, and the halves' reads of a write share their top token for 89-99% of neurons. An
 R-lens fitted on chat conversations instead shares the top token with the web-text lens for only 31-51% of neurons
-through L16, yet reads the same concepts in another order and scores the same on every causal test. Moved one block in
-(the R-lens's target to the penultimate layer, the S-lens's seed to layer 1), both lenses read better on Qwen3-1.7B: the
-same concepts in cleaner tokens, far fewer of them Chinese, and more poles whose reads name their drivers, with steering
-tied; the lenses of record keep their ends until a refit
+through L16, yet reads the same concepts in another order and scores the same on every causal test
 ([§1](docs/findings.md#1-the-lenses-stability-and-corpus-dependence)).
 
 ![Split-half reliability of the lenses](docs/figures/04_lens_reliability.png)

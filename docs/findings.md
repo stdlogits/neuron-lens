@@ -7,7 +7,7 @@ against controls, and its limits; the methods are in [design.md](design.md) and 
 
 | | § | in one line |
 |---|---|---|
-| **I. The lenses and the corpus** | [§1](#1-the-lenses-stability-and-corpus-dependence) | both lenses' halves agree within 0.06; a chat-fitted lens changes tokens, not concepts or causal scores; both lenses read better one block in |
+| **I. The lenses and the corpus** | [§1](#1-the-lenses-stability-and-corpus-dependence) | both lenses' halves agree within 0.06; a chat-fitted lens changes tokens, not concepts or causal scores |
 | | [§2](#2-activations-over-15m-positions) | scale, near-silent L1, first-position L2-L3, language and code selectivity at the ends of the network |
 | **II. Reading a neuron from its weights** | [§3](#3-a-writes-lens-read-predicts-what-steering-it-does) | the R-lens read of a write predicts steering (r 0.45-0.50 at L4-L8, 0.9+ from L22), ahead of the J-lens |
 | | [§4](#4-one-firing-is-one-sample-of-a-write) | a write read is a pole's average push; before L21 a pole's firings don't predict each other |
@@ -112,62 +112,6 @@ carry the same noise:
   quotes under DCLM. Where a read's top probability is low, register tokens are the lens's, not the neuron's.
 
 ![A chat-fitted lens against the DCLM halves](figures/05_chat_lens.png)
-
-**Both lenses read better one block in** (Qwen3-1.7B; `02_fit.py --lens R --layers 27` and `--lens S --source 1`, each
-on the lens corpus of record, split-half 0.06 or less at every layer; `checks/lens_ends.py`). The *penultimate R-lens*
-targets layer 26's output, leaving out the last block, as the J-lens paper's penultimate variant does, and reads the last
-layer with the logit lens. The *S-lens from layer 1* is seeded at layer 1's input, leaving out block 0. Its pullbacks land
-there, not at the embeddings, so they are read against each kept token's *extended embedding*, its mean residual after
-block 0 over the activation documents (positions 1+; 98,435 of the 103,830 kept tokens occur). The catalog's tests ran
-under each lens (`08_reads.py` and `checks/reads_at_firings.py` with the variant's fits, `checks/causal_lens.py score`).
-Where the two estimators share a matrix they agree: the S-lens from layer 1 to the last output and the R-lens of record
-from layer 0's output are 0.2% apart (Frobenius), and 0.06% to the penultimate layer. Shares of poles passing, by band
-(the 1.7B's sensory L0-L9, association L10-L15, motor L16-L27), record → moved:
-
-| test | L0-L9 | L10-L15 | L16-L27 |
-|---|---|---|---|
-| `read_R`: the read direction's R read names its drivers | 0.16 → 0.38 | 0.22 → 0.28 | 0.26 → 0.42 |
-| `write_R`: the write's R read promotes what follows a firing | 0.00 → 0.00 | 0.00 → 0.01 | 0.24 → 0.30 |
-| steering, median r at 1× (§3) | 0.54 → 0.54 | 0.79 → 0.78 | 0.97 → 0.95 |
-| `read_S`: the S read names the firing token (L1+) | 0.66 → 0.76 | 0.15 → 0.18 | 0.20 → 0.24 |
-| `write_S` (L1+) | 0.17 → 0.21 | 0.02 → 0.03 | 0.04 → 0.04 |
-| Han characters in the R write reads (z, top 16) | 0.35 → 0.09 | 0.42 → 0.12 | 0.26 → 0.20 |
-
-- **The penultimate R-lens reads the same concepts in cleaner tokens.** By eye, over 48 sampled poles: where the record
-  reads a concept in Chinese, it reads it in English (L4 n1675 −, nobility: `殿下`, `陛下`, `宫廷`, `皇帝` against
-  `palace`, `Prince`, `throne`, `monarch`), and several record reads that are noise become legible (L12 n5409 −, hedges:
-  `may`, `especially`, `even`, `might`; L12 n2581 −, before `who`: `whom`, `Who`, `who`; L14 n3717 −: `doubts`,
-  `unpredictable`, `undecided`). From L16 the two mostly share 5-9 of their top 12. The record's z write reads hold
-  31-46% Han characters at L0-L18, against 20% of kept tokens; the penultimate lens's 5-12% through L14, 20% from L19.
-  Averaged over DCLM, the last block leans the record's reads toward Chinese tokens. Some of `read_R`'s gain may be
-  that shift, where a pole's drivers are English; the reads that turn legible are not.
-- **Steering ties** through L16 (within 0.02) and trails by 0.01-0.02 after (top-10 overlap 0.02-0.12 lower). Steering runs through
-  the last block, so late it favours the record by construction.
-- **Reading the penultimate lens through the last block gives the record back.** Followed by the last block's own
-  averaged map (the R-lens of record from layer 26's output), that is, read against the unembedding pulled back through
-  the last block, the penultimate lens sits 0.5-5.5% (Frobenius) from the R-lens of record at every layer, against
-  23-38% for the penultimate lens itself, and scores as the record does: `read_R` within 0.03 and `write_R` equal at
-  every layer, steering r within 0.01, 36-48% Han characters in the write reads at L0-L15, and 7-10 of each sampled
-  pole's top 10 write reads shared with the record's. Averaging over positions factors across the last block, so
-  what the penultimate lens leaves out is that block's average map, and that map is what turns the reads toward
-  Chinese tokens and noise.
-- **The S-lens from layer 1 reads more at every layer** against the extended embeddings, 5-16 points at L1-L9 and 1-7
-  after, and by eye at least as well, often better: L1 n722 − (German name pieces) reads `uchen`, `esen`, `elden`,
-  `ellen`, `ischen` against `KEN`, `ritten`, `endon`; L4 n499 − (methods-text nouns) `chemistry`, `neuroscience`,
-  `biology` against `同事`, `cowork`, `业内人士`; L10 n1553 + (software setup) `.init`, `Initialize`, `Persistent`; L14
-  n5081 + (identifier suffixes) `_GET`, `_USE`, `_SET`, `_IS`. Against the raw embeddings it fails (0.00-0.22): its reads
-  are of layer 1's residual, not of tokens.
-- **The basis carries much of it.** A read direction read straight against the extended embeddings, no lens at all,
-  passes more poles than the S-lens of record through L10 (0.81-0.94 against 0.73-0.83 at L1-L4) and about as many as
-  the lens from layer 1 overall (0.39 against 0.40); the lens adds at L6-L13. By eye that read is noisier past L8, but
-  sometimes the best (L16 n1208 +, informal spellings: `wich`, `lenght`, `alot`, `seper`).
-
-So the first and last blocks are each a step of their own that an average Jacobian carries poorly. Block 0 turns a
-token into its extended embedding, a lookup a linear map can't hold but a per-token basis can, and the last block,
-averaged, tilts the output toward Chinese tokens. Neither variant is in the catalog: adopting one means refitting every
-model's lens, and for the S-lens shipping the extended embeddings beside it (`V × d` per model). Limits: one model, with
-tied embeddings; the extended embeddings are means over the same documents the firings come from (over all of a token's
-occurrences, not its firings); the penultimate lens reads the last block's units with the logit lens.
 
 **Limits.** One fitting corpus of record and 128-token documents. Split-half agreement measures stability within a
 corpus, not freedom from it; the chat lens is one alternative.
