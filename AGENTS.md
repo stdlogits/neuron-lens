@@ -11,7 +11,9 @@ The findings are the place to look before saying what a neuron or a lens does.
 
 A catalog of what every MLP neuron and attention head of several open models means. Each unit is read three ways:
 from its weights through two lenses (the R-lens, forward to the output; the S-lens, back to the input embeddings),
-from its activations over a large corpus (rate, strength, top firings), and from its exact token drivers. Units with
+from its activations over a large corpus (rate, strength, top firings), and from its exact token drivers. Where
+attention is gated (Qwen3.5), its output channels are units too, attention neurons, catalogued as neurons are; each kept
+token's embedding and unembedding rows are read end to end. Units with
 a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are read in
 the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3 and Pythia run through the same stages.
 `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py` publishes the
@@ -27,13 +29,14 @@ covering every model.
   - each model: `anatomy.py` (a layer's norms, mixer and MLP by attribute path), `arch.py` (geometry, weight names, fits
     of record, reading plans, depth bands), `neurons.py` (poles' read and write directions), `metric.py` (the
     residual's metric), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the model);
-  - reading: `readout.py`, `heads.py`, `lenses.py` (fits, released lenses, lens specs for the checks);
+  - reading: `readout.py`, `heads.py`, `attn_neurons.py` (a gated attention's channels as units), `lenses.py` (fits,
+    released lenses, lens specs for the checks);
   - data: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.catalog` browses it),
     `firings.py`, `sources.py`, `stats.py`, `known.py`, `media.py`, `media_sets.py`, `paths.py`.
 - `scripts/NN_*.py`, the pipeline: `01`-`05` build corpora, fit and export lenses, count tokens; the catalog runs `06`
-  activations, `17` firings and sources, `07` drivers, `08` reads, `checks/reads_at_firings.py`, `16` edges, then `10`
-  labels; Gemma 4's media add `13`-`15`; `11` draws figures, `12` releases. The `*.sh` scripts set up GPU boxes and
-  queue runs. `scripts/prompts/` holds the labellers' prompts.
+  activations, `17` firings and sources, `07` drivers, `08` reads, `checks/reads_at_firings.py`, `16` edges, `18`
+  tokens, then `10` labels; Gemma 4's media add `13`-`15`; `11` draws figures, `12` releases. The `*.sh` scripts set up
+  GPU boxes and queue runs. `scripts/prompts/` holds the labellers' prompts.
 - `scripts/checks/`: analyses, each behind a findings or design section. Most read the released tables, so they run
   from the Hub and the model's weights.
 - `tests/`: the estimators against brute-force Jacobians on tiny random models (a file per family) and the kernels
@@ -50,6 +53,10 @@ covering every model.
   the J-lens is), under RelP's propagation rules. The R-lens transports vectors (what a write makes the model say); the
   S-lens pulls back covectors (which input tokens put a direction there). Summing over positions and RelP are part of
   the definition, not options.
+- **The R-lens ends at the penultimate layer:** it is fitted on the model cut before its last block and read with the
+  model's own final norm and unembedding; from its target on, the read is the logit lens (`lenses.means` pads with
+  the identity). Through the whole model it is this lens followed by the last block's averaged map, which leans reads
+  toward Chinese tokens and noise (findings §30).
 - **Two targets per lens.** `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs
   (a parallel block's heads write at `out`: `arch.head_write_lens`). A lens read at a point it wasn't fitted for, or a
   borrowed lens (the J-lens, the logit lens) in the catalog, gives a wrong-looking answer that isn't the lens's fault;
@@ -57,8 +64,9 @@ covering every model.
 - **Vectors and covectors.** Writes are vectors, read rows covectors. Turning one into the other, or comparing two of
   a kind, goes through the residual's metric (`metric`): the raw basis gives each coordinate its own unit, and in Gemma
   4 those units span orders of magnitude, so a raw comparison lands on a few coordinates. A vector set against the
-  S-lens's footprints goes through the lens's polar factor (`metric.polar`). Pairing a covector with a vector needs no
-  metric, and a length the model takes itself (an RMSNorm's rms) stays Euclidean.
+  S-lens's footprints goes through the lens's polar factor (`metric.polar`), and a read row sent through the R-lens
+  through the R-lens's polar factor in the residual's metric (`metric.read_metric`, `S # Q⁻¹`). Pairing a covector with
+  a vector needs no metric, and a length the model takes itself (an RMSNorm's rms) stays Euclidean.
 - **Reads are scale-free.** A lens read describes a direction, not an effect; effect sizes come from activations
   (`act_top`). Lens probabilities aren't comparable across layers.
 - **Which read works where depends on depth.** The S-lens's reads are legible early and fade in the middle, where the
@@ -67,12 +75,12 @@ covering every model.
   card shows at each depth), and its edges cut the depth bands every summary uses (`python -m neuron_lens.arch`
   rewrites `data/summary/depth.json` after a change). A base model takes its post-trained model's plan. The plan is a
   prior: a description weighs a unit's reads, contexts and drivers together and says which side it rests on.
-- **The lenses of record** are fitted on DCLM-shuffled by `02_fit.py` with a scale fit beside them; split-half
-  agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the
+- **The lenses of record** are fitted on DCLM-shuffled by `02_fit.py` (the R-lens with `--layers <n − 1>`) with a
+  scale fit beside them; split-half agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the
   released ones (`arch.fits`). Replacing a lens means refitting, exporting to a new home under `data/lenses/`,
   rerunning the stages that read lenses (`17 --parts neurons`, `08` and after), recording the comparison in findings,
-  and releasing. Drowse loads exports and always writes to `local/r` under `$DROWSE_HOME`, so each export gets its own
-  home.
+  and releasing. Drowse holds whole-model R-lenses only (`04_export_rlens.py` refuses the penultimate fit); it loads
+  exports and always writes to `local/r` under `$DROWSE_HOME`, so each export gets its own home.
 
 ## Reading units
 
@@ -84,6 +92,14 @@ covering every model.
   expert `e` (the shared expert last), and its activation includes the routing weight. Qwen3-4B and 0.6B are pruned
   from the 8B and 1.7B with neurons ordered by the parent's activation, so an index range there is a slice by rank
   (`checks/lineage.py` maps each to its parent).
+- **Attention neurons** (`attn_neurons.py`): in a layer whose mixer output is gated elementwise, unit `n = h · d_head
+  + c` is coordinate `n` of the output projection's input, the gate applied, with poles by sign as a neuron's. The
+  gate fixes a channel basis an ungated head lacks. Heads are to attention neurons as experts are to neurons: the head
+  holds what its channels share (pattern, QK reads, the gate's shared direction), and every table a neuron has, an
+  attention neuron has under `attn_neurons/`, with the stages' `--site attn` or `--parts attn`. Lists of heads driving
+  a unit gain `driven_attn_*` twins.
+- **Tokens** (`18_tokens.py`, `tokens/reads.parquet`): each kept token's embedding row forward and unembedding row back
+  through the S-lens's map from the embeddings to the penultimate layer, the R-lens's target (findings §28).
 - **Heads** sit in a grid of `arch.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's
   heads are its value heads. A head's keys and values are read with the S-lens; its query with the S-lens, or late in
   the model with the R-lens at the previous layer's output (what the position is about to say).

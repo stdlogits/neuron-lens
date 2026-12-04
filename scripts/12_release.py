@@ -367,8 +367,10 @@ def lens_files_table(f: dict) -> str:
     rows = []
     for x in f.values():
         d, last = x["d_model"], x["layers"] - 1
-        rows += [f"| `{x['dir']}/r-lens/lens.pt` | R, `J[L]` | layer `L`'s output → the last layer's output, `[{d}, {d}]`, `J[{last}]` the identity |",
-                 f"| `{x['dir']}/r-lens/mid.pt` | R, `J[L]` | layer `L`'s MLP input → the last layer's output |",
+        rows += [f"| `{x['dir']}/r-lens/lens.pt` | R, `J[L]` | layer `L`'s output → the penultimate layer's output (the "
+                 f"residual entering the last block), `[{d}, {d}]`, `J[{last - 1}]` the identity |",
+                 f"| `{x['dir']}/r-lens/mid.pt` | R, `J[L]` | layer `L`'s MLP input → the penultimate layer's output, "
+                 f"`J[{last}]` the identity (the last block's MLP input, read by the logit lens) |",
                  f"| `{x['dir']}/s-lens/mid.pt` | S, `K[L]` | token embeddings → layer `L`'s MLP input |",
                  f"| `{x['dir']}/s-lens/out.pt` | S, `K[L]` | token embeddings → layer `L`'s output |",
                  f"| `{x['dir']}/scale.pt` | the residual's scale, `in`, `mid` | σ per coordinate at every norm's input: `in[L]` layer `L`'s input (`in[{last + 1}]` the final norm's), `mid[L]` its MLP input, `[{d}]` each |"]
