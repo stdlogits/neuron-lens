@@ -64,8 +64,10 @@ is no one source to read (a head's ``src``).
 ``attn_neurons/sources/L<layer>.parquet`` (``--parts attn``), at each attention neuron pole's first ``N_CONTEXTS`` top
 firings, what drives it through each input (``neuron_lens.sources.AttnSources``), per channel ``c`` of ``v`` (its value,
 along its own channel of what the head mixes) and ``g`` (its gate's pre-activation at the firing): the shares and lists
-the heads' table has, and ``with_*``, the poles firing at the firing's position. Per layer in
-``data/summary/attn_sources_<model>.json``.
+the heads' table has, and ``with_*``, the poles firing at the firing's position. The gate's shares weigh each firing by its
+pre-activation's size (its parts summed over the firings, over the sizes summed): a gated attention fires with its gate
+near ``σ(0)`` at some percent of its top firings, where shares of the gate itself are ratios of near-zero numbers. Per
+layer in ``data/summary/attn_sources_<model>.json``, the gate's error in its pre-activation's units.
 
 In a model with attention neurons, every ``driven`` list of heads (the neurons', heads' and attention neurons' sources)
 has an attention neuron twin, ``driven_attn_layer``, ``driven_attn_neuron``, ``driven_attn_pole``, ``driven_attn_share``

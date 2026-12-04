@@ -906,10 +906,13 @@ class HeadSources:
         self.count = torch.zeros(n)
         self.dense = {c: {"emb": torch.zeros(n), "neurons": torch.zeros(n), "const": torch.zeros(n),
                           "heads": torch.zeros(n, self.L * self.H)} for c in self.channels}
+        # what each channel's parts sum to over a row's firings, the shares' denominator: a firing each, or (an attention
+        # neuron's gate) its pre-activation's size, so a firing whose gate sits near σ(0) weighs what its gate does
+        self.weight = {c: torch.zeros(n) for c in self.channels}
         # per layer, per batch: (rows, ids, values) of the neurons and attention neurons driving them; fires-with (rows, ids)
         self.sparse = {**{c: defaultdict(list) for c in self.channels}, "with": defaultdict(list)}
         self.attn = {c: defaultdict(list) for c in self.channels}
-        self.err = {c: torch.zeros(self.L) for c in self.channels}  # per layer, the largest departure from summing to 1
+        self.err = {c: torch.zeros(self.L) for c in self.channels}  # per layer, the largest departure from the weight
 
     def input_hooks(self, cap: dict, at: Callable = lambda h: h[0]) -> list:
         """The stream's hooks over a pass's every position (``at``: the first document, or the batch), and ``("y", l)``, the
@@ -1073,6 +1076,7 @@ class HeadSources:
         for c, (R, pos, own) in reads(m, M, r % self.H, t, inv).items():
             e, heads, neurons, attn, b = self.split(cap, M, R, pos)
             d = self.dense[c]
+            self.weight[c][r] += 1
             d["emb"][r] += e.cpu()
             d["neurons"][r] += neurons.sum().cpu()
             d["const"][r] += (b + own).cpu()
@@ -1137,16 +1141,17 @@ class HeadSources:
         gather = lambda lists: [x for l in layers for x in lists.get(l, [])]
         for c in self.channels:
             d = {k: v[lo:hi] for k, v in self.dense[c].items()}
+            nc = self.weight[c][lo:hi].clamp_min(1e-12)
             none = torch.zeros(hi - lo, dtype=torch.bool) if unsplit(c) is None else unsplit(c)[lo:hi]
-            share = lambda x, none=none: pa.array(torch.where(none, float("nan"), x / n).numpy())
+            share = lambda x, none=none, nc=nc: pa.array(torch.where(none, float("nan"), x / nc).numpy())
             cols[f"{c}_emb_share"], cols[f"{c}_neurons_share"] = share(d["emb"]), share(d["neurons"])
             cols[f"{c}_const_share"] = share(d["const"])
             cols[f"{c}_heads_share"] = share(d["heads"].sum(1))
-            head_list(cols, f"{c}_driven", d["heads"] / n[:, None], H, silent | none)
-            ids, values = mean_top(gather(self.sparse[c]), n, L * self.P * f, lo)
+            head_list(cols, f"{c}_driven", d["heads"] / nc[:, None], H, silent | none)
+            ids, values = mean_top(gather(self.sparse[c]), nc, L * self.P * f, lo)
             pole_list(cols, f"{c}_driven", ids, values, "share", f)
             if W:
-                ids, values = mean_top(gather(self.attn[c]), n, L * 2 * W, lo)
+                ids, values = mean_top(gather(self.attn[c]), nc, L * 2 * W, lo)
                 pole_list(cols, f"{c}_driven_attn", ids, values, "share", W, P=2)
         wit = gather(self.sparse["with"])
         if wit:
@@ -1163,10 +1168,9 @@ class HeadSources:
         out = {}
         for M in range(self.L):
             rows = range(M * self.per_layer, (M + 1) * self.per_layer)
-            n = self.count[rows].sum().clamp_min(1)
             out[M] = {"firings": int(self.count[rows].sum())}
             for c in self.channels:
-                d = self.dense[c]
+                d, n = self.dense[c], self.weight[c][rows].sum().clamp_min(1e-12)
                 out[M][c] = {"err": self.err[c][M].item(), "emb": float(d["emb"][rows].sum() / n), "neurons": float(d["neurons"][rows].sum() / n),
                              "heads": float(d["heads"][rows].sum() / n), "const": float(d["const"][rows].sum() / n)}
         return out
@@ -1220,8 +1224,11 @@ class AttnSources(HeadSources):
 
     def neuron_reads(self, M: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
         """Layer ``M``'s attention neuron poles ``j`` (rows of its table) firing at positions ``t``, ``y`` ``[T, d]`` the residual
-        entering the mixer and ``inv`` ``[T, 1]`` its norm's scale: per channel ``(r [F, d], w [F, T], own [F])``, each firing's
-        read row, its weight at each position and the read's own constant, whose parts over the sources sum to 1."""
+        entering the mixer and ``inv`` ``[T, 1]`` its norm's scale: per channel ``(r [F, d], w [F, T], own [F], wt [F])``, each
+        firing's read row, its weight at each position, the read's own constant and what its parts over the sources sum to:
+        1 for the value (a share of the channel's mixed value, which a firing makes large), the pre-activation's size for
+        the gate (its parts signed by it). A gated attention fires with its gate near ``σ(0)`` often enough (some percent of
+        top firings) that shares of the gate itself would be ratios of near-zero numbers."""
         flow, lay, g = self.flow, self.flow.layers[M], arch.layout(MODEL)[M]
         n, F_, T = j % self.W, len(j), y.shape[0]
         ln = _input_norm(lay)
@@ -1260,9 +1267,10 @@ class AttnSources(HeadSources):
             r_v, w_v, own_v = back(Wv), p * rv * inv[:, 0] / o[:, None], own(getattr(at, "v_proj", None) or at.k_proj, kv * hd + ch, Wv) / o
             r_g, own_g = back(Wg), own(at.q_proj, (2 * h + 1) * hd + ch, Wg)
         pre = (r_g * y[t]).sum(-1) * inv[t, 0] + own_g  # the gate's pre-activation
+        sg = torch.where(pre < 0, -1.0, 1.0)
         w_g = torch.zeros(F_, T, device=self.dev)
-        w_g[torch.arange(F_, device=self.dev), t] = inv[t, 0] / pre
-        return {"v": (r_v, w_v, own_v), "g": (r_g, w_g, own_g / pre)}
+        w_g[torch.arange(F_, device=self.dev), t] = inv[t, 0] * sg
+        return {"v": (r_v, w_v, own_v, torch.ones(F_, device=self.dev)), "g": (r_g, w_g, own_g * sg, pre.abs())}
 
     def split_rows(self, cap: dict, Ms: torch.Tensor, r: torch.Tensor, w: torch.Tensor, db: torch.Tensor,
                    fw: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> dict:
@@ -1343,7 +1351,7 @@ class AttnSources(HeadSources):
             fM = fr // W2
             order = fM.argsort(stable=True)
             fb, ft, fr, fM = fb[order], ft[order], fr[order], fM[order]
-            R, Wt, own, Ms, ch, fi, db = [], [], [], [], [], [], []
+            R, Wt, own, wts, Ms, ch, fi, db = [], [], [], [], [], [], [], []
             for m in fM.unique().tolist():
                 at_m = (fM == m).nonzero().squeeze(1)
                 with fp32_layer(self.stack, m):  # each layer upcast once a batch
@@ -1351,22 +1359,23 @@ class AttnSources(HeadSources):
                         idx = at_m[fb[at_m] == b]
                         y = cap["y", m][b, :lens[b]]
                         reads = self.neuron_reads(m, fr[idx] % W2, ft[idx], y, self.input_scale(y, m))
-                        for c, (rr, ww, oo) in enumerate(reads.values()):  # per layer, each channel's rows: sorted by layer
-                            R.append(rr), Wt.append(torch.nn.functional.pad(ww, (0, T - lens[b]))), own.append(oo)
+                        for c, (rr, ww, oo, wt) in enumerate(reads.values()):  # per layer, each channel's rows: sorted by layer
+                            R.append(rr), Wt.append(torch.nn.functional.pad(ww, (0, T - lens[b]))), own.append(oo), wts.append(wt)
                             fi.append(idx), Ms.append(torch.full_like(idx, m)), ch.append(torch.full_like(idx, c))
                             db.append(torch.full_like(idx, b))
-            R, Wt, own, Ms, ch, fi, db = (torch.cat(x) for x in (R, Wt, own, Ms, ch, fi, db))
+            R, Wt, own, wts, Ms, ch, fi, db = (torch.cat(x) for x in (R, Wt, own, wts, Ms, ch, fi, db))
             s = self.split_rows(cap, Ms, R, Wt, db, (fM, fb, ft))
             total = s["emb"] + s["const"] + own + s["heads"].sum(1) + s["neurons"]
             rows, Mc = fr[fi].cpu(), Ms.cpu()
             for c, name in enumerate(self.channels):
                 sel = (ch == c).cpu()
                 dd, rs = self.dense[name], rows[sel]
+                self.weight[name].index_add_(0, rs, wts.cpu()[sel])
                 dd["emb"].index_add_(0, rs, s["emb"].cpu()[sel])
                 dd["neurons"].index_add_(0, rs, s["neurons"].cpu()[sel])
                 dd["const"].index_add_(0, rs, (s["const"] + own).cpu()[sel])
                 dd["heads"].index_add_(0, rs, s["heads"].cpu()[sel])
-                self.err[name].scatter_reduce_(0, Mc[sel], (total - 1).abs().cpu()[sel], "amax")
+                self.err[name].scatter_reduce_(0, Mc[sel], (total - wts).abs().cpu()[sel], "amax")
                 for m in Mc[sel].unique().tolist():
                     at_m = sel & (Mc == m)
                     self.sparse[name][m].append((rows[at_m], s["ntop"][0].cpu()[at_m].int(), s["ntop"][1].cpu()[at_m]))
