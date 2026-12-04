@@ -53,6 +53,7 @@ from neuron_lens.catalog import (
     N_CONTEXTS,
     TOP,
     column,
+    expert_keys,
     fixed,
     head_keys,
     head_rows,
@@ -357,22 +358,20 @@ class Stream:
         u = None if up is None else up.weight[idx].to(neuron.device, torch.float32) * gamma
         return g, u, gp
 
-    def neuron_base(self, cap: dict, M: int, neuron: torch.Tensor, u: torch.Tensor) -> dict:
-        """Per firing: ``r_eff`` ``[N, d]`` and the non-neuron shares ``emb``, ``const`` ``[N]``, ``heads``
-        ``[N, nh·H]`` and ``attn`` (exact same formulas as ``sources``/``split``, without upstream neuron writes)."""
-        lay, norm = self.layers[M], arch.mid_norm(self.layers[M])
+    def mlp_input(self, cap: dict, M: int, u: torch.Tensor) -> tuple:
+        """At the positions ``u`` (indices into ``cap``'s): the residual entering layer ``M``'s MLP norm ``x`` ``[N, d]``,
+        the norm's scale ``inv`` ``[N, 1]`` (centred, where the norm centres) and its weight ``gamma``."""
+        norm = arch.mid_norm(self.layers[M])  # no norm: the MLP reads the residual itself (OLMo)
         x = cap["x", M][u]
         xc = x - x.mean(-1, keepdim=True) if self.centred else x
         inv = torch.ones_like(x[:, :1]) if norm is None else torch.rsqrt(xc.pow(2).mean(-1) + norm_eps(norm))[:, None]
-        gamma = 1.0 if norm is None else norm_weight(norm).to(x.device, torch.float32)
-        rg, ru, gp = self.read_rows(lay, M, neuron, gamma)
-        b0 = torch.zeros(len(neuron), device=x.device) if gp is None or gp.bias is None else gp.bias[neuron.to(gp.bias.device)].to(x.device, torch.float32)
-        if getattr(norm, "bias", None) is not None:
-            b0 = b0 + gp.weight[neuron.to(gp.weight.device)].to(x.device, torch.float32) @ norm.bias.to(x.device, torch.float32)
-        if self.centred:
-            rg = rg - rg.mean(-1, keepdim=True)
-            ru = None if ru is None else ru - ru.mean(-1, keepdim=True)
-        nh = M + (not self.parallel)
+        return x, inv, 1.0 if norm is None else norm_weight(norm).to(x.device, torch.float32)
+
+    def read_parts(self, cap: dict, M: int, u: torch.Tensor, r_eff: torch.Tensor, own: torch.Tensor) -> dict:
+        """Read rows ``r_eff`` ``[N, d]`` of the residual entering layer ``M``'s MLP at the positions ``u`` (the norm's
+        scale in them), split over the sources no neuron is: ``emb``, ``const`` (the residual's constant, plus ``own``
+        ``[N]``, the read's own), ``heads`` ``[N, nh·H]`` and ``attn`` (``attn_pick``), with ``r_eff``."""
+        nh = M + (not self.parallel)  # the layers whose heads write the MLP's input
         end = self.head_end[nh - 1] if nh else 0
 
         def reaching(key: str, scale: str, l: int) -> torch.Tensor:
@@ -382,21 +381,32 @@ class Stream:
                 v = v * sc
             return v * cap[scale, l][u][:, None] if (scale, l) in cap else v
 
-        z = torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else x[:, :0]
+        z = torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else r_eff[:, :0]
         emb_v = cap["emb"][u] * self.scalars[:M].prod()
+        each = (r_eff @ self.all_heads[:, :end]) * z
+        heads = torch.zeros(len(r_eff), nh * self.n_heads, device=r_eff.device).index_add_(1, self.head_of[:end], each)
+        pick = self.attn_pick(end)
+        return {"r_eff": r_eff, "emb": (r_eff * emb_v).sum(-1), "const": r_eff @ self.bias_mid[M] + own, "heads": heads,
+                "attn": pick(each, z) if pick else None}
+
+    def neuron_base(self, cap: dict, M: int, neuron: torch.Tensor, u: torch.Tensor) -> dict:
+        """Per firing: ``r_eff`` ``[N, d]`` and the non-neuron shares ``emb``, ``const`` ``[N]``, ``heads``
+        ``[N, nh·H]`` and ``attn`` (exact same formulas as ``sources``/``split``, without upstream neuron writes)."""
+        lay, norm = self.layers[M], arch.mid_norm(self.layers[M])
+        x, inv, gamma = self.mlp_input(cap, M, u)
+        rg, ru, gp = self.read_rows(lay, M, neuron, gamma)
+        b0 = torch.zeros(len(neuron), device=x.device) if gp is None or gp.bias is None else gp.bias[neuron.to(gp.bias.device)].to(x.device, torch.float32)
+        if getattr(norm, "bias", None) is not None:
+            b0 = b0 + gp.weight[neuron.to(gp.weight.device)].to(x.device, torch.float32) @ norm.bias.to(x.device, torch.float32)
+        if self.centred:
+            rg = rg - rg.mean(-1, keepdim=True)
+            ru = None if ru is None else ru - ru.mean(-1, keepdim=True)
         if ru is None:
             g = (rg * x).sum(-1) * inv[:, 0] + b0
-            r_eff = (inv / g[:, None]) * rg
-            const = r_eff @ self.bias_mid[M] + b0 / g
-        else:
-            g, up = (rg * x).sum(-1) * inv[:, 0], (ru * x).sum(-1) * inv[:, 0]
-            r_eff = (0.5 * inv / g[:, None]) * rg + (0.5 * inv / up[:, None]) * ru
-            const = r_eff @ self.bias_mid[M]
-        each = (r_eff @ self.all_heads[:, :end]) * z
-        heads = torch.zeros(len(rg), nh * self.n_heads, device=x.device).index_add_(1, self.head_of[:end], each)
-        pick = self.attn_pick(end)
-        return {"r_eff": r_eff, "emb": (r_eff * emb_v).sum(-1), "const": const, "heads": heads,
-                "attn": pick(each, z) if pick else None}
+            return self.read_parts(cap, M, u, (inv / g[:, None]) * rg, b0 / g)
+        g, up = (rg * x).sum(-1) * inv[:, 0], (ru * x).sum(-1) * inv[:, 0]
+        r_eff = (0.5 * inv / g[:, None]) * rg + (0.5 * inv / up[:, None]) * ru
+        return self.read_parts(cap, M, u, r_eff, torch.zeros(len(rg), device=x.device))
 
     def sources(self, cap: dict, M: int, neuron: torch.Tensor, u: torch.Tensor,
                 acts_raw: torch.Tensor | None = None) -> dict:
@@ -637,6 +647,10 @@ class Sources:
                 self.layer(M, row[i:i + step], u[i:i + step])
         self.cap.clear()
 
+    def base(self, M: int, row: torch.Tensor, u: torch.Tensor) -> dict:
+        """``Stream.neuron_base`` for the rows ``row`` of layer ``M``'s table firing at ``u``: a pole's read."""
+        return self.flow.neuron_base(self.cap, M, row % self.f, u)
+
     def _split_sparse(self) -> None:
         """Active-expert sparse split: sweeps upstream layers ``l = 0..max(M)-1`` once across all target layers in the
         batch, multiplying only the ``k`` routed experts (plus shared expert) at each firing and streaming top-``RANK``
@@ -648,7 +662,7 @@ class Sources:
             if not len(row):
                 continue
             r_gpu = row.long()
-            base = self.flow.neuron_base(cap, M, r_gpu % f, u)
+            base = self.base(M, r_gpu, u)
             d = self.dense[M]
             d["heads"].index_add_(0, r_gpu if self.heads_dev == dev else r_gpu.cpu(),
                                   base["heads"] if self.heads_dev == dev else base["heads"].cpu())
@@ -872,6 +886,110 @@ class Sources:
             W = self.attn_width
             ai, av = mean_top(self.sparse[M].get("attn", []), n, L * 2 * W)
             pole_list(cols, "driven_attn", ai, av, "share", W, P=2)
+        pole_list(cols, "with", wi, wl, "lift", f)
+        cols["with_co"] = fixed(wc.float())
+        return cols
+
+
+class ExpertSources(Sources):
+    """The ``experts/sources`` table (``17_firings.py --parts experts``): what drives each expert of a sparse MLP at its
+    first ``N_CONTEXTS`` top firings (``06_activations.py``: by the norm of its output), through its two inputs, each a
+    read of the residual entering the MLP at the firing, split as a neuron's is (``Sources``, over the active experts
+    upstream).
+
+    - **Output** (``o``): with RelP's factors held (the activation's ratio and the half rule, as for a neuron), the
+      expert's output ``o = W_down,e a`` is linear in the residual; a source's share is its part of ``o`` along ``o``,
+      ``Σ_i λ_i a_i,X`` with ``λ_i = ⟨w_i, o⟩ / |o|²``, one row ``Σ_i λ_i (cg_i r_gate,i + cu_i r_up,i)`` (``cg = ½ a / g``,
+      ``cu = ½ act(g)``: ``experts.factors``' without the routing weight, which cancels). The shares sum to 1.
+    - **Router** (``r``): the expert's router logit's margin over the mean of the layer's experts', ``(W_r[e] − W̄_r) ·
+      x̂``, the part of its logit that sets the softmax (a vector added to every row changes no routing), split over the
+      sources and divided by the margin: the shares sum to 1, exactly for the margin and to first order for the routing.
+
+    A table row's rows here are ``e`` (output) and ``E + e`` (router) of its layer; each firing is planned twice."""
+    channels = ("o", "r")
+
+    def __init__(self, stack, dev, positions: int, plan: dict[int, tuple], E: int):
+        """``plan``: per layer ``(doc, pos, expert)``, sorted by document (``firings.firing_plan``), the documents
+        counted in the pass's list."""
+        super().__init__(stack, [], dev, positions)
+        self.E, self.layers = E, sorted(plan)
+        for l, (doc, pos, row) in plan.items():
+            order = torch.cat([doc, doc]).argsort(stable=True)
+            self.plan[l] = tuple(torch.cat(x)[order].to(dev) for x in ((doc, doc), (pos, pos), (row, row + E)))
+        self.sparse = {l: {"driven": [], "attn": [], "with": []} for l in self.layers}
+        self.heads_dev = "cpu"
+        nh = lambda l: l + (not self.flow.parallel)
+        self.dense = {l: {"heads": torch.zeros(2 * E, nh(l) * self.H), "emb": torch.zeros(2 * E, device=dev),
+                          "neurons": torch.zeros(2 * E, device=dev), "const": torch.zeros(2 * E, device=dev),
+                          "n": torch.zeros(2 * E, device=dev), "err": torch.zeros((), device=dev)} for l in self.layers}
+
+    def base(self, M: int, row: torch.Tensor, u: torch.Tensor) -> dict:
+        flow, E = self.flow, self.E
+        lay = flow.layers[M]
+        x, inv, gamma = flow.mlp_input(self.cap, M, u)
+        xn = (x - x.mean(-1, keepdim=True) if flow.centred else x) * inv  # the norm's input, scaled (γ in the rows)
+        e, out = row % E, row < E
+        r_eff = torch.empty_like(x)
+        ex = lay.mlp.experts
+        I = ex.intermediate_dim
+        for k in e[out].unique().tolist():  # the output: one row a firing, from the expert's neurons
+            idx = (out & (e == k)).nonzero().squeeze(1)
+            gu = ex.gate_up_proj[k].to(x.device, torch.float32) * gamma  # [2I, d] (an offloaded layer's from the host)
+            g, up = (xn[idx] @ gu.T).split(I, 1)
+            act = ex.act_fn(g)
+            a = act * up
+            Wd = ex.down_proj[k].to(x.device, torch.float32)  # [d, I]
+            o = a @ Wd.T
+            lam = (o @ Wd) / o.pow(2).sum(1, keepdim=True)  # [n, I]: each neuron's write along the output
+            cg = torch.where(g != 0, 0.5 * a / g.where(g != 0, torch.ones_like(g)), torch.zeros_like(g))
+            r_eff[idx] = ((lam * cg) @ gu[:I] + (lam * 0.5 * act) @ gu[I:]) * inv[idx]
+        if (~out).any():  # the router's margin over its experts' mean
+            W = lay.mlp.gate.weight.to(x.device, torch.float32) * gamma
+            rows = (W - W.mean(0))[e[~out]]
+            m = (rows * xn[~out]).sum(-1)
+            r_eff[~out] = rows * (inv[~out] / m[:, None])
+        if flow.centred:
+            r_eff = r_eff - r_eff.mean(-1, keepdim=True)
+        return flow.read_parts(self.cap, M, u, r_eff, torch.zeros(len(row), device=x.device))
+
+    def table(self, M: int) -> dict:
+        """Layer ``M``'s rows of ``experts/sources``: per channel the shares and lists of a head's (``HeadSources``), and
+        ``with_*``, the poles firing at the firings."""
+        E, f, L, H, Pf = self.E, self.f, self.L, self.H, self.P * self.f
+        d = {k: v.cpu() for k, v in self.dense[M].items()}
+        n = d["n"].clamp_min(1)
+        cols = expert_keys([M], E) | {"n_contexts": pa.array(d["n"][:E].numpy(), pa.int16())}
+        merge = lambda lists, n_ids: (torch.cat([x[0][:, None].expand_as(x[1]) for x in lists]).flatten(),
+                                      torch.cat([x[1] for x in lists]).flatten(), torch.cat([x[2] for x in lists]).flatten())
+        for c, name in enumerate(self.channels):
+            rows = slice(c * E, (c + 1) * E)
+            nc = n[rows]
+            for k in ("emb", "neurons", "const"):
+                cols[f"{name}_{k}_share"] = pa.array((d[k][rows] / nc).numpy())
+            mean_heads = d["heads"][rows] / nc[:, None]
+            cols[f"{name}_heads_share"] = pa.array(mean_heads.sum(1).numpy())
+            head_list(cols, f"{name}_driven", mean_heads, H, d["n"][rows] == 0)
+            driven = self.sparse[M]["driven"]
+            if driven:
+                r, ids, vals = merge(driven, M * Pf)
+                keep = (r >= c * E) & (r < (c + 1) * E) & (ids >= 0)
+                rr, uids, total = merged(r[keep] - c * E, ids[keep], vals[keep], M * Pf)
+                di, dv = top_by_row(rr, uids, total / nc[rr], E, TOP)
+            else:
+                di, dv = torch.full((E, TOP), -1), torch.full((E, TOP), float("nan"))
+            pole_list(cols, f"{name}_driven", di, dv, "share", f)
+            if self.attn_width:
+                W = self.attn_width
+                att = [(x[0].long() - c * E, x[1], x[2]) for x in self.sparse[M]["attn"]]
+                att = [(x[0][ok], x[1][ok], x[2][ok]) for x in att for ok in [(x[0] >= 0) & (x[0] < E)]]
+                ai, av = mean_top(att, nc, L * 2 * W)
+                pole_list(cols, f"{name}_driven_attn", ai, av, "share", W, P=2)
+        wit = [(x[0][x[0] < E], x[1][x[0] < E]) for x in self.sparse[M]["with"]]  # the output's rows: one per firing
+        if wit and sum(len(x[0]) for x in wit):
+            wi, wl, wc = fires_with(torch.cat([x[0] for x in wit]).long(), torch.cat([x[1] for x in wit]), n[:E],
+                                    self.rate.cpu(), self.rate_floor, M * Pf, E)
+        else:
+            wi, wl, wc = torch.full((E, TOP), -1), torch.full((E, TOP), float("nan")), torch.full((E, TOP), float("nan"))
         pole_list(cols, "with", wi, wl, "lift", f)
         cols["with_co"] = fixed(wc.float())
         return cols

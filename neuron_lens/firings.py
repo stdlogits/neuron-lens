@@ -30,6 +30,7 @@ from neuron_lens.rules import final_norm, is_centred, mlp_act
 
 SITES = ("before", "mlp", "pred")
 HEAD_SITES = ("before", "src", "attn", "pred")
+EXPERT_SITES = ("before", "mlp", "out", "pred")
 
 
 def firing_plan(doc: torch.Tensor, pos: torch.Tensor, val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -341,3 +342,99 @@ class HeadAccumulator:
         n = self.count[l].cpu().clamp_min(1)[:, None]
         ns = self.src_count[l].cpu().clamp_min(1)[:, None]
         return {site: self.sum[site][l] / (ns if site == "src" else n) for site in self.sites}
+
+
+class ExpertAccumulator:
+    """Running sums ``[E, d]`` per site and sparse layer, on the CPU, over each expert's top firings (``06_activations.py``'s,
+    by the norm of its output), as ``Accumulator``'s over a pole's: ``before``, the residual entering the MLP at the
+    firing, scaled by ``1 / rms``; ``mlp``, the layer's whole MLP output there, and ``out``, the expert's own
+    (``experts.outputs``, recomputed at the firing), both on ``before``'s scale; ``pred``, the final residual, normalized as
+    the final norm does. Between ``begin`` and ``flush``, documents ``a..b`` are rows ``0..`` of the batch."""
+
+    def __init__(self, plan: dict[int, tuple], E: int, d: int, device, centred: bool = False):
+        self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
+        self.layers = sorted(plan)
+        self.dev, self.centred, self.E = torch.device(device), centred, E
+        self.sum = {site: {l: torch.zeros(E, d) for l in self.layers} for site in EXPERT_SITES}
+        self.count = {l: torch.zeros(E, device=self.dev) for l in self.layers}
+        self.scale, self.batch, self.T = {}, {}, 0
+        self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
+
+    def begin(self, a: int, b: int, T: int) -> None:
+        self.batch, self._buf, self.T = {}, [], T
+        for l in self.layers:
+            doc, pos, row = self.plan[l]
+            lo, hi = torch.searchsorted(doc, a), torch.searchsorted(doc, b)
+            self.batch[l] = (doc[lo:hi].long() - a, pos[lo:hi].long(), row[lo:hi].long())
+
+    def flush(self) -> None:
+        for site, l, r, v in self._buf:
+            self.sum[site][l].index_add_(0, r.cpu(), v.cpu())
+        self._buf.clear()
+
+    def _norm(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        v = v.float()
+        if self.centred:
+            v = v - v.mean(-1, keepdim=True)
+        k = torch.rsqrt(v.pow(2).mean(-1, keepdim=True).clamp_min(1e-12))
+        return v * k, k
+
+    def before(self, l: int, x: torch.Tensor) -> None:
+        bi, p, r = self.batch[l]
+        if not len(r):
+            return
+        v, self.scale[l] = self._norm(x[bi, p])
+        self._buf.append(("before", l, r, v))
+        self.count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
+
+    def rows(self, l: int, shape) -> torch.Tensor:
+        """For ``experts.Tap``: the mask of the rows (a batch's flattened positions) where layer ``l``'s experts fire."""
+        bi, p, _ = self.batch[l]
+        m = torch.zeros(shape.numel(), dtype=torch.bool, device=bi.device)
+        m[bi * shape[1] + p] = True
+        return m
+
+    def out(self, l: int, mlp, rt: experts.Routed) -> None:
+        bi, p, r = self.batch[l]
+        if not len(r):
+            return
+        key = rt.rows * self.E + rt.expert
+        order = key.argsort()
+        want = (bi * self.T + p) * self.E + r
+        i = torch.searchsorted(key[order], want).clamp_max(len(key) - 1)
+        pair = order[i]
+        o = experts.outputs(mlp, r, rt.act[pair]) * (key[pair] == want)[:, None]  # (a firing's expert is routed there)
+        self._buf.append(("out", l, r, o * self.scale[l]))
+
+    def mlp(self, l: int, out: torch.Tensor, scalar) -> None:
+        bi, p, r = self.batch[l]
+        if not len(r):
+            return
+        v = out[bi, p].float() * (1 if scalar is None else scalar.float().reshape(()))
+        if self.centred:
+            v = v - v.mean(-1, keepdim=True)
+        self._buf.append(("mlp", l, r, v * self.scale[l]))
+
+    def pred(self, x: torch.Tensor) -> None:
+        xf, _ = self._norm(x)
+        for l in self.layers:
+            bi, p, r = self.batch[l]
+            if len(r):
+                self._buf.append(("pred", l, r, xf[bi, p]))
+
+    def hooks(self, stack) -> list:
+        out = []
+        for l in self.layers:
+            lay = stack.layers[l]
+            experts.check_outputs(lay)
+            module, scalar = arch.mlp_output(lay)
+            out.append(arch.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
+            out += experts.Tap(lay.mlp, lambda rt, l=l, mlp=lay.mlp: self.out(l, mlp, rt), lambda shape, l=l: self.rows(l, shape)).hooks
+            out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar: self.mlp(l, o, s)))
+        out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))
+        return out
+
+    def means(self, l: int) -> dict[str, torch.Tensor]:
+        """The layer's means ``[E, d]`` (zero rows for experts without a firing)."""
+        n = self.count[l].cpu().clamp_min(1)[:, None]
+        return {site: self.sum[site][l] / n for site in EXPERT_SITES}

@@ -96,9 +96,11 @@ The per-token z of the head reads go to ``data/heads/<model>-token-z.pt`` for
 the checks (``reads_at_firings.py``, ``head_seek.py``, ``head_census.py``); a summary to ``data/summary/reads_<model>.{log,json}``.
 
 **Experts** (``experts/reads.parquet``, a sparse model's, a row per layer and expert; ``neuron_lens.experts``): the
-router's row for the expert times the MLP input norm's scale, a read covector, read as a pole's (``router_R`` through the
+router's row for the expert less the mean of its layer's experts' rows (the part that sets the routing: a vector added to
+every row changes none), times the MLP input norm's scale, a read covector, read as a pole's (``router_R`` through the
 metric and the R-lens from the MLP input, ``router_S`` through the S-lens there): what the residual says, and which input
-tokens are there, where the router chooses the expert; and the expert's mean map, its neurons' maps added at their mean
+tokens are there, where the router chooses the expert over the others (the margin ``17_firings.py``'s expert sources
+split); and the expert's mean map, its neurons' maps added at their mean
 RelP factors over the positions routed to it (``06_activations.py``'s ``mean_cg``, ``mean_cu``, the routing weight
 included), ``M = W_down (diag(cg) W_gate + diag(cu) W_up)``, read as a head's OV map is: each input token's footprint at
 the MLP input (at unit length, as the norm takes it) through ``M``, against the R-lens's readout from the layer's
@@ -572,6 +574,7 @@ def experts_reads(layers: list[int], dev) -> None:
         router = arch._weights(MODEL, geo[layer], {"r": ("mlp.gate", "weight")}, dev)["r"]  # [E, d]
         g = arch.norm_scale(MODEL, geo[layer], p.n2, dev)
         router = router if g is None else router * g
+        router = router - router.mean(0)  # the margin over the experts' mean, which alone sets the routing
         cols = expert_keys([layer], n_exp)
         G = metric.read_metric(MODEL, J_mid[layer].to(dev), metric.s2(MODEL, "mid", layer, dev))
         vn = metric.to_vector(router, G)

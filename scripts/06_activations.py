@@ -57,8 +57,11 @@ A sparse MLP (Qwen3.5-35B-A3B, Qwen3-30B-A3B, OLMoE): its neurons are its expert
 expert's, each activation ``ρ · silu(g) · u`` where the router chooses the neuron's expert (``ρ`` the routing weight)
 and 0 where it doesn't (``neuron_lens.experts``). Only the routed pairs are computed and counted; a routed neuron's other
 positions land in the grid's zero bin, and its top documents are those its expert is routed to at all (padded where
-fewer than ``TOP``). Per expert, for ``experts/acts.parquet``: the positions routed to it, its routing weights, its top
-documents by routing weight, and its neurons' RelP factors summed where routed (``expert_tables``).
+fewer than ``TOP``). Its experts are units as heads are, collected at every layer in the pass that collects the heads
+(``expert_tables``): the norm of each one's output ``ρ · W_down,e (act(g) ⊙ u)``, counted on the grid as a head's (0
+where it isn't chosen), its top documents by that norm (the position, the routing weight and, for the top ``TYPICAL``,
+the output there), and its routing: the positions routed to it, its routing weights and its neurons' RelP factors
+summed there.
 
 **Layer groups** (``--layers a-b``): the neurons of those layers alone, so a model whose top lists don't fit beside its
 weights runs in several passes. The group from layer 0 collects the heads too and saves to the activations file; the
@@ -88,7 +91,6 @@ from collections import Counter
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 
@@ -146,17 +148,19 @@ def bf16_bins() -> torch.Tensor:
     return ((v < 0).int() * NB + torch.bucketize(v.abs(), EDGES)).int()
 
 
-NEURON_BUFFERS = {"n", "sum", "sumsq", "count", "e_n", "e_w", "e_cg", "e_cu"}  # the rest are the heads'
+NEURON_BUFFERS = {"n", "sum", "sumsq", "count"}  # the rest are the heads' and experts', collected with the heads
 
 
-def buffers(L: int, nl: int, f: int, E: int, H: int, kvh: int, hd: int, V: int, dn: int, C: int) -> dict:
-    """Running sums: ``name: (shape, integer, per slice)``, the neurons' over ``nl`` layers (``--layers``). ``E``: a
-    sparse MLP's experts (0: dense), for the expert tables: the positions routed to each (``e_n``), their routing weights
-    (``e_w``) and RelP's factors per neuron (``e_cg``, ``e_cu``: ``experts.factors``), summed. ``dn``: the residual's
-    width where the scores read the input norm's own derivative (no q/k norms, GPT-NeoX), else 0; ``C``: a DeltaNet's
-    convolution channels, else 0."""
-    routed = {"e_n": ((nl, E), True, True), "e_w": ((nl, E), False, False), "e_cg": ((nl, f), False, False),
-              "e_cu": ((nl, f), False, False)} if E else {}
+def buffers(L: int, nl: int, f: int, E: int, I: int, H: int, kvh: int, hd: int, V: int, dn: int, C: int) -> dict:
+    """Running sums: ``name: (shape, integer, per slice)``, the neurons' over ``nl`` layers (``--layers``). ``E``, ``I``:
+    a sparse MLP's experts and their width (0: dense), for the expert tables, every layer's: the norm of each expert's
+    output (``e_sum``, ``e_sumsq``, and counted on the grid, ``e_count``), the positions routed to it (``e_n``), their
+    routing weights (``e_w``) and RelP's factors per neuron (``e_cg``, ``e_cu``: ``experts.factors``), summed. ``dn``: the
+    residual's width where the scores read the input norm's own derivative (no q/k norms, GPT-NeoX), else 0; ``C``: a
+    DeltaNet's convolution channels, else 0."""
+    routed = {"e_n": ((L, E), True, True), "e_w": ((L, E), False, False), "e_cg": ((L, E * I), False, False),
+              "e_cu": ((L, E * I), False, False), "e_sum": ((L, E), False, True), "e_sumsq": ((L, E), False, True),
+              "e_count": ((L, NB, E), True, True)} if E else {}
     return {"n": ((), True, True), "sum": ((nl, f), False, True), "sumsq": ((nl, f), False, True),
             "count": ((nl, 2, NB, f), True, True), **routed,
             "h_n": ((), True, True), "h_sum": ((L, H), False, True), "h_sumsq": ((L, H), False, True),
@@ -191,7 +195,7 @@ class Collector:
         self.L, self.f, self.H, self.hd, self.d, self.dev = L, f, H, hd, d, device
         self.dn = d if arch.is_neox(MODEL) else 0  # no q/k norms: the scores read the input norm's true derivative
         C = max((m.linear_attn.conv_dim for m in model.layers if hasattr(m, "linear_attn")), default=0)
-        self.spec = buffers(L, len(layers), f, self.E, H, kvh, hd, V, self.dn, C)
+        self.spec = buffers(L, len(layers), f, self.E, self.I, H, kvh, hd, V, self.dn, C)
         if not heads:
             self.spec = {k: v for k, v in self.spec.items() if k in NEURON_BUFFERS}
         self.total = {k: torch.zeros(((n_slices,) if per else ()) + shape, dtype=torch.int64 if integer else torch.float64)
@@ -210,10 +214,12 @@ class Collector:
                     "h_pos": torch.zeros((L, H, k), dtype=torch.int16, device=device),
                     "h_src": torch.zeros((L, H, k), dtype=torch.int16, device=device),
                     "h_out": torch.zeros((L, H, k, d), dtype=torch.float16, device=device)}
-        if self.E:  # each expert's top documents by its routing weight
-            self.top |= {"e_val": torch.full((nl, self.E, k), -torch.inf, device=device),
-                         "e_doc": torch.zeros((nl, self.E, k), dtype=torch.int32, device=device),
-                         "e_pos": torch.zeros((nl, self.E, k), dtype=torch.int16, device=device)}
+        if self.E and heads:  # each expert's top documents by its output's norm, the routing weight and output there
+            self.top |= {"e_val": torch.full((L, self.E, k), -torch.inf, device=device),
+                         "e_doc": torch.zeros((L, self.E, k), dtype=torch.int32, device=device),
+                         "e_pos": torch.zeros((L, self.E, k), dtype=torch.int16, device=device),
+                         "e_weight": torch.zeros((L, self.E, k), dtype=torch.float16, device=device),
+                         "e_out": torch.zeros((L, self.E, TYPICAL, d), dtype=torch.float16, device=device)}
         self.extra = {**({"expert_width": self.I} if self.E else {}),"first_val": torch.full((nl, P, FIRST_K, f), -torch.inf), "first_tok": torch.zeros((nl, P, FIRST_K, f), dtype=torch.int32),
                       "first_chat": torch.zeros(nl, f), "induction": torch.zeros(L, H), "duplicate": torch.zeros(L, H)}
         self.layers = model.layers
@@ -341,11 +347,17 @@ class Collector:
             gate_at = gate.gather(1, pos[:, None, :]).squeeze(1)
             self.queue_top(li, p, ext.float(), pos, gate_at)
 
+    def sparse(self, l: int, r: experts.Routed) -> None:
+        """A sparse MLP's pass: its neurons where the pass holds its layer, its experts where it collects the heads."""
+        if l in self.nl:
+            self.sparse_neuron(l, r)
+        if self.heads:
+            self.expert(l, r)
+
     def sparse_neuron(self, l: int, r: experts.Routed) -> None:
         """``neuron`` for a sparse MLP's pass (``experts.Routed``): its routed pairs counted, summed and ranked where they
         are, every other valid position of a routed neuron in bin 0 (its activation, 0), the shared expert's neurons as a
-        dense MLP's; and the expert tables' sums (positions routed, routing weights, RelP's factors) and each expert's top
-        documents by its routing weight."""
+        dense MLP's."""
         li, f, E, I = self.nl[l], self.f, self.E, self.I
         if self.mode == "first":
             T = self.first_pos + 1
@@ -377,22 +389,7 @@ class Collector:
                 self.seg["sum"][li, E * I:] += sv[s:s + CHUNK].sum(0)
                 self.seg["sumsq"][li, E * I:] += sv[s:s + CHUNK].pow(2).sum(0)
             self.count_at(cnt, sv, (E * I + torch.arange(sv.shape[1], device=sv.device)).expand_as(sv))
-        # the expert tables: positions, weights and factors where routed; each expert's top documents by routing weight
-        self.seg["e_n"][li] += routed_e.to(torch.int32)
-        w = r.weight[keep]
-        self.seg["e_w"][li].index_add_(0, e, w)
-        fc, cg, cu = experts.factors(r, valid, self.layers[l].mlp.experts.act_fn)
-        self.seg["e_cg"][li].index_add_(0, fc.flatten(), cg.flatten())
-        self.seg["e_cu"][li].index_add_(0, fc.flatten(), cu.flatten())
         doc_row, t = rows // T, rows % T
-        ev = torch.full((B * E,), -torch.inf, device=w.device).scatter_reduce_(0, doc_row * E + e, w, "amax")
-        epos = torch.zeros(B * E, dtype=torch.long, device=w.device)
-        hit = w == ev[doc_row * E + e]
-        epos[(doc_row * E + e)[hit]] = t[hit]
-        ev, epos = ev.view(B, E).T, epos.view(B, E).T  # [E, B]
-        top = torch.cat([self.top["e_val"][li], ev], 1).topk(TOP, dim=1).indices
-        for k, new in (("e_val", ev), ("e_doc", self.ctx["doc"][None, :].expand(E, -1)), ("e_pos", epos.to(torch.int16))):
-            self.top[k][li] = torch.cat([self.top[k][li], new.to(self.top[k].dtype)], 1).gather(1, top)
         # each pole's extreme in each document, its position and gate there
         key = (doc_row[:, None] * f + cols).flatten()
         tk = t[:, None].expand_as(cols).flatten()
@@ -409,6 +406,54 @@ class Collector:
                 ext[:, E * I:], pos[:, E * I:] = se, sp
                 g_at[:, E * I:] = r.shared_gate.view(B, T, -1).gather(1, sp[:, None]).squeeze(1)
             self._merge_now(li, p, ext, pos, g_at, self.ctx["doc"])
+
+    def expert(self, l: int, r: experts.Routed) -> None:
+        """An expert's statistics, as a head's (``expert_tables``), at the positions the neurons count (from
+        ``NEURON_FROM``): the norm of its output ``ρ · W_down,e (act(g) ⊙ u)``, 0 where the router doesn't choose it,
+        summed and counted on the grid; its top documents by that norm, with the position, the routing weight and (the top
+        ``TYPICAL``) the output there; and the routing's sums (positions, weights, RelP's factors)."""
+        if self.mode != "main":
+            return
+        m = self.ctx["n_mask"]
+        B, T = m.shape
+        E, valid = self.E, m.flatten()
+        keep = valid[r.rows]
+        rows, e, w, act = r.rows[keep], r.expert[keep], r.weight[keep], r.act[keep]
+        mlp = self.layers[l].mlp
+        norm = experts.outputs(mlp, e, act, norms=True)
+        routed_e = torch.bincount(e, minlength=E)
+        self.seg["e_n"][l] += routed_e.to(torch.int32)
+        self.seg["e_w"][l].index_add_(0, e, w)
+        fc, cg, cu = experts.factors(r, valid, mlp.experts.act_fn)
+        self.seg["e_cg"][l].index_add_(0, fc.flatten(), cg.flatten())
+        self.seg["e_cu"][l].index_add_(0, fc.flatten(), cu.flatten())
+        self.seg["e_sum"][l].index_add_(0, e, norm)
+        self.seg["e_sumsq"][l].index_add_(0, e, norm.pow(2))
+        cnt = self.seg["e_count"][l]  # [NB, E]
+        b = torch.bucketize(norm, self.edges, out_int32=True)
+        cnt.view(-1).index_add_(0, b * E + e.int(), torch.ones_like(b))
+        cnt[0] += (valid.sum() - routed_e).to(cnt.dtype)  # the positions it isn't chosen at: 0
+        # each document's extreme per expert, its position, routing weight and pair
+        key = (rows // T) * E + e
+        ev = torch.full((B * E,), -torch.inf, device=norm.device).scatter_reduce_(0, key, norm, "amax")
+        hit = (norm == ev[key]).nonzero().squeeze(1)
+        pair = torch.full((B * E,), -1, dtype=torch.long, device=norm.device)
+        epos = torch.zeros(B * E, dtype=torch.int16, device=norm.device)
+        ew = torch.zeros(B * E, device=norm.device)
+        pair[key[hit]], epos[key[hit]], ew[key[hit]] = hit, (rows[hit] % T).to(torch.int16), w[hit]
+        ev, pair, epos, ew = (x.view(B, E).T for x in (ev, pair, epos, ew))  # [E, B]
+        sel = torch.cat([self.top["e_val"][l], ev], 1).topk(TOP, dim=1).indices
+        for k, new in (("e_val", ev), ("e_doc", self.ctx["doc"][None, :].expand(E, -1)), ("e_pos", epos), ("e_weight", ew)):
+            self.top[k][l] = torch.cat([self.top[k][l], new.to(self.top[k].dtype)], 1).gather(1, sel)
+        # the outputs at the top TYPICAL: the kept ones (a list stays sorted), the new ones computed
+        s = sel[:, :TYPICAL]
+        new = s >= TOP
+        p = pair.gather(1, (s - TOP).clamp_min(0)).masked_fill(~new, -1)
+        out = self.top["e_out"][l].gather(1, s.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, self.d))
+        out[new] = 0
+        if (p >= 0).any():
+            out[p >= 0] = experts.outputs(mlp, e[p[p >= 0]], act[p[p >= 0]]).half()
+        self.top["e_out"][l] = out
 
     def no_input_norm(self, x: torch.Tensor) -> None:
         if self.mode == "main":
@@ -553,14 +598,17 @@ class Collector:
         hs = []
         for l, layer in enumerate(model.layers):
             p = anatomy.parts(layer)
-            hs += (self.mlp_hooks(l, layer, p) if l in self.nl else []) + (self.mixer_hooks(l, layer, p) if self.heads else [])
+            if p.sparse and (l in self.nl or self.heads):  # its neurons, and its experts with the heads
+                if self.heads:
+                    experts.check_outputs(layer)
+                hs += experts.Tap(layer.mlp, lambda r, l=l: self.sparse(l, r)).hooks
+            elif l in self.nl:
+                hs += self.mlp_hooks(l, layer, p)
+            hs += self.mixer_hooks(l, layer, p) if self.heads else []
         return hs
 
     def mlp_hooks(self, l: int, layer, p) -> list:
-        """The neurons' activations (the MLP's down projection's input) and the gate's pre-activation; a sparse MLP's
-        through ``experts.Tap``."""
-        if p.sparse:
-            return experts.Tap(layer.mlp, lambda r, l=l: self.sparse_neuron(l, r)).hooks
+        """A dense MLP's neurons' activations (the down projection's input) and the gate's pre-activation."""
         gate, down = anatomy.module(layer, p.gate), anatomy.module(layer, p.down)
         return [gate.register_forward_hook(lambda m, x, out, l=l: self.stash.__setitem__(("gate", l), out)),
                 down.register_forward_pre_hook(lambda m, x, l=l: self.neuron(l, x[0]))]
@@ -1000,48 +1048,70 @@ def head_tables(saved: dict, device) -> None:
 
 
 def expert_tables(saved: dict) -> None:
-    """``experts/acts.parquet``, a row per (layer, expert) of a sparse model, this pass's layers in place of the
-    file's rows for them (a model collected in groups, ``--layers``, fills it a group at a time): ``rate`` (the share of
-    positions routed to it, and ``rate_<slice>``), ``weight`` (its mean routing weight where routed), its top ``TOP``
-    documents by routing weight (``top_doc``, ``top_pos``, ``top_val``; padded where fewer route to it), ``peak_tokens``
-    and ``contexts`` there, and ``mean_cg``, ``mean_cu`` (``[I]`` each, its neurons' RelP factors times the routing
-    weight, ``experts.factors``, averaged over its routed positions: the expert's mean map, ``08_reads.py``)."""
+    """``experts/acts.parquet``, a row per (layer, expert) of a sparse model, from the pass that collects the heads (an
+    expert is collected as a head is, at every layer). Its activation is the norm of its output, ``|ρ · W_down,e (act(g) ⊙
+    u)|`` where the router chooses it (``ρ`` the routing weight) and 0 elsewhere, from position 1 as the neurons':
+    ``out_top`` (the median of its top ``TYPICAL`` documents' extremes), ``out_max``, ``rate`` (the share of positions
+    past ``out_top / 4``; ``rate_<slice>``), ``q50``-``q999``, ``mean``, ``std``; its top ``TOP`` documents by that norm
+    (``top_doc``, ``top_pos``, ``top_val``, and ``top_weight``, the routing weight there; padded where fewer route to it),
+    ``peak_tokens``, ``next_tokens`` and ``contexts`` there, ``cur_mode`` and ``next_mode`` (as a pole's). Its routing:
+    ``routed`` (the share of positions routed to it; ``routed_<slice>``), ``weight`` (its mean routing weight there), and
+    ``mean_cg``, ``mean_cu`` (``[I]`` each, its neurons' RelP factors times the routing weight, ``experts.factors``,
+    averaged over its routed positions: the expert's mean map, ``08_reads.py``)."""
     tok = tokenizer()
     dec = functools.cache(lambda i: tok.decode([i]))
     st, top = saved["state"]["total"], saved["state"]["top"]
     flat, start = saved["tokens"], saved["doc_start"]
-    layers = neuron_layers(saved)
-    nl, E, K = top["e_val"].shape
-    I = saved["state"]["extra"]["expert_width"]
+    layers = [l for l in range(top["e_val"].shape[0]) if anatomy.layer_parts(MODEL, l).sparse]
+    at = torch.tensor(layers)
+    _, E, K = top["e_val"].shape
+    nl, I = len(layers), saved["state"]["extra"]["expert_width"]
     n_s = st["n"].double()
-    routed = st["e_n"].double()  # [S, nl, E]
+    n = n_s.sum()
+    routed = st["e_n"][:, at].double()  # [S, nl, E]
     count = routed.sum(0)
     cols = expert_keys(layers, E)
-    cols["rate"] = pa.array((count / n_s.sum()).flatten().float().numpy())
+    cols["routed"] = pa.array((count / n).flatten().float().numpy())
     for si, s in enumerate(ACT_SLICES):
-        cols[f"rate_{s}"] = pa.array((routed[si] / n_s[si].clamp_min(1)).flatten().float().numpy())
-    cols["weight"] = pa.array((st["e_w"] / count.clamp_min(1)).flatten().float().numpy())
-    val, docs, pos = top["e_val"].reshape(nl * E, K), top["e_doc"].reshape(nl * E, K).long(), top["e_pos"].reshape(nl * E, K).long()
-    none = val == -torch.inf
+        cols[f"routed_{s}"] = pa.array((routed[si] / n_s[si].clamp_min(1)).flatten().float().numpy())
+    cols["weight"] = pa.array((st["e_w"][at] / count.clamp_min(1)).flatten().float().numpy())
+    val = top["e_val"][at].reshape(nl * E, K).float()
+    none = val == -torch.inf  # a shorter list's padding
+    out_top = val[:, :TYPICAL].masked_fill(none[:, :TYPICAL], float("nan")).nanmedian(-1).values.double()
+    cols["out_top"] = pa.array(out_top.float().numpy())
+    cols["out_max"] = pa.array(val[:, 0].masked_fill(none[:, 0], float("nan")).numpy())
+    E_s = past(st["e_count"][:, at].double()).transpose(1, 2).reshape(len(n_s), len(EDGES), nl * E)
+    flatE = E_s.sum(0)
+    silent = out_top.isnan()  # never routed to
+    cols["rate"] = pa.array(interp(flatE, n, out_top.nan_to_num(1.0) / 4).masked_fill(silent, 0).float().numpy())
+    for si, s in enumerate(ACT_SLICES):
+        r = interp(E_s[si], n_s[si].clamp_min(1), out_top.nan_to_num(1.0) / 4).masked_fill(silent, 0)
+        cols[f"rate_{s}"] = pa.array(r.float().numpy())
+    for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(EDGES.double(), flatE / n)):
+        cols[k] = pa.array(q.float().numpy())
+    mean = st["e_sum"][:, at].sum(0).flatten() / n
+    cols["mean"] = pa.array(mean.float().numpy())
+    cols["std"] = pa.array((st["e_sumsq"][:, at].sum(0).flatten() / n - mean.pow(2)).clamp_min(0).sqrt().float().numpy())
+    docs, pos = top["e_doc"][at].reshape(nl * E, K).long(), top["e_pos"][at].reshape(nl * E, K).long()
     cols["top_doc"], cols["top_pos"] = fixed(docs.masked_fill(none, -1).int()), fixed(pos.masked_fill(none, -1).short())
     cols["top_val"] = fixed(val.masked_fill(none, float("nan")))
-    peak = flat[start[docs] + pos]
-    cols["peak_tokens"] = pa.array([" | ".join(f"{dec(int(t))!r}×{c}" for t, c in Counter(peak[r][~none[r]].tolist()).most_common(5))
-                                    for r in range(nl * E)])
+    cols["top_weight"] = fixed(top["e_weight"][at].reshape(nl * E, K).float().masked_fill(none, float("nan")))
+    docs, pos = docs.masked_fill(none, 0), pos.masked_fill(none, 0)
+    cur, nxt = firing_tokens(flat, start, docs, pos), firing_tokens(flat, start, docs, pos, 1)
+    for name, t, ok in (("peak_tokens", cur, ~none), ("next_tokens", nxt, ~none & (nxt >= 0))):
+        cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[r][ok[r]].tolist()).most_common(5))
+                               for r in range(nl * E)])
     cols["contexts"] = pa.array([" ‖ ".join(context(tok, flat[start[docs[r, j]]:start[docs[r, j] + 1]], int(pos[r, j]))
                                             for j in range(N_CONTEXTS) if not none[r, j]) for r in range(nl * E)])
-    for k, name in (("e_cg", "mean_cg"), ("e_cu", "mean_cu")):  # the experts' neurons come first, a shared expert's after
-        m = st[k][:, :E * I].view(nl, E, I) / count[..., None].clamp_min(1)
+    cols["cur_mode"] = pa.array(modal_share(cur, ~none).float().numpy())
+    cols["next_mode"] = pa.array(modal_share(nxt, ~none & (nxt >= 0)).float().numpy())
+    for k, name in (("e_cg", "mean_cg"), ("e_cu", "mean_cu")):
+        m = st[k][at].view(nl, E, I) / count[..., None].clamp_min(1)
         cols[name] = fixed(m.reshape(nl * E, I).float())
     path = expert_table("acts")
-    table = pa.table(cols)
-    if path.exists():
-        old = pq.read_table(path)
-        table = pa.concat_tables([old.filter(pc.invert(pc.is_in(old.column("layer"), pa.array(layers, pa.int16())))), table])
-        table = table.sort_by([("layer", "ascending"), ("expert", "ascending")])
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, path)
-    print(f"{time.strftime('%H:%M:%S')} experts/acts L{layers[0]}-L{layers[-1]} written", flush=True)
+    pq.write_table(pa.table(cols), path)
+    print(f"{time.strftime('%H:%M:%S')} experts/acts written", flush=True)
 
 
 def main() -> None:
@@ -1084,7 +1154,7 @@ def main() -> None:
     neuron_tables(saved, args.table_workers)
     if args.site == "attn":
         return
-    if "e_val" in saved["state"]["top"]:
+    if "e_val" in saved["state"]["top"]:  # a sparse model's experts, collected with the heads
         expert_tables(saved)
     if neuron_layers(saved)[0] == 0:
         head_tables(saved, args.device)
