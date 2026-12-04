@@ -29,7 +29,7 @@ against controls, and its limits; the methods are in [design.md](../design.md) a
 | **[Across Qwen3's sizes](qwen3-sizes.md)** | [§19](qwen3-sizes.md#19-the-qwen3-family-what-changes-with-size) | late reads hold while early ones fall with size; bases read like their siblings; what post-training changed |
 | | [§20](qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b) | the 4B and 0.6B are width-pruned from the 8B and 1.7B: three lineages, not five sizes |
 | **[End to end](tokens.md)** | [§28](tokens.md#28-token-rows-read-end-to-end) | every S-lens holds the end-to-end token map: through it a token reads as what it leads to, and post-training moved those reads from Chinese tokens to English ones |
-| **[The residual's metric](metric.md)** | [§29](metric.md#29-the-residuals-metric) | a read that turns a covector into a vector needs the residual's metric |
+| **[The residual's metric](metric.md)** | [§29](metric.md#29-the-residuals-metric) | a read that turns a covector into a vector needs the residual's metric; a read row goes to the R-lens through the lens's polar factor in it, `S # Q⁻¹` |
 
 Numbers are medians or means over a layer's poles unless stated. Each setup names its script: a pipeline stage
 (`scripts/NN_*.py`) or a check (`scripts/checks/`). Compact outputs are in `data/summary/`, and figures are drawn by

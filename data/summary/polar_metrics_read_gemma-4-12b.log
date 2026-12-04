@@ -1,0 +1,65 @@
+read_R at layer L's MLP input, google/gemma-4-12B: net (exact drivers) / hub; R-lenses {'record': 'hub'}
+ L6 record: P eig/mean: top 275, 2nd 105.5, 10th 54.73, median 0.001; Q eig/mean: top 336, 2nd 301.2, 10th 117.03, median 0.000
+  L6 record Hankel σ: participation 432, 861 directions for 90% of Σσ, top/median 430
+  L6 σ⊙w (catalog) · record           net +0.018  hub 0.30  hub z 0.01
+  L6 balanced · record                net +0.048  hub 0.23  hub z 0.01
+  L6 P½ (write_S polar) · record      net +0.005  hub 0.36  hub z 0.01
+  L6 Q⁻½ (R polar) · record           net +0.007  hub 0.24  hub z 0.01
+  L6 R polar in s² (S # Q⁻¹) · record net +0.034  hub 0.32  hub z 0.01
+  L6 done in 22s
+ L12 record: P eig/mean: top 354, 2nd 287.2, 10th 96.20, median 0.000; Q eig/mean: top 476, 2nd 395.9, 10th 94.08, median 0.001
+  L12 record Hankel σ: participation 90, 116 directions for 90% of Σσ, top/median 248992
+  L12 σ⊙w (catalog) · record           net +0.167  hub 0.29  hub z 0.01
+  L12 balanced · record                net +0.265  hub 0.31  hub z 0.01
+  L12 P½ (write_S polar) · record      net +0.017  hub 0.32  hub z 0.01
+  L12 Q⁻½ (R polar) · record           net +0.018  hub 0.29  hub z 0.00
+  L12 R polar in s² (S # Q⁻¹) · record net +0.164  hub 0.25  hub z 0.01
+  L12 done in 16s
+ L18 record: P eig/mean: top 2574, 2nd 101.0, 10th 38.85, median 0.000; Q eig/mean: top 272, 2nd 240.9, 10th 98.65, median 0.000
+  L18 record Hankel σ: participation 69, 110 directions for 90% of Σσ, top/median 208471
+  L18 σ⊙w (catalog) · record           net +0.312  hub 0.17  hub z 0.01
+  L18 balanced · record                net +0.120  hub 0.35  hub z 0.01
+  L18 P½ (write_S polar) · record      net +0.044  hub 0.16  hub z 0.01
+  L18 Q⁻½ (R polar) · record           net +0.047  hub 0.13  hub z 0.00
+  L18 R polar in s² (S # Q⁻¹) · record net +0.293  hub 0.09  hub z 0.01
+  L18 done in 15s
+ L24 record: P eig/mean: top 3052, 2nd 212.4, 10th 16.13, median 0.000; Q eig/mean: top 263, 2nd 204.3, 10th 64.74, median 0.000
+  L24 record Hankel σ: participation 69, 96 directions for 90% of Σσ, top/median 82364
+  L24 σ⊙w (catalog) · record           net +0.142  hub 0.14  hub z 0.01
+  L24 balanced · record                net +0.039  hub 0.38  hub z 0.02
+  L24 P½ (write_S polar) · record      net +0.026  hub 0.26  hub z 0.01
+  L24 Q⁻½ (R polar) · record           net +0.017  hub 0.13  hub z 0.00
+  L24 R polar in s² (S # Q⁻¹) · record net +0.138  hub 0.11  hub z 0.02
+  L24 done in 15s
+ L30 record: P eig/mean: top 1953, 2nd 258.6, 10th 48.64, median 0.000; Q eig/mean: top 299, 2nd 206.5, 10th 67.11, median 0.000
+  L30 record Hankel σ: participation 78, 124 directions for 90% of Σσ, top/median 18206
+  L30 σ⊙w (catalog) · record           net +0.256  hub 0.06  hub z 0.02
+  L30 balanced · record                net +0.113  hub 0.44  hub z 0.01
+  L30 P½ (write_S polar) · record      net +0.099  hub 0.32  hub z 0.01
+  L30 Q⁻½ (R polar) · record           net +0.114  hub 0.24  hub z 0.01
+  L30 R polar in s² (S # Q⁻¹) · record net +0.237  hub 0.07  hub z 0.02
+  L30 done in 15s
+ L36 record: P eig/mean: top 1068, 2nd 172.7, 10th 70.19, median 0.000; Q eig/mean: top 206, 2nd 198.7, 10th 69.89, median 0.000
+  L36 record Hankel σ: participation 96, 157 directions for 90% of Σσ, top/median 9022
+  L36 σ⊙w (catalog) · record           net +0.544  hub 0.03  hub z 0.01
+  L36 balanced · record                net +0.277  hub 0.45  hub z 0.01
+  L36 P½ (write_S polar) · record      net +0.059  hub 0.35  hub z 0.01
+  L36 Q⁻½ (R polar) · record           net +0.089  hub 0.31  hub z 0.01
+  L36 R polar in s² (S # Q⁻¹) · record net +0.521  hub 0.01  hub z 0.01
+  L36 done in 15s
+ L42 record: P eig/mean: top 1165, 2nd 213.7, 10th 108.40, median 0.000; Q eig/mean: top 222, 2nd 198.4, 10th 74.66, median 0.001
+  L42 record Hankel σ: participation 80, 234 directions for 90% of Σσ, top/median 8254
+  L42 σ⊙w (catalog) · record           net +0.417  hub 0.01  hub z 0.01
+  L42 balanced · record                net +0.177  hub 0.34  hub z 0.00
+  L42 P½ (write_S polar) · record      net +0.068  hub 0.43  hub z 0.01
+  L42 Q⁻½ (R polar) · record           net +0.101  hub 0.35  hub z 0.01
+  L42 R polar in s² (S # Q⁻¹) · record net +0.265  hub 0.01  hub z 0.01
+  L42 done in 15s
+ L46 record: P eig/mean: top 725, 2nd 222.5, 10th 103.78, median 0.000; Q eig/mean: top 337, 2nd 259.2, 10th 70.64, median 0.003
+  L46 record Hankel σ: participation 100, 231 directions for 90% of Σσ, top/median 6064
+  L46 σ⊙w (catalog) · record           net +0.112  hub 0.07  hub z 0.01
+  L46 balanced · record                net +0.166  hub 0.21  hub z 0.01
+  L46 P½ (write_S polar) · record      net +0.014  hub 0.24  hub z 0.02
+  L46 Q⁻½ (R polar) · record           net +0.015  hub 0.15  hub z 0.01
+  L46 R polar in s² (S # Q⁻¹) · record net +0.070  hub 0.03  hub z 0.02
+  L46 done in 15s
