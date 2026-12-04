@@ -85,28 +85,33 @@ def repeat(cache, n: int) -> None:
             layer.batch_repeat_interleave(n)
 
 
-def snapshot_cache(cache) -> list:
-    """Save pre-expanded prefix KV references (and cloned copies of mutable DeltaNet states) so full
-    batches reuse one cache without ``copy.deepcopy`` or ``repeat_interleave`` per iteration."""
+def snapshot_cache(cache, prefix) -> list:
+    """Save pre-expanded prefix KV references and unexpanded ``[D, ...]`` DeltaNet prefix states so full
+    batches reuse one cache without ``copy.deepcopy``, ``repeat_interleave``, or full-batch clones."""
     snap = []
-    for layer in cache.layers:
+    for layer, pre in zip(cache.layers, prefix.layers):
         if hasattr(layer, "recurrent_states"):
             n = layer.number_of_states
             snap.append(("rec",
-                         [None if layer.conv_states[i] is None else layer.conv_states[i].clone() for i in range(n)],
-                         [None if layer.recurrent_states[i] is None else layer.recurrent_states[i].clone() for i in range(n)]))
+                         [None if pre.conv_states[i] is None else pre.conv_states[i] for i in range(n)],
+                         [None if pre.recurrent_states[i] is None else pre.recurrent_states[i] for i in range(n)]))
         else:
             snap.append(("kv", layer.keys, layer.values, getattr(layer, "cumulative_length", None)))
     return snap
 
 
-def restore_cache(cache, snap: list) -> None:
-    """Reset ``cache`` back to its pre-expanded prefix state."""
+def restore_cache(cache, snap: list, batch: int) -> None:
+    """Reset ``cache`` back to its pre-expanded prefix state, restoring DeltaNet states in place."""
     for layer, entry in zip(cache.layers, snap):
         if entry[0] == "rec":
             for i, (c, r) in enumerate(zip(entry[1], entry[2])):
-                layer.conv_states[i] = None if c is None else c.clone()
-                layer.recurrent_states[i] = None if r is None else r.clone()
+                for states, src in ((layer.conv_states, c), (layer.recurrent_states, r)):
+                    if src is None:
+                        states[i] = None
+                    elif states[i] is not None and states[i].is_contiguous() and states[i].shape[0] == src.shape[0] * batch:
+                        states[i].view(src.shape[0], batch, *src.shape[1:]).copy_(src.unsqueeze(1))
+                    else:
+                        states[i] = src.repeat_interleave(batch, 0)
         else:
             layer.keys, layer.values = entry[1], entry[2]
             if entry[3] is not None:
@@ -230,16 +235,19 @@ def main() -> None:
                 attention(m).register_forward_hook(attention_hook(l))
         full_cache = copy.deepcopy(prefix)
         repeat(full_cache, args.batch)
-        snap = snapshot_cache(full_cache)
+        snap = snapshot_cache(full_cache, prefix)
         batch_full = docs[:, None, AT:].repeat(1, args.batch, 1)  # [D, B, 1 + AFTER]
         for i in range(0, len(order), args.batch):
             ids = order[i:i + args.batch].to(dev)
             cur["ids"] = ids
             if len(ids) == args.batch:
                 batch_full[:, :, 0] = ids
-                restore_cache(full_cache, snap)
+                restore_cache(full_cache, snap, args.batch)
                 model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
+                del full_cache, snap
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
                 batch = docs[:, None, AT:].repeat(1, len(ids), 1)
                 batch[:, :, 0] = ids
                 cache = copy.deepcopy(prefix)
