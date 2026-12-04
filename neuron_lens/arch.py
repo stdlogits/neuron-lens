@@ -414,8 +414,8 @@ class Plan:
     in the other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's edges come from its census of reads at firings (§8,
     ``checks/reads_at_firings.py``): the input read is the S-lens's through the last layer of the opening run where
     ``read_S`` names a pole's drivers for at least as many poles as ``read_R``, and the next-word edge is the first layer
-    where ``write_R`` names what follows the firings for over 10% of poles (the same rule puts Qwen3's 3.0 censuses' edge
-    two or three layers after the edges above); its head edges are the Qwen3 ladder's at the same relative depth until a
+    where ``write_R`` names what follows the firings for over 10% of poles (the same rule puts Qwen3-8B's at L23, two
+    layers after the edge above); its head edges are the Qwen3 ladder's at the same relative depth until a
     census of its heads. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the
     same edges."""
     layers: int
