@@ -877,9 +877,9 @@ def sibling(model_id: str) -> str | None:
 
 def inherit(args) -> None:
     """A base model's labels tables, its post-trained sibling's row for row: post-training keeps every neuron's and
-    head's index, and in Qwen3 a base neuron's activations track its sibling's closely (Pearson r 0.81-0.98 by layer,
-    median over neurons, for the 1.7B and 8B: findings §32), so the sibling's labels describe it. ``labelled_on`` names
-    the sibling.
+    head's index, and in Qwen3 and Qwen3.5 a base neuron's activations track its sibling's closely (Pearson r 0.81-0.98
+    by layer, median over neurons, for Qwen3's 1.7B and 8B, 0.90-0.98 for Qwen3.5's 2B: findings §32), so the sibling's
+    labels describe it. ``labelled_on`` names the sibling.
     The sibling's tables must be in its local catalog (its ``shards``)."""
     sib = sibling(MODEL)
     if sib is None:

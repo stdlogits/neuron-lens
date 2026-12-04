@@ -257,6 +257,10 @@ and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, wei
   99-100% of them in the 1.7B and the 8B past L4 (59-93% at L1-L4, where a near-duplicate neuron scores nearly as high:
   runner-up r 0.22-0.90). Every unit's vector keeps a cosine of 0.98 or more, each matrix changes by 5-18% of its norm,
   and norms stay within 2% (§19 reads what that change says).
+- **So do Qwen3.5's.** The 2B's same-index r has a median of 0.90-0.98 by layer, over 0.8 for 99-100% of a layer's
+  neurons, and the same index is a sampled base neuron's best match for all of them (runner-up r 0.10-0.27). Unit
+  vectors keep a median cosine of 0.993 or more (tenth percentile 0.989 or more), each matrix changes by 4-11% of its
+  norm, and norms don't change.
 - **Gemma 4's are not.** The same-index r has a median of 0.49-0.66 at L0-L1 and L6-L7, 0.19-0.48 at L2-L5 and L8-L9,
   and 0.06-0.30 from L10 on, over 0.8 for at most 18% of a layer's neurons (at most 6% past L9). The same index is
   still the best match far more often than chance (14-95% of sampled neurons by layer, 93-95% at L18-L19), at r around
@@ -270,12 +274,13 @@ and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, wei
 - **Even the layers whose weights held fire differently** (r 0.10-0.27 at L12-L43's held pairs): a layer's input
   carries every earlier layer's change.
 
-So Gemma 4 12B's base gets labels of its own, while Qwen3's bases take their siblings' (`10_labels.py inherit`); its
-IT reads through its base's reading plan until its own reads are rated (`arch.plan`).
+So Gemma 4 12B's base gets labels of its own, while Qwen3's and Qwen3.5's bases take their siblings'
+(`10_labels.py inherit`); its IT reads through its base's reading plan until its own reads are rated (`arch.plan`).
 
-**Limits.** One Gemma pair and two Qwen3 pairs (the Qwen3.5 and OLMo pairs are unmeasured); 96 documents. A same-index
-r says whether a neuron fires at the same positions, not whether its reads or its label match. The weights don't say why
-the change follows the attention layout.
+**Limits.** One Gemma pair, two Qwen3 pairs and one Qwen3.5 pair (the other sizes are taken to follow their family's;
+OLMo's pairs are unmeasured); in Qwen3.5 the weights compare the MLPs and the full-attention layers' query and output
+channels, not the DeltaNet layers' projections; 96 documents. A same-index r says whether a neuron fires at the same
+positions, not whether its reads or its label match. The weights don't say why the change follows the attention layout.
 
 ## Open questions
 
