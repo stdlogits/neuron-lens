@@ -1,0 +1,73 @@
+read_R at layer L's MLP input, Qwen/Qwen3-1.7B: net (exact drivers) / hub; R-lenses {'pen': 'r-qwen3-1.7b-L27-dclm'}
+ L2 pen: P eig/mean: top 110, 2nd 33.0, 10th 12.06, median 0.027; Q eig/mean: top 617, 2nd 115.1, 10th 32.36, median 0.011
+  L2 pen Hankel σ: participation 158, 567 directions for 90% of Σσ, top/median 987
+  L2 σ⊙w (catalog) · pen              net +0.337  hub 0.23  hub z 0.01
+  L2 balanced · pen                   net +0.423  hub 0.12  hub z 0.02
+  L2 P½ (write_S polar) · pen         net +0.271  hub 0.65  hub z 0.03
+  L2 Q⁻½ (R polar) · pen              net +0.300  hub 0.04  hub z 0.01
+  L2 R polar in s² (S # Q⁻¹) · pen    net +0.412  hub 0.20  hub z 0.01
+  L2 done in 14s
+ L5 pen: P eig/mean: top 280, 2nd 35.3, 10th 14.38, median 0.013; Q eig/mean: top 357, 2nd 83.9, 10th 31.35, median 0.029
+  L5 pen Hankel σ: participation 165, 495 directions for 90% of Σσ, top/median 1122
+  L5 σ⊙w (catalog) · pen              net +0.383  hub 0.16  hub z 0.02
+  L5 balanced · pen                   net +0.379  hub 0.06  hub z 0.02
+  L5 P½ (write_S polar) · pen         net +0.351  hub 0.23  hub z 0.02
+  L5 Q⁻½ (R polar) · pen              net +0.349  hub 0.03  hub z 0.01
+  L5 R polar in s² (S # Q⁻¹) · pen    net +0.426  hub 0.06  hub z 0.01
+  L5 done in 14s
+ L8 pen: P eig/mean: top 496, 2nd 34.8, 10th 14.46, median 0.007; Q eig/mean: top 267, 2nd 67.5, 10th 29.22, median 0.056
+  L8 pen Hankel σ: participation 161, 450 directions for 90% of Σσ, top/median 1332
+  L8 σ⊙w (catalog) · pen              net +0.336  hub 0.13  hub z 0.02
+  L8 balanced · pen                   net +0.329  hub 0.08  hub z 0.02
+  L8 P½ (write_S polar) · pen         net +0.310  hub 0.30  hub z 0.02
+  L8 Q⁻½ (R polar) · pen              net +0.306  hub 0.02  hub z 0.01
+  L8 R polar in s² (S # Q⁻¹) · pen    net +0.342  hub 0.04  hub z 0.01
+  L8 done in 13s
+ L11 pen: P eig/mean: top 430, 2nd 30.5, 10th 22.39, median 0.002; Q eig/mean: top 188, 2nd 44.6, 10th 20.72, median 0.152
+  L11 pen Hankel σ: participation 149, 397 directions for 90% of Σσ, top/median 1870
+  L11 σ⊙w (catalog) · pen              net +0.317  hub 0.13  hub z 0.02
+  L11 balanced · pen                   net +0.273  hub 0.16  hub z 0.02
+  L11 P½ (write_S polar) · pen         net +0.274  hub 0.30  hub z 0.03
+  L11 Q⁻½ (R polar) · pen              net +0.303  hub 0.02  hub z 0.01
+  L11 R polar in s² (S # Q⁻¹) · pen    net +0.347  hub 0.03  hub z 0.01
+  L11 done in 14s
+ L14 pen: P eig/mean: top 591, 2nd 31.4, 10th 19.93, median 0.001; Q eig/mean: top 162, 2nd 37.7, 10th 19.23, median 0.212
+  L14 pen Hankel σ: participation 149, 387 directions for 90% of Σσ, top/median 2027
+  L14 σ⊙w (catalog) · pen              net +0.204  hub 0.15  hub z 0.02
+  L14 balanced · pen                   net +0.161  hub 0.22  hub z 0.02
+  L14 P½ (write_S polar) · pen         net +0.179  hub 0.29  hub z 0.03
+  L14 Q⁻½ (R polar) · pen              net +0.194  hub 0.03  hub z 0.01
+  L14 R polar in s² (S # Q⁻¹) · pen    net +0.210  hub 0.05  hub z 0.02
+  L14 done in 14s
+ L17 pen: P eig/mean: top 474, 2nd 47.1, 10th 28.69, median 0.001; Q eig/mean: top 68, 2nd 31.9, 10th 16.27, median 0.358
+  L17 pen Hankel σ: participation 157, 379 directions for 90% of Σσ, top/median 1988
+  L17 σ⊙w (catalog) · pen              net +0.358  hub 0.07  hub z 0.02
+  L17 balanced · pen                   net +0.318  hub 0.20  hub z 0.02
+  L17 P½ (write_S polar) · pen         net +0.325  hub 0.22  hub z 0.03
+  L17 Q⁻½ (R polar) · pen              net +0.338  hub 0.02  hub z 0.02
+  L17 R polar in s² (S # Q⁻¹) · pen    net +0.368  hub 0.04  hub z 0.02
+  L17 done in 14s
+ L20 pen: P eig/mean: top 648, 2nd 36.2, 10th 24.01, median 0.000; Q eig/mean: top 30, 2nd 17.2, 10th 9.80, median 0.611
+  L20 pen Hankel σ: participation 155, 379 directions for 90% of Σσ, top/median 2095
+  L20 σ⊙w (catalog) · pen              net +0.477  hub 0.04  hub z 0.02
+  L20 balanced · pen                   net +0.435  hub 0.19  hub z 0.03
+  L20 P½ (write_S polar) · pen         net +0.440  hub 0.19  hub z 0.03
+  L20 Q⁻½ (R polar) · pen              net +0.383  hub 0.02  hub z 0.02
+  L20 R polar in s² (S # Q⁻¹) · pen    net +0.338  hub 0.03  hub z 0.02
+  L20 done in 14s
+ L23 pen: P eig/mean: top 1045, 2nd 32.7, 10th 16.29, median 0.000; Q eig/mean: top 21, 2nd 16.1, 10th 7.83, median 0.724
+  L23 pen Hankel σ: participation 138, 378 directions for 90% of Σσ, top/median 2544
+  L23 σ⊙w (catalog) · pen              net +0.437  hub 0.02  hub z 0.01
+  L23 balanced · pen                   net +0.417  hub 0.30  hub z 0.02
+  L23 P½ (write_S polar) · pen         net +0.402  hub 0.24  hub z 0.02
+  L23 Q⁻½ (R polar) · pen              net +0.348  hub 0.01  hub z 0.01
+  L23 R polar in s² (S # Q⁻¹) · pen    net +0.261  hub 0.01  hub z 0.01
+  L23 done in 13s
+ L26 pen: P eig/mean: top 1596, 2nd 20.1, 10th 7.75, median 0.000; Q eig/mean: top 20, 2nd 14.5, 10th 5.69, median 0.832
+  L26 pen Hankel σ: participation 99, 379 directions for 90% of Σσ, top/median 3576
+  L26 σ⊙w (catalog) · pen              net +0.173  hub 0.02  hub z 0.02
+  L26 balanced · pen                   net +0.269  hub 0.25  hub z 0.03
+  L26 P½ (write_S polar) · pen         net +0.256  hub 0.16  hub z 0.03
+  L26 Q⁻½ (R polar) · pen              net +0.121  hub 0.01  hub z 0.02
+  L26 R polar in s² (S # Q⁻¹) · pen    net +0.158  hub 0.01  hub z 0.02
+  L26 done in 13s

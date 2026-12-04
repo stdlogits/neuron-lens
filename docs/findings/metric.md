@@ -4,7 +4,7 @@ One of the [findings](README.md), whose index lists every section by number and 
 
 ### §29. The residual's metric
 
-**The residual's units** (`neuron_lens.metric`, `checks/read_metric.py`; design.md). [Matthew
+**The residual's units** (`neuron_lens.metric`, `checks/read_metric.py`, `checks/polar_metrics.py`; design.md). [Matthew
 Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) noticed that Gemma 4's input reads, taken in the raw basis,
 were junk while its write reads were fine.
 
@@ -41,9 +41,41 @@ were junk while its write reads were fine.
   the lens's own metric moves with the units too, and reads worse. On Qwen3-8B the metric matters little, and `σ ⊙ w`
   trades net for agreement at the firings: net down by up to 0.06 (L31), the firings' share up at every layer from L12. In
   the census `read_R` passes for 18% of Qwen3-8B's poles (Euclidean: 21%; 31-41% at L27-L31 against 44-51%) and 29% of
-  Gemma 4's (2%). The catalog takes `σ ⊙ w`, which needs no floor, for `read_R`, `read_R_z`, `qk_self_R`'s query,
-  `cos_write_*` and `write_orth_*` (oblique: what the neuron's read rows don't see), and the edges (§12). At L6 no map helps
-  (net 0.02 at best): the S-lens's depth.
+  Gemma 4's (2%). The catalog takes `σ ⊙ w`, which needs no floor, for `qk_self_R`'s query, `cos_write_*` and
+  `write_orth_*` (oblique: what the neuron's read rows don't see), and the edges (§12); `read_R` goes one step further
+  (below). At L6 no map helps (net 0.02 at best): the S-lens's depth.
+- **Read rows through the R-lens: the lens's polar factor, in the residual's metric.** `σ ⊙ w` fixes the units but
+  leaves the lens's own stretch in, as the Euclidean read leaves the S-lens's in `write_S` (below). Taking the R-lens's
+  polar factor in the residual's metric, `v = (S # Q⁻¹) c` with `S = diag(s²)` and `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout
+  Gram (`W̄` the kept tokens' centred unembedding rows times the final norm's weight; `S^½ Q S^½`'s eigenvalues floored
+  at 10% of their mean without the loudest one, the readout's offset), whitens the read under the lens it is read
+  through; the R-lens's polar factor alone, `Q^-½`, is the same in the raw basis (`checks/polar_metrics.py`, 48 sampled
+  poles a layer). Net of chance on the exact drivers, `σ ⊙ w` / `Q^-½` / `S # Q⁻¹`, on Qwen3-1.7B under its penultimate
+  R-lens (§30) and Gemma 4 12B under its whole-model one:
+
+  | Qwen3-1.7B | L2 | L5 | L8 | L11 | L14 | L17 | L20 | L23 | L26 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | net | .34/.30/.41 | .38/.35/.43 | .34/.31/.34 | .32/.30/.35 | .20/.19/.21 | .36/.34/.37 | .48/.38/.34 | .44/.35/.26 | .17/.12/.16 |
+
+  | Gemma 4 | L6 | L12 | L18 | L24 | L30 | L36 | L42 | L46 |
+  |---|---|---|---|---|---|---|---|---|
+  | net | .02/.01/.03 | .17/.02/.16 | .31/.05/.29 | .14/.02/.14 | .26/.11/.24 | .54/.09/.52 | .42/.10/.27 | .11/.02/.07 |
+
+  - **Without the metric the lens's polar factor fails where the units are wide:** on Gemma 4, `Q^-½` is unrelated to the
+    drivers at every depth (L36, a blockchain pole reads `就在`, `unum`, `initializing`); on Qwen3-1.7B, whose scales
+    span 4-62× (Gemma's 3,500× to 10⁸×), it comes close to `σ ⊙ w` late.
+  - **With it, `S # Q⁻¹` leads `σ ⊙ w` on Qwen3-1.7B through L17 and reads cleaner where they differ:** at L11 an
+    "example" pole reads `example`, `的例子`, `为例`, and a marketing pole (`网站建设`, `毛利率`, `营销`) reads `营收`,
+    `行銷`, `Consumers`, `audiences` against `σ ⊙ w`'s `centralized`, `/public`, `orchest`. From L17 the two give the
+    same lists by eye, even at L20-L23, where `σ ⊙ w`'s net is 0.14-0.18 higher; L5 is mixed.
+  - **On Gemma 4 it ties `σ ⊙ w` by eye with fewer hub tokens** (from L18, its hub share below `σ ⊙ w`'s or within 0.01:
+    L18 0.09 against 0.17), and from L30 gives its lists (talent → `skills`, `competencies`; blockchain → `NFT`,
+    `blockchains`). It is sometimes cleaner (L30, a `">` pole reads `?"`, `."`, `.'` against `Craw`, `｢`, `Lou`) and
+    trails at L42, the second-to-last read layer, as on Qwen3-1.7B at L20-L23.
+  - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
+    attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`.
+    Whether `qk_self_R`'s query, a covector of the unembedding pulled back, should take it too is left open; `08_reads.py`
+    prints its AUROC both ways.
 - **Vectors against footprints: the lens's polar factor.** `write_S` sets a write, a vector, against the S-lens's token
   footprints `K ē_v`, vectors too: which input token would put the write there. That is an inverse problem, and the
   transpose (`ē_v · Kᵀ w`, the Euclidean read) answers it only where `K` doesn't stretch. A ridge inverse,
