@@ -65,10 +65,20 @@ from neuron_lens import anatomy, arch, experts
 from neuron_lens.catalog import MODEL, TOP, TYPICAL, catalog_dir, kept
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS, ROOT, SUMMARY
 from neuron_lens.rules import HALF_RULE_BETA
+from neuron_lens.lenses import means
 from neuron_lens.transport import SKIP_FIRST, Accumulator
 
 REPO = "stdlogits/rs-lenses"
 DATASET = "stdlogits/neuron-lens"
+V3 = "v3"  # the branch of REPO and DATASET that holds the Qwen3 family's 3.0 files until those repos become its own
+
+
+def homes(model: str) -> tuple[str, str, str | None]:
+    """``(lens repo, dataset, branch)`` the model's 3.0 files go to: its family's repos (``arch.family``), new and private
+    until the release; the Qwen3 family's are REPO and DATASET themselves at ``V3`` (they become its repos at the
+    release, so its unchanged files never move)."""
+    fam = arch.family(model)
+    return (REPO, DATASET, V3) if fam == "qwen3" else (f"{REPO}-{fam}", f"{DATASET}-{fam}", None)
 MODELS = ("Qwen/Qwen3-8B", "google/gemma-4-12B")  # the released models, in the cards' order
 # The Qwen3 family in the cards' order. Those not in MODELS (the ladder) have lenses and catalogs without labels; each card
 # has a section on them, listing those with a release record in data/summary/ (with ``configs``, a released catalog).
@@ -169,24 +179,29 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     facts = {}
     for sub, corpus in [("", "dclm")] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
         tag = arch.seq_tag(model) if corpus == "dclm" else ""  # Qwen3.5's text lenses: 512-token documents
-        if sub and not all((FITS / f"{side}-{stem}-L{n_layers}-{corpus}{tag}.pt").exists() for side in sides):
-            continue
+        fit = {"r": FITS / f"r-{stem}-L{n_layers - 1}-{corpus}{tag}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}{tag}.pt"}
         key = sub.strip("/") or "text"
         info = {}
         d = None
-        if "r" in sides:
-            r = torch.load(FITS / f"r-{stem}-L{n_layers}-{corpus}{tag}.pt", weights_only=False, map_location="cpu", mmap=True)
+        for side in sides:  # a lens not fitted here goes out as released (``carry``)
+            if not fit[side].exists():
+                files = ("r-lens/lens.pt", "r-lens/mid.pt") if side == "r" else ("s-lens/mid.pt", "s-lens/out.pt")
+                if carry(model, [sub + f for f in files], out):
+                    info[f"{side.upper()}_carried"] = True
+        if "r" in sides and fit["r"].exists():
+            r = torch.load(fit["r"], weights_only=False, map_location="cpu", mmap=True)
             r_acc = Accumulator.from_state(r["state"])
+            target = r["meta"]["layers"] - 1  # the penultimate layer's output
             (out / sub / "r-lens").mkdir(parents=True, exist_ok=True)
-            J = r_acc.mean("out")  # [layers - 1, d, d]: sources 0 .. n-2
+            J = means(r_acc, r["meta"], "out")  # [layers - 1, d, d]: sources 0 .. n-2, the identity from the target on
             d = J.shape[-1]
             jac = {layer: J[layer].clone() for layer in range(J.shape[0])} | {last: torch.eye(d)}
-            prov = provenance(r["meta"], r_acc, "out", target_layer=last)
+            prov = provenance(r["meta"], r_acc, "out", target_layer=target)
             torch.save({"J": jac, "n_prompts": sum(r_acc.n_docs), "source_layers": sorted(jac), "d_model": d}
                        | ({"provenance": prov} if prov else {}), out / sub / "r-lens" / "lens.pt")
             del J, jac
-            J = r_acc.mean("mid")  # [layers, d, d]: each layer's MLP input
-            prov = provenance(r["meta"], r_acc, "mid", target_layer=last)
+            J = means(r_acc, r["meta"], "mid")  # [layers, d, d]: each layer's MLP input (the last one's the identity)
+            prov = provenance(r["meta"], r_acc, "mid", target_layer=target)
             torch.save({"J": {layer: J[layer].clone() for layer in range(J.shape[0])}, "n_prompts": sum(r_acc.n_docs),
                         "source_layers": list(range(J.shape[0])), "d_model": d} | ({"provenance": prov} if prov else {}),
                        out / sub / "r-lens" / "mid.pt")
@@ -196,8 +211,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
                 corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
                 info |= {"corpus": corpus_rec["repo"], "revision": corpus_rec["revision"],
                          "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"]}
-        if "s" in sides:
-            s = torch.load(FITS / f"s-{stem}-L{n_layers}-{corpus}{tag}.pt", weights_only=False, map_location="cpu", mmap=True)
+        if "s" in sides and fit["s"].exists():
+            s = torch.load(fit["s"], weights_only=False, map_location="cpu", mmap=True)
             s_acc = Accumulator.from_state(s["state"])
             (out / sub / "s-lens").mkdir(parents=True, exist_ok=True)
             basis = s["state"].get("basis")
@@ -218,9 +233,33 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     return facts
 
 
+def carry(model: str, files: list[str], out: Path) -> bool:
+    """Stage the 2.x release's ``files`` (paths in the model's folder of REPO) under ``out``, for a lens not refitted
+    for 3.0; False where the release lacks one."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError
+    for f in files:
+        try:
+            src = Path(hf_hub_download(REPO, f"{arch.stem(model)}/{f}"))
+        except EntryNotFoundError:
+            return False
+        dst = out / f
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.unlink(missing_ok=True)
+        try:
+            os.link(src.resolve(), dst)
+        except OSError:
+            shutil.copy(src, dst)
+    return True
+
+
 def write_scale(model: str, out: Path) -> dict:
-    """Write ``out / "scale.pt"`` from the model's scale fit; return what the card says about it."""
+    """Write ``out / "scale.pt"`` from the model's scale fit (the release's, where it was not fitted here); return
+    what the card says about it."""
     from neuron_lens import metric
+    if not (FITS / f"{metric.fit_name(model)}.pt").exists():
+        carry(model, ["scale.pt"], out)
+        return {"carried": True}
     saved = torch.load(FITS / f"{metric.fit_name(model)}.pt", weights_only=False, map_location="cpu")
     acc = metric.Sums.from_state(saved["state"])
     sigma = acc.sigma()
@@ -1377,35 +1416,69 @@ and [@treetowntree](https://x.com/treetowntree) with Claude (Anthropic), {date}.
 
 # ---------------------------------------------------------------- the release
 
-def upload_tables(model: str, tables: list[str], branch: str) -> None:
-    """``tables`` of the model's catalog, as they are, to the dataset's ``branch``. A table is its ``neurons/<t>/`` shards,
-    ``heads/<t>.parquet`` and ``neurons/<t>_optimised.parquet``, whichever exist; ``docs`` is ``docs.parquet``, ``media`` the media documents;
-    ``files`` the release's plain files (``catalog_files``: the documents, ``token_counts.pt``, the causal sample, the media documents)."""
+def upload_tables(model: str, tables: list[str], branch: str | None = None) -> None:
+    """``tables`` of the model's catalog, as they are, to its dataset (``homes``; ``branch`` overrides the home's). A
+    table is its ``neurons/<t>/``, ``attn_neurons/<t>/`` shards, ``heads/<t>.parquet``, ``experts/<t>.parquet``,
+    ``tokens/<t>.parquet`` and ``neurons/<t>_optimised.parquet``, whichever exist; ``docs`` is ``docs.parquet``, ``media``
+    the media documents, ``tokens`` the token tables; ``files`` the release's plain files (``catalog_files``: the
+    documents, ``token_counts.pt``, the causal sample, the media documents); ``all`` every table and file the model has
+    here (files already up are not sent again)."""
     stem, api = arch.stem(model), HfApi()
-    named = {"docs": ["docs.parquet"], "media": ["media/*_docs.parquet"]}
-    api.create_branch(DATASET, repo_type="dataset", branch=branch, exist_ok=True)
-    if "files" in tables:
-        api.create_commit(DATASET, repo_type="dataset", revision=branch, commit_message=f"{stem}: files",
+    _, dataset, home = homes(model)
+    branch = branch or home
+    api.create_repo(dataset, repo_type="dataset", private=True, exist_ok=True)
+    if branch:
+        api.create_branch(dataset, repo_type="dataset", branch=branch, exist_ok=True)
+    named = {"docs": ["docs.parquet"], "media": ["media/*_docs.parquet"], "tokens": ["tokens/*.parquet"], "all": ["**/*.parquet"]}
+    if "files" in tables or "all" in tables:
+        api.create_commit(dataset, repo_type="dataset", revision=branch, commit_message=f"{stem}: files",
                           operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in catalog_files(model)["files"] if src.exists()])
     if rest := [t for t in tables if t != "files"]:
-        pats = [p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"heads/{t}.parquet", f"experts/{t}.parquet",
-                                                       f"neurons/{t}_optimised.parquet", *(["experts/shared.parquet"] if t == "reads" else [])])]
-        api.upload_folder(repo_id=DATASET, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
+        pats = [p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"attn_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
+                                                       f"experts/{t}.parquet", f"neurons/{t}_optimised.parquet",
+                                                       *(["experts/shared.parquet"] if t == "reads" else [])])]
+        api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
                           allow_patterns=pats, commit_message=f"{stem}: {', '.join(rest)}")
-    print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(tables)} on {DATASET}@{branch}", flush=True)
+    print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(tables)} on {dataset}@{branch or 'main'}", flush=True)
+
+
+def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
+    """The model's 3.0 lens files to its lens repo (``homes``): the R-lens of record from its penultimate fit here,
+    the S-lens and the scale from their fits here or as released (``write_lenses``, ``write_scale``)."""
+    stem, api = arch.stem(model), HfApi()
+    repo, _, branch = homes(model)
+    out = DATA / "release" / stem
+    shutil.rmtree(out, ignore_errors=True)
+    facts = write_lenses(model, out, sides=tuple(s for s in sides if s in ("r", "s")))
+    if "scale" in sides:
+        facts["scale"] = write_scale(model, out)
+    api.create_repo(repo, private=True, exist_ok=True)
+    if branch:
+        api.create_branch(repo, branch=branch, exist_ok=True)
+    pats = ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in sides else []) + \
+           ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + ([f"{stem}/scale.pt"] if "scale" in sides else [])
+    api.upload_folder(repo_id=repo, folder_path=out.parent, revision=branch, allow_patterns=pats,
+                      commit_message=f"{stem}: {', '.join(sides)} (3.0)")
+    shutil.rmtree(out, ignore_errors=True)
+    print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(sides)} on {repo}@{branch or 'main'}: {json.dumps(facts)}", flush=True)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default=",".join(PARTS), help=f"what to build and upload: {', '.join(PARTS)}; empty for the cards alone")
     ap.add_argument("--branch", default=None, help="the branch of both repos to upload to (default main)")
-    ap.add_argument("--tables", default=None, help="only these catalog tables, to --branch, without the cards")
+    ap.add_argument("--tables", default=None, help="only these catalog tables (or all), to the model's 3.0 home "
+                                                   "(homes; --branch overrides), without the cards")
+    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, scale), to the model's 3.0 home, without the cards")
     ap.add_argument("--dry-run", action="store_true", help="build the files and cards, list what the upload would delete or change, upload nothing")
     ap.add_argument("--from-branch", default=None, help="release the catalog this branch of the dataset holds (sent there with --tables), "
                                                         "not this machine's: the model's folder copied on the Hub")
     args = ap.parse_args()
     if args.tables is not None:
         upload_tables(MODEL, args.tables.split(","), args.branch)
+        return
+    if args.lenses is not None:
+        upload_lenses(MODEL, tuple(args.lenses.split(",")))
         return
     parts = set(filter(None, args.parts.split(",")))
     if parts - set(PARTS):

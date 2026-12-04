@@ -66,6 +66,18 @@ def stem(model_id: str) -> str:
     return model_id.split("/")[-1].lower()
 
 
+FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "pythia")  # the release's repos, one per family
+
+
+def family(model_id: str) -> str:
+    """The model's family, as the release splits its repos (``12_release.py``)."""
+    s = stem(model_id)
+    for f in FAMILIES:  # qwen3.5 before qwen3
+        if s.startswith(f + "-"):
+            return f
+    raise ValueError(f"{model_id}: in none of the families {FAMILIES}")
+
+
 @functools.cache
 def is_gemma4(model_id: str) -> bool:
     return AutoConfig.from_pretrained(model_id).model_type.startswith("gemma4")

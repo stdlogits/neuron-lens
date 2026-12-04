@@ -7,20 +7,23 @@
 #
 # A model whose catalog is released (stdlogits/neuron-lens) keeps the tables no lens touches (acts, drivers, edges,
 # labels, lineage; the causal sample) and fetches them; its stages are the ones that read the lenses: 06's heads pass
-# (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17, 08, the reads-at-firings check and the
-# steering check's score, and 18 (tokens). A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 18, 16, the edges check
-# (checks/edges_in_context.py: measure, then score) and the steering check (checks/causal_lens.py measure, score). A
-# gated attention's model adds its attention neurons (06 --site attn, 17 --parts attn, 07's heads group). A table missing from a release
-# (drivers, edges, the causal sample) is made here. A sparse model runs 06, 07 and 17's neurons in layer groups of a
-# quarter of its layers, 17 and the edges check keeping OFFLOAD (default 24) layers on the GPU.
+# (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17, 08, the reads-at-firings check, 18 (tokens)
+# and the steering check's score. A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 18, 16, the
+# edges check (checks/edges_in_context.py: measure, then score) and the steering check (checks/causal_lens.py measure,
+# score). A gated attention's model adds its attention neurons (06 --site attn, 17 --parts attn, 07's heads group,
+# 16 --site attn). A table missing from a release (drivers, edges, the causal sample) is made here. A sparse model runs
+# 06, 07 and 17's neurons in layer groups of a quarter of its layers, 17 and the edges check keeping OFFLOAD (default
+# 24) layers on the GPU. A model's chat slice and token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
-# resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. DROP=1 deletes the model's weights after
-# its stages. MEDIA=1 also reruns Gemma 4's media stages (13, 14), which need about 220 GB of RAM. UPLOAD names the
-# branch of the Hub dataset each table goes to as soon as its stage has run, in the background (unset: none).
-# FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't fit the disk (Qwen3-14B: 91 GB).
-# The queue's first GPU stage waits for the GPU to be free of other processes (a machine may be shared). A model's chat
-# slice and token counts are built where this machine lacks them.
+# resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
+# (13, 14), which need about 220 GB of RAM. UPLOAD=1 sends each model's files to its 3.0 home (12_release.py's homes:
+# its family's repos, or for Qwen3 a branch of the 2.x repos) in the background, one upload at a time: its lenses after
+# its fit, each table after its stage, and at the end its whole catalog (for a family other than Qwen3, the released
+# tables it fetched too). DROP=1 deletes the model's weights after its stages, and after that last upload its catalog,
+# states and causal sample here. FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't
+# fit the disk (Qwen3-14B: 91 GB). The queue's first GPU stage waits for the GPU to be free of other processes (a
+# machine may be shared).
 #
 #   FIT=R setsid nohup bash scripts/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
 set -uo pipefail
@@ -49,8 +52,10 @@ FIT="${FIT-}"
 VRAM_GB="$(python -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory // 2**30) if torch.cuda.is_available() else 0)' 2>/dev/null || echo 0)"
 ACTS_BATCH="${ACTS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 64 || echo 32)}"
 DRIVERS_BATCH="${DRIVERS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 128 || echo 64)}"
-up() {  # up <stage> <model> <tables>
-    [ -n "$UPLOAD" ] && run "upload_$1" "$2" python scripts/12_release.py --tables "$3" --branch "$UPLOAD" &
+up() {  # up <stage> <model> <12_release.py's flags>: in the background, after any upload still running
+    [ -n "$UPLOAD" ] || return 0
+    local name="$1" model="$2"; shift 2
+    ( flock 9; run "upload_$name" "$model" python scripts/12_release.py "$@" ) 9> logs/upload.lock &
 }
 stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 # the released catalog's tables that no lens touches, its causal sample and token counts, where this machine lacks them
@@ -133,6 +138,7 @@ for i in "${!specs[@]}"; do
     if [ -n "$FIT" ]; then
         LENSES="$FIT" DROP_GB=100000 bash scripts/fit_queue.sh "$spec" >> logs/fit_queue.log 2>&1 ||
             { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue.log"; continue; }
+        up "lenses_$s" "$m" --lenses r,s,scale
     fi
     read -r sparse gated n <<< "$(props "$m")"
     have() { [ "$(ls "data/catalog/$s/neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
@@ -142,7 +148,8 @@ for i in "${!specs[@]}"; do
     [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
     # 06: the heads' statistics (a released catalog's neurons stay), or every unit
     if [ "$released" = released ]; then
-        [ -e "data/acts/$s.pt" ] || run "acts_heads_$s" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers 0-0 || continue
+        [ -e "data/acts/$s.pt" ] || { run "acts_heads_$s" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers 0-0 &&
+            up "acts_heads_$s" "$m" --tables acts; } || continue
     else
         ok=1
         for g in "${groups[@]}"; do
@@ -150,10 +157,11 @@ for i in "${!specs[@]}"; do
             run "$tag" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers "$g" || { ok=0; break; }
         done
         [ $ok = 1 ] || continue
-        up "acts_$s" "$m" acts,docs
+        up "acts_$s" "$m" --tables acts,docs
     fi
     if [ "$gated" = 1 ]; then
         run "acts_attn_$s" "$m" python scripts/06_activations.py --site attn --batch-docs "$ACTS_BATCH" || continue
+        up "acts_attn_$s" "$m" --tables acts
     fi
     # 17: what fires reads through the lenses
     ok=1
@@ -169,7 +177,7 @@ for i in "${!specs[@]}"; do
     [ "$gated" = 1 ] && [ $ok = 1 ] &&
         { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn "${offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
-    up "firings_$s" "$m" firings,sources
+    up "firings_$s" "$m" --tables firings,sources
     # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons ride the heads group)
     ok=1
     if have drivers; then
@@ -181,22 +189,28 @@ for i in "${!specs[@]}"; do
         done
     fi
     [ $ok = 1 ] || continue
-    up "drivers_$s" "$m" drivers
-    run "reads_$s" "$m" python scripts/08_reads.py && up "reads_$s" "$m" reads
+    up "drivers_$s" "$m" --tables drivers
+    run "reads_$s" "$m" python scripts/08_reads.py && up "reads_$s" "$m" --tables reads
     run "reads_at_firings_$s" "$m" python scripts/checks/reads_at_firings.py
-    run "tokens_$s" "$m" python scripts/18_tokens.py && up "tokens_$s" "$m" tokens
+    run "tokens_$s" "$m" python scripts/18_tokens.py && up "tokens_$s" "$m" --tables tokens
     if ! have edges; then
-        run "edges_$s" "$m" python scripts/16_edges.py && up "edges_$s" "$m" edges
+        run "edges_$s" "$m" python scripts/16_edges.py && up "edges_$s" "$m" --tables edges
         run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
             run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
     fi
+    [ "$gated" = 1 ] && run "edges_attn_$s" "$m" python scripts/16_edges.py --site attn && up "edges_attn_$s" "$m" --tables edges
     [ -e "data/causal/$s-causal.pt" ] || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure
-    run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score --lenses record && up "files_$s" "$m" files
+    run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score --lenses record && up "files_$s" "$m" --tables files
     if [ "${MEDIA:-0}" = 1 ] && [[ "$s" == gemma-4-12b* ]]; then
         run "media_image_$s" "$m" python scripts/13_media_activations.py --device cuda --modalities image
         run "media_audio_$s" "$m" python scripts/13_media_activations.py --device cuda --modalities audio
         run "media_crossmodal_$s" "$m" python scripts/checks/crossmodal.py
-        run "media_tables_$s" "$m" python scripts/14_media_tables.py && up "media_tables_$s" "$m" image,audio,media
+        run "media_tables_$s" "$m" python scripts/14_media_tables.py && up "media_tables_$s" "$m" --tables image,audio,media
+    fi
+    if [ -n "$UPLOAD" ]; then  # the whole catalog to its home, then (DROP=1) this machine's copy gone
+        ( flock 9; run "upload_all_$s" "$m" python scripts/12_release.py --tables all && [ "${DROP:-0}" = 1 ] &&
+            rm -rf "data/catalog/$s" "data/acts/$s.pt" "data/acts/$s-attn.pt" "data/acts/$s-firings.pt" \
+                "data/acts/$s-sources.pt" "data/acts/$s"-L[0-9]*.pt "data/causal/$s-causal.pt" ) 9> logs/upload.lock &
     fi
     if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
         echo "$(date '+%F %T') dropped $m from the cache"
