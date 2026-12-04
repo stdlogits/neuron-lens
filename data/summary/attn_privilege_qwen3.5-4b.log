@@ -1,0 +1,33 @@
+Qwen/Qwen3.5-4B: attention output channels against a random rotation within each head, median excess kurtosis (channel / rotated = ratio), 118 DCLM documents (51,806 positions), in 1717s. out: the output projection's input; pre: before the gate; gate: mean σ(g), share under 0.1, the head's shared share of its variance, the logits' participation ratio (of a gated head's 256 dimensions)
+L0  deltanet         out 11.22 (43.35 / 3.86)
+L1  deltanet         out  8.53 (148.39 / 17.40)
+L2  deltanet         out  8.90 (181.70 / 20.41)
+L3  attention, gated out 19.22 (181.49 / 9.44)  pre  2.39  gate 0.05, shut 0.88, shared 0.05, PR 20.7
+L4  deltanet         out  5.93 (206.49 / 34.85)
+L5  deltanet         out  9.54 (110.56 / 11.59)
+L6  deltanet         out  5.24 (25.04 / 4.78)
+L7  attention, gated out  5.58 (17.62 / 3.16)  pre  2.62  gate 0.16, shut 0.41, shared 0.23, PR 6.9
+L8  deltanet         out  9.60 (52.78 / 5.49)
+L9  deltanet         out  7.01 (25.65 / 3.66)
+L10 deltanet         out  5.99 (22.97 / 3.83)
+L11 attention, gated out  4.44 (6.73 / 1.52)  pre  2.18  gate 0.22, shut 0.21, shared 0.26, PR 5.3
+L12 deltanet         out  8.62 (18.09 / 2.10)
+L13 deltanet         out  4.71 (18.35 / 3.90)
+L14 deltanet         out  9.33 (20.81 / 2.23)
+L15 attention, gated out  3.21 (8.76 / 2.73)  pre  2.36  gate 0.21, shut 0.23, shared 0.39, PR 3.3
+L16 deltanet         out  5.34 (18.40 / 3.44)
+L17 deltanet         out  3.52 (17.49 / 4.97)
+L18 deltanet         out  5.01 (17.10 / 3.41)
+L19 attention, gated out  2.82 (12.69 / 4.50)  pre  2.62  gate 0.21, shut 0.27, shared 0.47, PR 2.5
+L20 deltanet         out  4.12 (48.37 / 11.74)
+L21 deltanet         out  6.82 (91.79 / 13.46)
+L22 deltanet         out  8.21 (132.42 / 16.14)
+L23 attention, gated out  2.43 (15.15 / 6.25)  pre  2.15  gate 0.22, shut 0.29, shared 0.43, PR 2.5
+L24 deltanet         out  6.22 (143.33 / 23.02)
+L25 deltanet         out  5.60 (205.13 / 36.65)
+L26 deltanet         out  5.15 (245.05 / 47.54)
+L27 attention, gated out  4.17 (22.00 / 5.27)  pre  2.12  gate 0.29, shut 0.21, shared 0.48, PR 1.8
+L28 deltanet         out  9.23 (153.80 / 16.67)
+L29 deltanet         out  5.67 (134.35 / 23.70)
+L30 deltanet         out  7.45 (73.31 / 9.84)
+L31 attention, gated out 11.84 (12.15 / 1.03)  pre  3.25  gate 0.29, shut 0.35, shared 0.05, PR 15.3
