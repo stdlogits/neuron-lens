@@ -411,12 +411,10 @@ class Plan:
     coherence, blind to the lens, at 15-16 layers of each model (``checks/depth_reads.py``), and the plan takes the most
     coherent. The write read is the R-lens's at every depth (it also predicts steering, §3, §19). The head lines follow
     each model's census of head reads (§10, §11, §19); the next-word edge is Qwen3-8B's L21 at the same relative depth
-    in the other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's edges come from its census of reads at firings (§8,
-    ``checks/reads_at_firings.py``): the input read is the S-lens's through the last layer of the opening run where
-    ``read_S`` names a pole's drivers for at least as many poles as ``read_R``, and the next-word edge is the first layer
-    where ``write_R`` names what follows the firings for over 10% of poles (the same rule puts Qwen3-8B's at L23, two
-    layers after the edge above); its head edges are the Qwen3 ladder's at the same relative depth until a
-    census of its heads. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the
+    in the other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's next-word edge comes from its census of reads at firings
+    (§8, ``checks/reads_at_firings.py``): the first layer where ``write_R`` names what follows the firings for over 10% of
+    poles (the same rule puts Qwen3-8B's at L23, two layers after the edge above); its head edges are the Qwen3 ladder's
+    at the same relative depth until a census of its heads. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the
     same edges."""
     layers: int
     s_last: int  # the input read is the S-lens's through this layer (-1: at no depth)
@@ -439,9 +437,11 @@ PLANS = {
     "qwen3-14b": Plan(40, s_last=8, assoc_last=11, write_edge=7, late=23, heads_early=4, heads_late=28),
     "gemma-4-12b": Plan(48, s_last=-1, assoc_last=19, write_edge=11, late=33, heads_early=13, heads_late=33,
                         heads_early_read="ov_R"),
-    # read_S ≥ read_R through L6 (0.37 against 0.32), write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16);
-    # gate_S names the peak tokens for 30-73% of poles at L0-L3 and 9% at L4
-    "qwen3.5-2b": Plan(24, s_last=6, assoc_last=13, write_edge=0, late=14, heads_early=3, heads_late=17, attn_gate_last=3),
+    # rated: read_S the more coherent at L0 and level at L3-L4, read_R from L5 (1.25 against 0.56); read_R agrees with
+    # the contexts for 25-62% of poles through L11 and 75-88% at L13 and L16 (the census of reads at firings alone put
+    # s_last at L6); write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16); gate_S names the peak tokens for
+    # 30-73% of poles at L0-L3 and 9% at L4
+    "qwen3.5-2b": Plan(24, s_last=4, assoc_last=11, write_edge=0, late=14, heads_early=3, heads_late=17, attn_gate_last=3),
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 

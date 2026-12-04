@@ -393,8 +393,9 @@ signal there from L8 (3-5×). Gemma 4's late write reads hold the same way (L36-
 **The reading plans** (`checks/depth_reads.py`, `arch.PLANS`). Token hits are one guide to which read to trust; whether a
 read is coherent is another. For each labelled model, 15-16 layers spread over the depth and around its transitions, 8
 random firing poles a layer, the eight weight reads shuffled under neutral names: two raters of different lineages (Claude
-Opus and Codex) rated each list's coherence (0-2) and, for input reads, whether it agrees with the pole's five contexts
-(0-1). They agreed closely: Pearson 0.83-0.90 over 1,024 lists a model, the same score for 80-87%. A model's reading plan
+Opus with Codex, or with Gemini for Qwen3.5-2B) rated each list's coherence (0-2) and, for input reads, whether it agrees
+with the pole's five contexts (0-1). They agreed closely: Pearson 0.83-0.90 over 1,024 lists a model, the same score for
+80-87%. A model's reading plan
 takes the most coherent read at each depth: the S-lens input read in the first layers, the R-lens input read after, and the
 R-lens write read everywhere, which also predicts steering (§3, §19). The label cards show the plan's reads (§13).
 - **Coherent is not the same as matching the contexts.** Gemma 4's R-lens input read rates 1.0-1.9 at L0-L18 but agrees
@@ -411,7 +412,8 @@ R-lens write read everywhere, which also predicts steering (§3, §19). The labe
 summary, label check and the site use. *Sensory*: the input read is the S-lens's. *Association*: the R-lens's, which often
 names an associated concept. *Workspace*: the R-lens's, without that line. *Motor*: from where writes often name the next
 word, Qwen3-8B's L21 (its writes name the next token from about L23, above) at the same relative depth in the other sizes,
-and Gemma 4's L33 (§15). Motor holds where it starts first, and a base model takes its post-trained model's bands:
+Gemma 4's L33 (§15), and Qwen3.5-2B's L14, the first layer where `write_R` names what follows the firings for over 10% of
+firing poles. Motor holds where it starts first, and a base model takes its post-trained model's bands:
 
 | model | sensory | association | workspace | motor |
 |---|---|---|---|---|
@@ -421,6 +423,7 @@ and Gemma 4's L33 (§15). Motor holds where it starts first, and a base model ta
 | Qwen3-8B | L0-L3 | L4-L8 | L9-L20 | L21-L35 |
 | Qwen3-14B | L0-L8 | L9-L11 | L12-L22 | L23-L39 |
 | Gemma 4 12B | | L0-L19 | L20-L32 | L33-L47 |
+| Qwen3.5-2B | L0-L4 | L5-L11 | L12-L13 | L14-L23 |
 
 For a single Qwen3-8B pole, weigh the sides together: the S-lens input read and `write_S` through L8, the R-lens input
 read from L4 (`read_S_z` as a concept view), exact drivers and top contexts beside them at L13-L20, and the R-lens write
