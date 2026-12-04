@@ -431,7 +431,7 @@ evidence they rest on.
 **Cards stay leak-free.** Scoring uses a unit's top documents past the first 5 (`N_CONTEXTS`), so nothing on a card may
 summarize them: no peak-token counts or agreement shares over all top documents, no ablation in top contexts. Scoring
 contexts end at the firing token. `checks/relabel_check.py --poles all` and `10_labels.py check` score the catalog's
-neuron and head labels by detection, `checks/simulate_labels.py` by simulation, and `checks/lens_blind.py` and
+neuron, head and expert labels by detection, `checks/simulate_labels.py` by simulation, and `checks/lens_blind.py` and
 `checks/haiku_blind.py` the blind test's arms by detection and steering (§13).
 
 ## Token mask
@@ -700,7 +700,8 @@ Qwen3.5-35B-A3B, Qwen3-30B-A3B and OLMoE-1B-7B run through the catalog's neuron 
     to later ones, scored as heads' edges are; the neuron and head tables gain the reverse lists. The mean maps'
     effective ranks in the metrics, `(Σσ²)² / Σσ⁴`, go to `data/summary/edges_experts_<model>.log`.
   - `experts/labels` (10): `fires`, `routed` and `writes`, from a card with its router read at a neuron's input depth and
-    its OV read at a head's.
+    its OV read at a head's. `10_labels.py check --side experts` tests them blind as the heads' are: `fires` and
+    `routed` against held-out firings, `writes` against what the expert's own output promotes there (`out_R_z`).
 - **Scale.** The neuron stages grow with the neurons, twelve times Qwen3-8B's for the 35B-A3B. `06` keeps 290 MB of
   device buffers a layer (11.6 GB for 40 layers beside 67 GB of weights and the heads' statistics) and runs in layer
   groups (`--layers a-b`; the group from layer 0 collects the heads, the others stop each pass after their last layer);
