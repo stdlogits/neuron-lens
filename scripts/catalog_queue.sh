@@ -23,7 +23,8 @@
 # its fit, each table after its stage, and at the end its whole catalog (for a family other than Qwen3, the released
 # tables it fetched too). DROP=1 deletes the model's weights after its stages, and after that last upload its catalog,
 # states and causal sample here. FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't
-# fit the disk (Qwen3-14B: 91 GB). The queue's first GPU stage waits for the GPU to be free of other processes (a
+# fit the disk (Qwen3-14B: 91 GB). FIRINGS_BATCH (default 32) is 17's documents per batch: Gemma 4 12B takes 16 on an
+# 80 GB GPU, where a batch rich in top firings outgrows it at 32. The queue's first GPU stage waits for the GPU to be free of other processes (a
 # machine may be shared).
 #
 #   FIT=R setsid nohup bash scripts/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
@@ -53,6 +54,7 @@ FIT="${FIT-}"
 VRAM_GB="$(python -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory // 2**30) if torch.cuda.is_available() else 0)' 2>/dev/null || echo 0)"
 ACTS_BATCH="${ACTS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 64 || echo 32)}"
 DRIVERS_BATCH="${DRIVERS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 128 || echo 64)}"
+FIRINGS_BATCH="${FIRINGS_BATCH:-32}"
 up() {  # up <stage> <model> <12_release.py's flags>: in the background, after any upload still running
     [ -n "$UPLOAD" ] || return 0
     local name="$1" model="$2"; shift 2
@@ -168,17 +170,19 @@ for i in "${!specs[@]}"; do
     ok=1
     if [ "$sparse" = 1 ]; then
         for g in "${groups[@]}"; do
-            run "firings_${s}_L$g" "$m" python scripts/17_firings.py --parts neurons --layers "$g" --save-minutes 0 \
-                "${offload[@]}" || { ok=0; break; }
+            run "firings_${s}_L$g" "$m" python scripts/17_firings.py --parts neurons --layers "$g" --batch-docs "$FIRINGS_BATCH" \
+                --save-minutes 0 "${offload[@]}" || { ok=0; break; }
         done
-        [ $ok = 1 ] && run "firings_${s}_heads" "$m" python scripts/17_firings.py --parts heads --save-minutes 0 "${offload[@]}" || ok=0
-        [ $ok = 1 ] && run "firings_${s}_experts" "$m" python scripts/17_firings.py --parts experts --save-minutes 0 \
-            "${offload[@]}" || ok=0
+        [ $ok = 1 ] && run "firings_${s}_heads" "$m" python scripts/17_firings.py --parts heads --batch-docs "$FIRINGS_BATCH" \
+            --save-minutes 0 "${offload[@]}" || ok=0
+        [ $ok = 1 ] && run "firings_${s}_experts" "$m" python scripts/17_firings.py --parts experts --batch-docs "$FIRINGS_BATCH" \
+            --save-minutes 0 "${offload[@]}" || ok=0
     else
-        run "firings_$s" "$m" python scripts/17_firings.py --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
+        run "firings_$s" "$m" python scripts/17_firings.py --batch-docs "$FIRINGS_BATCH" \
+            --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
     fi
     [ "$gated" = 1 ] && [ $ok = 1 ] &&
-        { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn "${offload[@]}" || ok=0; }
+        { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn --batch-docs "$FIRINGS_BATCH" "${offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" --tables firings,sources
     # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons and a sparse model's experts
