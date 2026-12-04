@@ -22,6 +22,18 @@ scored.
 - the shares of near-silent poles, and of poles with a third of their top firings on one peak token or before one token
   (``acts``' ``cur_mode``, ``next_mode``).
 
+**Attention neurons** (a gated attention's channels, ``neuron_lens.attn_neurons``), after ``07_drivers.py --site attn``
+(with the heads) and ``08_reads.py``'s, the directions as ``08_reads.py`` reads them, z across the layer's poles:
+
+- ``value_S``, ``value_R``: the value row on the pole's sign, through the S-lens at the attention's input (L0: the
+  embeddings) and the R-lens from there (from L1), names the tokens that drive the pole from the positions after them
+  (``drivers_sum``): the value is read at the positions the head attends to, which a firing doesn't record;
+- ``gate_S``: the gate row's own part (its head's shared direction out) names the peak tokens of the top firings, where
+  the gate reads; ``gate_R``: its R-lens read names the pole's exact drivers at their own position (``drivers``);
+- ``write_R``, ``write_S``: the column through the R-lens from the MLP input promotes the tokens that follow the
+  firings, and against the S-lens's footprints there names the peak tokens;
+- the shares of near-silent poles and of token and next-token detectors, as the neurons'.
+
 **Heads**, each read's per-token z from ``08_reads.py`` (``data/heads/<model>-token-z.pt``), at the token the
 firing attends to most (past the sink):
 
@@ -45,7 +57,7 @@ the residual sees it and its read rows times the pre-feedforward norm (``neuron_
 embeddings × √d; each head's ``W_O`` times the post-attention norm weight, keys as values on the full
 layers, and the values through ``v_norm``'s averaged true derivative, as ``08_reads.py`` reads them.
 
-    python scripts/checks/reads_at_firings.py [--parts neurons,heads]
+    python scripts/checks/reads_at_firings.py [--parts neurons,attn,heads]
 """
 import argparse
 import json
@@ -54,7 +66,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, experts, metric
+from neuron_lens import arch, attn_neurons, experts, metric
 from neuron_lens.catalog import (
     MODEL,
     acts_path,
@@ -90,6 +102,7 @@ CHUNK = 2048
 BANDS = tuple(arch.bands(MODEL))
 SIGNS, CENTRE = arch.signs(MODEL), arch.centred(MODEL)  # the poles; a LayerNorm's centring  # Qwen3-8B's five, else quarters
 TESTS = ("read_R", "read_S", "write_R", "write_S", "write_orth_R", "write_orth_S")
+ATTN_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S")
 HEAD_TESTS = ("ov_R", "ov_copy", "ov_S", "qk_S")
 PATTERN = {"prev": 0.5, "self": 0.5, "induction": 0.3, "duplicate": 0.3}
 
@@ -129,17 +142,66 @@ def band_rows(per: list[dict], L: int) -> dict:
     return out
 
 
+def vocab(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The kept tokens' unembedding rows (fp16), the final norm's scale, and their centred embeddings (fp16)."""
+    keep, nm = kept(), arch.names(MODEL)
+    head = tensors(MODEL, sorted(set(nm.values())))
+    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
+    emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    return unembed, arch.final_scale(MODEL, dev), (emb - emb.mean(0)).to(dev, torch.float16)
+
+
+def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
+    """A layer's poles' top firings from its ``acts`` table (padding where a pole has fewer): which fired, the kept
+    index of the token under each and of the token after it, and the near-silent and detector flags."""
+    tt = pq.read_table(table("acts", layer, site=site), columns=["top_doc", "top_pos", "top_val"])
+    val, doc, pos = column(tt, "top_val").float(), column(tt, "top_doc").long(), column(tt, "top_pos").long()
+    fired = val > 0
+    doc, pos = doc.clamp_min(0), pos.clamp_min(0)
+    cur, nxt = firing_tokens(flat, start, doc, pos).long(), firing_tokens(flat, start, doc, pos, 1).long()
+    acts = pq.read_table(table("acts", layer, site=site), columns=["act_top", "cur_mode", "next_mode"]).to_pydict()
+    k_cur, k_nxt = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in (cur, nxt))
+    return {"cur": k_cur, "nxt": k_nxt, "ok_cur": fired & (k_cur >= 0), "ok_nxt": fired & (k_nxt >= 0),
+            "silent": torch.tensor(acts["act_top"]) < SILENT, "cur_mode": torch.tensor(acts["cur_mode"]),
+            "next_mode": torch.tensor(acts["next_mode"])}
+
+
+def score(stats: dict, row: dict, silent: torch.Tensor, unit_q: dict) -> None:
+    """Each test's share passing at the FDR, and past the null's 99% point net of the mismatched pairs, into ``row``."""
+    for test, (m, n) in stats.items():
+        ok = ~m.isnan() & ~silent
+        q = torch.ones(len(m))
+        q[ok] = bh(null_p(m[ok], n))
+        unit_q.setdefault(test, []).append(q)
+        thr = n[~n.isnan()].quantile(NULL_Q).item()
+        row[test] = (q <= FDR).float().mean().item()
+        row[f"{test}_net"] = (((m > thr) & ~silent).float().mean() - ((n > thr) & ~silent).float().mean()).item()
+
+
+def detectors(layer: int, fr: dict) -> dict:
+    silent = fr["silent"]
+    return {"layer": layer, "silent": silent.float().mean().item(),
+            "token_detector": ((fr["cur_mode"] >= PAST) & ~silent).float().mean().item(),
+            "next_detector": ((fr["next_mode"] >= PAST) & ~silent).float().mean().item()}
+
+
+def band_lines(what: str, n: int, bands: dict, tests: tuple[str, ...]) -> list[str]:
+    keys = ("silent", "token_detector", "next_detector", *tests)
+    lines = [(f"{what}, {MODEL}: {n:,} poles; share of each band's poles (mean over layers) passing each test at "
+              f"a {FDR:.0%} false discovery rate; in brackets, the share past the {NULL_Q:.0%} point of mismatched pairs net "
+              "of theirs. Detectors: a third of top firings share a token."), "",
+             "band     " + "  ".join(f"{k:>14s}" for k in keys)]
+    for name, r in bands.items():
+        lines.append(f"{name:8s} " + "  ".join((f"{r[k]:.2f} [{r[k + '_net']:.2f}]" if k + "_net" in r else f"{r[k]:.2f}").rjust(14)
+                                             for k in keys))
+    return lines
+
+
 def neurons(dev) -> tuple[list[str], dict]:
     cfg = arch.text_config(MODEL)
     L, f = cfg.num_hidden_layers, experts.width(MODEL)  # a sparse layer's experts' neurons, then its shared expert's
-    keep, kidx = kept(), kept_index()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted(set(nm.values())))
-    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    gamma = arch.final_scale(MODEL, dev)
-    emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
-    emb = (emb - emb.mean(0)).to(dev, torch.float16)
-    del head
+    kidx = kept_index()
+    unembed, gamma, emb = vocab(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
     flat, start = flat_tokens()
@@ -148,19 +210,12 @@ def neurons(dev) -> tuple[list[str], dict]:
     for layer in range(L):
         t0 = time.perf_counter()
         P = len(SIGNS)
-        # the top firings from the acts table (+ poles, then −; a model collected in layer groups keeps each group's
-        # state apart, the tables in one place), padding where a routed pole has fewer
-        tt = pq.read_table(neuron_table("acts", layer), columns=["top_doc", "top_pos", "top_val"])
-        val, doc, pos = column(tt, "top_val").float(), column(tt, "top_doc").long(), column(tt, "top_pos").long()
-        fired = val > 0
-        doc, pos = doc.clamp_min(0), pos.clamp_min(0)
-        cur, nxt = firing_tokens(flat, start, doc, pos).long(), firing_tokens(flat, start, doc, pos, 1).long()
-        acts = pq.read_table(neuron_table("acts", layer), columns=["act_top", "cur_mode", "next_mode"]).to_pydict()
-        silent = torch.tensor(acts["act_top"]) < SILENT
-        cur_mode, next_mode = torch.tensor(acts["cur_mode"]), torch.tensor(acts["next_mode"])
+        # the top firings (+ poles, then −; a model collected in layer groups keeps each group's state apart, the
+        # tables in one place), padding where a routed pole has fewer
+        fr = firings(neuron_table, layer, flat, start, kidx)
+        k_cur, k_nxt, ok_cur, ok_nxt, silent = fr["cur"], fr["nxt"], fr["ok_cur"], fr["ok_nxt"], fr["silent"]
         drivers = column(pq.read_table(neuron_table("drivers", layer), columns=["drivers_ids"]), "drivers_ids").long()
-        k_cur, k_nxt, k_drv = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in (cur, nxt, drivers))
-        ok_cur, ok_nxt = fired & (k_cur >= 0), fired & (k_nxt >= 0)
+        k_drv = torch.where(drivers >= 0, kidx[drivers.clamp_min(0)], -1)
         perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(P)])
         p = poles(MODEL, layer, lobe_signs(layer), dev, J=J_mid[layer])  # as 08_reads.py
         wd = p["write"]
@@ -184,30 +239,65 @@ def neurons(dev) -> tuple[list[str], dict]:
                  "read_S": mean_z((cs / cs.norm(dim=1, keepdim=True)).half(), emb, k_cur, ok_cur, perm),
                  "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm),
                  "write_orth_S": mean_z(poled(so), emb, k_cur, ok_cur, perm)}
-        row = {"layer": layer, "silent": silent.float().mean().item(),
-               "token_detector": ((cur_mode >= PAST) & ~silent).float().mean().item(),
-               "next_detector": ((next_mode >= PAST) & ~silent).float().mean().item()}
-        for test, (m, n) in stats.items():
-            ok = ~m.isnan() & ~silent
-            q = torch.ones(P * f)
-            q[ok] = bh(null_p(m[ok], n))
-            unit_q.setdefault(test, []).append(q)
-            thr = n[~n.isnan()].quantile(NULL_Q).item()
-            row[test] = (q <= FDR).float().mean().item()
-            row[f"{test}_net"] = (((m > thr) & ~silent).float().mean() - ((n > thr) & ~silent).float().mean()).item()
+        row = detectors(layer, fr)
+        score(stats, row, silent, unit_q)
         per.append(row)
         print(f"{time.strftime('%H:%M:%S')} neurons L{layer}: " + " ".join(f"{k} {row[k]:.2f}" for k in
               ("silent", *TESTS)) + f" in {time.perf_counter() - t0:.0f}s", flush=True)
-    keys = ("silent", "token_detector", "next_detector", *TESTS)
-    lines = [(f"neurons, {MODEL}: {len(SIGNS) * f * L:,} poles; share of each band's poles (mean over layers) passing each test at "
-              f"a {FDR:.0%} false discovery rate; in brackets, the share past the {NULL_Q:.0%} point of mismatched pairs net "
-              "of theirs. Detectors: a third of top firings share a token."), "",
-             "band     " + "  ".join(f"{k:>14s}" for k in keys)]
     bands = band_rows(per, L)
-    for name, r in bands.items():
-        lines.append(f"{name:8s} " + "  ".join((f"{r[k]:.2f} [{r[k + '_net']:.2f}]" if k + "_net" in r else f"{r[k]:.2f}").rjust(14)
-                                             for k in keys))
+    lines = band_lines("neurons", len(SIGNS) * f * L, bands, TESTS)
     return lines, {"layers": per, "bands": bands}, {"q": {t: torch.stack(v) for t, v in unit_q.items()}}
+
+
+def attn(dev) -> tuple[list[str], dict]:
+    """The attention neurons' tests, by gated layer (bands over those layers)."""
+    L, kidx = arch.text_config(MODEL).num_hidden_layers, kept_index()
+    unembed, gamma, emb = vocab(dev)
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    flat, start = flat_tokens()
+    g = torch.Generator().manual_seed(0)
+    layers = attn_neurons.layers(MODEL)
+    per, unit_q, f = [], {}, attn_neurons.width(MODEL)
+    for layer in layers:
+        t0 = time.perf_counter()
+        fr = firings(neuron_table, layer, flat, start, kidx, site="attn")
+        drv = pq.read_table(neuron_table("drivers", layer, site="attn"), columns=["drivers_ids", "drivers_sum_ids"])
+        k_drv, k_sum = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in
+                        (column(drv, "drivers_ids").long(), column(drv, "drivers_sum_ids").long()))
+        perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(2)])
+        u = attn_neurons.units(MODEL, layer, dev)  # as 08_reads.py
+        wd, s2 = u["write"], u["s2"]
+        poled = lambda x: torch.cat([x, -x]).half()  # noqa: E731  # both poles' rows of a signed direction
+        both = lambda x: torch.cat([x, x]).half()  # noqa: E731  # the gate, open on both poles
+        unit = lambda x: x / x.norm(dim=1, keepdim=True)  # noqa: E731
+        r = rms_norm_columns(transport(wd, J_w[layer] if layer < len(J_w) else None), gamma, centre=CENTRE).T
+        K = K_w[layer].to(dev)
+        sw = unit(wd.T @ (metric.polar(K) @ K))
+        K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
+        sv, sg = (unit(c @ K_in) if K_in is not None else unit(c) for c in (u["value"], u["gate"]))
+        stats = {"value_S": mean_z(poled(sv), emb, k_sum, k_sum >= 0, perm),
+                 "gate_S": mean_z(both(sg), emb, fr["cur"], fr["ok_cur"], perm),
+                 "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm),
+                 "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
+        if layer:  # the read rows as vectors in the metric through the R-lens from the attention's input
+            J, G = J_out[layer - 1].to(dev), metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2)
+            rv, rg = (rms_norm_columns(transport(metric.to_vector(c, G).T, J), gamma, centre=CENTRE).T
+                      for c in (u["value"], u["gate"]))
+            stats |= {"value_R": mean_z(poled(rv), unembed, k_sum, k_sum >= 0, perm),
+                      "gate_R": mean_z(both(rg), unembed, k_drv, k_drv >= 0, perm)}
+        del u, wd, r, K, sw, sv, sg
+        row = detectors(layer, fr)
+        score(stats, row, fr["silent"], unit_q)
+        per.append(row)
+        print(f"{time.strftime('%H:%M:%S')} attention neurons L{layer}: " + " ".join(
+            f"{k} {row[k]:.2f}" for k in ("silent", *ATTN_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
+            flush=True)
+    bands = band_rows(per, L)
+    lines = band_lines("attention neurons", 2 * f * len(layers), bands, tuple(t for t in ATTN_TESTS if any(t in r for r in per)))
+    q = {t: torch.stack(v) for t, v in unit_q.items() if len(v) == len(layers)}
+    q |= {t: torch.stack([torch.ones(2 * f)] + v) for t, v in unit_q.items() if len(v) == len(layers) - 1}  # no R at L0
+    return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
 
 
 def heads(saved: dict, dev) -> tuple[list[str], dict]:
@@ -289,7 +379,7 @@ def heads(saved: dict, dev) -> tuple[list[str], dict]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="neurons,heads")
+    ap.add_argument("--parts", default="neurons,attn,heads", help="attn: a gated attention's neurons, where the model has them")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
     args = ap.parse_args()
     parts = set(args.parts.split(","))
@@ -297,12 +387,14 @@ def main() -> None:
     units_path = UNITS
     units = torch.load(units_path, weights_only=False) if units_path.exists() else {}
     table = json.loads(path.read_text()) if path.exists() else {}
-    for part, fn in (("neurons", neurons), ("heads", lambda dev: heads(
+    if not attn_neurons.layers(MODEL):
+        parts.discard("attn")
+    for part, fn in (("neurons", neurons), ("attn", attn), ("heads", lambda dev: heads(
             torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True), dev))):  # heads need 06's state
         if part in parts:
             lines, table[part], units[part] = fn(args.device)
             table[f"{part}_log"] = lines
-    text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("neurons", "heads") if f"{p}_log" in table)
+    text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("neurons", "attn", "heads") if f"{p}_log" in table)
     print(text)
     (SUMMARY / f"reads_at_firings_{STEM}.log").write_text(text + "\n")
     path.write_text(json.dumps(table))
