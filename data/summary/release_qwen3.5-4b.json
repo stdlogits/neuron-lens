@@ -1,0 +1,24 @@
+{
+ "model": "Qwen/Qwen3.5-4B",
+ "dir": "qwen3.5-4b",
+ "layers": 32,
+ "d_model": 2560,
+ "neurons": 9216,
+ "heads": 32,
+ "total_heads": 896,
+ "scale": {
+  "docs": 1000,
+  "split": "0.00-0.01"
+ },
+ "lenses": {
+  "text": {
+   "R_docs": 1000,
+   "R": "0.00-0.03",
+   "R_mid": "0.00-0.04",
+   "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
+   "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
+   "rows_sha": "3a0052b22a2b5f37",
+   "t_max": 512
+  }
+ }
+}
