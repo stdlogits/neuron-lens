@@ -26,6 +26,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DOCS="${DOCS:-1000}"
 MODEL="${MODEL:-Qwen/Qwen3-8B}"
+# weights in formats the stages don't load (Pythia's repos hold each model twice)
+SKIP=(--exclude '*.bin' --exclude '*.pt' --exclude '*.pth' --exclude '*.h5' --exclude '*.msgpack' --exclude '*.onnx' --exclude '*.gguf' --exclude 'original/*')
 SEQ_LEN="${SEQ_LEN:-128}"
 case "$MODEL" in
     Qwen/Qwen3.5*|Qwen/Qwen3.6*) QWEN35=1; CORPUS_ROWS="${CORPUS_ROWS:-4000}" ;;
@@ -43,8 +45,8 @@ $UV pip install --quiet --torch-backend auto -e . pytest
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch; assert torch.cuda.is_available(), 'no CUDA'; x = torch.randn(4096, 4096, device='cuda', dtype=torch.bfloat16); print('torch', torch.__version__, 'cuda', torch.version.cuda, (x @ x).float().norm().item() > 0)"
 
-hf download Qwen/Qwen3-0.6B > /dev/null
-hf download "$MODEL" > /dev/null
+hf download Qwen/Qwen3-0.6B "${SKIP[@]}" > /dev/null
+hf download "$MODEL" "${SKIP[@]}" > /dev/null
 rows=$( [ -f data/corpus/dclm.jsonl ] && wc -l < data/corpus/dclm.jsonl || echo 0 )
 [ "$rows" -ge "$CORPUS_ROWS" ] || python scripts/01_lens_corpus.py --docs "$CORPUS_ROWS"
 

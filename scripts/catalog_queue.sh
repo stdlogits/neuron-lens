@@ -42,6 +42,8 @@ run() {
     fi
 }
 UPLOAD="${UPLOAD-}"
+# weights in formats the stages don't load (Pythia's repos hold each model twice)
+SKIP=(--exclude '*.bin' --exclude '*.pt' --exclude '*.pth' --exclude '*.h5' --exclude '*.msgpack' --exclude '*.onnx' --exclude '*.gguf' --exclude 'original/*')
 FIT="${FIT-}"
 VRAM_GB="$(python -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory // 2**30) if torch.cuda.is_available() else 0)' 2>/dev/null || echo 0)"
 ACTS_BATCH="${ACTS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 64 || echo 32)}"
@@ -96,7 +98,7 @@ quarters() {  # quarters <layers>: four layer groups, a-b each
 }
 prefetch() {  # prefetch <spec>: weights and released tables, in the background
     local m="${1%%:*}"
-    { hf download "$m" > /dev/null 2>&1; fetch "$m" > /dev/null 2>&1; } &
+    { hf download "$m" "${SKIP[@]}" > /dev/null 2>&1; fetch "$m" > /dev/null 2>&1; } &
 }
 gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn't ours to share
     [ -n "${GPU_FREE-}" ] && return 0
@@ -114,7 +116,7 @@ for i in "${!specs[@]}"; do
     m="${spec%%:*}"
     s="$(stem "$m")"
     echo "$(date '+%F %T') model $m (acts batch $ACTS_BATCH, drivers batch $DRIVERS_BATCH)"
-    hf download "$m" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; continue; }
+    hf download "$m" "${SKIP[@]}" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; continue; }
     released="$(fetch "$m")" || { echo "$(date '+%F %T') FAILED fetch $m"; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
     gpu_free
