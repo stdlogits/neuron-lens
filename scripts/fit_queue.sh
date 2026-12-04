@@ -23,6 +23,8 @@ LENSES="${LENSES:-scale R S}"  # which fits to run (a model whose other lenses a
 DROP_GB="${DROP_GB:-10}"
 NGPU="${NGPU:-$(nvidia-smi -L | wc -l)}"
 UPLOAD="${UPLOAD:-0}"
+# weights in formats the stages don't load (Pythia's repos hold each model twice)
+SKIP=(--exclude '*.bin' --exclude '*.pt' --exclude '*.pth' --exclude '*.h5' --exclude '*.msgpack' --exclude '*.onnx' --exclude '*.gguf' --exclude 'original/*')
 mkdir -p logs
 fit() {  # fit <gpu> <lens> <model> <stem> [02_fit.py flags]
     local gpu="$1" lens="$2" model="$3" name="fit_${2,,}_$4"; shift 4
@@ -56,7 +58,7 @@ fetch() {  # fetch <spec>: the model's weights at its revision
     local head="${1%%:*}" model rev=main
     model="${head%%@*}"
     [ "$head" != "$model" ] && rev="${head#*@}"
-    hf download "$model" --revision "$rev" > /dev/null
+    hf download "$model" --revision "$rev" "${SKIP[@]}" > /dev/null
 }
 failed=0
 specs=("$@")
