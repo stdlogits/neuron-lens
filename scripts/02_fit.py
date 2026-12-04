@@ -13,6 +13,11 @@ model's device unless ``--acc-device`` says otherwise (Qwen3-8B: 9.5 GB for the 
 for the S-lens, each with two targets; ``--targets`` fits one). Export R-lenses to Drowse with
 ``04_export_rlens.py``.
 
+A lens can be moved one block in from its fixed end, as the J-lens's penultimate variant: ``--layers N`` with ``N`` one
+short of the model fits the R-lens to the penultimate layer's output (``r-<model>-L<N>-…``; the layers past its target
+read with the logit lens), ``--source 1`` seeds the S-lens at layer 1's input (``s-<model>-L<n>-from1-…``; the layers
+below it read with the embeddings). ``lenses.means`` fills those layers in.
+
 Several GPUs: one process per GPU with ``--shard i/n`` (documents ``i, i + n, ...``) and
 ``CUDA_VISIBLE_DEVICES=i``, each writing its own file; ``Accumulator.merge`` (or the
 export) adds them up.
@@ -68,7 +73,8 @@ from neuron_lens.transport import (
 
 def out_path(args):
     model = args.model.split("/")[-1].lower() + ("" if args.revision == "main" else f"-{args.revision}")
-    stem = "-".join([args.lens.lower(), model, f"L{args.n_layers}", args.corpus.removesuffix(".jsonl")])
+    stem = "-".join([args.lens.lower(), model, f"L{args.n_layers}", *([f"from{args.source}"] if args.source else []),
+                     args.corpus.removesuffix(".jsonl")])
     if args.full_length:
         stem += f"-T{args.seq_len}"
     if args.n_shards > 1:
@@ -174,13 +180,13 @@ def fit(args, model, tok, device: str, dtype) -> None:
             "rows_sha256": rows_sha256(rows),
             "docs": len(rows), "seq_len": args.seq_len, "full_length": args.full_length,
             "dim_batch": args.dim_batch,
-            "targets": list(args.targets), "shard": [args.shard, args.n_shards],
+            "targets": list(args.targets), "source": args.source, "shard": [args.shard, args.n_shards],
             "dtype": str(dtype).removeprefix("torch.")}
     if path.exists():
         saved = torch.load(path, weights_only=False, map_location="cpu")
         loose = ("docs", "rows_sha256", "dim_batch")  # dim_batch changes speed, not the estimate
         older = {"modality": "text", "basis": None, "rules": "relp", "full_length": False,
-                 "revision": "main"}  # fits saved before these fields
+                 "revision": "main", "source": 0}  # fits saved before these fields
         same = all(saved["meta"].get(k, older.get(k)) == v for k, v in meta.items() if k not in loose)
         if not same:
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
@@ -207,7 +213,8 @@ def fit(args, model, tok, device: str, dtype) -> None:
             metric.scale_doc(model, torch.tensor(rows[i]), acc, i % 2, SKIP_FIRST)
             length = len(rows[i])
         elif docs is None:
-            lens_doc(args.lens, model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch)
+            lens_doc(args.lens, model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                     **({"source": args.source} if args.source else {}))
             length = len(rows[i])
         else:
             length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
@@ -230,7 +237,12 @@ def main() -> None:
     ap.add_argument("--lens", choices=("R", "S", "scale"), required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--revision", default="main", help="the model repo's branch or commit: a training checkpoint")
-    ap.add_argument("--layers", type=int, default=None, help="first N decoder layers (default all)")
+    ap.add_argument("--layers", type=int, default=None,
+                    help="first N decoder layers (default all): an R-lens fitted to layer N − 1's output, the "
+                         "penultimate lens with N one short of the model")
+    ap.add_argument("--source", type=int, default=0,
+                    help="S-lens: seed at this layer's input (layer N − 1's output) instead of the embeddings, "
+                         "the S-lens without its first N blocks (fit name -from<N>)")
     ap.add_argument("--corpus", default=None,
                     help="text: a JSONL in data/corpus/ (default dclm.jsonl); image: coco; audio: esc50 or mix")
     ap.add_argument("--rules", default=None, choices=("relp", "true"),
@@ -257,6 +269,8 @@ def main() -> None:
     args = ap.parse_args()
     if args.offload is not None and args.modality != "text":
         raise SystemExit("--offload is for text fits")
+    if args.source and (args.lens != "S" or args.modality != "text"):
+        raise SystemExit("--source moves a text S-lens's seed")
     if args.lens == "scale" and args.modality != "text":
         raise SystemExit("the scale is the text lenses': a pole's read direction is one for every modality")
     args.targets = tuple(args.targets.split(",")) if args.targets else TARGETS.get(args.lens, ("in", "mid"))

@@ -25,6 +25,7 @@ when present, else the released lenses on the Hub (``stdlogits/rs-lenses``, ``12
 import dataclasses
 import functools
 import json
+import os
 from dataclasses import dataclass
 
 import torch
@@ -296,21 +297,18 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
     layer's output below the last) and ``J_mid`` (``[L, d, d]``). From the fit files when given and
     present, else the release; ``sub``: "" (text), "image/" or "audio/" (released media lenses)."""
     fit = {"K": s_fit, "J": r_fit}
-    if all(fit[k[0]] and (FITS / f"{fit[k[0]]}.pt").exists() for k in parts):
-        from neuron_lens.lenses import load_fits
-        out = {}
-        for lens in ("K", "J"):
-            want = [k for k in parts if k[0] == lens]
-            if want:
-                _, acc = load_fits([FITS / f"{fit[lens]}.pt"], "S" if lens == "K" else "R", model_id)
-                out |= {k: acc.mean(k[2:]) for k in want}
-                del acc
-        return out
+    out = {}
+    for lens in ("K", "J"):  # each lens from its fit when given and present
+        want = [k for k in parts if k[0] == lens]
+        if want and fit[lens] and (FITS / f"{fit[lens]}.pt").exists():
+            from neuron_lens.lenses import load_fits, means
+            metas, acc = load_fits([FITS / f"{fit[lens]}.pt"], "S" if lens == "K" else "R", model_id)
+            out |= {k: means(acc, metas[0], k[2:]) for k in want}
+            del acc
     from huggingface_hub import hf_hub_download
     files = {"K_out": "s-lens/out.pt", "K_mid": "s-lens/mid.pt", "J_out": "r-lens/lens.pt", "J_mid": "r-lens/mid.pt"}
     n = text_config(model_id).num_hidden_layers
-    out = {}
-    for k in parts:
+    for k in (k for k in parts if k not in out):
         x = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{stem(model_id)}/{sub}{files[k]}"),
                        weights_only=True, map_location="cpu", mmap=True)
         m = x["K" if k.startswith("K") else "J"]
@@ -609,9 +607,9 @@ def lens(model_id: str, kind: str, fit: str | None):
     ``S_mid``, from the fit ``data/fits/<fit>.pt`` or, for ``hub``/``None``, the release."""
     lens_kind = {"R_out": "J_out", "R_mid": "J_mid", "S_out": "K_out", "S_mid": "K_mid"}[kind]
     if fit and fit != "hub":
-        from neuron_lens.lenses import load_fits
-        _, acc = load_fits([FITS / f"{fit}.pt"], kind[0], model_id)
-        return acc.mean(kind[2:])
+        from neuron_lens.lenses import load_fits, means
+        metas, acc = load_fits([FITS / f"{fit}.pt"], kind[0], model_id)
+        return means(acc, metas[0], kind[2:])
     return lens_means(model_id, parts=(lens_kind,))[lens_kind]
 
 
@@ -623,7 +621,10 @@ def seq_tag(model_id: str) -> str:
 
 def fits(model_id: str) -> tuple[str, str]:
     """``(R fit, S fit)`` of record: the model's DCLM fit files in ``data/fits/`` (``02_fit.py``),
-    else, where they are not on this machine, the released lenses (``hub``)."""
+    else, where they are not on this machine, the released lenses (``hub``). ``NEURON_LENS_FITS``
+    (``<R fit>,<S fit>``, either ``hub``) sets them instead, to run a stage with other lenses."""
+    if os.environ.get("NEURON_LENS_FITS"):
+        return tuple(os.environ["NEURON_LENS_FITS"].split(","))
     names = tuple(f"{lens}-{stem(model_id)}-L{text_config(model_id).num_hidden_layers}-dclm{seq_tag(model_id)}"
                   for lens in "rs")
     return names if all((FITS / f"{x}.pt").exists() for x in names) else ("hub", "hub")

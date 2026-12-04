@@ -89,8 +89,8 @@ def load_lens(spec: str, model_id: str) -> dict | None:
         return payload["J"]
     if spec.startswith("fit:"):
         stem, _, target = spec.removeprefix("fit:").partition("@")
-        _, acc = load_fits([FITS / f"{stem}.pt"], "R", model_id)
-        J = acc.mean(target or "out")
+        metas, acc = load_fits([FITS / f"{stem}.pt"], "R", model_id)
+        J = means(acc, metas[0], target or "out")
         return {l: J[l] for l in range(J.shape[0])}
     if spec == "R":
         return load_r_lens(model_id, None)[0].jacobians
@@ -100,15 +100,16 @@ def load_lens(spec: str, model_id: str) -> dict | None:
 def load_fits(paths: list[Path], lens: str, model_id: str | None = None) -> tuple[list[dict], Accumulator]:
     """Fits of one lens (``02_fit.py`` files, e.g. shards or corpora), summed. Their metas
     must agree except for corpus, shard and ``dim_batch``. Each must be a ``lens`` fit (``R`` or
-    ``S``: both are ``[layers, d, d]``, so one would load silently as the other) of every layer of
-    ``model_id`` (a truncated fit would leave later layers to the logit lens)."""
+    ``S``: both are ``[layers, d, d]``, so one would load silently as the other) of ``model_id``; an
+    S fit of every layer (an R fit of fewer layers is fitted to a lower target, ``means``)."""
     metas, acc = [], None
     for path in paths:
         saved = torch.load(path, weights_only=False, map_location="cpu")
         meta = saved["meta"]
-        if meta["lens"] != lens or meta["layers"] != meta["model_layers"] or model_id not in (None, meta["model"]):
+        if meta["lens"] != lens or (lens == "S" and meta["layers"] != meta["model_layers"]) \
+                or model_id not in (None, meta["model"]):
             raise ValueError(f"{path} is a {meta['lens']} fit of {meta['layers']}/{meta['model_layers']} layers of "
-                             f"{meta['model']}, not a whole {lens} fit of {model_id or 'its model'}")
+                             f"{meta['model']}, not a {lens} fit of {model_id or 'its model'}")
         metas.append(meta)
         part = Accumulator.from_state(saved["state"])
         if acc is None:
@@ -119,6 +120,20 @@ def load_fits(paths: list[Path], lens: str, model_id: str | None = None) -> tupl
     if len({repr({k: v for k, v in m.items() if k not in skip}) for m in metas}) > 1:
         raise ValueError("fits disagree on more than corpus and shard")
     return metas, acc
+
+
+def means(acc: Accumulator, meta: dict, target: str) -> torch.Tensor:
+    """A fit's mean at ``target`` (``acc.mean``) by the model's layers, with the layers a lens moved in from its
+    fixed end doesn't reach read through the identity: past an R-lens's lower target (``02_fit.py --layers``,
+    the penultimate lens) the logit lens, up to the residual that follows; below an S-lens's later source
+    (``--source``) the embeddings. A whole fit is its mean."""
+    J = acc.mean(target)
+    eye = torch.eye(J.shape[1], J.shape[2])
+    want = meta["model_layers"] - (target == "out") if meta["lens"] == "R" else len(J)
+    if len(J) < want:
+        J = torch.cat([J, eye.expand(want - len(J), -1, -1)])
+    J[:meta.get("source", 0)] = eye
+    return J
 
 
 def save_drowse_lens(metas: list[dict], acc: Accumulator, home: Path, half: int | None = None) -> Path:
