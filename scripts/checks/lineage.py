@@ -1,4 +1,5 @@
-"""Qwen3-4B and Qwen3-0.6B descend from Qwen3-8B and Qwen3-1.7B by width pruning (findings §20).
+"""Qwen3-4B and Qwen3-0.6B descend from Qwen3-8B and Qwen3-1.7B by width pruning, and Qwen3.5-4B and 0.8B from Qwen3.5-9B
+and 2B (findings §20).
 
 Weights and the catalogs' ``acts`` and ``reads`` tables only. The model (``NEURON_LENS_MODEL``: Qwen3-4B or 0.6B, or a
 base) and its parent (``PARENT``: the 8B or the 1.7B, the same kind), which have the same layers and heads:
@@ -9,6 +10,7 @@ base) and its parent (``PARENT``: the 8B or the 1.7B, the same kind), which have
   random start are exchangeable: ρ ≈ 0, near-silent neurons at a mean position of 0.5.
 - ``heads``: per layer, the correlation over heads of each head's q, k, v and o weight norms between the two models,
   and of the q_norm and k_norm gains over the head dimension; the control shuffles the parent's heads.
+- ``coords`` (weights only, every pair here, Qwen3.5's included): the coordinates of ``map`` alone.
 - ``map``: the residual's correspondence. Coordinates: the model's (tied) embedding columns over the vocabulary, each
   one's best |r| among the parent's input embedding columns and among its unembedding columns (the 8B's are untied, and
   the 4B's tied matrix descends from its unembedding). A linear map ``B`` (a parent row times ``B`` is the model's row):
@@ -42,6 +44,7 @@ base) and its parent (``PARENT``: the 8B or the 1.7B, the same kind), which have
 
     NEURON_LENS_MODEL=Qwen/Qwen3-4B python scripts/checks/lineage.py [--parts order,heads,map,neurons,certainty,refine,table]
     NEURON_LENS_MODEL=Qwen/Qwen3-4B python scripts/checks/lineage.py --parts coact --device cuda
+    NEURON_LENS_MODEL=Qwen/Qwen3.5-0.8B python scripts/checks/lineage.py --parts coords
 
 Writes ``data/summary/lineage_<model>.{json,log}``, and ``B`` and the correspondence (per layer: the assignment, the best
 match, their scores) to ``data/checks/lineage_<model>.pt``.
@@ -61,7 +64,8 @@ from neuron_lens.catalog import MODEL, catalog_dir, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.weights import tensors
 
-PARENTS = {"Qwen/Qwen3-4B": "Qwen/Qwen3-8B", "Qwen/Qwen3-0.6B": "Qwen/Qwen3-1.7B"}
+PARENTS = {"Qwen/Qwen3-4B": "Qwen/Qwen3-8B", "Qwen/Qwen3-0.6B": "Qwen/Qwen3-1.7B",
+           "Qwen/Qwen3.5-4B": "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-0.8B": "Qwen/Qwen3.5-2B"}
 PARENTS |= {k + "-Base": v + "-Base" for k, v in PARENTS.items()}
 PARENT = PARENTS[MODEL]
 STEM = arch.stem(MODEL)
@@ -161,12 +165,19 @@ def coordinates(Ea: torch.Tensor, Eb: torch.Tensor) -> dict:
             "of": int(len(top2.values))}
 
 
-def residual_map() -> tuple[list[str], dict, torch.Tensor]:
-    # the model's tied embedding against the parent's input embedding and its unembedding (one tensor where tied)
+def coords() -> tuple[list[str], dict]:
+    """The model's tied embedding against the parent's input embedding and its unembedding (one tensor where tied)."""
     names, parent = arch.names(MODEL), arch.names(PARENT)
     Ea = get(MODEL, [names["embed"]])[0]
-    coords = {side: coordinates(Ea, get(PARENT, [parent[side]])[0]) for side in ("embed", "unembed")}
-    del Ea
+    out = {side: coordinates(Ea, get(PARENT, [parent[side]])[0]) for side in ("embed", "unembed")}
+    lines = [f"coordinates: each of {c['of']} {STEM} embedding columns' best |r| among {PARENT}'s {side} columns: "
+             f"q10/50/90 {c['best_r']}, second best (median) {c['second_r']:.3f}, distinct best {c['distinct']}"
+             for side, c in out.items()]
+    return lines, out
+
+
+def residual_map() -> tuple[list[str], dict, torch.Tensor]:
+    coord_lines, coords_ = coords()
     ra = {layer: qk_rows(MODEL, layer) for layer in range(L)}
     rb = {layer: qk_rows(PARENT, layer) for layer in range(L)}
     train, test = range(0, L, 2), range(1, L, 2)
@@ -178,13 +189,11 @@ def residual_map() -> tuple[list[str], dict, torch.Tensor]:
                       "next_head": float((pred * ra[layer].roll(HD, 0)).sum(1).median())}
     held = [per[i]["same"] for i in test]
     B = torch.linalg.pinv(torch.cat([rb[i] for i in range(L)]), rtol=1e-4) @ torch.cat([ra[i] for i in range(L)])
-    lines = [f"map: coordinates, each of {c['of']} {STEM} embedding columns' best |r| among {PARENT}'s {side} columns: "
-             f"q10/50/90 {c['best_r']}, second best (median) {c['second_r']:.3f}, distinct best {c['distinct']}"
-             for side, c in coords.items()]
+    lines = ["map: " + x for x in coord_lines]
     lines += [f"map: B fitted on the even layers' q/k rows; held-out (odd) rows' cosine with their prediction, median "
               f"{np.median(held):.2f} (by layer {min(held):.2f}-{max(held):.2f}); the next head's rows "
               f"{np.median([per[i]['next_head'] for i in test]):.2f}; training layers {np.median([per[i]['same'] for i in train]):.2f}"]
-    return lines, {"coords": coords, "qk": per}, B
+    return lines, {"coords": coords_, "qk": per}, B
 
 
 def mlp_rows(repo: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -615,7 +624,8 @@ def main() -> None:
         torch.save({"lines": lines, "rows": rows, "layers": data}, COACT)
         print("\n".join(lines))
         return
-    assert catalog_dir(MODEL).exists() and catalog_dir(PARENT).exists(), "both catalogs are needed locally"
+    if set(args.parts.split(",")) - {"coords"}:
+        assert catalog_dir(MODEL).exists() and catalog_dir(PARENT).exists(), "both catalogs are needed locally"
     path = SUMMARY / f"lineage_{STEM}.json"
     table = json.loads(path.read_text()) if path.exists() else {}
     saved = torch.load(OUT) if OUT.exists() else {}
@@ -631,12 +641,12 @@ def main() -> None:
         elif part == "table":
             lines, table[part] = lineage_tables()
         else:
-            lines, table[part] = {"order": order, "heads": heads}[part]()
+            lines, table[part] = {"order": order, "heads": heads, "coords": coords}[part]()
         table[f"{part}_log"] = lines
         OUT.parent.mkdir(parents=True, exist_ok=True)
         torch.save(saved, OUT)
         path.write_text(json.dumps(table, ensure_ascii=False))
-        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("order", "heads", "map", "neurons", "certainty", "refine", "table")
+        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("order", "coords", "heads", "map", "neurons", "certainty", "refine", "table")
                            if f"{p}_log" in table)
         (SUMMARY / f"lineage_{STEM}.log").write_text(text + "\n")
         print("\n".join(lines), flush=True)

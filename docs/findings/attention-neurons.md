@@ -38,5 +38,6 @@ control.
 - **Gated DeltaNet's channels are units of the same kind:** its output is the output norm's channel times `silu(z)`, an
   elementwise gate.
 
-**Limits.** One family, to 4B. A kurtosis ratio says that activity concentrates on the channels, not that each
+**Limits.** One family and two lineages: the 0.8B is pruned from the 2B and the 4B from the 9B (§20), so the
+four models are the 2B's three and the 4B. A kurtosis ratio says that activity concentrates on the channels, not that each
 channel means one thing. Compact outputs are `data/summary/attn_privilege_<model>.*`.
