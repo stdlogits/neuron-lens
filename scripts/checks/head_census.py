@@ -8,8 +8,8 @@ the bf16 pass) and the position the head attends to most past the sink. At each 
 token (after the query) and the attended token, among the kept tokens (``catalog.kept``).
 
 - **next, copy** (§11): each firing's output read through the R-lens's ``mid`` target at its layer
-  (attention writes into the MLP input, where ``mid`` starts; normed and unembedded as ``heads/acts``'
-  ``out_R_z``) and through the logit lens; each token's logit z-scored across the layer's 768
+  (attention writes into the MLP input, where ``mid`` starts; normed and unembedded as ``heads/firings``'
+  ``attn_R_z``) and through the logit lens; each token's logit z-scored across the layer's 768
   firings. A head's statistic is the mean z of its next (or attended) tokens at its own firings. The
   mismatched pairs score each other head of the layer at its own firings on this head's tokens (31
   per head); a head's p-value is the share of its layer's mismatched pairs that score as high, and a
@@ -170,8 +170,8 @@ def main() -> None:
         lines.append(f"  L{lo}-{hi}: " + ",  ".join(f"{n} {row['own'][i]:.3f} / {row['ctl'][i]:.3f}" for i, n in
                                                      enumerate(("mean", "top 1%", "heads > 0.9", "heads < 0.1"))))
 
-    reads = pq.read_table(head_table("acts"), columns=["out_R_z_str"]).column("out_R_z_str").to_pylist()
-    lines += ["", "strongest heads per band (next and copy through the R-lens mid read), with heads/acts' out_R_z:"]
+    reads = pq.read_table(head_table("firings"), columns=["attn_R_z_str"]).column("attn_R_z_str").to_pylist()
+    lines += ["", "strongest heads per band (next and copy through the R-lens mid read), with heads/firings' attn_R_z:"]
     for lo, hi in arch.bands(MODEL):
         for t in ("next_mid", "copy_mid"):
             s = stat[t][lo:hi + 1].nan_to_num(-1e9).flatten()

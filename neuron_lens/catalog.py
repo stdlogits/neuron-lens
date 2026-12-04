@@ -2,6 +2,8 @@
 
 - ``neurons/<table>/L<layer>.parquet``: a row per (neuron, pole), neurons in order with pole ``+``
   first, then ``−``, with ``layer``, ``neuron`` and ``pole`` in front;
+- ``attn_neurons/<table>/L<layer>.parquet``: the same for a gated attention's neurons (``neuron_lens.attn_neurons``),
+  with ``head`` and ``channel`` after the keys, in the layers whose mixer output is gated;
 - ``heads/<table>.parquet``: a row per query head, with ``layer``, ``head`` and ``kv_head`` in front.
 
 Tables, each from one pipeline stage: ``acts`` (``06_activations.py``), ``drivers``
@@ -94,8 +96,11 @@ def corpus_doc_tokens(model: str = MODEL, seq_len: int = 256) -> list[list[int]]
     return out
 
 
-def neuron_table(table: str, layer: int, model: str = MODEL):
-    return catalog_dir(model) / "neurons" / table / f"L{layer:02d}.parquet"
+SITES = {"mlp": "neurons", "attn": "attn_neurons"}  # a unit site's directory: the MLP's neurons, a gated attention's
+
+
+def neuron_table(table: str, layer: int, model: str = MODEL, site: str = "mlp"):
+    return catalog_dir(model) / SITES[site] / table / f"L{layer:02d}.parquet"
 
 
 def lobe_signs(layer: int, model: str = MODEL) -> torch.Tensor:
@@ -187,14 +192,25 @@ def put(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
     cols[f"{name}_str"] = joined(ids)
 
 
-def neuron_keys(layer: int, f: int, model: str = MODEL) -> dict:
+def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp") -> dict:
     """The key columns of a neuron table: ``+`` poles of neurons ``0..f-1``, then ``−`` poles (an ungated MLP's
     neurons have the ``+`` pole only: ``arch.n_poles``). A sparse layer's neuron ``e · I + i`` is neuron ``i`` of expert
-    ``e``, and its shared expert's come after its experts' (``neuron_lens.experts``)."""
+    ``e``, and its shared expert's come after its experts' (``neuron_lens.experts``). An attention neuron's table
+    (``site`` ``attn``) adds its ``head`` and ``channel`` (``n = head · d_head + channel``)."""
+    s = site_signs(model, site)
+    out = {"layer": pa.array([layer] * len(s) * f, pa.int16()), "neuron": pa.array(list(range(f)) * len(s), neuron_type(f)),
+           "pole": pa.array([x for x in s for _ in range(f)], pa.int8())}
+    if site == "attn":
+        from neuron_lens.attn_neurons import head_channel
+        h, c = head_channel(model, layer)
+        out |= {"head": pa.array(h.repeat(len(s)).numpy(), pa.int16()), "channel": pa.array(c.repeat(len(s)).numpy(), pa.int16())}
+    return out
+
+
+def site_signs(model: str = MODEL, site: str = "mlp") -> tuple[int, ...]:
+    """A site's poles: the MLP's (``arch.signs``), or both signs for attention neurons, whose value is signed."""
     from neuron_lens.arch import signs
-    s = signs(model)
-    return {"layer": pa.array([layer] * len(s) * f, pa.int16()), "neuron": pa.array(list(range(f)) * len(s), neuron_type(f)),
-            "pole": pa.array([x for x in s for _ in range(f)], pa.int8())}
+    return signs(model) if site == "mlp" else (1, -1)
 
 
 def head_keys(model: str = MODEL) -> dict:
@@ -255,11 +271,11 @@ def context(tok, ids, pos: int, src: int | None = None, after: int = CONTEXT_AFT
     return text.replace("\n", "⏎")
 
 
-def load_layer(layer: int, model: str = MODEL) -> pa.Table:
+def load_layer(layer: int, model: str = MODEL, site: str = "mlp") -> pa.Table:
     """A layer's neuron tables side by side (each holds the same rows in the same order)."""
     cols = {}
     for t in TABLES:
-        path = neuron_table(t, layer, model)
+        path = neuron_table(t, layer, model, site)
         if path.exists():
             tab = pq.read_table(path)
             for name in tab.column_names:
@@ -279,10 +295,9 @@ def load_heads(model: str = MODEL) -> pa.Table:
     return pa.table(cols)
 
 
-def entry(layer: int, neuron: int, pole: int, model: str = MODEL) -> dict:
-    from neuron_lens.arch import n_poles
-    t = load_layer(layer, model)
-    row = neuron if pole > 0 else len(t) // n_poles(model) + neuron
+def entry(layer: int, neuron: int, pole: int, model: str = MODEL, site: str = "mlp") -> dict:
+    t = load_layer(layer, model, site)
+    row = neuron if pole > 0 else len(t) // len(site_signs(model, site)) + neuron
     return {k: v[0] for k, v in t.slice(row, 1).to_pydict().items()}
 
 

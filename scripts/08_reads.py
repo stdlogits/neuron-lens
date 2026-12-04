@@ -1,4 +1,4 @@
-"""Weight-only reads of every neuron pole and attention head through the lenses (pipeline stage 8).
+"""Weight-only reads of every neuron pole, attention neuron pole and attention head through the lenses (pipeline stage 8).
 
 The lens rule: ``out`` reads MLP outputs and attention inputs, ``mid`` reads MLP inputs and
 attention outputs. Every read lists the top 64 kept tokens (``catalog.kept``), with a ``_z`` variant
@@ -35,6 +35,21 @@ lens's stretch removed), which asks which input token would put it there (findin
   2024), and ``vocab_skew``, ``vocab_kurt`` of ``W_U · norm(w)`` over
   the vocabulary (Gurnee et al. 2024's prediction and suppression neurons).
 
+**Attention neurons** (``attn_neurons/reads/L<layer>.parquet``: a gated attention's channels, Qwen3.5's,
+``neuron_lens.attn_neurons``), read as the neurons are at the attention's points, its input (layer ``L − 1``'s output)
+and the MLP input it writes:
+
+- ``write_R``, ``write_S``: the column ``±W_O[:, n]`` through the R-lens from the MLP input and against the S-lens's
+  footprints there (through its polar factor), as ``write_R`` and ``write_S`` read a neuron's;
+- ``value_R``, ``value_S``: the value row on the pole's sign, what the channel carries from the positions its head
+  attends to, a covector at the attention's input: as a vector in the metric (``metric.read_metric``) through the R-lens
+  from there (from L1; empty at L0), and through the S-lens there (L0: the embeddings);
+- ``gate_R``, ``gate_S``: the gate row's own part (its head's shared direction projected out), the same way, on both
+  poles: when the channel opens;
+- weights: ``w_norm``, ``null_share``, ``vocab_skew``, ``vocab_kurt`` as a neuron's; ``gate_shared``, the gate row's
+  cosine with its head's shared direction; ``cos_write_value`` (positive where the channel writes toward what it
+  carries, a copy) and ``cos_write_gate``, cosines in the metric at the attention's input.
+
 **Heads** (``heads/reads.parquet``; findings §10): a head reads token ``v`` as its S-lens
 footprint at layer ``L − 1``'s output (the centred embedding at L0) and writes into layer ``L``'s
 MLP input (``neuron_lens.heads``).
@@ -59,6 +74,9 @@ MLP input (``neuron_lens.heads``).
   in context (tokens seen as keys 10+ times); ``qk_ov_rho``: between ``qk_S`` and ``ov_R``'s z,
   whether a head attends to what it copies.
 
+- ``gate_S``, ``gate_R`` (a gated head's: Qwen3.5's gated attention and DeltaNet; empty elsewhere): the head's shared
+  gate direction, the mean of its channels' unit gate rows (``neuron_lens.attn_neurons``), read as ``beta``'s below:
+  what opens the head's output (``_neg``: closes it); each channel's own part is its attention neuron's ``gate`` read;
 - ``beta_S``, ``decay_S``, ``beta_R``, ``decay_R`` (a Gated DeltaNet's heads; empty for softmax heads): the head's
   write-strength row (``β = σ(W_b x̂)``: what makes the head write its value into its memory harder) and decay row
   (what makes its memory forget faster; ``_neg``: slower), through the S-lens (footprints at unit length, as for
@@ -98,7 +116,7 @@ times the post-attention norm weight, its full layers read keys as values, its v
 weightless ``v_norm`` (its true derivative averaged over positions, from ``06_activations.py``, as
 for ``q_norm`` and ``k_norm``), and RoPE is per layer type.
 
-    python scripts/08_reads.py [--parts neurons,heads,experts] [--layers 0-35]
+    python scripts/08_reads.py [--parts neurons,attn,heads,experts] [--layers 0-35]
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -110,7 +128,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, metric
+from neuron_lens import anatomy, arch, attn_neurons, metric
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -154,14 +172,15 @@ CAP = softcap(MODEL)
 SIGNS, CENTRE = arch.signs(MODEL), arch.centred(MODEL)  # the poles; a LayerNorm's centring (the final norm's too)
 
 
-def by_sign(x: dict) -> torch.Tensor:
+def by_sign(x: dict, signs: tuple[int, ...] = SIGNS) -> torch.Tensor:
     """A per-sign read (``{sign: tensor}``) as the table's rows, poles in order."""
-    return torch.cat([x[s] for s in SIGNS])
+    return torch.cat([x[s] for s in signs])
 
 
-def neurons(layers: list[int], dev) -> None:
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+def readout(dev) -> tuple:
+    """``(keep, unembed, gamma, null, emb)``: the kept tokens, their unembedding rows (fp16), the final norm's scale, the
+    bottom ``NULL_SHARE`` of ``W_U diag(γ)``'s right-singular directions (``null_share``'s), and the kept tokens'
+    centred embeddings as the residual takes them (fp16)."""
     keep = kept()
     nm = arch.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
@@ -178,6 +197,30 @@ def neurons(layers: list[int], dev) -> None:
     del gram, u_full
     emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)  # the residual's input (Gemma: × √d)
     emb = (emb - emb.mean(0)).to(dev, torch.float16)
+    return keep, unembed, gamma, null, emb
+
+
+def write_columns(cols: dict, wd: torch.Tensor, signs: tuple[int, ...], null: torch.Tensor, unembed: torch.Tensor,
+                  gamma: torch.Tensor) -> None:
+    """A write's weight columns, ``w_norm``, ``null_share``, ``vocab_skew``, ``vocab_kurt``, per pole (``signs``)."""
+    P = len(signs)
+    cols["w_norm"] = pa.array(torch.cat([wd.norm(dim=0).cpu()] * P).numpy())
+    cols["null_share"] = pa.array(torch.cat([((null.T @ wd).pow(2).sum(0) / wd.pow(2).sum(0)).cpu()] * P).numpy())
+    skew, kurt = vocab_moments(wd, unembed, gamma, softcap=CAP, centre=CENTRE)
+    cols["vocab_skew"] = pa.array(torch.cat([s * skew.cpu() for s in signs]).numpy())
+    cols["vocab_kurt"] = pa.array(torch.cat([kurt.cpu()] * P).numpy())
+
+
+def empty(cols: dict, name: str, n: int) -> None:
+    """Empty token lists for ``n`` rows (a read without its lens: an input read's R side at L0)."""
+    for x in (name, f"{name}_z"):
+        put(cols, x, torch.full((n, TOP), -1, dtype=torch.int64), torch.full((n, TOP), float("nan")))
+
+
+def neurons(layers: list[int], dev) -> None:
+    if torch.device(dev).type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    keep, unembed, gamma, null, emb = readout(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)  # [L−1, d, d] (no Jacobian at the last layer), [L, d, d]
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)  # [L, d_out, d_in]
     for layer in layers:
@@ -235,6 +278,57 @@ def neurons(layers: list[int], dev) -> None:
         print(f"{time.strftime('%H:%M:%S')} neurons L{layer}: {len(SIGNS) * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
+def attn_reads(layers: list[int], dev) -> None:
+    """The attention neurons' reads (``attn_neurons/reads/L<layer>.parquet``), as the neurons' are, at the attention's
+    points: reads at its input (layer ``L − 1``'s output), the write at the MLP's input (``arch.head_write_lens``)."""
+    if torch.device(dev).type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    keep, unembed, gamma, null, emb = readout(dev)
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    signs = (1, -1)
+    for layer in layers:
+        t0 = time.perf_counter()
+        u = attn_neurons.units(MODEL, layer, dev)
+        wd, s2 = u["write"], u["s2"]
+        f = wd.shape[1]
+        cols = neuron_keys(layer, f, site="attn")
+        write_columns(cols, wd, signs, null, unembed, gamma)
+        w = wd.T / metric.vec_norm(wd.T, s2)
+        cv, cg = (w * u["value"]).sum(1).cpu(), (w * u["gate"]).sum(1).cpu()
+        cols["gate_shared"] = pa.array(torch.cat([u["gate_shared"].cpu()] * 2).numpy())
+        cols["cos_write_value"] = pa.array(torch.cat([cv, cv]).numpy())  # a pole reads ±v̂ and writes ±w: one cosine
+        cols["cos_write_gate"] = pa.array(torch.cat([cg, -cg]).numpy())
+        r = layer_reads(wd, unembed, gamma, J_w[layer] if layer < len(J_w) else None, signs=signs, k=TOP, kz=TOP,
+                        softcap=CAP, centre=CENTRE)
+        put(cols, "write_R", keep[by_sign(r["ids"], signs)], by_sign(r["probs"], signs))
+        put(cols, "write_R_z", keep[by_sign(r["zids"], signs)], by_sign(r["z"], signs))
+        K = K_w[layer].to(dev)
+        sw = wd.T @ (metric.polar(K) @ K)
+        st = s_tops(sw / sw.norm(dim=1, keepdim=True), emb, signs, TOP)
+        for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
+            put(cols, name, keep[torch.cat([st[kind, x][0] for x in signs])], torch.cat([st[kind, x][1] for x in signs]))
+        # the read rows: the value on the pole's sign, the gate (its own part) open on both
+        K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
+        G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
+        for name, c, sg in (("value", u["value"], signs), ("gate", u["gate"], (1,))):
+            rows = lambda x: x if len(sg) == 2 else torch.cat([x, x])  # noqa: E731  # both poles' rows
+            if layer:
+                r = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=sg, k=TOP,
+                                kz=TOP, softcap=CAP, centre=CENTRE)
+                put(cols, f"{name}_R", keep[rows(by_sign(r["ids"], sg))], rows(by_sign(r["probs"], sg)))
+                put(cols, f"{name}_R_z", keep[rows(by_sign(r["zids"], sg))], rows(by_sign(r["z"], sg)))
+            else:
+                empty(cols, f"{name}_R", 2 * f)
+            cs = c @ K_in if K_in is not None else c
+            st = s_tops(cs / cs.norm(dim=1, keepdim=True), emb, sg, TOP)
+            for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
+                put(cols, x, keep[rows(torch.cat([st[kind, y][0] for y in sg]))], rows(torch.cat([st[kind, y][1] for y in sg])))
+        write(cols, neuron_table("reads", layer, site="attn"))
+        print(f"{time.strftime('%H:%M:%S')} attention neurons L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s",
+              flush=True)
+
+
 def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool = True, dev=None) -> None:
     """A head read's token lists from its per-token z ``[L, H, V]`` (the grid of heads): the top tokens by z, by z
     z-scored across the layer's heads (``_z``), and with ``neg`` the bottom ones (``_neg``). A row without the read
@@ -280,7 +374,8 @@ def heads(dev) -> None:
     st, extra = saved["state"]["total"], saved["state"]["extra"]
     n_q, n_k = float(st["n_q"]), float(st["n_k"])
     z = {k: torch.full((L, H, V), float("nan"), dtype=torch.float16)
-         for k in ("ov_R", "ov_S", "qk_S", "qk_self_S", "qk_self_R", "beta_S", "decay_S", "beta_R", "decay_R")}
+         for k in ("ov_R", "ov_S", "qk_S", "qk_self_S", "qk_self_R", "beta_S", "decay_S", "beta_R", "decay_R",
+                   "gate_S", "gate_R")}
     score = {k: torch.full((L, H), float("nan")) for k in ("ov_R_copy", "ov_S_copy")}
     for layer, g in enumerate(geo):
         Hl, kvh, hd, kd = g.q_heads, g.kv_heads, g.head_dim, g.kd
@@ -347,8 +442,12 @@ def heads(dev) -> None:
             Qr = torch.einsum("hij,vhj->vhi", Aq, query(Ru).view(V, Hl, kd))
             z["qk_self_R"][layer, :Hl] = own_token_z(Kr, Qr).T.half().cpu()
             del Ru, Qr
-        if g.deltanet:  # the write strength's and the decay's rows: footprint z through S, and (from L1) logit z through R
-            gates = arch.delta_gates(MODEL, g, dev)
+        # a DeltaNet's write strength's and decay's rows, a gated head's shared gate direction (the mean of its
+        # channels' unit gate rows, attn_neurons.units): footprint z through S, and (from L1) logit z through R
+        gates = arch.delta_gates(MODEL, g, dev) if g.deltanet else {}
+        if g.gated:
+            gates["gate"] = attn_neurons.units(MODEL, layer, dev)["shared"]
+        if gates:
             for name, w in gates.items():
                 a = Xu @ w.T  # [V, H]
                 z[f"{name}_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
@@ -390,7 +489,7 @@ def heads(dev) -> None:
         cols[k] = pa.array(v.flatten().numpy())
     cols["qk_ctx_rho"] = pa.array(ctx.flatten().numpy())
     cols["qk_ov_rho"] = pa.array(align.flatten().numpy())
-    for name in ("ov_R", "ov_S", "qk_S", "beta_S", "decay_S", "beta_R", "decay_R"):
+    for name in ("ov_R", "ov_S", "qk_S", "beta_S", "decay_S", "beta_R", "decay_R", "gate_S", "gate_R"):
         lists(cols, name, z[name].float(), keep, dev=dev)
     lists(cols, "qk_self_S", z["qk_self_S"].float(), keep, neg=False, dev=dev)
     lists(cols, "qk_self_R", z["qk_self_R"].float(), keep, neg=False, dev=dev)  # L0 has no R-lens input
@@ -579,7 +678,8 @@ def experts_reads(layers: list[int], dev) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="neurons,heads,experts", help="experts: a sparse model's alone")
+    ap.add_argument("--parts", default="neurons,attn,heads,experts",
+                    help="attn: a gated attention's neurons alone; experts: a sparse model's alone")
     ap.add_argument("--layers", default=None, help="neuron and expert layers, a-b (default all)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
     args = ap.parse_args()
@@ -590,6 +690,8 @@ def main() -> None:
     lo, hi = (0, n - 1) if args.layers is None else map(int, args.layers.split("-"))
     if "neurons" in parts:
         neurons(list(range(lo, hi + 1)), args.device)
+    if "attn" in parts and attn_neurons.layers(MODEL):
+        attn_reads([l for l in attn_neurons.layers(MODEL) if lo <= l <= hi], args.device)
     if "heads" in parts:
         heads(args.device)
     if "experts" in parts and expert_table("acts").exists():

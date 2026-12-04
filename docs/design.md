@@ -263,8 +263,9 @@ A head's token maps are read between its own read and write points (§10): a tok
   quantiles; the top firing in each document, keeping the 64 best, each with its gate pre-activation
   (`top_gate`; `neg_lobe`, the share below zero); position 0 from every kept token run
   alone. Per head, the same for the output norm `‖W_O^h z‖`, plus attention patterns (sink, previous,
-  self) and the in-context read of its firings' outputs (`out_R_z`); induction and duplicate-token
-  scores from 64 random sequences said twice. `cur_mode`, `next_mode` (neurons) and `cur_mode`, `src_mode`
+  self); induction and duplicate-token scores from 64 random sequences said twice (what its firings write is
+  `heads/firings`' `attn_R`, from `17_firings.py`). Per attention neuron (Qwen3.5: `--site attn`, a pass of its own),
+  the neurons' statistics of its activation, the output projection's input. `cur_mode`, `next_mode` (neurons) and `cur_mode`, `src_mode`
   (heads): the share of top firings on the most common peak (or query) token, before the most common next
   token, or attending most to the most common token.
 - **Firing reads** (`17_firings.py`, the `firings` table). Per pole, the mean over its top firings of the residual

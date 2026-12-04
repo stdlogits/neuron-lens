@@ -1235,8 +1235,6 @@ Over the same documents, from position 16 (a head with few keys attends sharply)
 - `sink`, `prev`, `self`: the mean attention from queries at 16+ to the first position, to the token
   before and to itself; `induction`, `duplicate`: over 64 sequences of 64 random tokens said twice,
   attention from the second copy to the token after the first occurrence, and to the occurrence;
-- `out_R_z`: the firings' outputs read through the R-lens from the MLP input, each token's logit
-  z-scored across the layer's firings, averaged over the head's;
 - `cur_mode`, `src_mode`: the share of the firings on the most common query token, or attending most to the
   most common token.
 
