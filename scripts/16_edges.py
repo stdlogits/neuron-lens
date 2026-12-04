@@ -1,4 +1,5 @@
-"""Direct weight edges between neuron poles and attention heads (pipeline stage 16; findings §12).
+"""Direct weight edges between neuron poles and attention heads, and attention neurons and experts where a model has
+them (pipeline stage 16; findings §12).
 
 The residual stream is a sum: what a neuron or head writes reaches every later reader's input, so the direct
 path between any two units is determined by their weights. Two tables are written:
@@ -30,6 +31,23 @@ its unit's, the value's signed by the pole.
   attention neurons' channels it pushes), each list ``_layer``, ``_neuron``, ``_pole``, ``_push``, ``_cos``;
 - ``neurons/edges/L<layer>.parquet`` gains ``in_attn_*`` (attention neurons pushing a pole) and ``{v,g}_out_attn_*``.
 
+``--site experts`` adds a sparse model's experts, read as heads are. An expert's mean map ``M_e = W_down,e (diag(cg)
+W_gate,e + diag(cu) W_up,e)`` (its neurons' RelP factors averaged where it is routed, ``08_reads.py``'s) is factored as a
+head's OV is (``expert_ops``, full rank): a write factor with ``src srcᵀ = M S_in² Mᵀ`` and a receiving factor with
+``oᵀ o = Mᵀ S_w⁻² M``. An expert receives on two channels: its output (``o``, unsigned, as a head's channels) and its
+router (``r``: the router's row less the rows' mean, the margin that alone sets the routing; rank one, so signed from a
+pole as a pole's read is, unsigned from a head or an expert). It writes into later poles, heads and experts as a head
+does, its push from its typical write length (the median of its top ``TYPICAL`` outputs, the routing weight included).
+
+- ``experts/edges.parquet`` (a row per expert): ``{o,r}_in_*`` (earlier poles), ``{o,r}_in_head_*`` (heads up to its
+  layer), ``{o,r}_in_expert_*`` (earlier experts), ``out_*`` (later poles), ``{v,q,k}_out_head_*`` (later heads),
+  ``{o,r}_out_expert_*`` (later experts); a list of experts is ``_layer``, the expert (the list's own name), ``_push``,
+  ``_cos``, as a list of heads is;
+- ``neurons/edges/L<layer>.parquet`` gains ``in_expert_*`` and ``{o,r}_out_expert_*``, ``heads/edges.parquet``
+  ``{v,q,k}_in_expert_*`` and ``{o,r}_out_expert_*``;
+- ``data/summary/edges_experts_<model>.log``: per band the share of units with an edge and the top |cos|, and the
+  experts' effective ranks (their mean maps' in the metrics, ``(Σσ²)² / Σσ⁴``).
+
 Every edge uses the residual's metric at the receiving site (``mid`` for MLPs, ``in`` for heads; ``neuron_lens.metric``,
 findings §29). Pole→pole edges keep their signed cosine and ``|cos| ≥ SIGMAS/√d`` floor. Edges involving heads use
 gauge-invariant, GQA-distinct effective operators (``neuron_lens.heads.operators``), the unsigned Frobenius
@@ -37,7 +55,7 @@ composition score ``cos = ‖B A‖_F / (‖B‖_F ‖A‖_F)``, a Haar-rotation
 ``SIGMAS`` upper-tail probability for each pair's effective ranks, and modeled RMS ``push = cos · a_t · gain / rms_t``.
 Per band into ``data/summary/edges_<model>.{log,json}``.
 
-    python scripts/16_edges.py [--device mps] [--site attn]
+    python scripts/16_edges.py [--device mps] [--site attn|experts]
 """
 import argparse
 import json
@@ -53,7 +71,10 @@ from neuron_lens.catalog import (
     TOP,
     TYPICAL,
     acts_path,
+    column,
     documents,
+    expert_keys,
+    expert_table,
     fixed,
     gridded,
     head_keys,
@@ -548,6 +569,337 @@ def attn_tables(e: dict) -> None:
     (SUMMARY / f"edges_attn_{STEM}.log").write_text("\n".join(lines) + "\n")
 
 
+def _chol(G: torch.Tensor) -> torch.Tensor:
+    """``L`` with ``L Lᵀ = G`` for batched PSD ``[..., r, r]`` (fp64, jittered at 1e-10 of the largest diagonal so that a
+    neuron contributing nothing still factors; eigenvalues where Cholesky fails): any factor serves, an edge's
+    composition reading only ``L Lᵀ``."""
+    on = G.device if G.device.type == "cuda" else "cpu"
+    Gd = G.to(on, torch.float64)
+    Gd = 0.5 * (Gd + Gd.mT)
+    eps = 1e-10 * Gd.diagonal(dim1=-2, dim2=-1).amax(-1).clamp_min(1e-30)
+    L, info = torch.linalg.cholesky_ex(Gd + eps[..., None, None] * torch.eye(G.shape[-1], dtype=torch.float64, device=on))
+    bad = info != 0
+    if bad.any():
+        L[bad] = head_ops._sym_sqrt(Gd[bad]).to(on, torch.float64)
+    return L.to(G.device, torch.float32)
+
+
+@torch.inference_mode()
+def expert_ops(layer: int, dev, cg: torch.Tensor, cu: torch.Tensor) -> dict:
+    """A sparse layer's experts as ``heads.operators`` gives heads, from the mean map ``M_e = W_down,e W_eff,e`` (``W_eff =
+    diag(cg) W_gate + diag(cu) W_up``, the RelP factors averaged where the expert is routed, ``08_reads.py``'s):
+    ``L_in`` ``[E, I, I]`` with the write factor ``src_e = W_down,e L_in,e`` (``src srcᵀ = M S_in² Mᵀ``, residual vector
+    coordinates), ``o`` ``[E, I, d]`` the output channel's receiving factor (``oᵀ o = Mᵀ S_w⁻² M``, covector coordinates;
+    ``S_in`` the metric at the MLP input, ``S_w`` at the layer's output), and ``r`` ``[E, d]`` the router's rows as it
+    reads the MLP input, less their mean (the margin, which alone sets the routing)."""
+    w = directions(MODEL, layer, dev)
+    E, I = cg.shape
+    d = w["write"].shape[0]
+    cg, cu = cg.to(dev), cu.to(dev)
+    W_eff = cg[:, :, None] * w["gate"][:E * I].view(E, I, d) + cu[:, :, None] * w["up"][:E * I].view(E, I, d)
+    W_down = w["write"][:, :E * I].view(d, E, I).permute(1, 0, 2)
+    del w
+    Ws = W_eff * metric.s2(MODEL, "mid", layer, dev).sqrt()
+    L_in = _chol(Ws @ Ws.mT)
+    Ds = W_down / metric.s2(MODEL, "out", layer, dev).sqrt()[None, :, None]
+    o = _chol(Ds.mT @ Ds).mT @ W_eff
+    del Ws, Ds, W_eff, W_down
+    lay = arch.layout(MODEL)[layer]
+    r = arch._weights(MODEL, lay, {"r": ("mlp.gate", "weight")}, dev)["r"].float()
+    g = arch.norm_scale(MODEL, lay, anatomy.layer_parts(MODEL, layer).n2, dev)
+    r = r if g is None else r * g
+    return {"L_in": L_in, "o": o, "r": r - r.mean(0)}
+
+
+def _factor_stats(src: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A write factor ``[n, d, r]`` in the receiving metric: each unit's Frobenius length and ``p2 = ‖UᵀU‖²_F / ‖U‖⁴_F``
+    (one over its effective rank), ``U = src / s``."""
+    U = src / s[None, :, None]
+    unorm = U.flatten(1).norm(dim=1).clamp_min(1e-30)
+    return unorm, (U.mT @ U).flatten(1).pow(2).sum(1) / unorm.pow(4)
+
+
+def _recv_stats(R: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A receiving factor ``[n, r, d]`` in the metric: each unit's Frobenius length and ``q2``, as ``_factor_stats``."""
+    Rs = R * s[None, None, :]
+    rnorm = Rs.flatten(1).norm(dim=1).clamp_min(1e-30)
+    return rnorm, (Rs @ Rs.mT).flatten(1).pow(2).sum(1) / rnorm.pow(4)
+
+
+def _expert_write_lengths(e_out: torch.Tensor | None, e_val: torch.Tensor | None, out_top: torch.Tensor,
+                          src: torch.Tensor, s: torch.Tensor, l: int) -> torch.Tensor:
+    """``[E]``: each expert's typical high-firing write length in the receiving metric (its top ``TYPICAL`` outputs'
+    median, from ``06_activations.py``'s state), 0 for an expert never routed to."""
+    if e_out is not None:
+        o = e_out[l, :, :TYPICAL].to(s.device, torch.float32)  # [E, TYPICAL, d]
+        n = (o / s).norm(dim=-1).masked_fill(~torch.isfinite(e_val[l, :, :TYPICAL]).to(s.device), float("nan"))
+        return n.nanmedian(-1).values.nan_to_num(0.0)
+    raw = src.flatten(1).norm(dim=1).clamp_min(1e-30)
+    return (out_top.to(s.device) * (src / s[None, :, None]).flatten(1).norm(dim=1) / raw).nan_to_num(0.0)
+
+
+def _into(lists: tuple, rows: torch.Tensor, new: tuple, k: int) -> None:
+    """Merge ``new`` (``(score, id, push, cos)``, a row per entry of ``rows``) into ``lists``' rows, in place."""
+    got = merge(tuple(t[rows.to(t.device)].to(new[0].device) for t in lists), new, k)
+    for t, v in zip(lists, got):
+        t[rows.to(t.device)] = v.to(t.device)
+
+
+def _both(score: torch.Tensor, push: torch.Tensor, cos: torch.Tensor, row_ids: torch.Tensor, col_ids: torch.Tensor,
+          rows_in: tuple, rows: torch.Tensor, cols_out: tuple, cols: torch.Tensor, k: int) -> None:
+    """One block of edges ``[targets, sources]``: the targets' in-lists (ids ``col_ids``) and the sources' out-lists (ids
+    ``row_ids``), merged in place at ``rows`` and ``cols``."""
+    top = score.topk(min(k, score.shape[1]), dim=1).indices
+    _into(rows_in, rows, (score.gather(1, top), col_ids[top], push.gather(1, top), cos.gather(1, top)), k)
+    sT = score.T.contiguous()
+    top = sT.topk(min(k, sT.shape[1]), dim=1).indices
+    _into(cols_out, cols, (sT.gather(1, top), row_ids[top], push.T.gather(1, top), cos.T.gather(1, top)), k)
+
+
+def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
+    """Edges into and out of a sparse model's experts, read as heads are (``expert_ops``): into an expert's output
+    channel (``o``, its mean map's receiving factor) and its router (``r``) from earlier poles, heads and experts; out of
+    it (its write factor) into later poles, heads (``v``, ``q``, ``k``) and experts; with the reverse lists on the poles'
+    and heads' rows."""
+    if str(dev).startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
+    rms_mid, rms_in, mlp_scale, scalars = stats
+    geo = arch.layout(MODEL)
+    L, H = len(geo), arch.max_heads(MODEL)
+    par = int(arch.parallel(MODEL))
+    X = [l for l in range(L) if anatomy.layer_parts(MODEL, l).sparse]
+    acts = pq.read_table(expert_table("acts"), columns=["layer", "out_top", "mean_cg", "mean_cu"])
+    at = acts.column("layer").to_numpy()
+    E = int((at == X[0]).sum())
+    sub = lambda l, name: column(acts.take((at == l).nonzero()[0]), name)
+    first = poles(0, dev)
+    d, f = first[0].shape
+    del first
+    st = extra = h_out = e_out = e_val = None
+    if acts_path().exists():
+        saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
+        st, extra, top = saved["state"]["total"], saved["state"]["extra"], saved["state"]["top"]
+        h_out, e_out, e_val = top["h_out"], top["e_out"], top["e_val"]
+    h_top = gridded(pq.read_table(head_table("acts"), columns=["out_top"]).column(0).to_numpy().copy()).float()
+    ops = [head_ops.operators(MODEL, g, st, extra, dev) for g in geo]
+    store = "cpu" if L * P * f * (k * 60 + d * 2) > STORE else dev
+    to = lambda x, where: tuple(t.to(where) for t in x)
+    XO = ("o", "r")
+    x_in = {c: {m: _empty(E, k, dev) for m in X} for c in XO}            # experts', from poles
+    x_in_head = {c: {m: _empty(E, k, dev) for m in X} for c in XO}       # from heads
+    x_in_expert = {c: {m: _empty(E, k, dev) for m in X} for c in XO}     # from experts
+    x_out = {l: _empty(E, k, dev) for l in X}                            # into poles
+    x_out_head = {c: {l: _empty(E, k, dev) for l in X} for c in CHANNELS}
+    x_out_expert = {c: {l: _empty(E, k, dev) for l in X} for c in XO}
+    n_in_expert = [_empty(P * f, k, store) for _ in range(L)]
+    n_out_expert = {c: [_empty(P * f, k, store) for _ in range(L)] for c in XO}
+    h_in_expert = {c: _empty(L * H, k, dev) for c in CHANNELS}
+    h_out_expert = {c: _empty(L * H, k, dev) for c in XO}
+    n_writes, n_acts = [], []
+    for l in range(L):
+        w, act, _, _ = poles(l, dev)
+        n_writes.append(w.to(store))
+        n_acts.append(act.to(store))
+    L_in, alive, out_top = {}, {}, {}
+    eff = {}  # each layer's experts' effective ranks in their own write metric
+    t0 = time.perf_counter()
+    for m in range(L):
+        s2_mid, s2_in = metric.s2(MODEL, "mid", m, dev), metric.s2(MODEL, "in", m, dev)
+        s_mid, s_in = s2_mid.sqrt(), s2_in.sqrt()
+        if m in X:
+            out_top[m] = torch.from_numpy(acts.column("out_top").to_numpy()[at == m].copy()).float()
+            alive[m] = out_top[m].isfinite().to(dev)
+            x = expert_ops(m, dev, sub(m, "mean_cg").float(), sub(m, "mean_cu").float())
+            I = x["L_in"].shape[-1]
+            src = torch.bmm(n_writes[m][:, :E * I].to(dev).view(d, E, I).permute(1, 0, 2), x["L_in"])
+            eff[m] = (1 / _factor_stats(src, metric.s2(MODEL, "out", m, dev).sqrt())[1])[alive[m]].cpu()
+            L_in[m] = x["L_in"].to(store)
+            del src
+            o_flat = x["o"].reshape(E * I, d)
+            rnorm, q2 = _recv_stats(x["o"], s_mid)
+            r_unit = x["r"] / metric.cov_norm(x["r"], s2_mid).clamp_min(1e-30)
+            fl_o1 = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [E, 1]: o from a rank-one write
+            del x
+            x_rows = m * E + torch.arange(E, device=dev)
+            # 1. poles of layer l < m into the experts of m
+            for l in range(m):
+                w_l = n_writes[l].to(dev)
+                gain = (mlp_scale[l] * scalars[l + 1:m].prod() / rms_mid[m]).item()
+                wnorm = metric.vec_norm(w_l.T, s2_mid).squeeze(1).clamp_min(1e-30)
+                w_u = w_l / wnorm[None, :]
+                size = n_acts[l].to(dev) * torch.cat([wnorm] * P)
+                outs = to(n_out_expert["o"][l], dev)
+                fc = max(1, TILE // (E * I))
+                for c0 in range(0, f, fc):
+                    c1 = min(c0 + fc, f)
+                    cos_n = (o_flat @ w_u[:, c0:c1]).view(E, I, c1 - c0).norm(dim=1) / rnorm[:, None]  # [E, c]
+                    for p_idx in range(P):
+                        cols = torch.arange(c0, c1, device=dev) + p_idx * f
+                        push = cos_n * size[cols][None, :] * gain
+                        score = torch.where(cos_n >= fl_o1, push, -1.0)
+                        _both(score, push, cos_n, x_rows, l * P * f + cols, x_in["o"][m],
+                              torch.arange(E, device=dev), outs, cols, k)
+                    del cos_n
+                n_out_expert["o"][l] = to(outs, store)
+                x_in["r"][m], n_out_expert["r"][l] = pair(r_unit, w_l, n_acts[l].to(dev), SIGNS, s2_mid, gain,
+                                                          x_in["r"][m], n_out_expert["r"][l], l * P * f, m * E, k)
+                del w_l, w_u
+            # 2. heads of layer l <= m - par into the experts of m
+            for l in range(m - par + 1):
+                Hl, hd = geo[l].q_heads, geo[l].head_dim
+                src = ops[l]["src"]
+                unorm, p2 = _factor_stats(src, s_mid)
+                a_t = _head_write_lengths(ops, s2_mid, h_out, h_top, geo, l)
+                gain = (scalars[l:m].prod() / rms_mid[m]).item()
+                src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd)
+                h_ids = l * H + torch.arange(Hl, device=dev)
+                num = (o_flat @ src_flat).view(E, I, Hl, hd).pow(2).sum((1, 3)).sqrt()
+                cos = {"o": num / (rnorm[:, None] * unorm[None, :]),
+                       "r": (r_unit @ src_flat).view(E, Hl, hd).norm(dim=-1) / unorm[None, :]}
+                fl = {"o": cos_floor(p2[None, :], q2[:, None], d, SIGMAS), "r": cos_floor(p2, 1.0, d, SIGMAS)[None, :]}
+                for c in XO:
+                    push = cos[c] * a_t[None, :] * gain
+                    score = torch.where(cos[c] >= fl[c], push, -1.0)
+                    _both(score, push, cos[c], x_rows, h_ids, x_in_head[c][m], torch.arange(E, device=dev),
+                          h_out_expert[c], h_ids, k)
+        # 3. experts of layer l < m into the experts, poles and heads of m
+        sources = [l for l in X if l < m]
+        if not sources:
+            continue
+        _, _, read_m, _ = poles(m, dev)  # [P·f, d], unit covectors in the metric at the MLP input
+        heads_m = {}
+        Hm = geo[m].q_heads
+        for c in CHANNELS:
+            R = ops[m][c]
+            heads_m[c] = (R.reshape(-1, d), R.shape[1], *_recv_stats(R, s_in))
+        h_rows_m = m * H + torch.arange(Hm, device=dev)
+        n_in = to(n_in_expert[m], dev)
+        for l in sources:
+            I = L_in[l].shape[-1]
+            W_down = n_writes[l][:, :E * I].to(dev).view(d, E, I).permute(1, 0, 2)
+            src = torch.bmm(W_down, L_in[l].to(dev)) * alive[l][:, None, None]  # [E, d, I]; 0 where never routed
+            del W_down
+            src_flat = src.permute(1, 0, 2).reshape(d, E * I)
+            gain = (mlp_scale[l] * scalars[l + 1:m].prod()).item()
+            src_ids = l * E + torch.arange(E, device=dev)
+            unorm, p2 = _factor_stats(src, s_mid)
+            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s_mid, l)
+            # 3a. into the experts of m
+            if m in X:
+                cos = {"o": torch.empty(E, E, device=dev),
+                       "r": (r_unit @ src_flat).view(E, E, I).norm(dim=-1) / unorm[None, :]}
+                ec = max(1, TILE // (E * I * I))
+                for e0 in range(0, E, ec):
+                    e1 = min(e0 + ec, E)
+                    num = (o_flat @ src_flat[:, e0 * I:e1 * I]).view(E, I, e1 - e0, I).pow(2).sum((1, 3)).sqrt()
+                    cos["o"][:, e0:e1] = num / (rnorm[:, None] * unorm[None, e0:e1])
+                fl = {"o": cos_floor(p2[None, :], q2[:, None], d, SIGMAS), "r": cos_floor(p2, 1.0, d, SIGMAS)[None, :]}
+                for c in XO:
+                    push = cos[c] * a_t[None, :] * gain / rms_mid[m].item()
+                    score = torch.where(cos[c] >= fl[c], push, -1.0)
+                    _both(score, push, cos[c], x_rows, src_ids, x_in_expert[c][m], torch.arange(E, device=dev),
+                          x_out_expert[c][l], torch.arange(E, device=dev), k)
+            # 3b. into the poles of m
+            fl = cos_floor(p2, 1.0, d, SIGMAS)
+            ec = max(1, TILE // (P * f * I))
+            p_rows = torch.arange(P * f, device=dev)
+            for e0 in range(0, E, ec):
+                e1 = min(e0 + ec, E)
+                cos = (read_m @ src_flat[:, e0 * I:e1 * I]).view(P * f, e1 - e0, I).norm(dim=-1) / unorm[None, e0:e1]
+                push = cos * a_t[None, e0:e1] * gain / rms_mid[m].item()
+                score = torch.where(cos >= fl[None, e0:e1], push, -1.0)
+                _both(score, push, cos, m * P * f + p_rows, src_ids[e0:e1], n_in, p_rows, x_out[l],
+                      torch.arange(e0, e1, device=dev), k)
+                del cos, push, score
+            # 3c. into the heads of m
+            unorm, p2 = _factor_stats(src, s_in)
+            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s_in, l)
+            for c in CHANNELS:
+                R_flat, r, hnorm, hq2 = heads_m[c]
+                cos = torch.empty(Hm, E, device=dev)
+                ec = max(1, TILE // (Hm * r * I))
+                for e0 in range(0, E, ec):
+                    e1 = min(e0 + ec, E)
+                    num = (R_flat @ src_flat[:, e0 * I:e1 * I]).view(Hm, r, e1 - e0, I).pow(2).sum((1, 3)).sqrt()
+                    cos[:, e0:e1] = num / (hnorm[:, None] * unorm[None, e0:e1])
+                push = cos * a_t[None, :] * gain / rms_in[m].item()
+                score = torch.where(cos >= cos_floor(p2[None, :], hq2[:, None], d, SIGMAS), push, -1.0)
+                _both(score, push, cos, h_rows_m, src_ids, h_in_expert[c], h_rows_m, x_out_head[c][l],
+                      torch.arange(E, device=dev), k)
+            del src, src_flat
+        n_in_expert[m] = to(n_in, store)
+        del read_m, n_in
+        print(f"{time.strftime('%H:%M:%S')} expert edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
+    cpu = lambda x: tuple(t.cpu() for t in x)
+    return {"layers": X, "E": E, "f": f, "H": H, "eff_rank": eff, "I": I,
+            "x_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in x_in.items()},
+            "x_in_head": {c: {m: cpu(v) for m, v in x.items()} for c, x in x_in_head.items()},
+            "x_in_expert": {c: {m: cpu(v) for m, v in x.items()} for c, x in x_in_expert.items()},
+            "x_out": {l: cpu(v) for l, v in x_out.items()},
+            "x_out_head": {c: {l: cpu(v) for l, v in x.items()} for c, x in x_out_head.items()},
+            "x_out_expert": {c: {l: cpu(v) for l, v in x.items()} for c, x in x_out_expert.items()},
+            "n_in_expert": [cpu(v) for v in n_in_expert],
+            "n_out_expert": {c: [cpu(v) for v in x] for c, x in n_out_expert.items()},
+            "h_in_expert": {c: cpu(v) for c, v in h_in_expert.items()},
+            "h_out_expert": {c: cpu(v) for c, v in h_out_expert.items()}}
+
+
+def expert_edge_tables(e: dict) -> None:
+    """``experts/edges.parquet`` and the neuron and head tables' expert columns from ``compute_expert_edges``."""
+    X, E, f, H = e["layers"], e["E"], e["f"], e["H"]
+    cat = lambda lists: tuple(torch.cat([lists[l][i] for l in X]) for i in range(4))
+    cols = expert_keys(X, E)
+    for c in ("o", "r"):
+        columns(cols, f"{c}_in", cat(e["x_in"][c]), f)
+        head_columns(cols, f"{c}_in_head", cat(e["x_in_head"][c]), H)
+        head_columns(cols, f"{c}_in_expert", cat(e["x_in_expert"][c]), E)
+    columns(cols, "out", cat(e["x_out"]), f)
+    for c in CHANNELS:
+        head_columns(cols, f"{c}_out_head", cat(e["x_out_head"][c]), H)
+    for c in ("o", "r"):
+        head_columns(cols, f"{c}_out_expert", cat(e["x_out_expert"][c]), E)
+    write(cols, expert_table("edges"))
+    ours = ("in_expert", "o_out_expert", "r_out_expert", "v_in_expert", "q_in_expert", "k_in_expert")
+    for m in range(len(e["n_in_expert"])):
+        t = pq.read_table(neuron_table("edges", m))
+        cols = {c: t.column(c) for c in t.column_names if not c.startswith(ours)}
+        head_columns(cols, "in_expert", e["n_in_expert"][m], E)
+        for c in ("o", "r"):
+            head_columns(cols, f"{c}_out_expert", e["n_out_expert"][c][m], E)
+        write(cols, neuron_table("edges", m))
+    grid = arch.head_grid(MODEL).flatten()
+    t = pq.read_table(head_table("edges"))
+    cols = {c: t.column(c) for c in t.column_names if not c.startswith(ours)}
+    for c in CHANNELS:
+        head_columns(cols, f"{c}_in_expert", tuple(x[grid] for x in e["h_in_expert"][c]), E)
+    for c in ("o", "r"):
+        head_columns(cols, f"{c}_out_expert", tuple(x[grid] for x in e["h_out_expert"][c]), E)
+    write(cols, head_table("edges"))
+    lines = [(f"expert edges, {MODEL}: share of experts (or of the receiving poles and heads) with an edge, median "
+              "top |cos|, by band")]
+    named = [*((f"mlp_to_expert_{c}", e["x_in"][c]) for c in ("o", "r")),
+             *((f"attn_to_expert_{c}", e["x_in_head"][c]) for c in ("o", "r")),
+             *((f"expert_to_expert_{c}", e["x_in_expert"][c]) for c in ("o", "r"))]
+    for lo, hi in arch.bands(MODEL) + [(0, len(e["n_in_expert"]) - 1)]:
+        lines.append(f"L{lo}-{hi}")
+        rows = [(n, [v for m, v in x.items() if lo <= m <= hi]) for n, x in named]
+        rows.append(("expert_to_mlp", [e["n_in_expert"][m] for m in range(lo, hi + 1)]))
+        for name, lists in rows:
+            if not lists:
+                continue
+            s_, _, _, cs = (torch.cat([v[i] for v in lists]) for i in range(4))
+            has = s_[:, 0] >= 0
+            lines.append(f"  {name:19s} {has.float().mean().item():5.2f}  "
+                         f"{cs[has, 0].abs().median().item() if has.any() else float('nan'):6.3f}")
+        rk = [e["eff_rank"][l] for l in X if lo <= l <= hi and l in e["eff_rank"]]
+        if rk:
+            rk = torch.cat(rk)
+            lines.append(f"  experts' effective rank (their mean map's, in the metrics): median {rk.median().item():.0f} "
+                         f"(IQR {rk.quantile(0.25).item():.0f}-{rk.quantile(0.75).item():.0f}) of {e['I']}")
+    print("\n".join(lines))
+    (SUMMARY / f"edges_experts_{STEM}.log").write_text("\n".join(lines) + "\n")
+
+
 def unit_columns(cols: dict, side: str, lists: tuple, n: int, channel: str) -> None:
     """A list of attention neurons (ids ``layer · n + unit``) as targets: a value edge names the pole it pushes (its
     cos's sign) with ``_cos`` and ``_push`` positive; a gate edge has pole 0, its cos signed."""
@@ -657,12 +1009,16 @@ def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, p
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
-    ap.add_argument("--site", choices=("mlp", "attn"), default="mlp",
-                    help="attn: the attention neurons' edges, after the neurons' (whose tables gain their columns)")
+    ap.add_argument("--site", choices=("mlp", "attn", "experts"), default="mlp",
+                    help="attn: the attention neurons' edges; experts: a sparse model's experts'; each after the "
+                         "neurons' and heads' (whose tables gain their columns)")
     args = ap.parse_args()
     stats = residual_stats(args.device)
     if args.site == "attn":
         attn_tables(compute_attn_edges(TOP, args.device, stats))
+        return
+    if args.site == "experts":
+        expert_edge_tables(compute_expert_edges(TOP, args.device, stats))
         return
     ins, outs, rms, mlp_scale, prev = compute(TOP, args.device, stats=stats)
     he = compute_head_edges(TOP, args.device, stats)
