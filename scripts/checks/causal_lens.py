@@ -36,7 +36,9 @@ scalar is the model's own); log-probs are after the final softcap; no named pole
 
     python scripts/checks/causal_lens.py measure
     python scripts/checks/causal_lens.py score  # logit, J (Qwen3-8B) and record
-    python scripts/checks/causal_lens.py score --lenses R:dclm-even,R:dclm-odd,R:chat --tag chat-vs-dclm  # §1
+    python scripts/02_fit.py --lens R --model Qwen/Qwen3-8B --corpus act-chat-qwen3-8b.jsonl --docs 500 --targets out
+    python scripts/checks/causal_lens.py score --lenses record#even,record#odd,fit:r-qwen3-8b-L35-act-chat-qwen3-8b \
+        --tag chat-vs-dclm  # §1: the chat lens against the halves of the lens of record
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py measure --per-layer 24
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py score --lenses logit,hub
 """

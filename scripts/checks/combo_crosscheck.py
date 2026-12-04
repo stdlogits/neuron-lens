@@ -22,7 +22,7 @@ neither part has. Per lens and combination size:
   matched minus control;
 - the share where the combined read ranks the name better than every parent's read does.
 
-    python scripts/checks/combo_crosscheck.py [--lenses logit,J,R:dclm]
+    python scripts/checks/combo_crosscheck.py [--lenses logit,J,record]
 """
 import argparse
 import json
@@ -62,7 +62,7 @@ def residual_norms(tok, dev) -> torch.Tensor:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lenses", default="logit,J,R:dclm")
+    ap.add_argument("--lenses", default="logit,J,record")
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(MODEL)
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")

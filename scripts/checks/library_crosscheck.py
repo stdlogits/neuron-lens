@@ -19,7 +19,7 @@ category), among all poles and among those whose write predicts what follows the
 predicts for the latter (pooled over a band's write-legible poles), since the two sit at different
 depths.
 
-    python scripts/checks/library_crosscheck.py --lenses logit,J,R:dclm
+    python scripts/checks/library_crosscheck.py --lenses logit,J,record
 """
 import argparse
 import json
@@ -95,7 +95,7 @@ def coverage(lib: dict) -> tuple[list[str], dict]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--library", type=Path, default=LIBRARY)
-    ap.add_argument("--lenses", default="logit,J,R:dclm")
+    ap.add_argument("--lenses", default="logit,J,record")
     args = ap.parse_args()
     lib = json.loads(args.library.read_text())
     fields, persona = lib["fields"], lib["categories"].index("persona")

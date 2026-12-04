@@ -37,6 +37,7 @@ from neuron_lens.paths import DATA, SUMMARY
 
 MODEL = "Qwen/Qwen3-8B"
 STEM = "qwen3-8b"
+CHAT_FIT = f"r-{STEM}-L35-act-chat-{STEM}"  # §1's chat lens: 02_fit.py --corpus act-chat-qwen3-8b.jsonl --docs 500
 OUT = DATA.parent / "docs" / "figures"
 RELEASE = DATA / "release" / STEM
 GEMMA, GEMMA_STEM, GEMMA_LAYERS = "google/gemma-4-12B", "gemma-4-12b", 48  # figures 18-25
@@ -576,9 +577,9 @@ def fig_lens_reliability() -> None:
 def fig_chat_lens() -> None:
     j = summary(f"causal_lens_chat-vs-dclm_{STEM}.json")["targets"]["steer 1x"]
     fig, (ax,) = figure()
-    for spec, label, slot in (("R:dclm-even", "web-text (DCLM) lens, even half", 0),
-                              ("R:dclm-odd", "web-text (DCLM) lens, odd half", 2),
-                              ("R:chat", "chat lens (500 conversations)", 1)):
+    for spec, label, slot in (("record#even", "web-text (DCLM) lens, even half", 0),
+                              ("record#odd", "web-text (DCLM) lens, odd half", 2),
+                              (f"fit:{CHAT_FIT}", "chat lens (500 conversations)", 1)):
         series(ax, j[spec]["layer"], j[spec]["r_med"], slot, label)
     layer_axis(ax)
     ax.set_ylim(0, 1.0)
