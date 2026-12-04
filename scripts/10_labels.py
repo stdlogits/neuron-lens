@@ -782,16 +782,16 @@ def shards(args) -> None:
 
 
 def sibling(model_id: str) -> str | None:
-    """A base model's post-trained sibling, whose labels it takes (``inherit``)."""
-    if model_id.endswith("-Base"):
-        return model_id.removesuffix("-Base")
-    return {"google/gemma-4-12B": "google/gemma-4-12B-it"}.get(model_id)
+    """A base model's post-trained sibling, whose labels it takes (``inherit``). Gemma 4 12B's base has none: its IT's
+    neurons don't track it (findings §32), so each is labelled on its own."""
+    return model_id.removesuffix("-Base") if model_id.endswith("-Base") else None
 
 
 def inherit(args) -> None:
     """A base model's labels tables, its post-trained sibling's row for row: post-training keeps every neuron's and
-    head's index, and a base neuron's activations track its sibling's closely (Qwen3-1.7B-Base against the 1.7B: Pearson
-    r 0.81-0.98 by layer, median over neurons), so the sibling's labels describe it. ``labelled_on`` names the sibling.
+    head's index, and in Qwen3 a base neuron's activations track its sibling's closely (Pearson r 0.81-0.98 by layer,
+    median over neurons, for the 1.7B and 8B: findings §32), so the sibling's labels describe it. ``labelled_on`` names
+    the sibling.
     The sibling's tables must be in its local catalog (its ``shards``)."""
     sib = sibling(MODEL)
     if sib is None:
