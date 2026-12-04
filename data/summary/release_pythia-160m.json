@@ -7,16 +7,17 @@
  "heads": 12,
  "lenses": {
   "text": {
-   "R_docs": 1000,
-   "S_docs": 1000,
-   "R": "0.01-0.03",
-   "R_mid": "0.01-0.04",
-   "S_mid": "0.00-0.03",
-   "S_out": "0.00-0.04",
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "rows_sha": "cc0bb52eb9c0df23",
-   "t_max": 128
+   "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.01-0.03",
+   "R_mid": "0.01-0.03",
+   "R_target": 10,
+   "S_docs": 1000,
+   "S_mid": "0.00-0.03",
+   "S_out": "0.00-0.04"
   }
  },
  "scale": {
@@ -45,7 +46,7 @@
   [
    "pythia-160m-neurons-edges",
    "pythia-160m/neurons/edges/*.parquet",
-   "every pole's strongest direct weight edges from earlier poles and to later ones",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
    36864
   ],
   [
@@ -81,7 +82,13 @@
   [
    "pythia-160m-heads-edges",
    "pythia-160m/heads/edges.parquet",
-   "every head's strongest direct weight edges with earlier and later poles and heads",
+   "every head's strongest direct weight edges with earlier and later units",
+   144
+  ],
+  [
+   "pythia-160m-heads-firings",
+   "pythia-160m/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
    144
   ],
   [
@@ -89,6 +96,12 @@
    "pythia-160m/heads/sources.parquet",
    "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
    144
+  ],
+  [
+   "pythia-160m-tokens-reads",
+   "pythia-160m/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   48041
   ]
  ],
  "docs": 63992,

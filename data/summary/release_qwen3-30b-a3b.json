@@ -11,18 +11,107 @@
  },
  "lenses": {
   "text": {
-   "R_docs": 1000,
-   "R": "0.00-0.04",
-   "R_mid": "0.00-0.04",
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "rows_sha": "ca09a4d8081c7a07",
    "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.00-0.04",
+   "R_mid": "0.00-0.04",
+   "R_target": 47,
    "S_docs": 1000,
    "S_mid": "0.00-0.03",
    "S_out": "0.00-0.03"
   }
  },
  "experts": 128,
- "expert_width": 768
+ "expert_width": 768,
+ "configs": [
+  [
+   "qwen3-30b-a3b-neurons-acts",
+   "qwen3-30b-a3b/neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   9437184
+  ],
+  [
+   "qwen3-30b-a3b-neurons-drivers",
+   "qwen3-30b-a3b/neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   9437184
+  ],
+  [
+   "qwen3-30b-a3b-neurons-reads",
+   "qwen3-30b-a3b/neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   9437184
+  ],
+  [
+   "qwen3-30b-a3b-neurons-edges",
+   "qwen3-30b-a3b/neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   9437184
+  ],
+  [
+   "qwen3-30b-a3b-neurons-firings",
+   "qwen3-30b-a3b/neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   9437184
+  ],
+  [
+   "qwen3-30b-a3b-neurons-sources",
+   "qwen3-30b-a3b/neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   9240576
+  ],
+  [
+   "qwen3-30b-a3b-heads-acts",
+   "qwen3-30b-a3b/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   1536
+  ],
+  [
+   "qwen3-30b-a3b-heads-drivers",
+   "qwen3-30b-a3b/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   1536
+  ],
+  [
+   "qwen3-30b-a3b-heads-reads",
+   "qwen3-30b-a3b/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   1536
+  ],
+  [
+   "qwen3-30b-a3b-heads-edges",
+   "qwen3-30b-a3b/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   1536
+  ],
+  [
+   "qwen3-30b-a3b-heads-firings",
+   "qwen3-30b-a3b/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   1536
+  ],
+  [
+   "qwen3-30b-a3b-heads-sources",
+   "qwen3-30b-a3b/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   1536
+  ],
+  [
+   "qwen3-30b-a3b-experts-acts",
+   "qwen3-30b-a3b/experts/acts.parquet",
+   "every expert's routing statistics and top firings",
+   6144
+  ],
+  [
+   "qwen3-30b-a3b-experts-reads",
+   "qwen3-30b-a3b/experts/reads.parquet",
+   "every expert's router row and mean map read through both lenses",
+   6144
+  ]
+ ],
+ "docs": 63990,
+ "positions": 15367795
 }
