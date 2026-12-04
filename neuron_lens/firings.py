@@ -239,7 +239,9 @@ class Accumulator:
 
 class HeadAccumulator:
     """Running sums ``[Hl, d]`` per head site (``before``, ``src``, ``attn``, ``pred``) and layer, on CPU;
-    ``hooks`` adds to them during a forward pass over the unique documents that hold head firings.
+    ``hooks`` adds to them during a forward pass over the unique documents that hold head firings. The rows may be
+    attention neurons' poles instead of heads (``sites`` without ``src``: an attention neuron reads every position its
+    head attends to, no one source).
 
     - ``before``: the residual entering the layer's mixer at the query position ``pos``, scaled by ``1 / rms(before)``;
     - ``src``: the residual entering the layer's mixer at the attended source position ``src_pos``, scaled by ``1 / rms(src)``;
@@ -247,12 +249,14 @@ class HeadAccumulator:
     - ``pred``: the final residual at ``pos``, normalized as the final norm does.
     """
 
-    def __init__(self, plan: dict[int, tuple], heads_per_layer: dict[int, int], d: int, device, centred: bool = False):
+    def __init__(self, plan: dict[int, tuple], heads_per_layer: dict[int, int], d: int, device, centred: bool = False,
+                 sites: tuple[str, ...] = HEAD_SITES):
         self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
         self.layers = sorted(plan)
         self.dev = torch.device(device)
         self.centred = centred
-        self.sum = {site: {l: torch.zeros(heads_per_layer[l], d) for l in self.layers} for site in HEAD_SITES}
+        self.sites = sites
+        self.sum = {site: {l: torch.zeros(heads_per_layer[l], d) for l in self.layers} for site in sites}
         self.count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.src_count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.scale, self.batch = {}, {}
@@ -290,7 +294,7 @@ class HeadAccumulator:
         self._buf.append(("before", l, r, vb))
         self.count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
         ok = sp >= 0
-        if ok.any():
+        if "src" in self.sites and ok.any():
             vs, _ = self._norm_vec(x[bi[ok], sp[ok]])
             self._buf.append(("src", l, r[ok], vs))
             self.src_count[l].index_add_(0, r[ok], torch.ones(int(ok.sum()), device=r.device))
@@ -336,4 +340,4 @@ class HeadAccumulator:
     def means(self, l: int) -> dict[str, torch.Tensor]:
         n = self.count[l].cpu().clamp_min(1)[:, None]
         ns = self.src_count[l].cpu().clamp_min(1)[:, None]
-        return {site: self.sum[site][l] / (ns if site == "src" else n) for site in HEAD_SITES}
+        return {site: self.sum[site][l] / (ns if site == "src" else n) for site in self.sites}
