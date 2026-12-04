@@ -62,8 +62,8 @@ were junk while its write reads were fine.
   | net | .02/.01/.03 | .17/.02/.16 | .31/.05/.29 | .14/.02/.14 | .26/.11/.24 | .54/.09/.52 | .42/.10/.27 | .11/.02/.07 |
 
   - **Without the metric the lens's polar factor fails where the units are wide:** on Gemma 4, `Q^-½` is unrelated to the
-    drivers at every depth (L36, a blockchain pole reads `就在`, `unum`, `initializing`); on Qwen3-1.7B, whose scales
-    span 4-62× (Gemma's 3,500× to 10⁸×), it comes close to `σ ⊙ w` late.
+    drivers at every depth (L36, a blockchain pole reads `就在`, `unum`, `initializing`); on Qwen3-1.7B, whose `s²` at
+    the MLP input spans 4-62× (1st to 99th percentile; Gemma's 3,500× to 10⁸×), it comes close to `σ ⊙ w` late.
   - **With it, `S # Q⁻¹` leads `σ ⊙ w` on Qwen3-1.7B through L17 and reads cleaner where they differ:** at L11 an
     "example" pole reads `example`, `的例子`, `为例`, and a marketing pole (`网站建设`, `毛利率`, `营销`) reads `营收`,
     `行銷`, `Consumers`, `audiences` against `σ ⊙ w`'s `centralized`, `/public`, `orchest`. From L17 the two give the
