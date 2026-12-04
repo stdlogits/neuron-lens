@@ -17,7 +17,6 @@ import json
 import math
 import pathlib
 import re
-import textwrap
 
 import matplotlib
 import numpy as np
@@ -33,7 +32,7 @@ from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, Rectangl
 from matplotlib.path import Path
 
 from neuron_lens import arch
-from neuron_lens.catalog import catalog_dir, head_table
+from neuron_lens.catalog import catalog_dir
 from neuron_lens.paths import DATA, SUMMARY
 
 MODEL = "Qwen/Qwen3-8B"
