@@ -143,6 +143,14 @@ from layer 0's output are 0.2% apart (Frobenius), and 0.06% to the penultimate l
   that shift, where a pole's drivers are English; the reads that turn legible are not.
 - **Steering ties** through L16 (within 0.02) and trails by 0.01-0.02 after (top-10 overlap 0.02-0.12 lower). Steering runs through
   the last block, so late it favours the record by construction.
+- **Reading the penultimate lens through the last block gives the record back.** Followed by the last block's own
+  averaged map (the R-lens of record from layer 26's output), that is, read against the unembedding pulled back through
+  the last block, the penultimate lens sits 0.5-5.5% (Frobenius) from the R-lens of record at every layer, against
+  23-38% for the penultimate lens itself, and scores as the record does: `read_R` within 0.03 and `write_R` equal at
+  every layer, steering r within 0.01, 36-48% Han characters in the write reads at L0-L15, and 7-10 of each sampled
+  pole's top 10 write reads shared with the record's. Averaging over positions factors across the last block, so
+  what the penultimate lens leaves out is that block's average map, and that map is what turns the reads toward
+  Chinese tokens and noise.
 - **The S-lens from layer 1 reads more at every layer** against the extended embeddings, 5-16 points at L1-L9 and 1-7
   after, and by eye at least as well, often better: L1 n722 − (German name pieces) reads `uchen`, `esen`, `elden`,
   `ellen`, `ischen` against `KEN`, `ritten`, `endon`; L4 n499 − (methods-text nouns) `chemistry`, `neuroscience`,
