@@ -487,7 +487,7 @@ def _lenses() -> None:
 def fig_depth_map() -> None:
     """Every read's share of poles naming its target at their firings, by layer, one row per side, as an annotated heatmap."""
     rows = summary(f"reads_at_firings_{STEM}.json")["neurons"]["layers"]
-    steer = summary(f"causal_lens_{STEM}.json")["targets"]["steer 1x"]["R:dclm"]["pass"]
+    steer = summary(f"causal_lens_{STEM}.json")["targets"]["steer 1x"]["record"]["pass"]
     col = lambda k: [r[k] for r in rows]
     groups = [
         ("What makes a pole fire", [
@@ -648,7 +648,7 @@ def steering_panels(stem: str, names: dict, n: int = 36):
 
 
 def fig_steering() -> None:
-    fig, _ = steering_panels(STEM, {"R:dclm": ("R-lens (of record)", 0), "J": ("J-lens (Neuronpedia)", 1),
+    fig, _ = steering_panels(STEM, {"record": ("R-lens (of record)", 0), "J": ("J-lens (Neuronpedia)", 1),
                                     "logit": ("logit lens", 3)})
     finish(fig, "07_steering", "A neuron's write, read through the R-lens, predicts what steering it does",
            "Correlation over the vocabulary between a lens's read of a pole's write and the measured change in "
@@ -662,7 +662,7 @@ def fig_steering() -> None:
 
 
 def fig_amplified() -> None:
-    steer = summary(f"causal_lens_{STEM}.json")["targets"]["steer 1x"]["R:dclm"]
+    steer = summary(f"causal_lens_{STEM}.json")["targets"]["steer 1x"]["record"]
     rows = summary(f"reads_at_firings_{STEM}.json")["neurons"]["layers"]
     fig, (ax,) = figure()
     x = [r["layer"] for r in rows]
@@ -976,7 +976,7 @@ def fig_two_models() -> None:
     """Qwen3-8B and Gemma 4 12B on one axis of relative depth: steering against the R-lens."""
     fig, (a,) = figure()
     at = {}
-    for name, stem, record, slot in (("Qwen3-8B", STEM, "R:dclm", 1), ("Gemma 4 12B", GEMMA_STEM, "hub", 2)):
+    for name, stem, record, slot in (("Qwen3-8B", STEM, "record", 1), ("Gemma 4 12B", GEMMA_STEM, "record", 2)):
         steer = summary(f"causal_lens_{stem}.json")["targets"]["steer 1x"]
         last = len(summary(f"reads_at_firings_{stem}.json")["neurons"]["layers"]) - 1
         depth = lambda layers, last=last: [layer / last for layer in layers]

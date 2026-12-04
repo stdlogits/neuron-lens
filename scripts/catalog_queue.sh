@@ -200,7 +200,7 @@ for i in "${!specs[@]}"; do
     fi
     [ "$gated" = 1 ] && run "edges_attn_$s" "$m" python scripts/16_edges.py --site attn && up "edges_attn_$s" "$m" --tables edges
     [ -e "data/causal/$s-causal.pt" ] || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure
-    run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score --lenses record && up "files_$s" "$m" --tables files
+    run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score && up "files_$s" "$m" --tables files
     if [ "${MEDIA:-0}" = 1 ] && [[ "$s" == gemma-4-12b* ]]; then
         run "media_image_$s" "$m" python scripts/13_media_activations.py --device cuda --modalities image
         run "media_audio_$s" "$m" python scripts/13_media_activations.py --device cuda --modalities audio

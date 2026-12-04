@@ -35,7 +35,7 @@ norm's scale at each position, the write as it reaches the residual (the lenses'
 scalar is the model's own); log-probs are after the final softcap; no named poles, random ones only.
 
     python scripts/checks/causal_lens.py measure
-    python scripts/checks/causal_lens.py score --lenses logit,J,R:dclm
+    python scripts/checks/causal_lens.py score  # logit, J (Qwen3-8B) and record
     python scripts/checks/causal_lens.py score --lenses R:dclm-even,R:dclm-odd,R:chat --tag chat-vs-dclm  # §1
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py measure --per-layer 24
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py score --lenses logit,hub
@@ -424,7 +424,7 @@ def main() -> None:
     ap.add_argument("--cond-batch", type=int, default=16)
     ap.add_argument("--ctx-batch", type=int, default=64)
     ap.add_argument("--save-minutes", type=float, default=10)
-    ap.add_argument("--lenses", default="logit,J,R:dclm" if MODEL == arch.QWEN else "logit,record")
+    ap.add_argument("--lenses", default="logit,J,record" if MODEL == arch.QWEN else "logit,record")
     ap.add_argument("--layers", default=None, help="measure only these layers (a,b,c)")
     ap.add_argument("--tag", default="", help="score: name the summary causal_lens_<tag>_<model>")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
