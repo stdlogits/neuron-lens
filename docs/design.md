@@ -1,8 +1,8 @@
 # Design and methods
 
 How the lenses are fitted and the catalog is built, for understanding or reproducing them. Results are
-in [findings.md](findings.md) ("§N" refers to its sections); the pipeline's scripts and costs are in
-the [README](../README.md#reproducing).
+in [findings/](findings/README.md) ("§N" refers to their sections; its index maps each to a document); the
+pipeline's scripts and costs are in the [README](../README.md#reproducing).
 
 ## The units
 
@@ -183,7 +183,7 @@ vector, and `norm` the final RMSNorm with its weight (`neuron_lens/readout.py`):
 | `vocab_skew`, `vocab_kurt` | of the pole's logit-lens logits: prediction and suppression neurons (Gurnee et al. 2024; §5) |
 | `null_share` | the write's share in the bottom 1% of singular directions of `W_U diag(γ)`: entropy neurons (Stolfo et al. 2024; §9) |
 
-- **The residual's metric** (`neuron_lens/metric.py`, §15). A read row is a covector (what a unit applies to the
+- **The residual's metric** (`neuron_lens/metric.py`, §29). A read row is a covector (what a unit applies to the
   residual), a write a vector; the R-lens transports vectors and the S-lens pulls back covectors. Pairing the two kinds
   needs nothing more, but turning one into the other, or comparing two of a kind, needs a metric, and the raw basis
   has none to offer: rescaling a residual coordinate, with every norm's weight compensating, leaves the model nearly
@@ -197,7 +197,7 @@ vector, and `norm` the final RMSNorm with its weight (`neuron_lens/readout.py`):
   projection, `16_edges.py` its cosines and pushes, and `qk_self_R` its query. A length the model takes itself stays
   Euclidean: every RMSNorm divides by the raw basis's rms, so a QK footprint's size as a head sees it, and a write's
   energy as the final norm sees it (`null_share`), are Euclidean.
-- **Vectors against footprints** (`write_S`, `write_orth_S`, `ov_S`, and the firings' `before_S`, `mlp_S`; §15). Two
+- **Vectors against footprints** (`write_S`, `write_orth_S`, `ov_S`, and the firings' `before_S`, `mlp_S`; §29). Two
   vectors, a write and a token's S-lens footprint `K ē_v`, and the question is which input token would put the write
   there: an inverse problem. The transpose, `ē · Kᵀ w` (Euclidean), answers it only where `K` doesn't stretch; the
   inverse, `ē · K⁻¹ w`, is unstable where `K` is nearly null (most of Gemma 4's spectrum). `metric.polar` takes their
@@ -207,7 +207,7 @@ vector, and `norm` the final RMSNorm with its weight (`neuron_lens/readout.py`):
   of their mean, which keeps the null space out (any floor from 1% to 50% reads alike; without one the read
   collapses). Of the powers `(K Kᵀ)^-p`, `p = ½` reads the peak tokens best on both models; the data's statistics
   (whitening, the within-token discriminant) and the model's downstream reads (the next layer's rows, the logit
-  pullback) read them worse than the transpose (§15).
+  pullback) read them worse than the transpose (§29).
 - **Orthogonal writes** (`write_orth_R`, `write_orth_S`, each with `_z`): the write minus its parts along the
   neuron's gate and up patterns (`s² ⊙ â`, `s² ⊙ b̂`), so that neither row reads it (`neurons.orthogonal_write`), the
   part that adds something beyond anything it reads (§6). The idea of reading this part is [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty)'s.
@@ -396,7 +396,7 @@ tables, tests and conventions are Qwen3-8B's, with these differences:
   `gelu_tanh(a·x̂)(b·x̂)` and take both signs, so each neuron has two poles. The residual's coordinates differ in
   scale by 80-1,600× (99th over 1st percentile) and the norms' weights undo it (`γ ≈ 1/σ`, correlation 0.91-0.99), so
   a read that turns a row into a vector goes through the metric, or it lands on the few coordinates where the residual
-  barely moves (Reading neurons; §15).
+  barely moves (Reading neurons; §29).
 - **Heads.** Layers 5, 11, …, 47 are global; the others attend within a 1,024-token window. Sliding
   layers have 8 key-value heads of size 256; global layers one of size 512, whose keys are also its
   values (no `v_proj`), with RoPE on a quarter of each head. Values pass a weightless RMSNorm, read

@@ -22,7 +22,7 @@ automatically, read a direction from the weights without running the model, or r
   (14M to 6.9B) and OLMo 3 7B are catalogued too, without labels.
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
   `https://neuron-lens.com/mcp` (no sign-in; in Claude, a custom connector).
-- **Results:** [docs/findings.md](docs/findings.md). **Methods:** [docs/design.md](docs/design.md).
+- **Results:** [docs/findings/](docs/findings/README.md). **Methods:** [docs/design.md](docs/design.md).
 
 By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree), with Claude.
 [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) raised the question of what MLPs add beyond
@@ -146,7 +146,7 @@ Qwen3 pairs add `lineage`, and Gemma 4 adds `image` and `audio` tables. The
 [dataset card](https://huggingface.co/datasets/stdlogits/neuron-lens) documents every column.
 
 **Which read to use where.** No single read works at every depth. Each model's *reading plan* names the most coherent
-read at each depth, and its edges cut four *depth bands* (findings [§8](docs/findings.md#8-what-each-read-names-and-which-read-to-use-where)),
+read at each depth, and its edges cut four *depth bands* (findings [§8](docs/findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)),
 which the labels and the site use. For Qwen3-8B:
 
 | band | layers | what drives a pole | what a pole writes |
@@ -172,7 +172,7 @@ means over a layer's poles unless stated. Each links to its findings section, wi
 differ by at most 6% at every layer, and the halves' reads of a write share their top token for 89-99% of neurons. An
 R-lens fitted on chat conversations instead shares the top token with the web-text lens for only 31-51% of neurons
 through L16, yet reads the same concepts in another order and scores the same on every causal test
-([§1](docs/findings.md#1-the-lenses-stability-and-corpus-dependence)).
+([§1](docs/findings/lenses.md#1-the-lenses-stability-and-corpus-dependence)).
 
 ![Split-half reliability of the lenses](docs/figures/04_lens_reliability.png)
 
@@ -185,7 +185,7 @@ through L16, yet reads the same concepts in another order and scores the same on
 **2. Where neurons fire.** Over 15M positions, the typical activation is flat at 3-5 from L5 to L21 and grows tenfold to
 L35. At L1, 56% of poles are near-silent; at L2-L3, most do their work at the first position alone. Chinese-selective
 poles sit at both ends of the network, code-selective ones at L10-L30, and poles selective for the chat slice fire on
-ChatGPT's register (" delve", "As of 2021") ([§2](docs/findings.md#2-activations-over-15m-positions)).
+ChatGPT's register (" delve", "As of 2021") ([§2](docs/findings/lenses.md#2-activations-over-15m-positions)).
 
 ![Activation statistics](docs/figures/06_activations.png)
 
@@ -195,7 +195,7 @@ ChatGPT's register (" delve", "As of 2021") ([§2](docs/findings.md#2-activation
 the next-token probabilities the way the R-lens read of that vector says: median r 0.45-0.50 at L4-L8, 0.65-0.75 at
 L12-L16 and 0.9 or more from L22, against ±0.04 for another neuron's read. The R-lens leads the J-lens by 0.03-0.13 from
 L4 to L23, and the logit lens trails until about L20. From L5, 94-100% of random poles' writes predict their own steering
-effect ([§3](docs/findings.md#3-a-writes-lens-read-predicts-what-steering-it-does)).
+effect ([§3](docs/findings/reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does)).
 
 ![Lens reads against steering](docs/figures/07_steering.png)
 
@@ -204,7 +204,7 @@ effect ([§3](docs/findings.md#3-a-writes-lens-read-predicts-what-steering-it-do
 at 2,290 poles' real firings shows why. Before L21 the same pole, firing equally hard, pushes the predictions different
 ways in different documents, so its firings barely predict each other (r 0.05-0.11; from L28, 0.78). The lens and
 steering agree because both average over contexts: a write read is the pole's average push, and a firing is one context's
-share of it ([§4](docs/findings.md#4-one-firing-is-one-sample-of-a-write)).
+share of it ([§4](docs/findings/reading-neurons.md#4-one-firing-is-one-sample-of-a-write)).
 
 ![Amplified against in context](docs/figures/08_amplified_vs_in_context.png)
 
@@ -219,7 +219,7 @@ promotes ("is⟦ once⟧" → *again*; "⟦arist⟧" → *-ocracy*). Prediction 
 third of their top firings followed by a token they promote (control under 0.1%); suppression starts at L32 and overtakes
 it at L34. This is the pattern Gurnee et al. (2024) found in GPT-2; in SwiGLU the two kinds sit on one neuron, the
 promoting pole firing harder through L32 and the suppressing pole from L34
-([§5](docs/findings.md#5-prediction-and-suppression)).
+([§5](docs/findings/reading-neurons.md#5-prediction-and-suppression)).
 
 ![Prediction, suppression and the read side by layer](docs/figures/10_side_agreement.png)
 
@@ -228,7 +228,7 @@ what its neuron reads. Through L14 it does lean that way, almost all on the `up`
 lean is gone by L30. But the rest of the write carries 84-100% of its steering effect, and its meaning can differ:
 `L21 n1180 −` reads *women* and writes women, wives and husbands; with what it reads removed, its write reads parenting,
 childbirth and family education (育儿, 生育, 家庭教育)
-([§6](docs/findings.md#6-what-a-write-adds-beyond-what-it-reads)).
+([§6](docs/findings/reading-neurons.md#6-what-a-write-adds-beyond-what-it-reads)).
 
 **7. The input side: the S-lens early, the R-lens later.** Early neurons detect tokens and token families (阔 "wide";
 words starting with 出; English given names), which no output-facing lens reads: at L2, 95% of a typical write, carried
@@ -236,7 +236,7 @@ forward by the R-lens, lies along one direction. The S-lens recovers these detec
 the peak token of 36% of a pole's top firings (another pole's read: under 0.1%), and 2-10% at L1-L8, where the R-lens read
 names under 0.5%. Early neurons also write back the footprint of what they detect, so layers 0-8 act as an extended
 embedding. From L9 the R-lens read of the input names exact drivers more often. Where most of L1-L3's firings sit, on
-SiLU's negative lobe, a pole reads its up row alone ([§7](docs/findings.md#7-the-input-side)).
+SiLU's negative lobe, a pole reads its up row alone ([§7](docs/findings/reading-neurons.md#7-the-input-side)).
 
 ![Which reads name the exact drivers](docs/figures/11_drivers.png)
 
@@ -245,7 +245,7 @@ the firing token for 85% of poles at L0, the R-lens read names exact drivers for
 next token for about a third at L28-L30. These are narrow targets, so a miss doesn't make a read wrong: an R-lens read reads
 forward (`L30 n7004 +` fires on *play* and reads *role*), and from L7 a firing's own token supplies under 0.5% of its
 activation directly. Coherence ratings by two raters of different lineages set each model's reading plan, whose edges cut
-the depth bands above ([§8](docs/findings.md#8-what-each-read-names-and-which-read-to-use-where)).
+the depth bands above ([§8](docs/findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)).
 
 <details><summary>Read signal holds to rank 64</summary>
 
@@ -262,7 +262,7 @@ first token, writing onto one of them and creating the *attention sink* that lat
 is layer 0's MLP output at that position. L16 neurons make a second sink on the year after a date ("May 7, ⟦2⟧013"), which
 four L34 neurons clear before the output. L35 n9510 + fires on hashes and IDs, where the next token is hard to guess, and
 raises the output's entropy through this scale: an entropy neuron in the sense of Stolfo et al. (2024)
-([§9](docs/findings.md#9-attention-sinks-the-outputs-temperature-and-entropy-neurons)).
+([§9](docs/findings/units-in-context.md#9-attention-sinks-the-outputs-temperature-and-entropy-neurons)).
 
 **10. What each head copies and attends to, from the weights.** Qwen3-8B has 33 induction heads, 33 duplicate-token
 heads, 4 previous-token heads and 16 sink heads, and removing any one head costs in-context copying at most 0.07 nats.
@@ -272,13 +272,13 @@ says what it copies and suppresses (L26h31 copies quantities; L32h9 suppresses t
 where the attended token ranks in the head's actual output (Spearman +0.52; 0.00 under another head); the QK map finds the
 duplicate-token heads (AUROC 0.96). With an R-lens query against S-lens keys (`qk_self_R`) it finds the late heads that
 look up earlier copies of the token their position is about to say, copy suppression in context (17 heads at L21-L35, AUROC
-0.91) ([§10](docs/findings.md#10-attention-heads-circuits-read-token-by-token)).
+0.91) ([§10](docs/findings/units-in-context.md#10-attention-heads-circuits-read-token-by-token)).
 
 ![Which lens on each side of a head](docs/figures/13_head_lens_sides.png)
 
 **11. Late heads write the next token.** At their own top firings, 16% of the motor band's heads (26% at L28-L35) write
 the next token as their OV read predicts, and few before; read from their outputs in context, 55% of the motor band's heads promote the token after their
-strongest firings ([§11](docs/findings.md#11-attention-heads-what-their-reads-name)).
+strongest firings ([§11](docs/findings/units-in-context.md#11-attention-heads-what-their-reads-name)).
 
 ![What heads' reads name](docs/figures/14_head_census.png)
 
@@ -288,7 +288,7 @@ concept (an L14 animals pole from L12's dogs-and-pets pole), and an edge ranks e
 Spearman 0.88. But when a pole fires, a few units drive it, and they are units firing with it: its 64 largest sources
 carry nearly all its activation, its 64 weight edges about a tenth. Heads carry a third (half at L13-L20). Into a head, the
 value and keys come mostly from neurons, and the query a third to a half from earlier heads
-([§12](docs/findings.md#12-what-feeds-a-unit-edges-and-sources)).
+([§12](docs/findings/units-in-context.md#12-what-feeds-a-unit-edges-and-sources)).
 
 ### IV. Describing units in words
 
@@ -302,7 +302,7 @@ the bottleneck is the evidence. The catalog's labels come from Claude Haiku on a
 input and one write read the reading plan names for the pole's depth plus its top contexts, for six models at $303 in
 all; blind, they pick a pole's held-out firings out from another pole's at AUROC 0.82-0.88 (another pole's label:
 0.44-0.54). Asked to predict activations token by token, they correlate at 0.21 on Qwen3-8B (another pole's label: 0.00):
-they name the context a pole fires in more often than the token ([§13](docs/findings.md#13-labels-from-the-evidence)).
+they name the context a pole fires in more often than the token ([§13](docs/findings/labels.md#13-labels-from-the-evidence)).
 
 ![Blind test](docs/figures/15_lens_blind.png)
 
@@ -311,7 +311,7 @@ the model answers "Who are you?". Judged generously and blind, 27% of its person
 22% its input read and 34% both together (swapped names: 3-6%), most late and least mid-network. Labels from steering one
 prompt disagree most often with where the pole fires (the library's "creator god" pole fires on time words), and the
 library misses what can't be a persona: idiom completers, morphology, everyday concepts
-([§14](docs/findings.md#14-outside-labels)).
+([§14](docs/findings/labels.md#14-outside-labels)).
 
 ![Persona labels judged against each side](docs/figures/16_library_judge.png)
 
@@ -323,7 +323,8 @@ association band, 0.67 in its workspace band and 0.96 in motor), the S-lens name
 write promotes the next token from L33. Its R-lens input reads name the exact drivers for 29% of poles once the read row, a
 covector, is made a vector by the residual's own scale: Gemma 4's residual coordinates differ in scale by up to 1,600×, and
 read as a Euclidean vector the rows name them for 2%
-([§15](docs/findings.md#15-gemma-4-12b-the-text-catalog-in-a-second-model)).
+([§15](docs/findings/gemma-4.md#15-gemma-4-12b-the-text-catalog-in-a-second-model),
+[§29](docs/findings/metric.md#29-the-residuals-metric)).
 
 ![Both models by relative depth](docs/figures/17_two_models.png)
 
@@ -342,7 +343,7 @@ two fifths of each band's poles have a label that holds on held-out documents (A
 sound): gratings, checkerboards and writing systems early, objects, scenes and languages later. The lens's patch read
 shows what a neuron's input direction looks like, but raises the neuron only in the first six layers; optimised by
 gradient ascent from the read, a single patch or 40 ms frame drives its neuron through L23
-([§16](docs/findings.md#16-images-and-sound-what-drives-a-neuron)).
+([§16](docs/findings/gemma-4.md#16-images-and-sound-what-drives-a-neuron)).
 
 ![What the image and sound reads are good for](docs/figures/20_media_reads.png)
 
@@ -352,7 +353,7 @@ gradient ascent from the read, a single patch or 40 ms frame drives its neuron t
 label's name in text (5% by chance). 4,382 poles pass every text test for their image label (its name fires them, the text
 S-lens reads it, the text R-lens writes it), and 730 for their audio label. 19 pass all of them for both, where
 independent lists would share 2.0: places and peoples, with their language
-([§17](docs/findings.md#17-one-concept-in-text-images-and-sound)).
+([§17](docs/findings/gemma-4.md#17-one-concept-in-text-images-and-sound)).
 
 | pole | image label | audio label | exact text drivers | R-lens read of its write |
 |---|---|---|---|---|
@@ -368,7 +369,7 @@ image's own label a lower loss than another class's 97% of the time. Early heads
 its neighbours; the text reads the image most at L23-L31. Zeroing single heads (L28h6, L29h1, L29h9, L25h2) costs the
 right label more than a wrong one, and from L35 heads write the right class. With a sound, the model prefers the right
 label only 55% of the time, and no head carries it
-([§18](docs/findings.md#18-attention-heads-in-image-and-audio-contexts)).
+([§18](docs/findings/gemma-4.md#18-attention-heads-in-image-and-audio-contexts)).
 
 ![Heads in image and audio contexts](docs/figures/23_heads_media.png)
 
@@ -381,7 +382,7 @@ ones do: the S-lens names the firing token for 16-25% of mid-network poles in th
 on, and early writes predict steering less at every step in size (first-quarter r 0.62 at 0.6B, 0.31 at 14B). The bases
 read like their siblings once each pole is held to its own null. Post-training moves every matrix by 5-13% and keeps each
 neuron's directions; its clearest added directions read as questions, hedges and contrast (and `Wait` in the 4B), likely
-the style of the models' reasoning ([§19](docs/findings.md#19-the-qwen3-family-what-changes-with-size)).
+the style of the models' reasoning ([§19](docs/findings/qwen3-sizes.md#19-the-qwen3-family-what-changes-with-size)).
 
 **20. Qwen3-4B and 0.6B are pruned from the 8B and the 1.7B.** In the 4B and the 0.6B a neuron's index tracks its
 activation (Spearman ρ to −0.76), where every other model's indices are exchangeable (±0.03). Each pair shares its
@@ -391,7 +392,7 @@ attention heads one for one, the residual keeps a subset of the parent's coordin
 neurons cut were the parent's least active. This is what width pruning by activation leaves, as in Minitron, so finding
 19's five sizes are three lineages. Each neuron's parent is identified for 93% of the 4B's neurons and 85% of the 0.6B's;
 the catalog's `lineage` table holds them
-([§20](docs/findings.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
+([§20](docs/findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
 
 ### VII. What the lenses miss
 
@@ -403,7 +404,7 @@ the pieces that finish a word late. Yet what two prompts differ in (which countr
 small talk) moves with the bright sector from L4-L12, and the dark part of the difference changes nothing: the dark
 sector likely holds what prompts share. About 3,000 directions are quieter than chance to both lenses, and this doubly
 dark sector carries a half to two thirds of the dark sector's cost
-([§21](docs/findings.md#21-the-dark-sector-what-the-r-lens-barely-reads)).
+([§21](docs/findings/residual-geometry.md#21-the-dark-sector-what-the-r-lens-barely-reads)).
 
 **22. Coordinate sectors.** In Qwen3-8B and Gemma 4, as Briggs (2026) found in a larger Gemma, the R-lens reads the
 residual mostly off a block of its raw coordinates: the top 11% carry 0.74-0.97 of the readout through the middle
@@ -416,7 +417,7 @@ a few sink, duplicate-token and spelling units. Swapped between the two models a
 subject key transfers in 0.54-0.57 of swaps once the map is fitted in each model's metric frame (in raw coordinates it
 fails into Gemma). It rides on the coordinates outside the lenses' blocks, spread over most of them within a few
 hundred directions; the core carries it only for one-token subjects
-([§22](docs/findings.md#22-coordinate-sectors-where-the-residual-keeps-what-the-lenses-read)).
+([§22](docs/findings/residual-geometry.md#22-coordinate-sectors-where-the-residual-keeps-what-the-lenses-read)).
 
 ### VIII. Mixed units
 
@@ -432,7 +433,7 @@ blood glucose and nothing between. One of its inputs, a baseball unit at L29, fi
 baseball's other senses (brewing, banks, `bash`, credentials), and the glucose units' reads carry the same credentials;
 only SSH, and weakly yeast, still drive anything. Qwen3-8B has none of these mixes. The two cases suggest a limited
 superposition: unrelated concepts that each stay legible, left side by side when later training cuts the steps between
-([§23](docs/findings.md#23-two-mixed-units-and-their-fossils-relict-generalization)).
+([§23](docs/findings/relict.md#23-two-mixed-units-and-their-fossils-relict-generalization)).
 
 **24. Secondary modes: weights propose, contexts check.** For 2,000 of Qwen3-8B's poles, each pole's strongest weight
 inputs were checked on those inputs' own top contexts and a judge said whether what they share is the pole's job. 13% of
@@ -440,7 +441,7 @@ proposed inputs drive their pole, at a median 0.35 of its peak, below its top fi
 input the judge calls unrelated (10-22% net of its false calls), 2-4% one that drives them to half their peak, and such
 modes rarely spread to the units that share the pole's job. No weight-only score tells unrelated inputs from related ones
 (AUROC 0.52-0.61), but the similarity of the two units' catalog labels does (0.74)
-([§24](docs/findings.md#24-secondary-modes-weights-propose-contexts-check)).
+([§24](docs/findings/relict.md#24-secondary-modes-weights-propose-contexts-check)).
 
 **25. Secondary modes over training: Pythia and OLMo 3 7B.** On four Pythia sizes (160M-6.9B) and 13 checkpoints of
 three of them, a judge calls about half of the confirmed inputs unrelated to the neuron's main job at the end (59% at
@@ -451,7 +452,7 @@ often than two halves of one topic do. Fixed documents run at every checkpoint s
 both by step 1k, and the second, weaker, strengthening steadily until it reaches the top: its arrival is mostly a change in
 prominence. No shared token or string falls away around it; the one trace of a common root is that a topic pole's two
 groups share slightly more firing tokens in the first 8k steps than at the end. A relict path could still hide before
-step 1k ([§25](docs/findings.md#25-secondary-modes-over-training-pythia-and-olmo-3-7b)).
+step 1k ([§25](docs/findings/relict.md#25-secondary-modes-over-training-pythia-and-olmo-3-7b)).
 
 ### IX. Circuits by task
 
@@ -463,7 +464,7 @@ their top units flips the answers where random units don't. The middle layers so
 by their answer. The choice among candidates travels largely in directions the output readout can't see: attention's
 queries and keys read them at 2-12 times chance, and swapping that 5% of the residual between two names makes the model
 answer the other name, where a random 5% never does. Exploratory
-([§26](docs/findings.md#26-circuits-by-task-ten-kinds-of-question-traced)).
+([§26](docs/findings/task-circuits.md#26-circuits-by-task-ten-kinds-of-question-traced)).
 
 ### X. Across model families
 
@@ -475,7 +476,7 @@ run a layer for a layer. Over ordinary text the pairs move together weakly (medi
 share is their tails. A rotation fitted on the two residuals carries Gemma's content into Qwen's lens, Gemma's mid-depth
 d reading better there than in either model's own, but leaves the matched units unaligned; a rotation fitted on the
 units aligns them and carries no states, and sending the units' activity through their partners carries less than the
-state map does. Exploratory ([§27](docs/findings.md#27-units-across-families-matched-by-where-they-fire)).
+state map does. Exploratory ([§27](docs/findings/residual-geometry.md#27-units-across-families-matched-by-where-they-fire)).
 
 ### XI. End to end
 
@@ -485,7 +486,7 @@ unembedding rows read through it with no new fit. Through it a token reads as wh
 spellings, or in the untied 8B noise. Post-training barely moves the rows (r 0.99) and moves what the blocks make of them
 more (median r 0.88), mostly in language: the bases read a concept in Chinese (58-63% of their top reads are Han,
 against 10-16% after), and a few words change sense (` sorry` from sadness to apology, ` cannot` gains refusal).
-Exploratory ([§28](docs/findings.md#28-token-rows-read-end-to-end)).
+Exploratory ([§28](docs/findings/tokens.md#28-token-rows-read-end-to-end)).
 
 ### Limits
 

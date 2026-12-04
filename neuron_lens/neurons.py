@@ -117,7 +117,7 @@ def read_rows(a: torch.Tensor, b: torch.Tensor, lobe: torch.Tensor) -> torch.Ten
 
 
 def poles(model_id: str, layer: int, lobe: torch.Tensor, dev="cpu", J: torch.Tensor | None = None) -> dict:
-    """A layer's neurons in the residual's metric (``neuron_lens.metric``, findings §15): ``write`` ``[d, f]``; ``a``, ``b``
+    """A layer's neurons in the residual's metric (``neuron_lens.metric``, findings §29): ``write`` ``[d, f]``; ``a``, ``b``
     ``[f, d]``, the gate and up rows times the MLP input norm (covectors) at unit length in the metric; ``cov`` ``[2f, d]``,
     the poles' read covectors (``read_rows``), what the S-lens pulls back and a write meets; ``s2`` ``[d]``, the metric at
     the MLP input. With the R-lens at the MLP input ``J`` (``R_mid``), also ``vec`` ``[2f, d]``, the vectors the R-lens

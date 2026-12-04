@@ -114,7 +114,7 @@ Median r between each lens's write read and the measured effect, by layer, as fi
 
 ![Gemma 4 12B: what each read names, by depth](19_gemma_census.png)
 
-The S-lens read names the firing token for 89-95% of L0-L1's poles, falls to 0.9% at L9, and rises again at L10-L13 (33-65%), where the S-lens write also names it for 19-30% at L11-L13. The R-lens read of the input, made a vector by the residual's metric (§15), names exact drivers for 28-49% of poles at L13-L23 and 59-69% at L34-L42. The R-lens write promotes the token after a firing from L32, for 22-36% of poles at L33-L40, falling to 7-13% at L44-L47.
+The S-lens read names the firing token for 89-95% of L0-L1's poles, falls to 0.9% at L9, and rises again at L10-L13 (33-65%), where the S-lens write also names it for 19-30% at L11-L13. The R-lens read of the input, made a vector by the residual's metric (§29), names exact drivers for 28-49% of poles at L13-L23 and 59-69% at L34-L42. The R-lens write promotes the token after a firing from L32, for 22-36% of poles at L33-L40, falling to 7-13% at L44-L47.
 
 ## 20. The S-lens's image read is a projection; an optimised read makes the neuron fire
 

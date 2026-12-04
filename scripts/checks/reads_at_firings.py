@@ -1,5 +1,5 @@
 """How often each weight-only read names what is counted at a unit's firings and drivers, by layer and band (findings §8,
-§11, §15, §6).
+§11, §15, §29, §6).
 
 Each test scores a read on a list of tokens as a mean z, against mismatched pairs: another unit of the layer scored on this
 unit's tokens. A unit's p-value on a test is the share of its layer's mismatched pairs that score as high; the summary gives

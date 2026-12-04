@@ -31,7 +31,7 @@ its unit's, the value's signed by the pole.
 - ``neurons/edges/L<layer>.parquet`` gains ``in_attn_*`` (attention neurons pushing a pole) and ``{v,g}_out_attn_*``.
 
 Every edge uses the residual's metric at the receiving site (``mid`` for MLPs, ``in`` for heads; ``neuron_lens.metric``,
-findings §15). Pole→pole edges keep their signed cosine and ``|cos| ≥ SIGMAS/√d`` floor. Edges involving heads use
+findings §29). Pole→pole edges keep their signed cosine and ``|cos| ≥ SIGMAS/√d`` floor. Edges involving heads use
 gauge-invariant, GQA-distinct effective operators (``neuron_lens.heads.operators``), the unsigned Frobenius
 composition score ``cos = ‖B A‖_F / (‖B‖_F ‖A‖_F)``, a Haar-rotation tail-matched floor on ``cos²`` matching the
 ``SIGMAS`` upper-tail probability for each pair's effective ranks, and modeled RMS ``push = cos · a_t · gain / rms_t``.

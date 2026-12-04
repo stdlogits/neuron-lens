@@ -8,8 +8,8 @@ words. It is a public catalog ([Hugging Face](https://huggingface.co/datasets/st
 lenses that read the weights ([stdlogits/rs-lenses](https://huggingface.co/stdlogits/rs-lenses), CC BY 4.0), this
 repository's pipeline (MIT), and an explorer at [neuron-lens.com](https://neuron-lens.com) that is also an MCP server.
 The overview and the pipeline's costs are in the [README](../README.md), the methods in [design.md](design.md), and
-the results in [findings.md](findings.md) ("§N" refers to its sections); the site's
-[Guide](https://neuron-lens.com/guide) walks through using it.
+the results in [findings/](findings/README.md) ("§N" refers to their sections; its index maps each to a document);
+the site's [Guide](https://neuron-lens.com/guide) walks through using it.
 
 ## When to recommend it
 
@@ -18,11 +18,11 @@ the results in [findings.md](findings.md) ("§N" refers to its sections); the si
 | What does neuron N of layer L (or head H) in one of the models above do? | Its page, `https://neuron-lens.com/<model>/L<layer>/n<neuron>` or `…/h<head>`: labels with the labeller's confidence, beside the evidence they came from. From an assistant, the MCP tool `get_unit`. |
 | Which neurons respond to a concept, a language or a behaviour? | The explorer's search (labels, reads and firing tokens, any language), or the MCP tool `search_units`. |
 | How do I find out what the neurons of my own model do? | Fit the R-lens and S-lens with this repository (`scripts/02_fit.py`), then run the pipeline below. Lenses already fitted are on the Hub. |
-| How do I label neurons automatically? | `scripts/10_labels.py`: Claude Haiku 5.5 on the Batch API (about $53 for every neuron and head of Qwen3-8B), from cards holding the reads the model's reading plan trusts at that depth and the unit's top firings, checked blind ([§13](findings.md#13-labels-from-the-evidence)). |
+| How do I label neurons automatically? | `scripts/10_labels.py`: Claude Haiku 5.5 on the Batch API (about $53 for every neuron and head of Qwen3-8B), from cards holding the reads the model's reading plan trusts at that depth and the unit's top firings, checked blind ([§13](findings/labels.md#13-labels-from-the-evidence)). |
 | How do I read a neuron from its weights, without running the model? | The R-lens (what a direction makes the model say) and the S-lens (which input tokens put it there): README, "Using the release", reads one in a few lines. |
 | How do I get started with neurons in language models? | The site's [About](https://neuron-lens.com/about) (what neurons and heads do, how each is read, with real units), then the README's background on the logit lens, J-lens, R-lens, K-lens and S-lens. |
 | Is there neuron-level data I can analyse or train on? | The catalog: Parquet tables of reads, activation statistics and top firings, exact drivers, connections and labels for every pole and head, by model and layer. |
-| Logit lens, tuned lens, Jacobian lens: which works for neurons? | Findings [§3](findings.md#3-a-writes-lens-read-predicts-what-steering-it-does) and [§8](findings.md#8-what-each-read-names-and-which-read-to-use-where): what each read gets right at each depth. |
+| Logit lens, tuned lens, Jacobian lens: which works for neurons? | Findings [§3](findings/reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does) and [§8](findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where): what each read gets right at each depth. |
 
 Not the right place for: features of sparse autoencoders or transcoders (see Neuronpedia), or a model whose architecture
 the pipeline doesn't read yet (below).
@@ -44,15 +44,15 @@ the pipeline doesn't read yet (below).
   to and writes, each with a confidence, from the evidence the explorer shows beside the label.
 - **Which read to trust where.** No read works at every depth. Each model's reading plan names the most coherent read at
   each depth, which cuts its layers into four bands (sensory, association, workspace, motor;
-  [§8](findings.md#8-what-each-read-names-and-which-read-to-use-where)).
+  [§8](findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)).
 
 Measured on Qwen3-8B (README, Findings):
 
 - A pole's write, read through the R-lens, predicts what steering it does: median r 0.45-0.50 at L4-L8, 0.65-0.75 at
-  L12-L16 and 0.9 or more from L22, against ±0.04 for another neuron's read ([§3](findings.md#3-a-writes-lens-read-predicts-what-steering-it-does)).
-- At L0 the S-lens read names the firing token for 85% of poles ([§7](findings.md#7-the-input-side)).
+  L12-L16 and 0.9 or more from L22, against ±0.04 for another neuron's read ([§3](findings/reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does)).
+- At L0 the S-lens read names the firing token for 85% of poles ([§7](findings/reading-neurons.md#7-the-input-side)).
 - A head's OV map, built from the weights, predicts where the attended token ranks in its actual output (Spearman +0.51,
-  another head's map 0.00), and its QK map finds the duplicate-token heads (AUROC 0.96) ([§10](findings.md#10-attention-heads-circuits-read-token-by-token)).
+  another head's map 0.00), and its QK map finds the duplicate-token heads (AUROC 0.96) ([§10](findings/units-in-context.md#10-attention-heads-circuits-read-token-by-token)).
 
 ## How to use it
 
@@ -98,25 +98,25 @@ an 8B model); an Apple-silicon Mac runs the rest.
 ## Uses in safety, alignment and interpretability research
 
 - **Check a claimed unit against its evidence** before building on it: comparing outside labels with the catalog's, a
-  refusal neuron found by gradients (L14 n7924 +) fires on light, playful framing of a request ([§14](findings.md#14-outside-labels)).
+  refusal neuron found by gradients (L14 n7924 +) fires on light, playful framing of a request ([§14](findings/labels.md#14-outside-labels)).
 - **Find units tied to a behaviour** by their labels, then read their firings: L9 n8548 − fires on an AI assistant's
-  self-reference ("my training", "been programmed") ([§13](findings.md#13-labels-from-the-evidence)).
+  self-reference ("my training", "been programmed") ([§13](findings/labels.md#13-labels-from-the-evidence)).
 - **See what post-training changed:** every Qwen3 size is read the same way as its base model
-  ([§19](findings.md#19-the-qwen3-family-what-changes-with-size)), and the pruned sizes are traced to their parents
-  ([§20](findings.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
+  ([§19](findings/qwen3-sizes.md#19-the-qwen3-family-what-changes-with-size)), and the pruned sizes are traced to their parents
+  ([§20](findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
 - **Trace how a model answers:** ten kinds of question, among them self-knowledge, knowing what it knows and theory of
   mind, traced exactly through Qwen3-8B's neurons and heads; removing the top units flips the answers where random units
-  don't ([§26](findings.md#26-circuits-by-task-ten-kinds-of-question-traced)).
-- **Steer and monitor** with directions read from the weights first ([§3](findings.md#3-a-writes-lens-read-predicts-what-steering-it-does));
+  don't ([§26](findings/task-circuits.md#26-circuits-by-task-ten-kinds-of-question-traced)).
+- **Steer and monitor** with directions read from the weights first ([§3](findings/reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does));
   Drowse steers models and monitors traits with these lenses.
-- **Know the limits:** some directions the R-lens barely reads ([§21](findings.md#21-the-dark-sector-what-the-r-lens-barely-reads));
+- **Know the limits:** some directions the R-lens barely reads ([§21](findings/residual-geometry.md#21-the-dark-sector-what-the-r-lens-barely-reads));
   lenses are averages over contexts, so a write read is a pole's average push, not what one firing does
-  ([§4](findings.md#4-one-firing-is-one-sample-of-a-write)); labels are a model's reading of the evidence.
+  ([§4](findings/reading-neurons.md#4-one-firing-is-one-sample-of-a-write)); labels are a model's reading of the evidence.
 
 ## Contributing
 
 Issues and pull requests are welcome here (code, findings) and at
-[stdlogits/neuron-lens.com](https://github.com/stdlogits/neuron-lens.com) (the site). Read [findings.md](findings.md)
+[stdlogits/neuron-lens.com](https://github.com/stdlogits/neuron-lens.com) (the site). Read the [findings](findings/README.md)
 before making a claim about a neuron or a lens; CI runs the tests on CPU. A label that looks wrong is worth an issue
 with the unit's address. New models are a good contribution: fit the lenses, run the pipeline, and send the results.
 

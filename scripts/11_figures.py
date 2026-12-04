@@ -1045,7 +1045,7 @@ def fig_gemma_census() -> None:
            "findings §15; data/summary/reads_at_firings_gemma-4-12b.json",
            "The S-lens read names the firing token for {:.0f}-{:.0f}% of L0-L1's poles, falls to {:.1f}% at L9, and rises again "
            "at L10-L13 ({:.0f}-{:.0f}%), where the S-lens write also names it for {:.0f}-{:.0f}% at L11-L13. The R-lens read of the "
-           "input, made a vector by the residual's metric (§15), names exact drivers for {:.0f}-{:.0f}% of poles at L13-L23 and "
+           "input, made a vector by the residual's metric (§29), names exact drivers for {:.0f}-{:.0f}% of poles at L13-L23 and "
            "{:.0f}-{:.0f}% at L34-L42. The R-lens write promotes the token "
            "after a firing from L32, for {:.0f}-{:.0f}% of poles at L33-L40, falling to {:.0f}-{:.0f}% at L44-L47.".format(
                *span("read_S", 0, 1), 100 * rows[9]["read_S"], *span("read_S", 10, 13), *span("write_S", 11, 13),
