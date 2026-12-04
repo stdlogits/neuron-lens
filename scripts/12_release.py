@@ -368,7 +368,7 @@ def lens_files_table(f: dict) -> str:
     for x in f.values():
         d, last = x["d_model"], x["layers"] - 1
         rows += [f"| `{x['dir']}/r-lens/lens.pt` | R, `J[L]` | layer `L`'s output → the penultimate layer's output (the "
-                 f"residual entering the last block), `[{d}, {d}]`, `J[{last - 1}]` the identity |",
+                 f"residual entering the last block), `[{d}, {d}]`, `J[{last - 1}]` and `J[{last}]` the identity |",
                  f"| `{x['dir']}/r-lens/mid.pt` | R, `J[L]` | layer `L`'s MLP input → the penultimate layer's output, "
                  f"`J[{last}]` the identity (the last block's MLP input, read by the logit lens) |",
                  f"| `{x['dir']}/s-lens/mid.pt` | S, `K[L]` | token embeddings → layer `L`'s MLP input |",
