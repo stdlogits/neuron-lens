@@ -64,6 +64,7 @@ fetch() {  # fetch <model>; prints "released" when the Hub holds the model's cat
     s="$(stem "$1")"
     python - "$m" "$s" "$REPO" <<'EOF'
 import shutil, sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from huggingface_hub import HfApi, hf_hub_download
 model, s, repo = sys.argv[1:]
@@ -75,16 +76,15 @@ except Exception as e:
     sys.exit(f"listing {repo}: {e}")
 if not any(f.startswith(f"{s}/neurons/acts/") for f in files):
     sys.exit(0)
-for f in files:
+def get(f):  # one at a time is bound by each file's latency (1 MB/s); eight at once fill the link
     rel = f[len(s) + 1:]
-    if not rel.startswith(keep):
-        continue
     dest = {"causal/causal.pt": Path(f"data/causal/{s}-causal.pt"), "token_counts.pt": Path(f"data/token_counts-{s}.pt")}.get(
         rel, Path(f"data/catalog/{s}") / rel)
-    if dest.exists():
-        continue
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(hf_hub_download(repo, f, repo_type="dataset", local_dir="data/hub"), dest)
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(hf_hub_download(repo, f, repo_type="dataset", local_dir="data/hub"), dest)
+with ThreadPoolExecutor(8) as ex:
+    list(ex.map(get, [f for f in files if f[len(s) + 1:].startswith(keep)]))
 print("released")
 EOF
 }
