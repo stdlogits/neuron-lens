@@ -421,8 +421,13 @@ def head_plan(layer: int) -> tuple[list[str], str]:
     return at_depth("heads", layer)
 
 
-# Gemma 4's layers alternate sliding-window and global attention (design.md); Qwen3-8B's are all global.
-SPAN = {"sliding_attention": "a sliding-window layer (1,024 tokens)", "full_attention": "a global layer"}
+# Gemma 4's layers alternate sliding-window and global attention (design.md); Qwen3.5's are Gated DeltaNet with a gated
+# global layer every fourth, and a DeltaNet head's figures read its mixing matrix (06_activations.py); Qwen3-8B's are
+# all global.
+SPAN = {"sliding_attention": "a sliding-window layer (1,024 tokens)", "full_attention": "a global layer",
+        "linear_attention": ("a Gated DeltaNet layer: a running memory written a token at a time; its attention figures "
+                             "read how much each earlier position's value makes up the output, and the value also takes "
+                             "in up to three positions before it")}
 
 
 def head_cards() -> None:
