@@ -11,9 +11,10 @@
 # and the steering check's score. A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 18, 16, the
 # edges check (checks/edges_in_context.py: measure, then score) and the steering check (checks/causal_lens.py measure,
 # score). A gated attention's model adds its attention neurons (06 --site attn, 17 --parts attn, 07's heads group,
-# 16 --site attn). A table missing from a release (drivers, edges, the causal sample) is made here. A sparse model runs
-# 06, 07 and 17's neurons in layer groups of a quarter of its layers, 17 and the edges check keeping OFFLOAD (default
-# 24) layers on the GPU. A model's chat slice and token counts are built where this machine lacks them.
+# 16 --site attn), a sparse model its experts (06's and 07's heads groups, 17 --parts experts, 16 --site experts). A
+# table missing from a release (drivers, edges, the causal sample) is made here. A sparse model runs 06, 07 and 17's
+# neurons in layer groups of a quarter of its layers, 17 and the edges check keeping OFFLOAD (default 24) layers on the
+# GPU. A model's chat slice and token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
@@ -171,6 +172,8 @@ for i in "${!specs[@]}"; do
                 "${offload[@]}" || { ok=0; break; }
         done
         [ $ok = 1 ] && run "firings_${s}_heads" "$m" python scripts/17_firings.py --parts heads --save-minutes 0 "${offload[@]}" || ok=0
+        [ $ok = 1 ] && run "firings_${s}_experts" "$m" python scripts/17_firings.py --parts experts --save-minutes 0 \
+            "${offload[@]}" || ok=0
     else
         run "firings_$s" "$m" python scripts/17_firings.py --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
     fi
@@ -178,10 +181,12 @@ for i in "${!specs[@]}"; do
         { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn "${offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" --tables firings,sources
-    # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons ride the heads group)
+    # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons and a sparse model's experts
+    # ride the heads group)
     ok=1
     if have drivers; then
-        [ "$gated" = 1 ] && { run "drivers_heads_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 || ok=0; }
+        { [ "$gated" = 1 ] || [ "$sparse" = 1 ]; } &&
+            { run "drivers_heads_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 || ok=0; }
     else
         for g in "${groups[@]}"; do
             tag="drivers_$s"; [ "$sparse" = 1 ] && tag="drivers_${s}_L$g"
@@ -199,6 +204,8 @@ for i in "${!specs[@]}"; do
             run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
     fi
     [ "$gated" = 1 ] && run "edges_attn_$s" "$m" python scripts/16_edges.py --site attn && up "edges_attn_$s" "$m" --tables edges
+    [ "$sparse" = 1 ] && run "edges_experts_$s" "$m" python scripts/16_edges.py --site experts &&
+        up "edges_experts_$s" "$m" --tables edges
     [ -e "data/causal/$s-causal.pt" ] || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure
     run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score && up "files_$s" "$m" --tables files
     if [ "${MEDIA:-0}" = 1 ] && [[ "$s" == gemma-4-12b* ]]; then
