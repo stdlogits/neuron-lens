@@ -35,7 +35,7 @@ case "$MODEL" in
 esac
 # Large machines have up to ~200 cores; torch's CPU ops on small tensors then spend their time
 # in thread spin-waits (the tests took minutes per case, and a CPU-side step stalled the GPU).
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 
 command -v uv > /dev/null || python3 -m pip install --user --quiet uv
 UV="$(command -v uv || echo "python3 -m uv")"
