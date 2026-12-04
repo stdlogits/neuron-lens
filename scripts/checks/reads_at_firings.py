@@ -60,6 +60,7 @@ from neuron_lens.catalog import (
     acts_path,
     column,
     firing_tokens,
+    flat_tokens,
     gridded,
     head_table,
     kept,
@@ -128,7 +129,7 @@ def band_rows(per: list[dict], L: int) -> dict:
     return out
 
 
-def neurons(saved: dict, dev) -> tuple[list[str], dict]:
+def neurons(dev) -> tuple[list[str], dict]:
     cfg = arch.text_config(MODEL)
     L, f = cfg.num_hidden_layers, experts.width(MODEL)  # a sparse layer's experts' neurons, then its shared expert's
     keep, kidx = kept(), kept_index()
@@ -141,6 +142,7 @@ def neurons(saved: dict, dev) -> tuple[list[str], dict]:
     del head
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    flat, start = flat_tokens()
     g = torch.Generator().manual_seed(0)
     per, unit_q = [], {}
     for layer in range(L):
@@ -152,7 +154,6 @@ def neurons(saved: dict, dev) -> tuple[list[str], dict]:
         val, doc, pos = column(tt, "top_val").float(), column(tt, "top_doc").long(), column(tt, "top_pos").long()
         fired = val > 0
         doc, pos = doc.clamp_min(0), pos.clamp_min(0)
-        flat, start = saved["tokens"], saved["doc_start"]
         cur, nxt = firing_tokens(flat, start, doc, pos).long(), firing_tokens(flat, start, doc, pos, 1).long()
         acts = pq.read_table(neuron_table("acts", layer), columns=["act_top", "cur_mode", "next_mode"]).to_pydict()
         silent = torch.tensor(acts["act_top"]) < SILENT
@@ -292,14 +293,14 @@ def main() -> None:
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
     args = ap.parse_args()
     parts = set(args.parts.split(","))
-    saved = torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True)
     path = SUMMARY / f"reads_at_firings_{STEM}.json"
     units_path = UNITS
     units = torch.load(units_path, weights_only=False) if units_path.exists() else {}
     table = json.loads(path.read_text()) if path.exists() else {}
-    for part, fn in (("neurons", neurons), ("heads", heads)):
+    for part, fn in (("neurons", neurons), ("heads", lambda dev: heads(
+            torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True), dev))):  # heads need 06's state
         if part in parts:
-            lines, table[part], units[part] = fn(saved, args.device)
+            lines, table[part], units[part] = fn(args.device)
             table[f"{part}_log"] = lines
     text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("neurons", "heads") if f"{p}_log" in table)
     print(text)
