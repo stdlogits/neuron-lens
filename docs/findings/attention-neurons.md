@@ -69,6 +69,15 @@ for an attention neuron: L3 a165 + is channel 165 of layer 3's output projection
 - **The write promotes what follows from L15:** `write_R` passes for 0-6% of poles before L15, 18-31% at L15-L18, 67% at
   L19 (a gated layer) and 12-26% after, as neurons' writes start to pass where the motor band starts (§8). `write_S`, the
   write against the footprints, passes only at L0 (0.30).
+- **The heads' own weight reads say little** (`--parts heads`, as §11). With 8 or 16 heads a layer, a head's
+  mismatched control has 56 or 240 pairs, so BH over 336 heads passes none, and the uncorrected rate (p ≤ 0.05, 5% by
+  chance) is the measure. OV·S, the early heads' write read, holds for 8% of the first band's heads (Qwen3-8B's 20%
+  under the same lenses), OV·R for 1-10% by band, 10% in the motor band (Qwen3-8B's 32%), and QK·S names the attended
+  token for 0-7% at every depth (16%). The pattern and the detectors read as Qwen3's do: a third of a head's firings
+  share a query or attended token for 11-35% of heads by band. A head's OV map is its mean over positions, which
+  averages its gate out, while its channels' value and write reads (above) keep the gate's split; so a Qwen3.5 head's
+  labels rest on its contexts, and its channels' reads carry what its own miss. The 2B's and 0.8B's bases, under the
+  2.x lenses, read the same (OV·R 16-17% in the last quarter).
 - **By eye** (four random firing poles per gated layer and two per sampled DeltaNet layer). Early gated channels read
   one topic on every side. L3 a165 + fires in gambling text (bet365, 博彩公司, 时时彩), and its value (`casino`,
   `betting`, `gambling`), gate (`casino`, `博彩`, `赌场`) and write (`gambling`, `赌博`, `wager`) all read gambling. L3
