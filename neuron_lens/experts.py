@@ -308,6 +308,32 @@ def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.T
     return dots, sh_dots
 
 
+def outputs(mlp, e: torch.Tensor, act: torch.Tensor, norms: bool = False) -> torch.Tensor:
+    """``[M, d]``: routed pairs' outputs, each its expert's down projection of its activations ``act`` ``[M, I]``
+    (``ρ · act(g) · u``, as ``Routed`` holds them; ``e`` ``[M]`` the pairs' experts), in the weights' dtype as the model
+    computes them, fp32 out; with ``norms``, ``[M]``, their norms, an expert at a time. An expert's output as the MLP
+    adds it to the residual: a norm after a sparse MLP isn't covered (``check_outputs``)."""
+    W = mlp.experts.down_proj  # [E, d, I]
+    order = torch.argsort(e, stable=True)
+    out = torch.empty((len(e),) if norms else (len(e), W.shape[1]), device=act.device)
+    s = 0
+    for k, c in enumerate(torch.bincount(e, minlength=W.shape[0]).tolist()):
+        if c:
+            idx = order[s:s + c]
+            o = F.linear(act[idx].to(W.dtype), W[k]).float()
+            out[idx] = o.norm(dim=1) if norms else o
+            s += c
+    return out
+
+
+def check_outputs(layer) -> None:
+    """``outputs`` is what a sparse layer adds to the residual only where no norm follows its MLP (Qwen3-MoE, Qwen3.5,
+    OLMoE); a layer with one is refused."""
+    from neuron_lens.arch import mlp_norm
+    if mlp_norm(layer) is not None:
+        raise NotImplementedError("a norm after a sparse MLP: its experts' outputs aren't what reaches the residual")
+
+
 def factors(r: Routed, keep: torch.Tensor, act_fn) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """At the pairs whose row is in ``keep``: ``(cols, cg, cu)``, ``[M, I]`` each, the neuron ids and RelP's factors of
     the gate's and up's ways times the routing weight, ``ρ · ½ φ(g) u = ½ a / g`` and ``ρ · ½ act(g)`` (``φ = act / g``,

@@ -1,4 +1,4 @@
-"""Exact token drivers of every neuron pole, attention neuron pole and attention head, in real contexts (pipeline stage 7).
+"""Exact token drivers of every neuron pole, attention neuron pole, attention head and expert, in real contexts (stage 7).
 
 Every kept token (``catalog.kept``) goes into 8 real documents (4 DCLM, 2 code, 2 chat: the first
 full-length ones of the activation slices) at position 24, in place of the token there, with the
@@ -20,6 +20,10 @@ continues from their cache.
   attention from the 16 positions after them, as the key (``keys``), the mean over those queries. A Gated DeltaNet's
   heads attend through their mixing matrix ``A`` (``o = A v``), read as ``06_activations.py`` reads it: ``|A|``, each
   row at unit sum, from the mixer's input over the whole document (the prefix's, kept from its pass, and the pass's).
+- **Experts** (``experts/drivers.parquet``, a sparse model's, with the heads: an expert is a unit as a head is,
+  ``06_activations.py``): the 64 tokens with the largest norm of the expert's output ``ρ · W_down,e (act(g) ⊙ u)`` at
+  their own position (``drivers``), and the 64 with the largest routing weight ``ρ`` to it there (``routes``: the
+  router's side, as a head's ``keys`` are its pattern's), each 0 in a document where the token doesn't route to it.
 
 Gemma 4 12B (``NEURON_LENS_MODEL=google/gemma-4-12B``): per-layer head sizes, and each head's
 output as it reaches the residual (the post-attention norm's weight and its scale at the token).
@@ -27,7 +31,7 @@ output as it reaches the residual (the post-attention norm's weight and its scal
 A sparse MLP's neurons (``neuron_lens.experts``): a routed neuron's activation is 0 in a document where the token, or a
 position after it, isn't routed to its expert, and the means over the documents count those zeros: a driver is a token
 that both routes to the expert and drives the neuron there. ``--layers a-b`` takes the neurons of those layers alone,
-the heads with the group from layer 0 (the top lists take ``f · P · TOP · 8 · 2`` bytes a layer on the device: 270 MB
+the heads and experts with the group from layer 0 (the top lists take ``f · P · TOP · 8 · 2`` bytes a layer on the device: 270 MB
 for Qwen3.5-35B-A3B's 131,584 neurons, 10.8 GB for its 40 layers beside 67 GB of weights).
 
     python scripts/07_drivers.py [--layers a-b]
@@ -43,6 +47,8 @@ from neuron_lens.layers import delta_pattern
 from neuron_lens.catalog import (
     MODEL,
     TOP,
+    expert_keys,
+    expert_table,
     head_keys,
     head_table,
     kept,
@@ -145,6 +151,17 @@ def sparse_drivers(r: experts.Routed, D: int, B: int) -> dict[str, torch.Tensor]
     return out
 
 
+def expert_drivers(mlp, r: experts.Routed, D: int, B: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """``[E, B]`` each: every expert's output norm and routing weight at the token's position, averaged over the
+    documents (0 where the token doesn't route to it), from a sparse MLP's pass (rows document-major)."""
+    Tp = r.n // (D * B)
+    at = (r.rows % Tp == 0).nonzero().squeeze(1)
+    e, key = r.expert[at], (r.rows[at] // Tp) % B * r.E + r.expert[at]
+    norm = experts.outputs(mlp, e, r.act[at], norms=True)
+    out = [torch.zeros(B * r.E, device=norm.device).index_add_(0, key, v).view(B, r.E).T / D for v in (norm, r.weight[at])]
+    return out[0], out[1]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch", type=int, default=64, help="tokens per pass, each in every document")
@@ -172,9 +189,12 @@ def main() -> None:
         gram = []
     al = {l: i for i, l in enumerate(attn_neurons.layers(MODEL))} if heads else {}  # attention neurons, with the heads
     fa = attn_neurons.width(MODEL)
+    xl = {l: i for i, l in enumerate(l for l, m in enumerate(model.layers) if anatomy.parts(m).sparse)} if heads else {}
+    E = model.layers[next(iter(xl))].mlp.experts.num_experts if xl else 0  # experts, with the heads
     best = {k: torch.full(shape, -torch.inf, device=dev) for k, shape in
             (("at", (len(layers), P, f, TOP)), ("sum", (len(layers), P, f, TOP)), ("h_out", (L, H, TOP)), ("h_key", (L, H, TOP)))
-            + ((("a_at", (len(al), 2, fa, TOP)), ("a_sum", (len(al), 2, fa, TOP))) if al else ())}
+            + ((("a_at", (len(al), 2, fa, TOP)), ("a_sum", (len(al), 2, fa, TOP))) if al else ())
+            + ((("x_out", (len(xl), E, TOP)), ("x_route", (len(xl), E, TOP))) if xl else ())}
     best_ids = {k: torch.zeros(v.shape, dtype=torch.int32, device=dev) for k, v in best.items()}
     cur, stash = {}, {}
 
@@ -195,6 +215,13 @@ def main() -> None:
             if l in al:
                 drivers(l, pole_drivers(x[0].float().unflatten(0, (D, -1))), "attn")
         return hook
+
+    def sparse(l: int, mlp, r: experts.Routed) -> None:  # a sparse layer's neurons, and its experts with the heads
+        if l in nl:
+            drivers(l, sparse_drivers(r, D, len(cur["ids"])))
+        if l in xl:
+            for key, v in zip(("x_out", "x_route"), expert_drivers(mlp, r, D, len(cur["ids"]))):
+                merge(key, xl[l], v, cur["ids"])
 
     def neuron(l: int):
         def hook(m, x):
@@ -240,8 +267,10 @@ def main() -> None:
         cur["prefix"] = False
         for l, m in enumerate(model.layers):  # from here on every pass starts at the token
             p = anatomy.parts(m)
-            if l in nl and p.sparse:
-                experts.Tap(m.mlp, lambda r, l=l: drivers(l, sparse_drivers(r, D, len(cur["ids"]))))
+            if p.sparse and (l in nl or l in xl):
+                if l in xl:
+                    experts.check_outputs(m)
+                experts.Tap(m.mlp, lambda r, l=l, mlp=m.mlp: sparse(l, mlp, r))
             elif l in nl:
                 anatomy.module(m, p.down).register_forward_pre_hook(neuron(l))
             if heads:
@@ -291,6 +320,11 @@ def main() -> None:
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
         put(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
     write_heads(cols, head_table("drivers"))
+    if xl:
+        cols = expert_keys(list(xl), E)
+        for key, name in (("x_out", "drivers"), ("x_route", "routes")):
+            put(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
+        write(cols, expert_table("drivers"))
     print(f"{time.strftime('%H:%M:%S')} drivers written, {time.time() - t0:.0f}s", flush=True)
 
 

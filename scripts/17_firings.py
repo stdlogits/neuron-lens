@@ -69,6 +69,16 @@ pre-activation's size (its parts summed over the firings, over the sizes summed)
 near ``σ(0)`` at some percent of its top firings, where shares of the gate itself are ratios of near-zero numbers. Per
 layer in ``data/summary/attn_sources_<model>.json``, the gate's error in its pre-activation's units.
 
+``experts/firings.parquet`` and ``experts/sources.parquet`` (``--parts experts``, a sparse model's), a row per expert,
+as the heads' are, in one pass over the documents holding an expert's top firing (``06_activations.py``'s, by the norm of
+its output). The firings' means over its top firings (``neuron_lens.firings.ExpertAccumulator``): ``before_*``, the
+residual entering the MLP (what its router and its neurons read; through ``mid``), ``mlp_*``, the layer's whole MLP output
+there, and ``out_*``, the expert's own output (what it writes when it fires; both through ``out``), ``pred``;
+``n_firings``. The sources at its first ``N_CONTEXTS`` firings (``neuron_lens.sources.ExpertSources``), per channel ``c``
+of ``o`` (its output, along itself) and ``r`` (its router logit's margin over the layer's experts' mean): the shares and
+lists the heads' table has, and ``with_*``, the poles firing at the firing's position. Per layer in
+``data/summary/expert_sources_<model>.json``.
+
 In a model with attention neurons, every ``driven`` list of heads (the neurons', heads' and attention neurons' sources)
 has an attention neuron twin, ``driven_attn_layer``, ``driven_attn_neuron``, ``driven_attn_pole``, ``driven_attn_share``
 (per channel in the head tables): the same parts kept by attention neuron, each in the pole its activation's sign gives.
@@ -85,7 +95,7 @@ weights exceed 55% of VRAM (or with ``--cast`` / ``--offload N``), decoder layer
 (or pinned host memory) and upcast one layer at a time to fp32 (``sources.load_fp32_stack``), fitting 27B–35B models on
 an 80 GB GPU with bit-identical weights.
 
-    python scripts/17_firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts neurons,heads,attn]
+    python scripts/17_firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts neurons,heads,attn,experts]
 
 ``--docs N`` is a smoke test: only the first N documents, printing what it collected, writing no table.
 """
@@ -104,9 +114,12 @@ import torch
 from neuron_lens import arch, attn_neurons, experts, metric
 from neuron_lens.catalog import (
     MODEL,
+    N_CONTEXTS,
     TOP,
     column,
     documents,
+    expert_keys,
+    expert_table,
     head_keys,
     head_table,
     kept,
@@ -119,6 +132,7 @@ from neuron_lens.catalog import (
 )
 from neuron_lens.firings import (
     Accumulator,
+    ExpertAccumulator,
     HeadAccumulator,
     firing_plan,
     head_firing_plan,
@@ -128,6 +142,7 @@ from neuron_lens.paths import DATA, LOGS, ROOT, SUMMARY
 from neuron_lens.readout import layer_reads, s_tops
 from neuron_lens.sources import (
     AttnSources,
+    ExpertSources,
     HeadSources,
     Sources,
     load_fp32_stack,
@@ -518,6 +533,111 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
         src.table()
 
 
+def expert_firings(args, docs: list[torch.Tensor]) -> None:
+    """``experts/firings.parquet`` and ``experts/sources.parquet`` (module docstring), in one pass over the documents
+    holding an expert's top firing; a smoke test (``--docs``) prints the sources' summary and writes nothing."""
+    if args.device == "cuda":
+        torch.set_float32_matmul_precision("high")
+    t = pq.read_table(expert_table("acts"), columns=["layer", "expert", "top_doc", "top_pos", "top_val"])
+    lay = t.column("layer").to_numpy()
+    E = int(t.column("expert").to_numpy().max()) + 1
+    plans, first = {}, {}  # every top firing (the means); the first N_CONTEXTS (the sources, those the cards show)
+    for l in sorted(set(lay.tolist())):
+        rows = (lay == l).nonzero()[0]
+        val = column(t, "top_val")[rows].nan_to_num(0)
+        doc = column(t, "top_doc")[rows].long()
+        val[(doc >= len(docs)) | (doc < 0)] = 0
+        doc, pos = doc.clamp_min(0), column(t, "top_pos")[rows].long().clamp_min(0)
+        plans[l] = firing_plan(doc, pos, val)
+        first[l] = firing_plan(doc[:, :N_CONTEXTS], pos[:, :N_CONTEXTS], val[:, :N_CONTEXTS])
+    u_docs = sorted({d for p in plans.values() for d in p[0].tolist()})
+    remap = torch.full((len(docs),), -1, dtype=torch.int32)
+    remap[torch.tensor(u_docs, dtype=torch.long)] = torch.arange(len(u_docs), dtype=torch.int32)
+    plans, first = ({l: (remap[d.long()], p, r) for l, (d, p, r) in x.items()} for x in (plans, first))
+    positions = sum(len(d) for d in docs)
+    docs = [docs[d] for d in u_docs]
+    stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
+    acc = ExpertAccumulator(plans, E, stack.config.hidden_size, args.device, centred=arch.centred(MODEL))
+    src = ExpertSources(stack, args.device, positions, first, E)
+    hooks = acc.hooks(stack) + src.hooks()
+    t0, tokens = time.perf_counter(), 0
+    batches = list(range(0, len(docs), args.batch_docs))
+    for i, a in enumerate(batches):
+        b = min(a + args.batch_docs, len(docs))
+        T = max(len(d) for d in docs[a:b])
+        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
+        for j, d in enumerate(docs[a:b]):
+            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        acc.begin(a, b, T)
+        src.locate(a, b, T)
+        with torch.inference_mode():
+            try:
+                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device), use_cache=False)
+            finally:
+                restore_fp32(stack)
+        acc.flush()
+        src.split()
+        tokens += int(mask.sum())
+        if i % 20 == 0 or i + 1 == len(batches):
+            print(f"{time.strftime('%H:%M:%S')} experts batch {i + 1}/{len(batches)} ({len(docs)} docs), "
+                  f"{tokens / max(1e-6, time.perf_counter() - t0):.0f} tokens/s", flush=True)
+    for h in hooks:
+        h.remove()
+    remove_fp32(stack)
+    src.stack = src.flow = None
+    del stack
+    gc.collect()
+    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    summary = {}
+    for M in src.layers:
+        d = src.dense[M]
+        summary[M] = {"firings": int(d["n"][:E].sum())}
+        for c, name in enumerate(src.channels):
+            rows, n = slice(c * E, (c + 1) * E), d["n"][c * E:(c + 1) * E].sum().clamp_min(1)
+            summary[M][name] = {k: float(d[k][rows].sum() / n) for k in ("emb", "neurons", "const")} | {
+                "heads": float(d["heads"][rows].sum() / n.cpu())}
+        summary[M]["err"] = d["err"].item()
+    for M in list(summary)[::max(1, len(summary) // 8)]:
+        print(f"L{M}: {summary[M]}", flush=True)
+    print("largest error:", max(s["err"] for s in summary.values()), flush=True)
+    table = pa.concat_tables([pa.table(src.table(M)) for M in src.layers])
+    if args.docs is not None:
+        return
+    pq.write_table(table, expert_table("sources"))
+    (SUMMARY / f"expert_sources_{STEM}.json").write_text(json.dumps(summary))
+    expert_firings_table(acc, E, args.device)
+
+
+def expert_firings_table(acc: ExpertAccumulator, E: int, dev) -> None:
+    """``experts/firings.parquet`` from ``ExpertAccumulator``'s means through the lenses, as ``tables`` reads a pole's."""
+    keep, unembed, gamma, emb = readout(dev)
+    J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
+    K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    out = []
+    for l in acc.layers:
+        cnt = acc.count[l].cpu()
+        fired = cnt > 0
+        m = {k: v[fired].to(dev) for k, v in acc.means(l).items()}
+        cols = expert_keys([l], E) | {"n_firings": pa.array(cnt.to(torch.int16).numpy())}
+        add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
+        J_o = J_out[l] if l < len(J_out) else None
+        for site, J, K in (("before", J_mid[l], K_mid[l]), ("mlp", J_o, K_out[l]), ("out", J_o, K_out[l])):
+            r = layer_reads(m[site].T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=arch.centred(MODEL))
+            add(f"{site}_R", r["ids"][1], r["probs"][1])
+            add(f"{site}_R_z", r["zids"][1], r["z"][1])
+            K = K.to(dev)
+            cov = m[site] @ (metric.polar(K) @ K)  # a vector against the footprints' rotation (§29)
+            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
+            for kind, name in (("raw", f"{site}_S"), ("z", f"{site}_S_z")):
+                add(name, s[kind, 1][0], s[kind, 1][1])
+        r = layer_reads(m["pred"].T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
+        add("pred", r["ids"][1], r["probs"][1])
+        add("pred_z", r["zids"][1], r["z"][1])
+        out.append(pa.table(cols))
+    pq.write_table(pa.concat_tables(out), expert_table("firings"))
+    print(f"{time.strftime('%H:%M:%S')} experts/firings written", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--layers", default=None, help="a-b (default all)")
@@ -527,7 +647,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass): Qwen3-14B's is 91 GB on disk, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources)")
+    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
@@ -572,6 +692,8 @@ def main() -> None:
             head_firings_table(acc, args.device)
         else:
             print(f"head_firings smoke: {sum(int(c.sum()) for c in acc.count.values())} firings across {len(acc.layers)} layers", flush=True)
+    if "experts" in parts:
+        expert_firings(args, docs)
     if "attn" in parts:
         attn_firings(args, [l for l in attn_neurons.layers(MODEL) if lo <= l <= hi], docs)
     if args.docs is not None:
