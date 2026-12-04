@@ -116,9 +116,6 @@ the token after the attended position for an R-lens input:
 - **The output side is the S-lens early and the R-lens late,** as for neuron writes: S→S leads in the sensory band, S→R
   from the association band on, narrowly in the workspace band (where S→S predicts whole columns better) and by far in
   motor. Induction heads favour S→R, duplicate-token heads S→S.
-- A coarser test agrees: of the four brackets' copying scores, only S→R tracked single-head
-  ablation better than the raw score (Spearman +0.22, +0.08 over raw, 95% interval +0.03 to +0.12;
-  `checks/head_circuits.py`).
 - The catalog reads keys and values with the S-lens; OV as `ov_R` (S→R, trusted from L9) and `ov_S` (S→S, trusted
   through L8 and a second view through L20); QK as `qk_S` (the mean query), and its diagonal twice: with the S-lens
   query, `qk_self_S` (a position holding `v` seeks `v`: duplicate-token heads, through L20), and with the R-lens query,

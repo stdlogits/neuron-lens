@@ -532,9 +532,7 @@ a 640-dimensional subspace.
   2014 validation (1,000 for the S-lens, 512 for the R-lens); sounds: ESC-50 (1,615 kept clips, 512).
   RelP's rules beat the true derivative on held-out images and sounds too (`checks/rule_diag.py`). The
   R-lens can't be seeded in a subspace the same way: writes are read along the unembedding's
-  low-energy directions too (`checks/r_rank_check.py`). Before the fits, `checks/gemma4_smoke.py`
-  checked the layer maps against autograd on the real model (relative error 1e-6) and
-  `checks/media_fit_check.py` a fitted media S-lens against reads taken without fitting it.
+  low-energy directions too.
 - **Exemplars** (`13_media_activations.py`, collections in `neuron_lens/media_sets.py`). 49,694
   images and 49,703 sounds streamed from 49 and 11 labelled Hub datasets with seed-0 shuffles, plus
   synthetic probes with exact labels, each labelled `source:label`. Images are centre-cropped,
