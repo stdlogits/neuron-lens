@@ -46,7 +46,11 @@ nothing is sent to the API without an explicit stage):
   requests: as they were the first time, card by card once a request has failed twice, so a card the API refuses
   costs only its own labels);
 - ``shards``: the ``labels`` table, ``neurons/labels/L<layer>.parquet`` or ``heads/labels.parquet``; a pole or head
-  left without a label gets empty labels, NaN confidences and a note saying why;
+  left without a label gets empty labels, NaN confidences and a note saying why; ``labelled_on`` names the model whose
+  cards were labelled, the model itself;
+- ``inherit`` (a base model, no API): its post-trained sibling's labels tables row for row, ``labelled_on`` the
+  sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's neurons track the 1.7B's at r 0.81-0.98
+  by layer, where a pruned model's track its parent's at 0.2-0.4, so the pruned models are labelled on their own cards);
 - ``check`` (heads): the blind check, into ``data/summary/labels_heads_<model>.{json,md}`` (the
   card's section).
 
@@ -649,6 +653,7 @@ def shards(args) -> None:
             cols[k] = pa.array([r[k] for r in rows])
             cols[f"{k}_conf"] = pa.array([r[f"{k}_conf"] for r in rows], pa.float32())
         cols["note"] = pa.array([r["note"] for r in rows])
+        cols["labelled_on"] = pa.array([NAME] * len(rows))
         return cols
     if side == "neurons":
         for layer in sorted({k[0] for k in carded}):
@@ -665,6 +670,39 @@ def shards(args) -> None:
         rows = [got[(layer, h)] for layer, h in zip(keys.column("layer").to_pylist(), keys.column("head").to_pylist())]
         write({k: keys.column(k) for k in keys.column_names} | columns(rows), head_table("labels"))
     print(f"{time.strftime('%H:%M:%S')} {side}/labels written" + (f", {len(missing)} without a label" if missing else ""))
+
+
+def sibling(model_id: str) -> str | None:
+    """A base model's post-trained sibling, whose labels it takes (``inherit``)."""
+    if model_id.endswith("-Base"):
+        return model_id.removesuffix("-Base")
+    return {"google/gemma-4-12B": "google/gemma-4-12B-it"}.get(model_id)
+
+
+def inherit(args) -> None:
+    """A base model's labels tables, its post-trained sibling's row for row: post-training keeps every neuron's and
+    head's index, and a base neuron's activations track its sibling's closely (Qwen3-1.7B-Base against the 1.7B: Pearson
+    r 0.81-0.98 by layer, median over neurons), so the sibling's labels describe it. ``labelled_on`` names the sibling.
+    The sibling's tables must be in its local catalog (its ``shards``)."""
+    sib = sibling(MODEL)
+    if sib is None:
+        raise SystemExit(f"{MODEL} has no post-trained sibling to inherit labels from")
+    side = args.side
+    pairs = ([(neuron_table("labels", layer, sib), neuron_table("labels", layer)) for layer in range(LAYERS)]
+             if side == "neurons" else [(head_table("labels", sib), head_table("labels"))])
+    keys = ("layer", "neuron", "pole") if side == "neurons" else ("layer", "head")
+    for src, dst in pairs:
+        t = pq.read_table(src)
+        if side == "neurons":
+            mine = pq.read_table(neuron_table("acts", int(t.column("layer")[0].as_py())), columns=list(keys))
+        else:
+            mine = pq.read_table(head_table("reads"), columns=list(keys))
+        if any(mine.column(k).to_pylist() != t.column(k).to_pylist() for k in keys):
+            raise SystemExit(f"{src} and {MODEL}'s catalog list different units")
+        if t.column("labelled_on")[0].as_py() != arch.stem(sib):
+            raise SystemExit(f"{src} is not {sib}'s own labels")
+        write({c: t.column(c) for c in t.column_names}, dst)
+    print(f"{time.strftime('%H:%M:%S')} {side}/labels from {sib}: {len(pairs)} tables")
 
 
 # The blind check of the head labels.
@@ -811,7 +849,7 @@ def torch_load(path):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("cards", "pilot", "submit", "status", "collect", "retry", "shards", "check"))
+    ap.add_argument("what", choices=("cards", "pilot", "submit", "status", "collect", "retry", "shards", "inherit", "check"))
     ap.add_argument("--summary-only", action="store_true", help="check: re-summarize the saved head check, no batch")
     ap.add_argument("--side", choices=("neurons", "heads"), default="neurons")
     ap.add_argument("--thinking", choices=("on", "off"), default="off")
@@ -824,7 +862,7 @@ def main() -> None:
         args.side = "heads"
     OUT[args.side].mkdir(parents=True, exist_ok=True)
     {"cards": cards, "pilot": pilot, "submit": submit, "status": status, "collect": collect,
-     "retry": retry, "shards": shards, "check": check}[args.what](args)
+     "retry": retry, "shards": shards, "inherit": inherit, "check": check}[args.what](args)
 
 
 if __name__ == "__main__":
