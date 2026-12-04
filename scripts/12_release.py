@@ -1253,8 +1253,10 @@ def labels_text(fam: str, f: dict) -> str:
 ### `<model>-neurons-labels`: a label for every pole
 
 The labels tables of {listing(map(name, poles))}, by Claude Haiku 5.5 (§13): `fires` (where the pole fires, 12 words or
-fewer) and `writes` (what its write pushes the model toward when amplified), each with a confidence 0-1, and `note`. A
-handful of poles have empty labels.
+fewer) and `writes` (what its write pushes the model toward when amplified), each with a confidence 0-1, `note`, and
+`labelled_on`, the model whose cards were labelled: the model itself, or for a base its post-trained sibling, whose labels
+it takes row for row (post-training keeps every unit, and a base neuron's activations track its sibling's at Pearson r
+0.8-0.98 by layer in Qwen3-1.7B). A handful of poles have empty labels.
 {label_check_text(poles)}{blind}
 """)
     if heads:
@@ -1268,7 +1270,8 @@ handful of poles have empty labels.
 ### `<model>-heads-labels`: a label for every head
 
 The labels tables of {listing(map(name, heads))}, by Claude Haiku 5.5: `fires` (where the head's output is large),
-`attends` (what it attends to there) and `writes` (what its output promotes), each with a confidence 0-1, and `note`.
+`attends` (what it attends to there) and `writes` (what its output promotes), each with a confidence 0-1, `note` and
+`labelled_on`, as for the poles.
 """ + "".join(f"\n{c}\n" for c in checks))
     return "".join(out)
 
