@@ -6,7 +6,7 @@
 # logs/fit_<lens>_<model>.done and is skipped. A failed fit is logged, keeps its model, and the queue moves on.
 # UPLOAD=1 releases each model's lenses to the Hub as soon as its fits are done (12_release.py --parts lenses: a model
 # in its MODELS, LADDER, OTHERS or LENS_ONLY), one upload at a time in the background, and deletes the staged files after.
-# Progress in logs/fit_queue.log, each fit's output in logs/fit_<lens>_<model>.log. After scripts/gpu_box.sh:
+# The next model downloads while the current one fits. Progress in logs/fit_queue.log, each fit's output in logs/fit_<lens>_<model>.log. After scripts/gpu_box.sh:
 #
 #   UPLOAD=1 setsid nohup bash scripts/fit_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-0.6B-Base ... > logs/fit_queue.log 2>&1 &
 #
@@ -52,8 +52,16 @@ upload() {  # upload <model> <stem>: in the background, after any upload still r
         fi
     ) 9> logs/upload.lock &
 }
+fetch() {  # fetch <spec>: the model's weights at its revision
+    local head="${1%%:*}" model rev=main
+    model="${head%%@*}"
+    [ "$head" != "$model" ] && rev="${head#*@}"
+    hf download "$model" --revision "$rev" > /dev/null
+}
 failed=0
-for spec in "$@"; do
+specs=("$@")
+for i in "${!specs[@]}"; do
+    spec="${specs[$i]}"
     head="${spec%%:*}"
     flags=()
     [ "$spec" != "$head" ] && read -ra flags <<< "${spec#*:}"
@@ -69,11 +77,13 @@ for spec in "$@"; do
         [ "$rev" = main ] && upload "$model" "$stem"
         continue
     fi
-    if ! hf download "$model" --revision "$rev" > /dev/null; then
+    if ! fetch "$spec"; then
         echo "$(date '+%F %T') FAILED download $model at $rev"
         failed=1
         continue
     fi
+    # the next model downloads while this one fits (a slow link would otherwise leave the GPU idle)
+    [ $((i + 1)) -lt ${#specs[@]} ] && { fetch "${specs[$((i + 1))]}" > /dev/null 2>&1 & }
     if [ "$NGPU" -ge 2 ]; then
         { fit 0 scale "$model" "$stem" --revision "$rev" && fit 0 R "$model" "$stem" --revision "$rev" "${flags[@]}"; } &
         r=$!
