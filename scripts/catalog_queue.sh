@@ -1,22 +1,34 @@
 #!/usr/bin/env bash
 # The catalog's stages for each model given (default Qwen/Qwen3-8B and google/gemma-4-12B; scripts/catalog_box.sh starts
-# this), model by model: the GPU passes 06, 17 and 07, then what follows from their tables: 08, the reads-at-firings
-# check, 16, the edges check (checks/edges_in_context.py: measure, then score) and the
-# steering check of the released R-lens (checks/causal_lens.py: with reads-at-firings, the site's depth bands). A failed
-# GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to resume: a
-# finished stage leaves logs/<stage>_<model>.done and is skipped. Each model downloads at its turn; DROP=1 deletes it
-# from the cache after its stages. With several GPUs, run one queue per GPU (CUDA_VISIBLE_DEVICES=i), each with its
-# own models. MEDIA=1 also reruns Gemma 4's media stages (13, 14), which need about 220 GB of RAM. UPLOAD names the
-# branch of the Hub dataset each table goes to as soon as its stage has run, in the background (unset: none); the plain
-# files (token counts, the causal sample) go after the steering check.
-# FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't fit the disk (Qwen3-14B: 91 GB).
+# this), model by model, on one GPU. FIT names lenses to fit first (scripts/fit_queue.sh's LENSES, e.g. FIT=R for the
+# R-lens of record alone; unset: none), and a model may carry fit_queue.sh's flags after a colon, as one argument
+# ("Qwen/Qwen3.5-2B:--seq-len 512 --full-length"). The next model's weights and released tables download while this
+# one runs.
 #
-#   UPLOAD=b setsid nohup bash scripts/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
+# A model whose catalog is released (stdlogits/neuron-lens) keeps the tables no lens touches (acts, drivers, edges,
+# labels, lineage; the causal sample) and fetches them; its stages are the ones that read the lenses: 06's heads pass
+# (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17, 08, the reads-at-firings check and the
+# steering check's score. A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 16, the edges check
+# (checks/edges_in_context.py: measure, then score) and the steering check (checks/causal_lens.py measure, score). A
+# gated attention's model adds its attention neurons (06 --site attn, 07's heads group). A table missing from a release
+# (drivers, edges, the causal sample) is made here. A sparse model runs 06, 07 and 17's neurons in layer groups of a
+# quarter of its layers, 17 and the edges check keeping OFFLOAD (default 24) layers on the GPU.
+#
+# A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
+# resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. DROP=1 deletes the model's weights after
+# its stages. MEDIA=1 also reruns Gemma 4's media stages (13, 14), which need about 220 GB of RAM. UPLOAD names the
+# branch of the Hub dataset each table goes to as soon as its stage has run, in the background (unset: none).
+# FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't fit the disk (Qwen3-14B: 91 GB).
+# The queue's first GPU stage waits for the GPU to be free of other processes (a machine may be shared).
+#
+#   FIT=R setsid nohup bash scripts/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source .venv/bin/activate
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
+REPO=stdlogits/neuron-lens
+mkdir -p logs
 run() {
     local name="$1" model="$2"; shift 2
     [ -e "logs/$name.done" ] && return 0
@@ -30,32 +42,146 @@ run() {
     fi
 }
 UPLOAD="${UPLOAD-}"
+FIT="${FIT-}"
 VRAM_GB="$(python -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory // 2**30) if torch.cuda.is_available() else 0)' 2>/dev/null || echo 0)"
 ACTS_BATCH="${ACTS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 64 || echo 32)}"
 DRIVERS_BATCH="${DRIVERS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 128 || echo 64)}"
 up() {  # up <stage> <model> <tables>
     [ -n "$UPLOAD" ] && run "upload_$1" "$2" python scripts/12_release.py --tables "$3" --branch "$UPLOAD" &
 }
+stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
+# the released catalog's tables that no lens touches, its causal sample and token counts, where this machine lacks them
+fetch() {  # fetch <model>; prints "released" when the Hub holds the model's catalog
+    local m="$1" s
+    s="$(stem "$1")"
+    python - "$m" "$s" "$REPO" <<'EOF'
+import shutil, sys
+from pathlib import Path
+from huggingface_hub import HfApi, hf_hub_download
+model, s, repo = sys.argv[1:]
+keep = ("neurons/acts/", "neurons/drivers/", "neurons/edges/", "neurons/labels/", "neurons/lineage/", "heads/drivers.",
+        "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt")
+try:
+    files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith(f"{s}/")]
+except Exception as e:
+    sys.exit(f"listing {repo}: {e}")
+if not any(f.startswith(f"{s}/neurons/acts/") for f in files):
+    sys.exit(0)
+for f in files:
+    rel = f[len(s) + 1:]
+    if not rel.startswith(keep):
+        continue
+    dest = {"causal/causal.pt": Path(f"data/causal/{s}-causal.pt"), "token_counts.pt": Path(f"data/token_counts-{s}.pt")}.get(
+        rel, Path(f"data/catalog/{s}") / rel)
+    if dest.exists():
+        continue
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(hf_hub_download(repo, f, repo_type="dataset", local_dir="data/hub"), dest)
+print("released")
+EOF
+}
+props() {  # props <model>: "<sparse> <gated> <layers>"
+    python - "$1" <<'EOF'
+import sys
+from neuron_lens import anatomy, arch, attn_neurons
+m = sys.argv[1]
+n = arch.text_config(m).num_hidden_layers
+print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(attn_neurons.layers(m))), n)
+EOF
+}
+quarters() {  # quarters <layers>: four layer groups, a-b each
+    local n="$1" q=$(( ($1 + 3) / 4 )) a out=()
+    for ((a = 0; a < n; a += q)); do out+=("$a-$(( a + q - 1 < n - 1 ? a + q - 1 : n - 1 ))"); done
+    echo "${out[@]}"
+}
+prefetch() {  # prefetch <spec>: weights and released tables, in the background
+    local m="${1%%:*}"
+    { hf download "$m" > /dev/null 2>&1; fetch "$m" > /dev/null 2>&1; } &
+}
+gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn't ours to share
+    [ -n "${GPU_FREE-}" ] && return 0
+    while nvidia-smi --query-compute-apps=pid --format=csv,noheader 2> /dev/null | grep -q .; do
+        echo "$(date '+%F %T') waiting for the GPU"
+        sleep 300
+    done
+    GPU_FREE=1
+}
+
 [ $# -gt 0 ] || set -- Qwen/Qwen3-8B google/gemma-4-12B
-for m in "$@"; do
-    s="$(tr '[:upper:]' '[:lower:]' <<< "${m##*/}")"
+specs=("$@")
+for i in "${!specs[@]}"; do
+    spec="${specs[$i]}"
+    m="${spec%%:*}"
+    s="$(stem "$m")"
     echo "$(date '+%F %T') model $m (acts batch $ACTS_BATCH, drivers batch $DRIVERS_BATCH)"
     hf download "$m" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; continue; }
-    run "acts_$s" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" && up "acts_$s" "$m" acts,docs &&
-        run "firings_$s" "$m" python scripts/17_firings.py --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" && up "firings_$s" "$m" firings,sources &&
-        run "drivers_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" && up "drivers_$s" "$m" drivers || continue
+    released="$(fetch "$m")" || { echo "$(date '+%F %T') FAILED fetch $m"; continue; }
+    [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
+    gpu_free
+    if [ -n "$FIT" ]; then
+        LENSES="$FIT" DROP_GB=100000 bash scripts/fit_queue.sh "$spec" >> logs/fit_queue.log 2>&1 ||
+            { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue.log"; continue; }
+    fi
+    read -r sparse gated n <<< "$(props "$m")"
+    have() { [ "$(ls "data/catalog/$s/neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
+    groups=("0-$((n - 1))")
+    [ "$sparse" = 1 ] && read -ra groups <<< "$(quarters "$n")"
+    offload=()
+    [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
+    # 06: the heads' statistics (a released catalog's neurons stay), or every unit
+    if [ "$released" = released ]; then
+        [ -e "data/acts/$s.pt" ] || run "acts_heads_$s" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers 0-0 || continue
+    else
+        ok=1
+        for g in "${groups[@]}"; do
+            tag="acts_$s"; [ "$sparse" = 1 ] && tag="acts_${s}_L$g"
+            run "$tag" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers "$g" || { ok=0; break; }
+        done
+        [ $ok = 1 ] || continue
+        up "acts_$s" "$m" acts,docs
+    fi
+    if [ "$gated" = 1 ]; then
+        run "acts_attn_$s" "$m" python scripts/06_activations.py --site attn --batch-docs "$ACTS_BATCH" || continue
+    fi
+    # 17: what fires reads through the lenses
+    ok=1
+    if [ "$sparse" = 1 ]; then
+        for g in "${groups[@]}"; do
+            run "firings_${s}_L$g" "$m" python scripts/17_firings.py --parts neurons --layers "$g" --save-minutes 0 \
+                "${offload[@]}" || { ok=0; break; }
+        done
+        [ $ok = 1 ] && run "firings_${s}_heads" "$m" python scripts/17_firings.py --parts heads --save-minutes 0 "${offload[@]}" || ok=0
+    else
+        run "firings_$s" "$m" python scripts/17_firings.py --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
+    fi
+    [ $ok = 1 ] || continue
+    up "firings_$s" "$m" firings,sources
+    # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons ride the heads group)
+    ok=1
+    if have drivers; then
+        [ "$gated" = 1 ] && { run "drivers_heads_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 || ok=0; }
+    else
+        for g in "${groups[@]}"; do
+            tag="drivers_$s"; [ "$sparse" = 1 ] && tag="drivers_${s}_L$g"
+            run "$tag" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers "$g" || { ok=0; break; }
+        done
+    fi
+    [ $ok = 1 ] || continue
+    up "drivers_$s" "$m" drivers
     run "reads_$s" "$m" python scripts/08_reads.py && up "reads_$s" "$m" reads
     run "reads_at_firings_$s" "$m" python scripts/checks/reads_at_firings.py
-    run "edges_$s" "$m" python scripts/16_edges.py && up "edges_$s" "$m" edges
-    run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure &&
-        run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
-    run "causal_$s" "$m" python scripts/checks/causal_lens.py measure && up "files_$s" "$m" files &&
-        run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score --lenses record
-    if [ "${MEDIA:-0}" = 1 ] && [ "$s" = gemma-4-12b ]; then
-        run media_image "$m" python scripts/13_media_activations.py --device cuda --modalities image
-        run media_audio "$m" python scripts/13_media_activations.py --device cuda --modalities audio
-        run media_crossmodal "$m" python scripts/checks/crossmodal.py
-        run media_tables "$m" python scripts/14_media_tables.py && up media_tables "$m" image,audio,media
+    if ! have edges; then
+        run "edges_$s" "$m" python scripts/16_edges.py && up "edges_$s" "$m" edges
+        run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
+            run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
+    fi
+    [ -e "data/causal/$s-causal.pt" ] || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure
+    run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score --lenses record && up "files_$s" "$m" files
+    if [ "${MEDIA:-0}" = 1 ] && [[ "$s" == gemma-4-12b* ]]; then
+        run "media_image_$s" "$m" python scripts/13_media_activations.py --device cuda --modalities image
+        run "media_audio_$s" "$m" python scripts/13_media_activations.py --device cuda --modalities audio
+        run "media_crossmodal_$s" "$m" python scripts/checks/crossmodal.py
+        run "media_tables_$s" "$m" python scripts/14_media_tables.py && up "media_tables_$s" "$m" image,audio,media
     fi
     if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
         echo "$(date '+%F %T') dropped $m from the cache"

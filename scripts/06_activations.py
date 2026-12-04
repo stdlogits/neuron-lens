@@ -754,7 +754,7 @@ def collect(args, docs: list) -> dict:
 
     # Every kept token alone: the first position.
     col.mode = "first"
-    vocab_ids = kept()
+    vocab_ids = kept() if args.docs is None else kept()[:1024]  # a smoke test's: a few
     pre = arch.bos(tok)  # Gemma's documents open with <bos>: the token comes after it
     col.first_pos = len(pre)
     with_pre = lambda x: torch.cat([torch.tensor(pre, dtype=x.dtype, device=x.device).expand(len(x), -1), x], 1)  # noqa: E731
@@ -1047,7 +1047,8 @@ def expert_tables(saved: dict) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", type=int, default=None,
-                    help="at most this many lines per slice: a smoke test of the pass, which writes no tables")
+                    help="at most this many lines per slice (and the first 1,024 kept tokens alone): a smoke test of "
+                         "the pass, which writes no tables")
     ap.add_argument("--batch-docs", type=int, default=32)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--save-minutes", type=float, default=10)
