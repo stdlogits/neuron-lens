@@ -32,7 +32,7 @@
     "fires": "Finnish/Swedish vowel letters ä inside names and words",
     "writes": "computing and OS names (ASCII, UNIX, Linux, Software)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "Writable",
      "驾驶员",
@@ -124,7 +124,7 @@
      " reducer"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " ANSI",
      " graphics",
@@ -234,7 +234,7 @@
     "fires": "name-internal fragments like -chen, -ellen, -en in German and names",
     "writes": "closing parentheses and quote endings"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "同事们",
      "ConnectionFactory",
@@ -326,7 +326,7 @@
      "出现了"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " Victor",
      " Trinity",
@@ -436,7 +436,7 @@
     "fires": "French word fragments (cin-, ci-, li-) inside longer words",
     "writes": "closing quote and paragraph-break tokens (\"⏎⏎, \")⏎⏎)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "入户",
      " firearm",
@@ -528,7 +528,7 @@
      "打拼"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "-only",
      " mir",
@@ -638,7 +638,7 @@
     "fires": "the 'pepp/peper' spelling family in recipes and pepper-related words",
     "writes": "closing quotes and sentence-end punctuation (”), )\", \"), \"⏎)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "_Field",
      "变得更加",
@@ -730,7 +730,7 @@
      "Minnesota"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " Lif",
      "能够在",
@@ -840,7 +840,7 @@
     "fires": "'obituaries' and 'bit' fragments in word-stems",
     "writes": "Closing parenthesis and quote plus double newline"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "*)\n\n",
      " RIP",
@@ -932,7 +932,7 @@
      "versible"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " LP",
      " MP",
@@ -1042,7 +1042,7 @@
     "fires": "'sleep' and 'Sunday' in sleep apnea and similar terms",
     "writes": "casual family and brand words (yahoo, hubby, mom, Sundays)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "yahoo",
      "ahoo",
@@ -1134,7 +1134,7 @@
      " plotting"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " spur",
      " Kid",
@@ -1244,7 +1244,7 @@
     "fires": "Chinese legal-document phrases (依法, 人民法院, 有关规定, 王某)",
     "writes": "legal adverbs and terms (legally, lawful, statutory, unlawful)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " petition",
      " exempt",
@@ -1336,7 +1336,7 @@
      " understands"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " petition",
      " legally",
@@ -1446,7 +1446,7 @@
     "fires": "scientific-process nouns in methods text (literature, room temperature)",
     "writes": "money, business and career words (earnings, CEO, salary)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " insiders",
      " billionaire",
@@ -1538,7 +1538,7 @@
      "Vintage"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " coaching",
      " career",
@@ -1648,7 +1648,7 @@
     "fires": "titles of nobility in 'Earl of', 'Duke of', 'Prince'",
     "writes": "royalty, monarchy and court (palace, throne, emperor)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "殿下",
      "陛下",
@@ -1740,7 +1740,7 @@
      "\tstate"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "殿下",
      " palace",
@@ -1850,7 +1850,7 @@
     "fires": "'as' after 'with pytest.raises' or 'assertRaises' in Python tests",
     "writes": "closing quotes and 'to' before a quoted phrase in prose"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "[to",
      "quate",
@@ -1942,7 +1942,7 @@
      "来临"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "quate",
      "[to",
@@ -2052,7 +2052,7 @@
     "fires": "word-internal fragments ending in -mes, -ente, -ern (sub-word pieces of longer words)",
     "writes": "question and category-description words (哪些, 对应, 垂直, 分类)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "什么是",
      "】【",
@@ -2144,7 +2144,7 @@
      "外"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "HM",
      "什么是",
@@ -2254,7 +2254,7 @@
     "fires": "opening brackets or parentheses in code and citations",
     "writes": "formal connective words and dashes (including, with, however)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "当时",
      "当时的",
@@ -2346,7 +2346,7 @@
      ",s"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " accompanied",
      " extensively",
@@ -2456,7 +2456,7 @@
     "fires": "closing brackets or parentheses ending a parenthetical aside",
     "writes": "closing parenthesis and question/exclamation punctuation (?), !), ?)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      ".LA",
      "LA",
@@ -2548,7 +2548,7 @@
      "_Field"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "la",
      " La",
@@ -2658,7 +2658,7 @@
     "fires": "the word just before a qualifier or limit, e.g. 'possible', 'time', 'of'",
     "writes": "technical math and LaTeX notation: explicit, invariant, computational, ::="
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "explicit",
      "∼",
@@ -2750,7 +2750,7 @@
      "@register"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "∼",
      "explicit",
@@ -2860,7 +2860,7 @@
     "fires": "axes, vertical/horizontal alignment, and left/top CSS positioning",
     "writes": "randomness and security terms (random, RNG, immunity, cyber)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " RAND",
      "RAND",
@@ -2952,7 +2952,7 @@
      " roster"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " immune",
      " signing",
@@ -3062,7 +3062,7 @@
     "fires": "software setup and initialization in Python/code (initialization, GitHub, MySQL, database init)",
     "writes": "stored files and records (files, database, archives, records)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " cemetery",
      ".db",
@@ -3154,7 +3154,7 @@
      " amazon"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " files",
      " file",
@@ -3264,7 +3264,7 @@
     "fires": "compass directions (south, east, north) in geography",
     "writes": "'in/at a place' phrases (在北京, 在上海, 在中国)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "在里面",
      "在中国",
@@ -3356,7 +3356,7 @@
      " seasons"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "ty",
      "在一个",
@@ -3466,7 +3466,7 @@
     "fires": "warnings and harm-prevention words",
     "writes": "unclear: city, artist and place names"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "天鹅",
      "獲得",
@@ -3558,7 +3558,7 @@
      "illac"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " jaw",
      " Dor",
@@ -3668,7 +3668,7 @@
     "fires": "step numbers and section markers (Step 1:, 1-, Lecture Notes -)",
     "writes": "capitalized noun headings (Syntax, Variables, Constraints, Summary)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " Supplements",
      "acket",
@@ -3760,7 +3760,7 @@
      " Underground"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " Supplements",
      " Echo",
@@ -3870,7 +3870,7 @@
     "fires": "word-internal splits and clause boundaries before 'who' or dashes",
     "writes": "ellipses and trailing quote-dots"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " immunity",
      "_widget",
@@ -3962,7 +3962,7 @@
      "(Return"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "'s",
      "’s",
@@ -4072,7 +4072,7 @@
     "fires": "hedging or generality words (maybe, especially, might, various, anything)",
     "writes": "preventing and replacing verbs (阻止, 替代, 抵制, 对抗)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "(Dialog",
      "抵制",
@@ -4164,7 +4164,7 @@
      "RTL"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "(It",
      "’n",
@@ -4274,7 +4274,7 @@
     "fires": "Classical Chinese poetry characters in verse (墨, 院, 雨, 路, 共)",
     "writes": "credit, drug, and Chinese-name tokens like 当之无愧 and 联手"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      ".flag",
      " shotgun",
@@ -4366,7 +4366,7 @@
      "_bases"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " shotgun",
      " chain",
@@ -4476,7 +4476,7 @@
     "fires": "identifier suffixes and parts of code names in code",
     "writes": "contrastive 'but he/supposedly' and 'asked him' phrases"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "impan",
      "oleon",
@@ -4568,7 +4568,7 @@
      " filings"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " chopped",
      "fone",
@@ -4678,7 +4678,7 @@
     "fires": "unclear: noun in technical or statistical contexts",
     "writes": "routine or repeated-action words (every day, each one)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "驼",
      "_extraction",
@@ -4770,7 +4770,7 @@
      " au"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " Hot",
      " Coffee",
@@ -4880,7 +4880,7 @@
     "fires": "informal lowercase 'i' and casual contractions (i, dont, alot)",
     "writes": "misspellings and informal spellings (alot, seperate, doesnt, whilst)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " atleast",
      "部份",
@@ -4972,7 +4972,7 @@
      " organisation"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " atleast",
      " dont",
@@ -5082,7 +5082,7 @@
     "fires": "opening quote mark or apostrophe before a word in quoted text",
     "writes": "fragments of words inside names and foreign-language tokens"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "èle",
      "nection",
@@ -5174,7 +5174,7 @@
      "吭"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "gie",
      "èle",
@@ -5284,7 +5284,7 @@
     "fires": "first-person casual sentence openers (Anyway, Hmm, my, But)",
     "writes": "ambiguous short tokens: 'been', 'to', 'back' style continuations"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "encer",
      "egan",
@@ -5376,7 +5376,7 @@
      " hn"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "encer",
      "egan",
@@ -5486,7 +5486,7 @@
     "fires": "the '@' or 'for/of/by' linking a name or organization to a role",
     "writes": "students, teachers and travellers as groups of people"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "师生",
      " travellers",
@@ -5578,7 +5578,7 @@
      "zano"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "师生",
      "freeze",
@@ -5688,7 +5688,7 @@
     "fires": "punctuation and path separators inside code, slashes and parts of names",
     "writes": "question-mark and quote closers in JS/regex-like code"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "avascript",
      ">'+",
@@ -5780,7 +5780,7 @@
      "/www"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "avascript",
      " ii",
@@ -5890,7 +5890,7 @@
     "fires": "the word right before a relative clause or pronoun (they, that, which)",
     "writes": "selection and insertion words (seeding, selecting, writing)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " seeding",
      " scattering",
@@ -5982,7 +5982,7 @@
      " allergy"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " scattering",
      " Alpha",
@@ -6092,7 +6092,7 @@
     "fires": "hidden or dark concealment words (暗, 藏, DARK)",
     "writes": "hidden and secret words (hidden, 隐藏, secrets)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "aban",
      "-se",
@@ -6184,7 +6184,7 @@
      "深"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "-se",
      "aban",
@@ -6294,7 +6294,7 @@
     "fires": "syllable fragments inside Chinese words or romanized pinyin, e.g. 'su' in 绥靖",
     "writes": "unclear: scattered proper names and abbreviations"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " Rohingya",
      " Reno",
@@ -6386,7 +6386,7 @@
      " noticeably"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " Reno",
      " ring",
@@ -6496,7 +6496,7 @@
     "fires": "the Chinese character 德 inside names and places (德国, 德生)",
     "writes": "unclear: scattered fragments"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " Lau",
      " attenu",
@@ -6588,7 +6588,7 @@
      "directive"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " Lau",
      " attenu",
@@ -6698,7 +6698,7 @@
     "fires": "'remains to be seen' and 'can be found': a modal/auxiliary before 'be seen' or 'be found'",
     "writes": "possessive pronouns: 'our', 'your', 'his', 'my' (我的, 自己的)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "在我的",
      "在他的",
@@ -6790,7 +6790,7 @@
      " recon"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "在他的",
      "在我的",
@@ -6900,7 +6900,7 @@
     "fires": "regularization and multiplier parameters in code",
     "writes": "unclear: calibration fragments and misc code tokens"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "mente",
      "_except",
@@ -6992,7 +6992,7 @@
      " collapses"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "mente",
      " Spencer",
@@ -7102,7 +7102,7 @@
     "fires": "the word 'digital' in product and platform names",
     "writes": "'defined' and definition/transformation wording"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "defined",
      "定义",
@@ -7194,7 +7194,7 @@
      "公社"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "defined",
      "-defined",
@@ -7304,7 +7304,7 @@
     "fires": "modulus, averaging, halving and taking (mod, %, 取, divide by 2)",
     "writes": "'take' and its forms (take, taking, took, 取出)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "取",
      "Take",
@@ -7396,7 +7396,7 @@
      " took"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "取",
      "Take",
@@ -7506,7 +7506,7 @@
     "fires": "'children/kids/family' words (儿童, 亲子, 家庭房, families)",
     "writes": "'family' words (family, 家庭, 全家)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " family",
      " families",
@@ -7598,7 +7598,7 @@
      " couples"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " family",
      " families",
@@ -7708,7 +7708,7 @@
     "fires": "ships, sea vessels and maritime travel (ship, naval, sail)",
     "writes": "unclear: farming and Jurassic fragments"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "bane",
      " roadside",
@@ -7800,7 +7800,7 @@
      " abs"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "bane",
      " roadside",
@@ -7910,7 +7910,7 @@
     "fires": "numbered conference editions (29th, 47th, 9th) and Chinese summit terms",
     "writes": "unclear: organization and booth words (组织, booth, 作)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "usband",
      " myfile",
@@ -8002,7 +8002,7 @@
      " midst"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "usband",
      " myfile",
@@ -8112,7 +8112,7 @@
     "fires": "wildlife, zoos, safari and African animal migration",
     "writes": "African place names and Africa-related words"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      " African",
      " african",
@@ -8204,7 +8204,7 @@
      " Readers"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " African",
      " african",
@@ -8314,7 +8314,7 @@
     "fires": "tokens before a value noun (amount, value, score)",
     "writes": "the noun 'value' and countable objects (value, price, widgets)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "(value",
      "\tvalue",
@@ -8406,7 +8406,7 @@
      "Some"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      " value",
      "(value",
@@ -8516,7 +8516,7 @@
     "fires": "numeric/code operands and arithmetic in code (PI, volume, digit, 8, number)",
     "writes": "code operators and tokens: =, ++, ), ]:, assignment and call syntax"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      ")->",
      "独立",
@@ -8608,7 +8608,7 @@
      " unhealthy"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      ")->",
      "独立",
@@ -8718,7 +8718,7 @@
     "fires": "colon or emoticon ending a casual clause, e.g. :) or :-)",
     "writes": "colon or exclamation before a line break"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      ":",
      ",",
@@ -8810,7 +8810,7 @@
      ".\"\n\n"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      ":",
      ":\n",
@@ -8920,7 +8920,7 @@
     "fires": "long wavy or flowing descriptors (wavy, long, sin)",
     "writes": "-ize and -ization suffixes"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "izes",
      "izing",
@@ -9012,7 +9012,7 @@
      "PLICIT"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "izes",
      "_vc",
@@ -9122,7 +9122,7 @@
     "fires": "rare Chinese/Korean character fragments and visual-art texture words (灰, 淡, 绘画)",
     "writes": "unclear: scattered names and food/cooking words (chef, bill)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "chef",
      "Chef",
@@ -9214,7 +9214,7 @@
      "fur"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "chef",
      "Chef",
@@ -9324,7 +9324,7 @@
     "fires": "astronomy and galaxy terms (galaxy, Lowell, from, the)",
     "writes": "unclear: scattered word fragments"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "碳",
      " disturbed",
@@ -9416,7 +9416,7 @@
      " substitute"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "碳",
      " disturbed",
@@ -9526,7 +9526,7 @@
     "fires": "identifier fragments like 'Conf', 'QUAL', 'DIVER' in code",
     "writes": "power, energy, capacity nouns (plural)"
    },
-   "record": {
+   "whole": {
     "write_R_z": [
      "进口",
      "uliar",
@@ -9618,7 +9618,7 @@
      ".standard"
     ]
    },
-   "shifted": {
+   "penultimate": {
     "write_R_z": [
      "进口",
      "uliar",

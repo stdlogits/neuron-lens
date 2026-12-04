@@ -15,32 +15,33 @@ random neuron's read from the same layer. Medians over the random picks (64 pole
 
 | layer | logit lens | J-lens | R-lens | control |
 |---|---|---|---|---|
-| L0 | 0.08 | 0.37 | 0.33 | −0.01 |
-| L4 | 0.09 | 0.37 | 0.45 | 0.00 |
-| L8 | 0.12 | 0.39 | 0.49 | 0.01 |
-| L12 | 0.25 | 0.57 | 0.65 | −0.02 |
-| L16 | 0.36 | 0.66 | 0.74 | 0.01 |
-| L20 | 0.59 | 0.81 | 0.87 | 0.01 |
-| L24 | 0.83 | 0.92 | 0.95 | 0.00 |
-| L28 | 0.90 | 0.96 | 0.97 | −0.01 |
-| L32 | 0.94 | 0.98 | 0.99 | −0.01 |
+| L0 | 0.08 | 0.37 | 0.33 | −0.03 |
+| L4 | 0.09 | 0.37 | 0.42 | −0.01 |
+| L8 | 0.12 | 0.39 | 0.48 | 0.01 |
+| L12 | 0.25 | 0.57 | 0.62 | −0.03 |
+| L16 | 0.36 | 0.66 | 0.73 | 0.02 |
+| L20 | 0.59 | 0.81 | 0.84 | 0.00 |
+| L24 | 0.83 | 0.92 | 0.92 | 0.00 |
+| L28 | 0.90 | 0.96 | 0.96 | −0.01 |
+| L32 | 0.94 | 0.98 | 0.97 | −0.01 |
 
 ![Lens reads against steering and ablation](../figures/07_steering.png)
 
 - **A read of one write vector, with no forward pass, predicts what adding it does downstream.** The R-lens reaches
-  0.45-0.50 at L4-L8, 0.65-0.75 at L12-L16 and 0.9 or more from L22; controls stay within ±0.04.
-- **The R-lens leads the J-lens from L4 to L23** by 0.03-0.13 (L7: 0.50 against 0.37), and in top-10 overlap. The J-lens
-  leads at L0, they tie at L1-L3 and converge from L24. The logit lens, which ignores the later layers, trails until
-  about L20.
-- **Nearly every pole has a specific effect when amplified.** From L5, 94-100% of random poles' writes predict their own
-  steering effect (r past 0.24, the 99th percentile of mismatched pairs pooled over layers), against 0-6% of mismatched
-  pairs. L1-L3 are lower (32-58% of the poles that fire pass; median r 0.08 at L1 and 0.14 at L2) because their poles
+  0.42-0.48 at L4-L8, 0.62-0.73 at L12-L16 and 0.9 or more from L23; controls stay within ±0.04.
+- **The R-lens leads the J-lens from L3 to L17** by 0.02-0.13 (L7: 0.48 against 0.37), and in top-10 overlap to L24.
+  The J-lens leads at L0, they tie at L1-L2, and they converge from L18; from L29 the J-lens, which runs through the last
+  block as steering does, leads by 0.01-0.02 (§30). The logit lens, which ignores the later layers, trails until about
+  L20.
+- **Nearly every pole has a specific effect when amplified.** From L5, 95-100% of random poles' writes predict their own
+  steering effect (r past 0.20, the 99th percentile of mismatched pairs pooled over layers), against 0-3% of mismatched
+  pairs. L1-L3 are lower (37-63% of the poles that fire pass; median r 0.09 at L1 and 0.14 at L2) because their poles
   barely fire, so their doses are tiny.
-- **Named concept poles show the R-lens's largest leads:** L8 n5315 − ("nature") at r 0.60 against 0.14 for the J-lens
+- **Named concept poles show the R-lens's largest leads:** L8 n5315 − ("nature") at r 0.57 against 0.14 for the J-lens
   (at 4×); steering it raises ` trees`, ` vegetation`, ` gardens` and 植物, while the J-lens reads its write as brackets.
   Named poles are otherwise no more readable than random ones.
 - **Ablation where a pole fires** (zeroing the neuron at its peak in its first 8 top documents) agrees far less before L21
-  (r under 0.15 to L16, 0.87 at L32), and the lenses tie there. §4 explains why.
+  (r under 0.15 to L16, 0.86 at L32), and the lenses tie there. §4 explains why.
 
 **Limits.** 16 held-out DCLM documents of 64 tokens, the lens corpus's source (the chat lens ties, §1). Pearson r over
 100k tokens is dominated by small changes; the top-10 overlap complements it. bf16 rounds weak poles' writes partly away,
@@ -55,7 +56,7 @@ context. How much of what a write does can one firing show?
 
 **The token after a firing is a narrow test of a write.** For every pole, §8 scores whether its write read promotes the
 tokens that follow its top firings. Before L22, 1-4% of poles do (net of chance); from L23 it rises to 31-32% at
-L28-L29, and is 17-25% at L32-L35, where suppression takes over (§5). The same write reads predict steering for 94-100%
+L28-L29, and is 17-25% at L32-L35, where suppression takes over (§5). The same write reads predict steering for 95-100%
 of poles from L5 (§3). One read, two results: the difference is in what each test asks.
 
 ![Amplified against in context](../figures/08_amplified_vs_in_context.png)
@@ -370,7 +371,7 @@ Shares of poles passing at 5% FDR, band means over layers; net of chance in brac
   L28-L29 (30-31% net), and the part of a write off what the neuron reads holds nearly as well there: `write_orth_R`
   passes for 23% of L28-L35's poles, against 27% for the whole write (§6).
 - **The token after a firing is a narrow target for a write.** A write read that misses it can still predict the pole's
-  steering effect, as 94-100% do from L5 (§3), and before L21 a pole's firings don't predict each other (§4).
+  steering effect, as 95-100% do from L5 (§3), and before L21 a pole's firings don't predict each other (§4).
 - **The token under a firing is a narrow target for a read.** An R-lens read reads forward: L30 n7004 + fires on ` play`
   and reads *role*, and L30 n2003 + fires on ` is` and ` way`, before ` too`, and reads *too*. And the token is rarely what
   drives the firing: the embedding's direct share of an activation is under 0.5% from L7, the rest coming through heads

@@ -174,9 +174,43 @@ From L16 the two mostly share 5-9 of their top 12.
   at the penultimate layer). It also narrows the 8B's forward reads to specific associates (` cancer` → `leukemia`,
   `chemotherapy` where the penultimate map reads `health`, `medical`).
 
-**Limits.** One model so far; the lenses of record are refitted to the penultimate layer for every model, and the same
-comparison on the larger ones goes here. Some of `read_R`'s gain may be the language shift where a pole's drivers are
-English; the reads that turn legible are not that. The S-lens is unchanged (seeded at the embeddings); an S-lens seeded
+**On Qwen3-8B** (36 layers; the penultimate lens `--layers 35`), the same comparison, with `read_R` under the read
+metric `S # Q⁻¹` in both arms, bands as the 8B's summaries cut them, and 24 sampled poles read by eye
+(`data/summary/reads_at_firings_qwen3-8b{-whole,}`, `causal_lens_ends_qwen3-8b`, `lens_ends_qwen3-8b`,
+`lens_ends_sample_qwen3-8b.json`):
+
+| test | L0-L3 | L4-L8 | L9-L20 | L21-L35 |
+|---|---|---|---|---|
+| `read_R` names the pole's exact drivers (share at 5% FDR) | 0.11 → 0.15 | 0.22 → 0.31 | 0.23 → 0.27 | 0.30 → 0.33 |
+| `write_R` promotes what follows a firing (share at 5% FDR) | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.01 | 0.19 → 0.24 |
+| steering at 1×, median over layers of the median r (§3) | 0.22 → 0.24 | 0.47 → 0.46 | 0.71 → 0.70 | 0.97 → 0.96 |
+| Han characters in `write_R_z`'s top 16 (kept tokens: 0.20) | 0.25 → 0.06 | 0.32 → 0.11 | 0.34 → 0.14 | 0.24 → 0.20 |
+
+- **The factoring holds:** the composite sits 0.5-7.4% from the whole-model lens, closest late, and the penultimate
+  lens 20-36%.
+- **`read_R` gains at every layer but two** (L1 ties, L32 drops 0.30 → 0.28), most at L3-L5 (0.07-0.24 → 0.17-0.38).
+  `write_R`'s gain again sits where the motor band starts: L23-L25, 0.06-0.10 → 0.16-0.19 of poles.
+- **Steering is within 0.04 at every layer**, the penultimate lens trailing by 0.01-0.03 from L15 to L34; pooled,
+  0.24 → 0.20 of poles at 1× and 0.30 → 0.28 at 4× (the logit lens: 0.08 and 0.09).
+- **Only the contrastive write reads lean to Chinese.** `write_R_z` holds 0.20-0.36 Han under the whole-model lens and
+  0.04-0.24 under the penultimate one. `read_R` and `read_R_z` hold the same under both (`read_R_z` 0.14-0.26, near the
+  kept tokens' 0.20), unlike the 1.7B's `read_R_z`, so `read_R`'s gain here is not a language shift.
+- **By eye the two differ less than in the 1.7B.** From L20 a sampled pole's two `write_R_z` lists share 4-8 of their
+  top 8 (before L16, 0-2); `read_R_z` shares 4-8 throughout. Where the earlier reads differ, the whole-model one often
+  puts a concept partly in Chinese and the penultimate one reads it in English; poles that read as noise under one mostly
+  read as noise under the other. One goes the other way: a concept in Chinese under the whole-model lens, fragments under
+  the penultimate.
+
+| pole (fires on) | `write_R_z`, whole-model | penultimate |
+|---|---|---|
+| L8 n5271 − (imperative `see`, `hear`) | hearing, Seeing, 玹, 听到, tie, 能看到, Hear | hearing, hear, vision, See, heard, Seeing, tied |
+| L20 n1228 + (blanks, postponed and optional items) | 独立, 即使, independents, 獨立, Independ, 非, 不只是 | independent, independents, Independ, 独立, independ, 獨立, 即使 |
+| L23 n2816 + (comparatives before `than`) | 莫过于, 足够, 不算, 还算, resent, ossed, fairly | 足够, fairly, 莫过于, Quite, Enough, 不算, 够 |
+| L16 n4339 − (academic degrees, theses) | 之人, 个体, 第一百, 汝, 营, 未成年人, 发起 | Hu, Innoc, Portable, Hercules, Purs, Scre, 之人 |
+
+**Limits.** Two models, one family; the lenses of record are refitted to the penultimate layer for every model, and
+this comparison on another family goes here. In the 1.7B some of `read_R`'s gain may be the language shift where a
+pole's drivers are English; the reads that turn legible are not that, and in the 8B `read_R` gains with no shift. The S-lens is unchanged (seeded at the embeddings); an S-lens seeded
 at layer 1 and read against each token's mean residual there was tested beside it and not adopted (its gains rest mostly
 on that basis, and the footprints of every S read would need it).
 

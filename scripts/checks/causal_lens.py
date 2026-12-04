@@ -25,7 +25,7 @@ reproduces on its own. ``measure`` saves its progress every ``--save-minutes`` a
 seen 5+ times in the activation corpora) and the top-10 overlap, per layer and lens. The control
 pairs each pole's vectors with the read of the next random neuron of the same layer: what any
 write of that layer shares (the common mode). A pole's read **predicts** a target when its r passes
-the 99th percentile of the control's, pooled over layers (§3: from L5, 94-100% of random poles' writes
+the 99th percentile of the control's, pooled over layers (§3: from L5, 95-100% of random poles' writes
 predict their 1× steering); the per-layer share of poles that do, and of control pairs (chance).
 The per-layer medians and shares use the random picks only; the named poles are listed one by one.
 
