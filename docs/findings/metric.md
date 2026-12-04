@@ -79,8 +79,9 @@ were junk while its write reads were fine.
     on Qwen3-1.7B; the write and S tests, which the metric doesn't touch, are unchanged.
   - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
     attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`, and
-    `qk_self_R`'s query, the unembedding's covectors pulled back. For that query it separates duplicate-token heads a
-    little better: on Qwen3-8B under the penultimate lens, AUROC 0.73 against 0.68 with `σ ⊙ w`'s.
+    `qk_self_R`'s query, the unembedding's covectors pulled back. For that query it separates duplicate-token heads as
+    well or a little better under the penultimate lens: AUROC 0.73 against 0.68 with `σ ⊙ w`'s on Qwen3-8B, 0.96-0.97
+    against 0.93-0.94 on Pythia 1B and 1.4B, 0.95 both ways on Pythia 410M.
 - **Vectors against footprints: the lens's polar factor.** `write_S` sets a write, a vector, against the S-lens's token
   footprints `K ē_v`, vectors too: which input token would put the write there. That is an inverse problem, and the
   transpose (`ē_v · Kᵀ w`, the Euclidean read) answers it only where `K` doesn't stretch. A ridge inverse,
