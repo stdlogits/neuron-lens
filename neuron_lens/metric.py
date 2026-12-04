@@ -11,14 +11,14 @@ per-coordinate ``s²`` that moves with the units keeps the read free of them: ``
 with ``σ`` the residual's standard deviation per coordinate where a norm reads it (``x / rms``, over the lens corpus,
 ``02_fit.py --lens scale``) and ``γ`` that norm's weight: in the norm's frame, the read row times the residual's
 scale (``σ ⊙ w`` for a neuron's row ``w``), between the row itself (``w / γ``, which needs a floor where ``γ ≈ 0``) and
-the diagonal Haufe pattern (``σ² γ ⊙ w``). Findings §15 compares them. A length the model takes itself stays
+the diagonal Haufe pattern (``σ² γ ⊙ w``). Findings §29 compares them. A length the model takes itself stays
 Euclidean: every RMSNorm divides by the raw basis's rms (a QK footprint's size, a write's energy at the final norm).
 
 A read that sets a vector against vectors, a write (or the residual, or a head's output) against the S-lens's token
 footprints ``K ē``, asks which input token would put it there: an inverse problem, which the transpose (``ē · Kᵀ w``,
 Euclidean) answers only where ``K`` doesn't stretch. ``polar(K)`` takes the midpoint between the transpose and the
 inverse, ``ē · Kᵀ (K Kᵀ)^-½ w = (U ē) · w`` with ``K = (K Kᵀ)^½ U``: the footprints with the lens's stretch removed,
-by its nearest rotation ``U``. Of the powers ``(K Kᵀ)^-p``, ``p = ½`` reads best on both models (findings §15).
+by its nearest rotation ``U``. Of the powers ``(K Kᵀ)^-p``, ``p = ½`` reads best on both models (findings §29).
 
 A covector fed to the R-lens (a neuron's read row: ``read_R``; a router's, a gate's) becomes a vector through the R-lens's
 own polar factor taken in the residual's metric, ``v = G c`` with ``G = S # Q⁻¹ = S^½ (S^½ Q S^½)^-½ S^½``
@@ -27,7 +27,7 @@ readout Gram, ``W̄`` the centred kept unembedding times the final norm's scale.
 read through, as ``polar`` does a write under the S-lens: each read takes its lens's polar factor in the frame its
 direction is born in (a write in the raw residual, a read row in the norm's). Over ``v = s² ⊙ c`` it reads more of what
 a pole's drivers name early and mid-depth and gives the same lists late; without ``S`` (``Q^-½`` in the raw basis)
-it reads nothing on Gemma 4, whose coordinate scales span orders of magnitude (findings §15).
+it reads nothing on Gemma 4, whose coordinate scales span orders of magnitude (findings §29).
 
 Points, each the input of a norm that reads the residual: ``in`` ``[L + 1, d]``, layer ``L``'s input (its input norm;
 ``in[L]`` for the last index is the final norm's input, the last layer's output), so layer ``L``'s output is
@@ -41,7 +41,7 @@ from neuron_lens import anatomy, arch
 from neuron_lens.paths import FITS
 
 TINY = 1e-12
-FLOOR = 0.1  # polar: K Kᵀ's eigenvalues floored at this share of their mean, which keeps the lens's null space out (§15)
+FLOOR = 0.1  # polar: K Kᵀ's eigenvalues floored at this share of their mean, which keeps the lens's null space out (§29)
 
 
 def fit_name(model_id: str) -> str:

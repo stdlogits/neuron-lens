@@ -584,10 +584,10 @@ what a unit applies to the residual). A covector read through the R-lens (a neur
 token row used as a query) goes through `scale.pt` first, `v = (σ / |γ|) ⊙ c` with `γ` the weight of the norm that
 reads that point: for a neuron, its raw rows times the residual's scale. The raw basis carries a unit per coordinate
 (Gemma 4's coordinate scales span 80-1,600×, Qwen3-8B's 3-6×), and fed in as it is, a read row lands on the few
-coordinates where the residual barely moves (§15). A vector set against the S-lens's token footprints (a write in
+coordinates where the residual barely moves (§29). A vector set against the S-lens's token footprints (a write in
 `write_S`, a head's output in `ov_S`, the residual at a pole's firings in `before_S`, `mlp_S`) meets them through the
 lens's nearest rotation: with `K = (K Kᵀ)^½ U`, the read is `w · U ē`, the footprints with the lens's stretch removed,
-which asks which input token would put the vector there (§15).
+which asks which input token would put the vector there (§29).
 {ladder_text(f, ladder)}{others_text(others)}
 ## Definition
 
@@ -650,7 +650,7 @@ neurons at L2-L16, but reads the same concepts and predicts steering within 0.04
 
 ## Which lens to use where
 
-Measured on the models' neurons and heads (§3, §7, §10, §15, §16):
+Measured on the models' neurons and heads (§3, §7, §10, §15, §16, §29):
 
 - **The R-lens predicts what steering a neuron does.** Correlated with the measured change in
   log-probabilities when a neuron's write is added at about its typical activation, the R-lens read of

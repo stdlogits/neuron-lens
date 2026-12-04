@@ -11,7 +11,7 @@ row to the R-lens goes through the R-lens's polar factor in the residual's metri
 ``v = (S # Q⁻¹) c``, ``S = diag(σ / |γ|)`` the norm's frame, ``Q`` the lens's readout Gram), which keeps the read free
 of the units each residual coordinate carries and whitens it under the lens; one that sets a vector against the
 S-lens's footprints goes through the S-lens's polar factor (``metric.polar``: ``w · U ē``, the footprints with the
-lens's stretch removed), which asks which input token would put it there (findings §15).
+lens's stretch removed), which asks which input token would put it there (findings §29).
 
 **Neurons** (``neurons/reads/L<layer>.parquet``), no forward pass:
 
@@ -19,13 +19,13 @@ lens's stretch removed), which asks which input token would put it there (findin
   (``_val``: probabilities; the logit lens at the last layer);
 - ``write_S``: the write against the S-lens's footprints at the layer's output, tokens ``v`` by
   ``±w · U (e_v − ē)``, ``K^out_L = (K Kᵀ)^½ U`` (``metric.polar``): the input tokens whose footprint the write
-  imitates (legible to about L8 in Qwen3-8B, where early neurons write back the tokens they detect; §7, §8, §15);
+  imitates (legible to about L8 in Qwen3-8B, where early neurons write back the tokens they detect; §7, §8, §29);
 - ``write_orth_R``, ``write_orth_S``: the same of the write minus its parts along the neuron's gate and up
   patterns, so that neither row reads it (``neurons.orthogonal_write``), what it adds beyond anything it reads (§6);
 - ``read_R``: the read covector ``c = â ± b̂`` (gate and up rows times the MLP input norm's weight, each at
   unit length in the metric; the up row alone, ``∓b̂``, for the poles on SiLU's negative lobe, ``acts``'
   ``neg_lobe`` past a half, §7) as a vector, ``(S # Q⁻¹) c`` (``metric.read_metric``, each row at unit length in it),
-  through the R-lens from the layer's MLP input (``J^mid_L``): what the residual says when it drives the pole (§15);
+  through the R-lens from the layer's MLP input (``J^mid_L``): what the residual says when it drives the pole (§29);
 - ``read_S``: the read covector through the S-lens to the MLP input, ``c · K^mid_L (e_v − ē)``:
   input tokens that drive the pole (legible at L0-L8);
 - weights: ``w_norm`` (``‖W_down[:, n]‖``), ``cos_gate_up``, ``cos_write_gate``, ``cos_write_up`` (cosines in the metric
@@ -58,7 +58,7 @@ MLP input (``neuron_lens.heads``).
   in what the head makes the model say when it reads ``v``; the tokens it copies most, and
   ``ov_R_neg`` those it suppresses most. ``ov_S``: the same against the S-lens's footprints at the MLP input
   through its polar factor, as ``write_S``: whether the write makes the residual look as if ``v`` were there (the
-  record through L8; §10, §15).
+  record through L8; §10, §29).
   ``ov_R_copy``, ``ov_S_copy``: Elhage et al.'s copying score Σλ/Σ|λ| of each map (§10);
 - ``qk_S``: the QK map, ``q̃ᵀ R̄ k̃`` with the q/k norms' true derivative averaged over positions (without q/k
   norms, GPT-NeoX: the input norm's, which the scores read as the lenses do) and RoPE averaged over the head's own attention offsets (``06_activations.py``'s statistics),
@@ -249,7 +249,7 @@ def neurons(layers: list[int], dev) -> None:
         put(cols, "write_R", keep[by_sign(r["ids"])], by_sign(r["probs"]))
         put(cols, "write_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]))
         K = K_out[layer].to(dev)
-        PK = metric.polar(K) @ K  # [d, d_in]: the footprints' rotation, U (§15)
+        PK = metric.polar(K) @ K  # [d, d_in]: the footprints' rotation, U (§29)
         sw = wd.T @ PK  # [f, d_in]: each write as a covector on the embeddings
         s = s_tops(sw / sw.norm(dim=1, keepdim=True), emb, SIGNS, TOP)
         for kind, name in (("raw", "write_S"), ("z", "write_S_z")):

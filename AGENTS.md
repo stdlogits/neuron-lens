@@ -2,8 +2,9 @@
 
 Notes for coding agents and contributors: how the repo is put together and the points that are easy to miss from the
 code alone. [README.md](README.md) is the overview (its Reproducing section has the pipeline's commands and costs),
-[docs/design.md](docs/design.md) the methods and each model family's differences, [docs/findings.md](docs/findings.md)
-the results and their limits, and [docs/for-ai-assistants.md](docs/for-ai-assistants.md) the outward-facing summary.
+[docs/design.md](docs/design.md) the methods and each model family's differences, [docs/findings/](docs/findings/README.md)
+the results and their limits (an index and a document per topic), and
+[docs/for-ai-assistants.md](docs/for-ai-assistants.md) the outward-facing summary.
 The findings are the place to look before saying what a neuron or a lens does.
 
 ## What this is
@@ -119,9 +120,12 @@ refuses what the components don't cover. DeltaNet models fit their lenses on lon
   `_R` / `_S`), each modality gets a table, and every model has the same columns and file names. `catalog.TOP` is the
   length of every stored ranked list.
 - **Estimator changes** pass every file in `tests/`. CI runs them on CPU as a signal, not a gate.
-- **Findings section numbers are stable,** since docstrings, figure footers and the Hub cards cite them; a new result
-  folds into its section or goes at the end. Findings record what was measured (setup, results with controls, limits),
-  without dates, run costs or earlier versions; compact outputs go in `data/summary/`, figures through `11_figures.py`.
+- **Findings section numbers are global and stable,** since docstrings, figure footers and the Hub cards cite them as
+  "findings §N", naming no document; `docs/findings/README.md` maps each number to its document. A new result folds
+  into its section or takes the next free number, in the document it belongs to; a number is never reused, and a
+  section that leaves the repo keeps its row in the index, saying where it went. Findings record what was measured
+  (setup, results with controls, limits), without dates, run costs or earlier versions; compact outputs go in
+  `data/summary/`, figures through `11_figures.py`.
 
 ## Running and releasing
 

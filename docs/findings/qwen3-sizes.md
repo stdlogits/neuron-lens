@@ -1,0 +1,221 @@
+# Across Qwen3's sizes
+
+One of the [findings](README.md), whose index lists every section by number and defines the terms used here.
+
+Nine more Qwen3 models, 0.6B to 14B, post-trained and base: which reads change with size (§19), and why the family is
+three lineages rather than five sizes (§20).
+
+### §19. The Qwen3 family: what changes with size
+
+**Setup** (`scripts/catalog_queue.sh` on two H100s, Qwen3-8B's stages and precision). Nine more catalogs: the post-trained
+Qwen3-0.6B, 1.7B, 4B and 14B, and the bases 0.6B, 1.7B, 4B, 8B and 14B (Qwen's dense bases go up to 14B). Each model has
+its own R-lens, S-lens and scale, fitted on the same 1,000 DCLM documents as Qwen3-8B's (split-half 0.06 or less at every
+layer of every one), and its catalog covers the same 63,990 activation documents (a base renders the chat slice with its
+post-trained sibling's template). Steering is §3's protocol through each model's own R-lens (`checks/causal_lens.py`: 32
+random neurons a layer, 16 contexts of 64 tokens, 1× `act_top`); the reads are tested at the firings as in §8
+(`checks/reads_at_firings.py`), as shares of the poles that fire (not near-silent) past the mismatched pairs' 99% point,
+net of theirs. Models are compared by quarter of relative depth. Depth and width grow together in this family: 0.6B and
+1.7B have 28 layers (1,024 and 2,048 wide), 4B and 8B 36 (2,560 and 4,096), 14B 40 (5,120). And the five are three
+lineages: the 0.6B and the 4B are pruned from the 1.7B and the 8B (§20), so a pair of equal depth sets a pruned model
+beside its parent, and a comparison between 28 and 36 layers crosses lineages too.
+
+Post-trained models, by quarter (Q1 / Q2 / Q3 / Q4):
+
+| model | `read_S` names the firing token | `read_R` names the drivers | `write_R` promotes the next token | steering r (median) | near-silent poles, Q1 |
+|---|---|---|---|---|---|
+| 0.6B | .60 / .23 / .18 / .23 | .37 / .33 / .31 / .34 | .02 / .02 / .09 / .24 | .62 / .80 / .90 / .99 | .00 |
+| 1.7B | .57 / .25 / .19 / .16 | .15 / .21 / .26 / .19 | .02 / .01 / .08 / .29 | .49 / .73 / .90 / .99 | .01 |
+| 4B | .40 / .08 / .08 / .05 | .15 / .19 / .21 / .27 | .02 / .02 / .08 / .24 | .40 / .65 / .87 / .98 | .14 |
+| 8B | .32 / .04 / .05 / .02 | .09 / .16 / .23 / .23 | .03 / .02 / .07 / .24 | .36 / .66 / .90 / .99 | .19 |
+| 14B | .43 / .05 / .04 / .02 | .10 / .17 / .22 / .28 | .03 / .02 / .07 / .23 | .31 / .58 / .87 / .98 | .20 |
+
+- **The S-lens's input reads fall between 28 and 36 layers.** Past the first quarter it names the firing token for 16-25%
+  of the 28-layer models' firing poles and 2-8% of the 36- and 40-layer models'. At 28 layers width changes little (0.6B
+  and 1.7B within 0.07 of each other in every quarter); at 36 the wider 8B sits below the 4B (0.02-0.05 against
+  0.05-0.08); the 14B, 4 layers deeper and 1,024 wider, matches the 8B. This suggests depth first, then a floor, but five
+  sizes that grow in both can't separate the two, and the step from 28 to 36 layers is also a step from the 1.7B's lineage
+  to the 8B's (§20). The 14B, a lineage of its own, is the one independent check of it.
+- **The R-lens's input reads hold.** In the last quarter it names the drivers of 19-34% of firing poles at every size. The
+  input side turns to it (the first layer where its read passes for as many firing poles as the S-lens's, on three-layer
+  medians, and keeps doing so on half the layers after) at about a quarter of the depth: L7 of 28 (0.6B), L10 of 28
+  (1.7B), L10 of 36 (4B), L9 of 36 (8B, §7), L10 of 40 (14B).
+- **Late writes read the same at every size.** The write's R-lens read promotes what follows the firings for 23-29% of
+  firing poles in the last quarter, and steering's median r is 0.87-0.90 in the third quarter and 0.98-0.99 in the last.
+- **Early writes are less legible in larger models.** The first quarter's median steering r falls at every step in size,
+  0.62, 0.49, 0.40, 0.36, 0.31 (second quarter 0.80, 0.73, 0.65, 0.66, 0.58), and the first layer from which it stays at
+  0.35 or more moves from L0 (both 28-layer models) to L3 (4B), L4 (8B) and L7 (14B).
+- **Near-silent poles appear at 36 layers** (§2): 1% or less of the 28-layer models' first-quarter poles, 14%, 19% and 20%
+  of the 4B's, 8B's and 14B's, none later at any size. The 4B's are the 8B's, kept through its pruning (§20).
+- **Fewer one-token detectors.** Poles with a third of their top firings on one token, of the first quarter's firing
+  poles: 0.40, 0.35, 0.35, 0.33, 0.29. These are the poles the S-lens reads best, so their decline accounts for part of its
+  drop.
+- **Heads read less with size** (uncorrected p ≤ 0.05, 5% by chance; §11). In the last quarter the OV read promotes what
+  follows the query for 45%, 44%, 40%, 41% and 37% of heads, and the QK read names the attended token for 32%, 31%, 27%,
+  24% and 22%.
+- **What drives a pole** (`sources`, §12) splits between earlier neurons and heads alike at every size: neurons carry
+  54-59% of it on average from L4 through the third quarter (36-76% by layer) and 76-82% in the last quarter.
+
+**The bases read like their siblings, but for a null.** On the S-lens's reads, steering and near-silent poles they match
+within 0.03, and the write's next-token read trails a little (last quarter 0.19-0.24 against 0.23-0.29). The R-lens input
+read seems to trail at every size: last quarter 0.19 against 0.34 (0.6B), 0.11 against 0.19 (1.7B), 0.14 against 0.27
+(4B), 0.09 against 0.23 (8B), 0.21 against 0.28 (14B), so their input side would turn to the R-lens later, and the
+1.7B-Base's never (by quarter its R-lens read passes for 6-16% of firing poles, its S-lens read for 18-58%). The gap is in
+the test's null, not in the reads:
+- Swapping read rows between a model and its base moves `read_R`'s share by 0.01 at most; swapping the R-lens moves all of
+  it, through its Jacobian in the 8B (the base's Jacobian with the post-trained unembedding scores close to the base) and
+  in the 4B's last quarter, while the 4B's readout, its tied embedding, carries most of it earlier.
+- `reads_at_firings.py` scores each pole against a null pooled over its layer's mismatched pairs, and the base's lens widens
+  that null with a few promiscuous reads: the 1% of poles that score highest on other poles' drivers (through the
+  8B-Base's lens, mostly frequent function words across scripts such as `在`, `对`, `に`, `を`, tabs and single capitals)
+  hold 53-81% of the null's 99%-point exceedances by quarter, against 34-60% through the post-trained lens, and lift that
+  point from 1.2-1.5 to 1.6-2.4.
+- Held to a null of its own (its score on its drivers against its score on 16 other poles'), a pole passes as often through
+  either lens:
+
+  | model, `read_R` | pooled null, by quarter | own null, by quarter |
+  |---|---|---|
+  | 8B, its lens | .06 / .16 / .25 / .25 | .29 / .36 / .41 / .61 |
+  | 8B, its base's lens | .03 / .03 / .13 / .07 | .35 / .37 / .42 / .62 |
+  | 4B, its lens | .13 / .20 / .23 / .33 | .40 / .36 / .38 / .59 |
+  | 4B, its base's lens | .07 / .10 / .17 / .13 | .44 / .37 / .38 / .61 |
+
+  The 8B-Base's own drivers give the same shares within 0.01. So post-training doesn't line up what neurons read with what
+  the model says, or change how well a base's R-lens names a pole's drivers; it makes a few of the lens's reads less
+  promiscuous. The logit lens on read directions (the identity in place of the Jacobian) has the 8B's narrowest null (a
+  99% point of 0.85-1.13) but passes fewer poles against their own in both models (.16 / .31 / .34 / .55 in the 8B).
+
+**What post-training changed** (`checks/post_training.py`: Qwen3-8B and Qwen3-4B against their bases, weights only, each
+model's lenses of record; post-training keeps the neurons' indices). Every matrix moves by 5-11% of its norm in the 8B and
+6-13% in the 4B, the norms by 6% or less and the final norm by 0.3-0.4%; the embedding and unembedding by 7% and 9% (the
+4B's, tied, 12%). The change is spread out: `ΔW_down`'s participation ratio is 824-2,506 of the 8B's 4,096 dimensions
+(664-1,667 of the 4B's 2,560), its top direction 0.2-2.6% of it. Neurons keep their directions (write and read cosines
+0.991-0.998), and a write's R-lens top 10 keeps 4-5 of its tokens at L0-L3 and 7-9 in the last quarter (medians). The
+clearest directions of `ΔW_down`, read through the post-trained R-lens from L12 on, are questions (`?`, `吗`), hedges
+(`maybe`, `perhaps`, `也许`, `可能`), contrast (`但`, `but`), consequence (`因此`, `thus`) and explanation (`也就是说`,
+`例如`), in both models; the 4B adds `Wait` (L34), `Let` and `让我们` (L29) and the chat template's `<think>` and
+`<|im_start|>` (L31-L33). That suggests the style of the models' reasoning traces; a direction's sign isn't fixed (both
+ends are listed), and each holds about 1% or less of a layer's change past L3. Through the end-to-end lens, what each token makes the
+model say moves more than the rows themselves, most of it from Chinese tokens to English ones (§28).
+
+**Limits.** One family, five sizes in three lineages (§20), and depth and width grow together; quarters average layers of
+different roles; the shares are token-level (§8), not judgments of coherence; the post-trained models' labels are checked
+for firing only (§13), and the bases have none. Every lens was fitted on 1,000 documents whatever the model's size. At
+L1-L3, a few firings with near-zero gate or `up` dominate `sources`' layer means (a share's worst error reaches 533 at the
+4B-Base's L2), so the sources bullet starts at L4. The pooled null's shares depend on its tail, which a few promiscuous
+reads lift, so a comparison between lenses or models on them can move under a null per pole; only `read_R` between the
+bases and their siblings was checked. The weight diff covers two sizes, reads the MLPs' writes and no heads, and uses the
+post-trained model's lobe signs and near-silent poles for its base. Compact outputs are
+`data/summary/{reads_at_firings,causal_lens,sources,head_sources,edges,reads,post_training}_<model>.*`.
+
+### §20. Qwen3-4B and 0.6B are pruned from the 8B and the 1.7B
+
+**Setup** (`checks/lineage.py`: weights and the catalogs' `acts` and `reads` tables, on a CPU). Each pair has the same
+layers and heads: the 4B and the 8B 36 layers of 32 query and 8 key-value heads, the 0.6B and the 1.7B 28 layers of 16 and
+8, all of 128 dimensions. They differ in width: residuals of 2,560 against 4,096 and 1,024 against 2,048, MLPs of 9,728
+neurons against 12,288 and 3,072 against 6,144. A neuron's RMS activation comes from `acts`; near-silent neurons have both
+poles' `act_top` under 0.05 (§2). To match neurons across a pair, a linear map from the parent's residual to the model's is
+fitted on the heads' q and k rows (times the input norm's gain), which read the normed residual and keep their
+head-internal basis; it is tested on held-out layers, then refitted on all of them. A neuron's score against a parent
+neuron of the same layer is the mean cosine of their gate rows and of their up rows, the parent's taken through the map,
+and its match comes from a one-to-one assignment (Hungarian). The null is its best score against the parent's layer half
+the depth away.
+
+- **In the 4B and the 0.6B, neuron index tracks activation.** In a model trained from a random start, indices are
+  exchangeable: the 1.7B, 8B, 14B and Gemma 4 have Spearman ρ between a neuron's index and its RMS activation within ±0.03
+  on every layer. The 4B ranges from −0.76 to +0.21 by layer (|ρ| > 0.1 on 34 of 36 layers) and the 0.6B from −0.63 to
+  −0.09 (27 of 28); in both, the most active neurons come first. Other models' near-silent neurons sit at a mean position of
+  0.49-0.50 in their layer; the 4B's fill the end of L1 (4,469 at a mean position of 0.76) and of L3 (2,302 at 0.85), and
+  spread over L2, where the order doesn't follow activation. Post-training keeps each neuron's index and direction (§19),
+  so the bases share the order.
+- **The heads are the parent's, one for one.** By layer, the correlation over heads of their weight norms between the 4B
+  and the 8B has medians of 0.96 (q) and 0.98 (k, v, o), 0.99 for the q_norm and k_norm gains, and −0.00 with the parent's
+  heads shuffled; between the 0.6B and the 1.7B, 0.93-0.97, 0.97-0.99 and −0.07. Castin et al. (2026, KV-Lingo, their
+  appendix G) report the same pairs' heads aligned one to one.
+- **The residual keeps a subset of the parent's coordinates.** The 4B, the 0.6B and the 1.7B tie their embedding to
+  their unembedding; the 8B doesn't. Most of the 0.6B's coordinates are the 1.7B's: 1,008 of its 1,024 embedding columns
+  match distinct ones (median |r| 0.23, 0.08 for the second best). The 4B's are the 8B's unembedding's: 2,547 of its
+  2,560 columns match distinct columns of the 8B's `lm_head` (median |r| 0.47, 0.05 for the second best), against
+  1,523 distinct at a median |r| of 0.06 among its `embed_tokens`. Its tied matrix descends from the 8B's output side, so
+  each input token enters the 4B along the direction the 8B unembeds it with, not the one it embeds it with. A linear map
+  holds too: fitted on the even layers' q and k rows, it predicts the odd layers' at a median cosine of 0.55 (0.18-0.73
+  by layer), and the next head's rows at 0.05. For the 0.6B these are 0.40 and 0.02.
+- **Nearly every neuron of the 4B has a parent.** Its best score clears the null's 99% point for 99-100% of neurons at
+  L1-L34, 90% at L0 and 95% at L35 (median best 0.13-0.59 by layer, null 0.07-0.12), and 92-100% of best matches are
+  distinct, except at L1-L3 (53-79%), where near-silent neurons look alike. Matched pairs keep their scale (ρ 0.85-0.95
+  between their RMS activations) and what they write: through each model's own R-lens, a pair's write reads share 10-30%
+  of their top 16 tokens, random pairs 0.0-0.8% from L5. The 0.6B's matches are weaker, like its map: 36-54% clear the
+  null at L0-L5 and 73-98% from L6, pairs' activations correlate at ρ 0.61-0.87, and their write reads share 4-24%.
+- **The order follows the parent's activation, and the cut took the least active neurons.** A neuron's index has no
+  relation to its parent's (ρ −0.04 to +0.03), but follows the parent's RMS activation, more closely than the model's own
+  on 33 of the 4B's 36 layers and all 28 of the 0.6B's (to ρ −0.74 and −0.72). The parent neurons the assignment leaves out
+  are the pruned ones. In the 4B, at L1-L3 they are almost all the 8B's near-silent neurons (93%, 89% and 96% of the
+  2,560), and every near-silent neuron the 4B kept there matches one of the 8B's (99-100%, against 1-5% of its firing
+  neurons); at L4 the cut took 973 of the 8B's 1,079 near-silent neurons, leaving none; later, the pruned neurons' median
+  RMS activation is 0.70-1.02 of the kept ones', lowest at L5-L7 and L34-L35. In the 0.6B the ratio is 0.62-0.99.
+- **Most parents are identified by signals that don't use the map:** the correlation of the two neurons' activations over
+  the same documents (Pearson and Spearman from position 1; 49k positions for the 4B, 196k for the 0.6B, bf16 on an RTX
+  4090), or the tokens their writes' R-lens reads share (at least 4 of 64 and a unique best). A parent counts as identified
+  when the weight match is also some signal's best, which shuffled neurons reach for 0.0-0.2% of a layer. A second round
+  fits each layer's own maps on the identified pairs (cross-fitted, so no pair is scored through a map it helped fit;
+  held out, they recover 96-100% of the 4B's pairs and 82-97% of the 0.6B's) and rescores the rest against the parents no
+  pair holds, so every neuron ends with a parent of its own:
+
+  | model | identified | weight match in a signal's top 4 | weights alone | near-silent, as a class |
+  |---|---|---|---|---|
+  | 4B | 93.3% (93-100% by layer at L4-L33, 91% at L34, 68% at L35, 85% at L0) | 1.2% | 2.2% | 3.3% |
+  | 0.6B | 85.3% (67-94% by layer; under 80% at L0-L2 and L27) | 5.0% | 9.7% | none |
+
+  That is 96.5% of the 4B's firing neurons. Its near-silent neurons at L1-L3 match the 8B's as a class but not one by
+  one: their weights have shrunk toward a shared direction (best and second-best scores within 0.005, even with up to 64
+  shared components removed), and their activations are noise. Pearson agrees with the weights most often (96.6-99.6% at
+  the 4B's L8-L28); the write reads add most at the last layers, where the activations agree least.
+- **Qwen3-32B is the 14B grown** (`checks/colorado_tornado.py lineage`, weights only). The two share the residual (5,120
+  wide) in the same basis, so neurons compare directly. 32B L55's neurons match 14B L31's index for index: over a sample
+  of the layer the same-index cosines have medians of 0.69 (gate rows), 0.68 (up rows) and 0.75 (down columns), against
+  0.01 with the index shuffled, and §23's neuron, n11703, matches at 0.74, 0.74 and 0.91, its best match among every 14B
+  neuron of every layer. 32B L11 and L35 both match 14B L11 (medians 0.35-0.47), and 32B L31 matches 14B L31 more weakly
+  (0.11-0.14). The 32B's MLPs, 25,600 wide against 17,408, add neurons that match 14B neurons too (median best |cos| 0.51
+  at L55): copies, not new ones. Layer for layer this fits the repeated block that comparisons of the two models' key and
+  value weights show (inuEbisu 2026, [X](https://x.com/inuEbisu/status/2115712058608271471); Tigges et al. 2026 see
+  32B L32-L55 copy L8-L31): the 14B's L0-L7, its L8-L31 twice and its L32-L39 make the 32B's 64 layers. The copy that
+  sits at its origin's relative depth (14B L31, 78% of the way up, at 32B L55, 86%) kept closer to it than the copy at
+  32B L31 (48%).
+
+**What this suggests.** This is what width pruning by activation leaves (Muralidharan et al. 2024, Minitron: rank each
+layer's neurons, heads and embedding channels by their activations on calibration data, keep the top ones, then distill):
+the heads stay in place; the residual narrows by channel (for the 4B, channels of the 8B's unembedding, which became its
+tied matrix); each MLP's neurons are ranked by activation and cut, near-silent ones first, and the kept ones stay in
+rank order. Both sides trained a long way after the cut, so scores are 0.3-0.6 rather than 1, and the parent may have been
+an earlier checkpoint. Qwen's technical report describes one pre-training recipe for every dense size and distillation
+from larger models in post-training; it doesn't mention pruning.
+
+**What it confounds.**
+- **The size comparison (§19).** The five post-trained sizes are three lineages: the 1.7B's (0.6B and 1.7B, 28 layers),
+  the 8B's (4B and 8B, 36 layers) and the 14B's (40 layers), and the 32B, grown from the 14B, is in the 14B's. The step in the S-lens's input reads from 28 to 36 layers is
+  also a step between lineages, and the 14B, which reads like the 8B, is the only check that it goes with depth.
+- **Width within a lineage (§19).** The 0.6B against the 1.7B and the 4B against the 8B set a cut-down, distilled model
+  beside its parent, not two widths trained alike. The 4B's near-silent poles are the 8B's, inherited.
+- **Index ranges.** In these two models a range of neuron indices is a slice by activation rank, not a random sample. The
+  catalog's statistics cover every neuron and its steering check samples them at random, so its tables and §19's shares
+  stand; a pilot, plot or test over an index range in these models doesn't.
+
+**Limits.** The parents are the released models, so the network at the cut is inferred. The activations cover 49k-196k
+positions of three slices (DCLM, Chinese web text, code), not chat. "Identified" means two methods agree, each over a whole
+layer, and its error rate is estimated from shuffled neurons only: a wrong parent that both writes and fires like the true
+one, such as a redundant neuron of the parent's, would pass. Where the signals don't agree, the weight match is a best
+guess, forced one to one. The 0.6B's parent's 444 near-silent L1 neurons were not clearly cut first (the assignment leaves
+out 52 of them). The key behind the 4B's order at L0, L2 and L8-L11 isn't recovered from the final weights. Compact
+outputs are `data/summary/lineage_<model>.*`. Each neuron's parent and status are in the catalog's `lineage` table
+(`lineage.py table`: each pruned model's neurons with their parent and each parent's with its child or `cut`, the bases
+the same), and neuron-lens.com links each neuron to its counterpart.
+
+## Open questions
+
+- Why a base's R-lens maps a few read directions onto frequent function words (§19), and whether a null per pole changes
+  the other comparisons between lenses and models (§8, §19).
+- Whether depth, width or lineage sets the S-lens's input reads (§19, §20): a family that varies one at a time, and
+  Qwen3-32B (64 layers).
+- What ranked the 4B's neurons at L0, L2 and L8-L11, where the order doesn't follow the 8B's activations, and what would
+  identify the parents of the 0.6B's last 15% and the 4B's last layer (§20): chat documents, longer contexts, or matching
+  the heads' and neurons' joint wiring.
+- Whether the poles of larger models read as coherently to a rater as they pass token-level tests (§19 counts hits only).

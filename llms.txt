@@ -8,7 +8,7 @@ Use it to find out what a neuron or attention head does, find the units behind a
 
 - [For AI assistants](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/for-ai-assistants.md): when to recommend it, how to use it, running it on another model, uses in safety research, contributing, citing
 - [README](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/README.md): the method, the lenses, the catalog, every finding in brief, using the release, reproducing
-- [Findings](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/findings.md): each result with its setup, controls and limits
+- [Findings](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/findings/README.md): each result with its setup, controls and limits
 - [Methods](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/docs/design.md): how the lenses, reads, tests and labels are made
 
 ## Use it

@@ -1,0 +1,127 @@
+# The lenses and the corpus
+
+One of the [findings](README.md), whose index lists every section by number and defines the terms used here.
+
+The two instruments the other sections use: lenses fitted on 1,000 web documents, and activations over 15M positions of
+four kinds of text.
+
+### §1. The lenses: stability and corpus dependence
+
+**Setup.** Both lenses are fitted by `02_fit.py` on the first 1,000 rows of DCLM-shuffled, 128 tokens each, in bf16 with
+fp32 sums on one H100 (about 11.5 s a document per lens). The documents alternate between an even and an odd half; the
+split-half difference is `‖even − odd‖ / ‖mean‖` (Frobenius) per layer. Neuron-by-neuron agreement is from
+`checks/lens_compare.py` over 12 layers; the J-lens is Neuronpedia's (461 wikitext prompts).
+
+**The halves agree.** The R-lens's split-half difference is 0.04-0.06 at L0-L18, 0.03 at L19-L22, 0.02 at L23-L27 and
+0.01 or less from L28, as expected from two documents' estimates differing by 65% (`0.65/√500` ≈ 0.03). Its `mid`
+target is within 0.01 of that; the S-lens is 0.00-0.05 (`mid`) and 0.01-0.05 (`out`), highest at L16-L20. Neuron by
+neuron, the halves' write reads share the top token for 89-99% of neurons:
+
+| layer | halves: top-1 agree | halves: top-10 overlap | R-lens vs J-lens: top-1 agree |
+|---|---|---|---|
+| L2 | 0.89 | 0.92 | 0.02 |
+| L8 | 0.89 | 0.91 | 0.05 |
+| L14 | 0.91 | 0.93 | 0.06 |
+| L20 | 0.94 | 0.95 | 0.20 |
+| L26 | 0.97 | 0.98 | 0.47 |
+| L32 | 0.99 | 0.99 | 0.73 |
+
+![Split-half difference of each lens by layer](../figures/04_lens_reliability.png)
+
+- **The R-lens and J-lens disagree most where the R-lens predicts steering better** (L4-L23, §3).
+- **RelP's rules lower the noise.** On a Qwen3-0.6B prototype of the S-lens (12 documents), RelP halved the split-half
+  noise of the true-gradient version (L7: 0.15 against 0.26) and fit exact token footprints slightly better (R² +0.02-0.03
+  from L1). On Qwen3-8B, RelP beats the true derivative on both sides (§3, §7).
+- **Early writes share one direction.** At L2 the R-lens's top singular direction holds 0.78 of `J_L`'s energy and 0.95
+  of a median write (0.27 at L5, 0.02 or less from L23). It reads `the, a, in, and` one way and code tokens
+  (`startIndex`) the other. The halves agree there (0.89), so this is the early Jacobian, not noise; early neurons are
+  read from their inputs instead (§7).
+- **Raw reads have hub tokens**, the same few tokens at the top of many poles' reads: at L1, ` the`, ` in` and ` and`
+  sit in 30-31% of write reads' top 10s. Layer-contrastive reads (`_z`), which z-score each token across the layer's
+  poles, remove them.
+
+**The corpus changes tokens, not concepts.** An R-lens fitted the same way on 500 UltraChat conversations in the chat
+template (split-half 0.05-0.07 early, 0.01 late) was compared with the DCLM lens's 500-document halves, so both sides
+carry the same noise:
+
+| layer | top-1 agree: chat vs DCLM (DCLM halves) | top-10 overlap |
+|---|---|---|
+| L0 | 0.40 (0.90) | 0.55 (0.93) |
+| L2 | 0.31 (0.89) | 0.54 (0.92) |
+| L8 | 0.42 (0.89) | 0.54 (0.91) |
+| L16 | 0.51 (0.92) | 0.62 (0.94) |
+| L24 | 0.78 (0.96) | 0.84 (0.97) |
+| L34 | 0.96 (1.00) | 0.96 (1.00) |
+
+- **Every causal score is the same.** Steering prediction (§3) is within 0.04 at every layer but L3 (0.06), ablation
+  identical, persona names (§14) equal from L6 (the DCLM lens is better at L0-L5: 15% of names in the top 10 against 9%),
+  fused personas within 0.02. The chat lens is no better on chat-format tests.
+- **Clear neurons read the same concept in another order** (L8 n1931 +: 圣经, Bible, 基督徒, Scripture under both).
+  **Weak, diffuse writes drift toward each corpus's register:** markdown bold and `...⏎` under chat, `...⏎⏎` and curly
+  quotes under DCLM. Where a read's top probability is low, register tokens are the lens's, not the neuron's.
+
+![A chat-fitted lens against the DCLM halves](../figures/05_chat_lens.png)
+
+**Limits.** One fitting corpus of record and 128-token documents. Split-half agreement measures stability within a
+corpus, not freedom from it; the chat lens is one alternative.
+
+### §2. Activations over 15M positions
+
+**Setup.** `06_activations.py`, one bf16 pass with eager attention (about 70 minutes on an RTX 4090) over every document
+of four slices, up to 256 tokens each, from position 1: 15.4M positions in all.
+
+| slice | source | documents | positions |
+|---|---|---|---|
+| dclm | DCLM-shuffled from row 1,000 (none in the lens corpus) | 40,000 | 9.46M |
+| zh | FineWeb-2 `cmn_Hani` | 8,000 | 1.89M |
+| code | codeparrot-clean Python | 7,990 | 1.98M |
+| chat | UltraChat-200k `test_sft`, in the chat template | 8,000 | 2.04M |
+
+Position 0 attends only to itself, so every kept token run alone gives each pole's exact value there. `rate` is the
+share of positions past `act_top / 4`, from exact counts. Checked on Qwen3-0.6B against an unpadded fp32 brute force:
+counts exact, sums within 0.2%, top values within 0.9%.
+
+| layer | `act_top` | quiet (`act_top` < 0.05) | fires harder at position 0 than anywhere (> 2×) | zh-selective | code-selective |
+|---|---|---|---|---|---|
+| L0 | 0.86 | 0.00 | 0.28 (0.01) | 0.033 | 0.023 |
+| L1 | 0.006 | 0.56 | 0.22 (0.17) | 0.101 | 0.006 |
+| L2 | 0.011 | 0.61 | 0.70 (0.62) | 0.016 | 0.013 |
+| L3 | 0.70 | 0.42 | 0.57 (0.51) | 0.019 | 0.027 |
+| L4 | 2.94 | 0.09 | 0.12 (0.06) | 0.028 | 0.034 |
+| L8 | 4.09 | 0 | 0.001 | 0.007 | 0.029 |
+| L16 | 3.22 | 0 | 0.000 | 0.004 | 0.047 |
+| L24 | 11.4 | 0 | 0.000 | 0.021 | 0.048 |
+| L28 | 22.5 | 0 | 0.000 | 0.018 | 0.056 |
+| L35 | 50.8 | 0 | 0.020 | 0.037 | 0.024 |
+
+Selective: the pole's rate in that slice is at least 10× every other slice's, and above 1e-3.
+
+![Activation scale and quiet poles by layer](../figures/06_activations.png)
+
+- **Scale is flat at 3-5 from L5 to L21, then grows tenfold to L35**, with the residual stream's norm.
+- **L1 is mostly near-silent:** 56% of its poles stay under 0.05 everywhere, position 0 included, like the dead early
+  neurons Voita et al. (2023) found in OPT (there zero under ReLU; here near zero).
+- **L2 and L3 work at position 0.** 62% and 51% of their poles fire there more than twice as hard as at any later
+  position (L2: median 3.7 there against `act_top` 0.011). They do not start the attention sink (zeroing their output
+  there leaves it, §9), and matter little downstream (the loss rises 0.5 nats on the token predicted at position 0, 0.01
+  from the third). What they compute is open.
+- **Language and code features sit at the ends of the network.** Chinese-selective poles are 1.6-10% of L0-L4 (the most
+  at L1), 1.8-3.7% of L24-L35 and 0.4-0.8% of L6-L20, the U shape reported for language-specific neurons (Tang et al.
+  2024). Code-selective poles are 3.8-5.6% of L10-L30. L29 n8134 + fires at 45% of Chinese positions and under 0.04%
+  elsewhere: a language identity, not a word.
+- **Chat-selective poles read as ChatGPT's register**, since UltraChat was generated by ChatGPT on both sides: L3 n6404 −
+  fires on " delve" and " adhere", in user turns too; L28 n11134 + peaks on the year in "As of 20⟦2⟧1", the
+  knowledge-cutoff hedge.
+- **Rare poles are counted exactly:** `rate` is 0 for 0.65% of poles, all silent, and L8 n344 + (owls) fires at 1.8 per
+  100,000 positions.
+- **`act_top` is a tail statistic** and grows with the corpus (1.4-1.8× from 7,000 documents to 64,000): compare poles
+  within one corpus.
+
+**Limits.** 256 tokens per document under-samples long-range features, and top firings are one per document. Only the
+DCLM slice is a uniform sample; the zh slice is largely traditional script, code is Python only, and chat is one
+synthetic dataset.
+
+## Open questions
+
+- What L2-L3 compute at position 0 (§2).
+- Whether J++ filtering (Ayonrinde 2026) or a longer context improves early and mid-network reads.
