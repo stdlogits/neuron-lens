@@ -19,7 +19,8 @@
 # its stages. MEDIA=1 also reruns Gemma 4's media stages (13, 14), which need about 220 GB of RAM. UPLOAD names the
 # branch of the Hub dataset each table goes to as soon as its stage has run, in the background (unset: none).
 # FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't fit the disk (Qwen3-14B: 91 GB).
-# The queue's first GPU stage waits for the GPU to be free of other processes (a machine may be shared).
+# The queue's first GPU stage waits for the GPU to be free of other processes (a machine may be shared). A model's chat
+# slice and token counts are built where this machine lacks them.
 #
 #   FIT=R setsid nohup bash scripts/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
 set -uo pipefail
@@ -82,6 +83,14 @@ for f in files:
 print("released")
 EOF
 }
+inputs() {  # inputs <model>: its chat slice (05_act_corpus.py; a provenance record in place fixes the rows) and token
+    # counts (03_token_counts.py), where this machine lacks them; the shared slices are built by catalog_box.sh
+    local f="data/corpus/act-chat-$(stem "$1").jsonl"
+    { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } ||
+        NEURON_LENS_MODEL="$1" python scripts/05_act_corpus.py --docs chat=8000 >> "logs/inputs_$(stem "$1").log" 2>&1 || return 1
+    [ -s "data/token_counts-$(stem "$1").pt" ] ||
+        NEURON_LENS_MODEL="$1" python scripts/03_token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
+}
 props() {  # props <model>: "<sparse> <gated> <layers>"
     python - "$1" <<'EOF'
 import sys
@@ -98,7 +107,7 @@ quarters() {  # quarters <layers>: four layer groups, a-b each
 }
 prefetch() {  # prefetch <spec>: weights and released tables, in the background
     local m="${1%%:*}"
-    { hf download "$m" "${SKIP[@]}" > /dev/null 2>&1; fetch "$m" > /dev/null 2>&1; } &
+    { hf download "$m" "${SKIP[@]}" > /dev/null 2>&1; fetch "$m" > /dev/null 2>&1; inputs "$m"; } &
 }
 gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn't ours to share
     [ -n "${GPU_FREE-}" ] && return 0
@@ -118,6 +127,7 @@ for i in "${!specs[@]}"; do
     echo "$(date '+%F %T') model $m (acts batch $ACTS_BATCH, drivers batch $DRIVERS_BATCH)"
     hf download "$m" "${SKIP[@]}" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; continue; }
     released="$(fetch "$m")" || { echo "$(date '+%F %T') FAILED fetch $m"; continue; }
+    inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
     gpu_free
     if [ -n "$FIT" ]; then
