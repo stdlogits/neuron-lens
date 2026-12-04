@@ -1506,11 +1506,13 @@ def main() -> None:
     if sides:
         written = write_lenses(MODEL, lens_root / stem, sides=sides)
         prev = facts.get("lenses", {})
-        for k, v in written.items():
-            prev[k] = prev.get(k, {}) | v
+        for k, v in written.items():  # a carried side keeps its released facts; a refitted one drops the flag
+            prev[k] = {x: y for x, y in prev.get(k, {}).items()
+                       if not (x.endswith("_carried") and f"{x[0]}_docs" in v)} | v
         facts["lenses"] = prev
     if parts & {"lenses", "scale"}:
-        facts["scale"] = write_scale(MODEL, lens_root / stem)
+        new = write_scale(MODEL, lens_root / stem)
+        facts["scale"] = facts.get("scale", {}) | new if new.get("carried") else new
     if MODEL in LENS_ONLY or (parts and parts <= {"r", "s", "scale"}):  # lens files alone, the cards as they are
         if MODEL in LENS_ONLY or ("lenses" in facts and {"R", "S_mid"} <= set(facts["lenses"].get("text", {})) and "scale" in facts):
             facts_path.write_text(json.dumps(facts, indent=1) + "\n")
