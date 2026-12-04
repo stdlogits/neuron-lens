@@ -98,6 +98,10 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   holds what its channels share (pattern, QK reads, the gate's shared direction), and every table a neuron has, an
   attention neuron has under `attn_neurons/`, with the stages' `--site attn` or `--parts attn`. Lists of heads driving
   a unit gain `driven_attn_*` twins.
+- **Experts** are units as heads are: every table a head has, an expert has under `experts/` (06 and 07 collect them
+  with the heads, `17 --parts experts`, `16 --site experts`, `10 --side experts`). Its activation is its output's norm,
+  its router read is the margin over the experts' mean row (the mean routes nothing and is most of each row), and its
+  mean map is read and factored as a head's OV is.
 - **Tokens** (`18_tokens.py`, `tokens/reads.parquet`): each kept token's embedding row forward and unembedding row back
   through the S-lens's map from the embeddings to the penultimate layer, the R-lens's target (findings §28).
 - **Heads** sit in a grid of `arch.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's
