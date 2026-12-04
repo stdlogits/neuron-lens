@@ -72,6 +72,11 @@ were junk while its write reads were fine.
     L18 0.09 against 0.17), and from L30 gives its lists (talent → `skills`, `competencies`; blockchain → `NFT`,
     `blockchains`). It is sometimes cleaner (L30, a `">` pole reads `?"`, `."`, `.'` against `Craw`, `｢`, `Lou`) and
     trails at L42, the second-to-last read layer, as on Qwen3-1.7B at L20-L23.
+  - **Over every pole of Qwen3-8B,** the whole-model R-lens in both (`reads_at_firings`' `read_R`, against the exact
+    drivers; `data/summary/reads_at_firings_qwen3-8b-whole{-s2,}`), the share passing at a 5% FDR goes from `σ ⊙ w`'s
+    0.04 to 0.11 at L0-L3, 0.09 to 0.22 at L4-L8, 0.16 to 0.23 at L9-L20 and 0.27 to 0.30 at L21-L35 (0.18 to 0.25
+    over all), and the share past the mismatched pairs' 99% point alike. The gain is largest early and smallest late, as
+    on Qwen3-1.7B; the write and S tests, which the metric doesn't touch, are unchanged.
   - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
     attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`.
     Whether `qk_self_R`'s query, a covector of the unembedding pulled back, should take it too is left open; `08_reads.py`
