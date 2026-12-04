@@ -19,12 +19,14 @@ source .venv/bin/activate
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
 DOCS="${DOCS:-1000}"
+LENSES="${LENSES:-scale R S}"  # which fits to run (a model whose other lenses are released: LENSES=R)
 DROP_GB="${DROP_GB:-10}"
 NGPU="${NGPU:-$(nvidia-smi -L | wc -l)}"
 UPLOAD="${UPLOAD:-0}"
 mkdir -p logs
 fit() {  # fit <gpu> <lens> <model> <stem> [02_fit.py flags]
     local gpu="$1" lens="$2" model="$3" name="fit_${2,,}_$4"; shift 4
+    [[ " $LENSES " == *" $lens "* ]] || return 0
     [ -e "logs/$name.done" ] && return 0
     echo "$(date '+%F %T') start $name"
     if CUDA_VISIBLE_DEVICES="$gpu" python scripts/02_fit.py --lens "$lens" --model "$model" --docs "$DOCS" \
@@ -61,7 +63,9 @@ for spec in "$@"; do
     stem="$(tr '[:upper:]' '[:lower:]' <<< "${model##*/}")"
     [ "$rev" != main ] && stem="$stem-$rev"
     echo "$(date '+%F %T') model $model at $rev ${flags[*]}"
-    if [ -e "logs/fit_scale_$stem.done" ] && [ -e "logs/fit_r_$stem.done" ] && [ -e "logs/fit_s_$stem.done" ]; then
+    todo=0
+    for lens in $LENSES; do [ -e "logs/fit_${lens,,}_$stem.done" ] || todo=1; done
+    if [ $todo = 0 ]; then
         [ "$rev" = main ] && upload "$model" "$stem"
         continue
     fi
