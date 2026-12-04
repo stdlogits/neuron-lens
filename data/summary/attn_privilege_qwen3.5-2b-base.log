@@ -1,0 +1,25 @@
+Qwen/Qwen3.5-2B-Base: attention output channels against a random rotation within each head, median excess kurtosis (channel / rotated = ratio), 118 DCLM documents (51,806 positions), in 672s. out: the output projection's input; pre: before the gate; gate: mean σ(g), share under 0.1, the head's shared share of its variance, the logits' participation ratio (of a gated head's 256 dimensions)
+L0  deltanet         out  6.97 (17.57 / 2.52)
+L1  deltanet         out 12.09 (150.85 / 12.48)
+L2  deltanet         out  7.40 (52.91 / 7.15)
+L3  attention, gated out 14.14 (49.98 / 3.53)  pre  2.88  gate 0.10, shut 0.64, shared 0.08, PR 17.0
+L4  deltanet         out  8.39 (42.83 / 5.10)
+L5  deltanet         out  9.79 (28.41 / 2.90)
+L6  deltanet         out  7.01 (24.45 / 3.49)
+L7  attention, gated out  4.57 (7.46 / 1.63)  pre  2.32  gate 0.20, shut 0.23, shared 0.13, PR 9.8
+L8  deltanet         out  3.99 (14.91 / 3.74)
+L9  deltanet         out  5.65 (15.95 / 2.83)
+L10 deltanet         out  4.30 (8.77 / 2.04)
+L11 attention, gated out  2.38 (5.61 / 2.35)  pre  2.10  gate 0.23, shut 0.18, shared 0.47, PR 2.5
+L12 deltanet         out  3.74 (18.41 / 4.93)
+L13 deltanet         out  3.68 (16.72 / 4.54)
+L14 deltanet         out  3.20 (13.52 / 4.23)
+L15 attention, gated out  5.33 (22.61 / 4.24)  pre  3.65  gate 0.20, shut 0.31, shared 0.46, PR 2.3
+L16 deltanet         out  2.90 (25.93 / 8.94)
+L17 deltanet         out  4.15 (61.94 / 14.92)
+L18 deltanet         out  4.21 (63.15 / 14.99)
+L19 attention, gated out  2.43 (15.32 / 6.31)  pre  1.53  gate 0.22, shut 0.25, shared 0.50, PR 1.2
+L20 deltanet         out  5.00 (52.48 / 10.50)
+L21 deltanet         out  5.33 (60.35 / 11.33)
+L22 deltanet         out  6.24 (68.28 / 10.94)
+L23 attention, gated out 24.83 (9.58 / 0.39)  pre  4.04  gate 0.27, shut 0.35, shared 0.10, PR 11.3
