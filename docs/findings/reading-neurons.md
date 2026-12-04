@@ -55,8 +55,8 @@ Steering adds a pole's write at every position of neutral text and reads off its
 context. How much of what a write does can one firing show?
 
 **The token after a firing is a narrow test of a write.** For every pole, §8 scores whether its write read promotes the
-tokens that follow its top firings. Before L22, 1-4% of poles do (net of chance); from L23 it rises to 31-32% at
-L28-L29, and is 17-25% at L32-L35, where suppression takes over (§5). The same write reads predict steering for 95-100%
+tokens that follow its top firings. Before L22, 1-6% of poles do (net of chance); from L23 it rises to 34-35% at
+L28-L29, and is 16-26% at L32-L35, where suppression takes over (§5). The same write reads predict steering for 95-100%
 of poles from L5 (§3). One read, two results: the difference is in what each test asks.
 
 ![Amplified against in context](../figures/08_amplified_vs_in_context.png)
@@ -199,8 +199,8 @@ and the orthogonal-to-plane list for the same poles together. Pairs, keys and ra
   at most, but the rest of the write keeps less of what the whole write's R-lens read names through L22 (the last column,
   over every `+` pole), and the two splits agree from L26. The massive-activation coordinates, where `s²` reaches 10⁵× its
   median, don't cause it: clipping `s²` at its 99th percentile changes the kept share by 0.02 at most. In the census,
-  `write_orth_R` passes for 23% of L28-L35's poles (Euclidean: 25%; §8). The steering and blind ratings were not rerun
-  with the metric's split.
+  `write_orth_R` passes for 29% of L28-L35's poles (§8; under the whole-model lens, 23% with this split and 25% with the
+  Euclidean one). The steering and blind ratings were not rerun with the metric's split.
 
 **How much a pole amplifies** (`parallel`, `orthogonal` in the `firings` table, `17_firings.py`; design.md): the factor a
 firing adds along what its neuron reads, and what it adds off that direction, on the same scale. Medians over poles that
@@ -354,29 +354,30 @@ describe the reads at each depth, not single poles. The catalog keeps no per-pol
 
 | band | `read_S` | `read_R` | `write_R` | `write_S` | `write_orth_R` | `write_orth_S` | token mode | next-token mode | near-silent |
 |---|---|---|---|---|---|---|---|---|---|
-| sensory L0-L3 | 0.35 [0.30] | 0.04 [0.05] | 0.00 [0.02] | 0.18 [0.17] | 0.00 [0.01] | 0.14 [0.13] | 0.27 | 0.05 | 0.40 |
-| association L4-L8 | 0.25 [0.22] | 0.09 [0.10] | 0.00 [0.02] | 0.10 [0.11] | 0.00 [0.01] | 0.03 [0.05] | 0.25 | 0.05 | 0.02 |
-| workspace L9-L20 | 0.01 [0.03] | 0.16 [0.16] | 0.00 [0.02] | 0.01 [0.03] | 0.00 [0.01] | 0.00 [0.01] | 0.09 | 0.04 | 0.00 |
-| motor L21-L35 | 0.03 [0.04] | 0.27 [0.24] | 0.19 [0.18] | 0.02 [0.03] | 0.14 [0.14] | 0.00 [0.01] | 0.18 | 0.09 | 0.00 |
-| all | 0.09 [0.09] | 0.18 [0.17] | 0.08 [0.09] | 0.04 [0.06] | 0.06 [0.06] | 0.02 [0.03] | 0.17 | 0.06 | 0.05 |
+| sensory L0-L3 | 0.35 [0.30] | 0.15 [0.14] | 0.00 [0.02] | 0.18 [0.17] | 0.00 [0.01] | 0.14 [0.13] | 0.27 | 0.05 | 0.40 |
+| association L4-L8 | 0.25 [0.22] | 0.31 [0.27] | 0.00 [0.03] | 0.10 [0.11] | 0.00 [0.01] | 0.03 [0.05] | 0.25 | 0.05 | 0.02 |
+| workspace L9-L20 | 0.01 [0.03] | 0.27 [0.25] | 0.01 [0.04] | 0.01 [0.03] | 0.00 [0.01] | 0.00 [0.01] | 0.09 | 0.04 | 0.00 |
+| motor L21-L35 | 0.03 [0.04] | 0.33 [0.28] | 0.24 [0.22] | 0.02 [0.03] | 0.20 [0.19] | 0.00 [0.01] | 0.18 | 0.09 | 0.00 |
+| all | 0.09 [0.09] | 0.29 [0.26] | 0.11 [0.11] | 0.04 [0.06] | 0.09 [0.09] | 0.02 [0.03] | 0.17 | 0.06 | 0.05 |
 
 Shares of poles passing at 5% FDR, band means over layers; net of chance in brackets.
 
 ![Which reads work at which depth](../figures/03_depth_map.png)
 
-- **Each read names its target at its own depth.** `read_S` passes for 85% of poles at L0 and 23-35% at L1, L3 and L4 (L2:
-  9%, since 61% of its poles are near-silent), and almost none at L10-L20. `read_R` names exact drivers for 12-18% of poles
-  at L13-L20 and 31-41% at L27-L31 (44-51% with a Euclidean read; §29). `write_S` passes for 18% of the sensory band's poles and 10% of
-  association's, nearly always together with `read_S`: early neurons write back what they detect (§7). `write_R` passes from L23, most at
-  L28-L29 (30-31% net), and the part of a write off what the neuron reads holds nearly as well there: `write_orth_R`
-  passes for 23% of L28-L35's poles, against 27% for the whole write (§6).
+- **Each read names its target at its own depth.** `read_S` passes for 85% of poles at L0 and 23-35% at L1, L3 and L4
+  (L2: 9%, since 61% of its poles are near-silent), and almost none at L10-L20. `read_R` names exact drivers for 37-49%
+  of poles at L8-L12, 19-29% at L13-L20 and 42-48% at L27-L31 (the read metric and the lens's end both count: §29, §30).
+  `write_S` passes for 18% of the sensory band's poles and 10% of association's, nearly always together with `read_S`:
+  early neurons write back what they detect (§7). `write_R` passes from L23, most at L28-L29 (34-35% net), and the part
+  of a write off what the neuron reads holds nearly as well there: `write_orth_R` passes for 29% of L28-L35's poles,
+  against 31% for the whole write (§6).
 - **The token after a firing is a narrow target for a write.** A write read that misses it can still predict the pole's
   steering effect, as 95-100% do from L5 (§3), and before L21 a pole's firings don't predict each other (§4).
 - **The token under a firing is a narrow target for a read.** An R-lens read reads forward: L30 n7004 + fires on ` play`
   and reads *role*, and L30 n2003 + fires on ` is` and ` way`, before ` too`, and reads *too*. And the token is rarely what
   drives the firing: the embedding's direct share of an activation is under 0.5% from L7, the rest coming through heads
   and earlier neurons (§12). L16 n101 + peaks on ` alone` and commas and reads *group, 团队, 小组*; L31 n1492 + fires on
-  spaces and commas and reads *用电, 电路, electric*.
+  spaces and commas and reads *用电, 电阻, electric*.
 - **Exact drivers are a token-level target too.** They swap one token at one position of 8 documents, and in the workspace
   band the strongest swap reaches a median 11% of a typical firing (§7). A concept carried by the surrounding text has no single
   token to find.
