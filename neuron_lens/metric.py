@@ -20,6 +20,15 @@ Euclidean) answers only where ``K`` doesn't stretch. ``polar(K)`` takes the midp
 inverse, ``ē · Kᵀ (K Kᵀ)^-½ w = (U ē) · w`` with ``K = (K Kᵀ)^½ U``: the footprints with the lens's stretch removed,
 by its nearest rotation ``U``. Of the powers ``(K Kᵀ)^-p``, ``p = ½`` reads best on both models (findings §15).
 
+A covector fed to the R-lens (a neuron's read row: ``read_R``; a router's, a gate's) becomes a vector through the R-lens's
+own polar factor taken in the residual's metric, ``v = G c`` with ``G = S # Q⁻¹ = S^½ (S^½ Q S^½)^-½ S^½``
+(``read_metric``): ``S = diag(s²)``, the frame of the norm the row reads through, and ``Q = Jᵀ W̄ᵀ W̄ J`` the lens's
+readout Gram, ``W̄`` the centred kept unembedding times the final norm's scale. It whitens the read under the lens it is
+read through, as ``polar`` does a write under the S-lens: each read takes its lens's polar factor in the frame its
+direction is born in (a write in the raw residual, a read row in the norm's). Over ``v = s² ⊙ c`` it reads more of what
+a pole's drivers name early and mid-depth and gives the same lists late; without ``S`` (``Q^-½`` in the raw basis)
+it reads nothing on Gemma 4, whose coordinate scales span orders of magnitude (findings §15).
+
 Points, each the input of a norm that reads the residual: ``in`` ``[L + 1, d]``, layer ``L``'s input (its input norm;
 ``in[L]`` for the last index is the final norm's input, the last layer's output), so layer ``L``'s output is
 ``in[L + 1]``; ``mid`` ``[L, d]``, layer ``L``'s MLP input (the norm that feeds the MLP).
@@ -158,6 +167,52 @@ def cov_norm(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
 def vec_norm(v: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
     """``[n, 1]``: each vector row's length in the metric, ``√(v · v / s²)``."""
     return (v.pow(2) / s2).sum(-1, keepdim=True).sqrt()
+
+
+@functools.cache
+def readout_gram(model_id: str) -> torch.Tensor:
+    """``[d, d]`` (fp64, CPU): ``W̄ᵀ W̄``, the kept tokens' unembedding rows times the final norm's scale, centred over the
+    kept tokens (and over coordinates, where that norm is a LayerNorm): the Gram of the R-lens's readout."""
+    from neuron_lens.catalog import kept
+    from neuron_lens.weights import tensors
+    name = arch.names(model_id)["unembed"]
+    U = tensors(model_id, [name])[name][kept(model_id)]
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    g = arch.final_scale(model_id, dev)
+    gram = torch.zeros(len(g), len(g), dtype=torch.float64, device=dev)
+    total = torch.zeros(len(g), dtype=torch.float64, device=dev)
+    for s in range(0, len(U), 16384):
+        u = arch.centre(U[s:s + 16384].to(dev, torch.float32) * g, model_id)
+        gram += (u.T @ u).double()
+        total += u.double().sum(0)
+    mean = total / len(U)
+    return (gram - len(U) * torch.outer(mean, mean)).cpu()
+
+
+def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
+    """``[d, d]`` (fp32, on ``J``'s device): ``G = S # Q⁻¹`` for covectors read through the R-lens ``J`` ``[d_target, d]``
+    at a point whose metric is ``s2`` (the norm's frame that reads it), ``v = c @ G``. ``Q = Jᵀ W̄ᵀ W̄ J``
+    (``readout_gram``); ``S^½ Q S^½``'s eigenvalues are floored at ``FLOOR`` of their mean without the loudest one (the
+    readout's offset, findings §21), and ``G`` is at unit mean diagonal."""
+    dev = J.device
+    work = dev if dev.type == "cuda" else torch.device("cpu")  # fp64: not on MPS
+    Jd = J.to(work, torch.float64)
+    Q = Jd.T @ readout_gram(model_id).to(work) @ Jd
+    sh = s2.to(work, torch.float64).sqrt()
+    Qs = sh[:, None] * Q * sh[None, :]
+    kap, U = torch.linalg.eigh((Qs + Qs.T) / 2)
+    kap = kap.clamp_min(0)
+    floor = FLOOR * kap[:-1].mean()
+    G = sh[:, None] * ((U * (kap + floor).rsqrt()) @ U.T) * sh[None, :]
+    return (G / G.diagonal().mean()).float().to(dev)
+
+
+def to_vector(c: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
+    """Covectors ``[n, d]`` to unit vectors for the R-lens through ``read_metric``'s ``G``, each row first at unit length
+    in ``G``."""
+    c = c / ((c @ G) * c).sum(-1, keepdim=True).clamp_min(1e-30).sqrt()
+    v = c @ G
+    return v / v.norm(dim=-1, keepdim=True)
 
 
 def polar(K: torch.Tensor) -> torch.Tensor:

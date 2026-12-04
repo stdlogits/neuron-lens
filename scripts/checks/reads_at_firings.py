@@ -162,7 +162,7 @@ def neurons(dev) -> tuple[list[str], dict]:
         k_cur, k_nxt, k_drv = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in (cur, nxt, drivers))
         ok_cur, ok_nxt = fired & (k_cur >= 0), fired & (k_nxt >= 0)
         perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(P)])
-        p = poles(MODEL, layer, lobe_signs(layer), dev)  # as 08_reads.py, in the residual's metric
+        p = poles(MODEL, layer, lobe_signs(layer), dev, J=J_mid[layer])  # as 08_reads.py
         wd = p["write"]
         r = rms_norm_columns(transport(wd, J_out[layer] if layer < len(J_out) else None), gamma, centre=CENTRE).T  # [f, d]
         K = K_out[layer].to(dev)

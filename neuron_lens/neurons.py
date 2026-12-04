@@ -116,19 +116,25 @@ def read_rows(a: torch.Tensor, b: torch.Tensor, lobe: torch.Tensor) -> torch.Ten
     return torch.where(lobe.to(a)[:, None] < 0, torch.cat([-b, b]), torch.cat([a + b, a - b]))
 
 
-def poles(model_id: str, layer: int, lobe: torch.Tensor, dev="cpu") -> dict:
+def poles(model_id: str, layer: int, lobe: torch.Tensor, dev="cpu", J: torch.Tensor | None = None) -> dict:
     """A layer's neurons in the residual's metric (``neuron_lens.metric``, findings §15): ``write`` ``[d, f]``; ``a``, ``b``
     ``[f, d]``, the gate and up rows times the MLP input norm (covectors) at unit length in the metric; ``cov`` ``[2f, d]``,
-    the poles' read covectors (``read_rows``), what the S-lens pulls back and a write meets; ``vec`` ``[2f, d]``, each
-    one's vector ``s² ⊙ cov`` at unit length, what the R-lens transports (``σ ⊙ (ŵ_gate ± ŵ_up)``, the raw rows times
-    the residual's scale); ``s2`` ``[d]``, the metric at the MLP input. An ungated MLP has no ``b``, and its poles' rows
-    are ``a`` (``[f, d]``: one pole a neuron)."""
+    the poles' read covectors (``read_rows``), what the S-lens pulls back and a write meets; ``s2`` ``[d]``, the metric at
+    the MLP input. With the R-lens at the MLP input ``J`` (``R_mid``), also ``vec`` ``[2f, d]``, the vectors the R-lens
+    transports: the gate and up rows each at unit length in ``G = metric.read_metric`` (``S # Q⁻¹``), combined as
+    ``read_rows`` does, through ``G``, at unit length. An ungated MLP has no ``b``, and its poles' rows are ``a``
+    (``[f, d]``: one pole a neuron)."""
     w = directions(model_id, layer, dev)
     s2 = metric.s2(model_id, "mid", layer, dev)
     a, b = (w[k] / metric.cov_norm(w[k], s2) if k in w else None for k in ("gate", "up"))
     cov = a if b is None else read_rows(a, b, lobe)
-    vec = metric.vector(cov, s2)
-    return {"write": w["write"], "a": a, "b": b, "cov": cov, "vec": vec / vec.norm(dim=1, keepdim=True), "s2": s2}
+    out = {"write": w["write"], "a": a, "b": b, "cov": cov, "s2": s2}
+    if J is not None:
+        G = metric.read_metric(model_id, J.to(dev), s2)
+        unit = lambda x: x / ((x @ G) * x).sum(1, keepdim=True).clamp_min(1e-30).sqrt()
+        rows = unit(w["gate"]) if b is None else read_rows(unit(w["gate"]), unit(w["up"]), lobe)
+        out["vec"] = metric.to_vector(rows, G)
+    return out
 
 
 def write_cosines(write: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lobe: torch.Tensor,
