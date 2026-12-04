@@ -413,7 +413,22 @@ def score(args) -> None:
         t["layer"].append(l)
         for k, v in st.items():
             t.setdefault(k, []).append(round(v, 4))
-    (SUMMARY / f"{stem}.json").write_text(json.dumps({"meta": saved["meta"], "lenses": specs, "targets": table}))
+    ends = {s: lens_end(lenses[s]) for s in specs if lenses[s] is not None}  # the release card's mark for a whole-model R
+    (SUMMARY / f"{stem}.json").write_text(json.dumps({"meta": saved["meta"], "lenses": specs, "ends": ends, "targets": table}))
+
+
+def lens_end(jac: dict) -> int | None:
+    """The layer whose output an R-lens ends at: its first layer from which every map is the identity (the last
+    layer's for a lens through the whole model, the penultimate's for the lens of record; findings §30)."""
+    eye = None
+    end = None
+    for layer in sorted(jac, reverse=True):
+        m = jac[layer].float()
+        eye = torch.eye(m.shape[0]) if eye is None else eye
+        if m.shape != eye.shape or not torch.allclose(m, eye):
+            break
+        end = layer
+    return end
 
 
 def main() -> None:

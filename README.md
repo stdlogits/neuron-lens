@@ -622,7 +622,7 @@ Qwen3-8B's unless marked; Gemma 4's lens fits take about 1.5× as long.
 | `14_media_tables.py` | Gemma 4: the per-layer image and audio tables | ~15 min on an H100 |
 | `15_media_optimised.py` | Gemma 4: the optimised patches and sounds | ~25 min per modality on an H100 |
 | `11_figures.py` | every figure in `docs/figures/` | seconds |
-| `12_release.py` | release the lenses and the catalog on the Hub | |
+| `12_release.py` | release a model's lenses and catalog on the Hub, with its family's two cards | |
 
 An Apple-silicon Mac runs everything but the lens fits and the GPU passes, which want a CUDA card (24 GB is enough for the
 text passes); `scripts/catalog_box.sh` sets up a GPU machine and runs them in order. `scripts/checks/` holds the analyses
@@ -653,7 +653,7 @@ python scripts/15_media_optimised.py --modality image                   # and au
 python scripts/checks/head_media.py
 python scripts/checks/causal_lens.py measure --per-layer 24
 python scripts/checks/causal_lens.py score --lenses logit,hub
-python scripts/11_figures.py && python scripts/12_release.py
+python scripts/11_figures.py && python scripts/12_release.py --dry-run   # the family's cards; then without --dry-run
 ```
 
 </details>

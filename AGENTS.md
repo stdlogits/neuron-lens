@@ -17,8 +17,8 @@ token's embedding and unembedding rows are read end to end. Units with
 a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are read in
 the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3 and Pythia run through the same stages.
 `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py` publishes the
-lenses (`stdlogits/rs-lenses`) and the catalog (`stdlogits/neuron-lens`) on the Hugging Face Hub, one card per repo
-covering every model.
+lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
+`stdlogits/neuron-lens-<family>`), one card per repo covering the family's models.
 
 ## Layout
 
@@ -153,8 +153,13 @@ refuses what the components don't cover. DeltaNet models fit their lenses on lon
   models run `06` and `07` in layer groups (the group from layer 0 collects the heads).
 - `scripts/catalog_box.sh` and `catalog_queue.sh` run the catalog's GPU stages on a box, sending each table to a Hub
   branch as it finishes; `fit_queue.sh` fits a list of models. The box scripts' headers say how to copy results back.
-- **A full `12_release.py` deletes what this machine's catalog lacks,** so `--dry-run` (which lists the deletions)
-  comes first. A catalog a box sent to a branch reaches `main` with `--from-branch`, a server-side copy. Lens-only
+- **`12_release.py` releases a model into its family's repos** (`arch.homes`; Qwen3's are the 2.x repos
+  `stdlogits/rs-lenses` and `stdlogits/neuron-lens` at branch `v3`, renamed at the 3.0 release, when `--stubs` leaves
+  cards under the old names pointing to every family) and rebuilds both family cards from every model with a
+  `data/summary/release_<model>.json`. A full release deletes what this machine's catalog lacks from the model's
+  folder, so `--dry-run` (the cards in `data/release/<family>/`, and the deletions listed) comes first; `--parts ""`
+  builds the cards alone, and `--hub-facts` first refreshes the records' lens, scale and catalog facts from the homes, where
+  the boxes send them. A catalog a box sent to a branch reaches `main` with `--from-branch`, a server-side copy. Lens-only
   models release with `--parts lenses`.
 - The code and docs are MIT; the lenses and catalog are CC BY 4.0 (set in `12_release.py`'s cards). Contributions come
   as branches and pull requests.
