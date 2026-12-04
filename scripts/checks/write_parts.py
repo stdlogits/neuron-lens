@@ -53,7 +53,7 @@ def measure(args) -> None:
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(dev).eval()
     layers = lm.model.layers
     fit = arch.fits(MODEL)[0]
-    J_out, J_mid = arch.lens(MODEL, "R_out", fit).to(dev, torch.float32), arch.lens(MODEL, "R_mid", fit).to(dev, torch.float32)
+    J_mid = arch.lens(MODEL, "R_mid", fit).to(dev, torch.float32)
     gamma = lm.model.norm.weight.detach().float()
     keep = kept().to(dev)
     U = lm.lm_head.weight.detach().float()[keep]
@@ -101,7 +101,9 @@ def measure(args) -> None:
         ns = torch.tensor([picks[i][1] for i in idx], device=dev)
         plane = orthogonal_write(W, gn, un, s2)
         state["L"] = L
-        rd = {pi: lens(unit(metric.vector(gn[ns] + s * un[ns], s2)), J_mid[L]) for pi, s in enumerate((1.0, -1.0))}
+        G = metric.read_metric(MODEL, J_mid[L], s2)  # the read direction as the catalog's read_R takes it (S # Q⁻¹)
+        gq, uq = (d[k][ns] / ((d[k][ns] @ G) * d[k][ns]).sum(1, keepdim=True).clamp_min(1e-30).sqrt() for k in ("gate", "up"))
+        rd = {pi: lens(metric.to_vector(gq + s * uq, G), J_mid[L]) for pi, s in enumerate((1.0, -1.0))}
         t = pq.read_table(neuron_table("reads", L), columns=["read_R_ids"])
         for j, i in enumerate(idx):
             n = picks[i][1]

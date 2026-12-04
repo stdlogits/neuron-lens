@@ -195,7 +195,7 @@ def reads(dev, base_drivers: bool) -> tuple[list[str], dict]:
         t0 = time.perf_counter()
         g = torch.Generator().manual_seed(layer)
         silent = torch.tensor(pq.read_table(neuron_table("acts", layer), columns=["act_top"]).column(0).to_numpy()) < SILENT
-        vec = {m: poles(ID[m], layer, lobe_signs(layer), dev)["vec"].T for m in ID}
+        vec = {m: poles(ID[m], layer, lobe_signs(layer), dev, J=J[m][layer])["vec"].T for m in ID}
         row = {"layer": layer}
         for tn, tm in targets.items():
             drv = column(pq.read_table(drivers_table(tm, layer), columns=["drivers_ids"]), "drivers_ids").long()

@@ -60,11 +60,10 @@ def rank_of(scores, own):
 
 
 def main():
-    n_layers = arch.text_config(MODEL).num_hidden_layers
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--s-fit", default=f"s-{STEM}-L{n_layers}-dclm")
-    ap.add_argument("--r-fit", default=f"r-{STEM}-L{n_layers}-dclm")
+    ap.add_argument("--r-fit", default=arch.fits(MODEL)[0], help="default the R-lens of record (arch.fits)")
+    ap.add_argument("--s-fit", default=arch.fits(MODEL)[1], help="default the S-lens of record (arch.fits)")
     ap.add_argument("--min-z", type=float, default=0.0)
     ap.add_argument("--media", default=str(MEDIA), help="directory of the exemplar files")
     args = ap.parse_args()
