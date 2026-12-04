@@ -41,7 +41,7 @@ were junk while its write reads were fine.
   the lens's own metric moves with the units too, and reads worse. On Qwen3-8B the metric matters little, and `σ ⊙ w`
   trades net for agreement at the firings: net down by up to 0.06 (L31), the firings' share up at every layer from L12. In
   the census `read_R` passes for 18% of Qwen3-8B's poles (Euclidean: 21%; 31-41% at L27-L31 against 44-51%) and 29% of
-  Gemma 4's (2%). The catalog takes `σ ⊙ w`, which needs no floor, for `qk_self_R`'s query, `cos_write_*` and
+  Gemma 4's (2%). The catalog takes `σ ⊙ w`, which needs no floor, for `cos_write_*` and
   `write_orth_*` (oblique: what the neuron's read rows don't see), and the edges (§12); `read_R` goes one step further
   (below). At L6 no map helps (net 0.02 at best): the S-lens's depth.
 - **Read rows through the R-lens: the lens's polar factor, in the residual's metric.** `σ ⊙ w` fixes the units but
@@ -78,10 +78,9 @@ were junk while its write reads were fine.
     over all), and the share past the mismatched pairs' 99% point alike. The gain is largest early and smallest late, as
     on Qwen3-1.7B; the write and S tests, which the metric doesn't touch, are unchanged.
   - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
-    attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`.
-    Whether `qk_self_R`'s query, a covector of the unembedding pulled back, should take it too is left open; `08_reads.py`
-    prints its AUROC both ways. On Qwen3-8B under the penultimate lens, against duplicate-token heads, it is 0.68 with
-    `σ ⊙ w`'s query and 0.73 with `S # Q⁻¹`'s (`data/summary/reads_qwen3-8b`).
+    attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`, and
+    `qk_self_R`'s query, the unembedding's covectors pulled back. For that query it separates duplicate-token heads a
+    little better: on Qwen3-8B under the penultimate lens, AUROC 0.73 against 0.68 with `σ ⊙ w`'s.
 - **Vectors against footprints: the lens's polar factor.** `write_S` sets a write, a vector, against the S-lens's token
   footprints `K ē_v`, vectors too: which input token would put the write there. That is an inverse problem, and the
   transpose (`ē_v · Kᵀ w`, the Euclidean read) answers it only where `K` doesn't stretch. A ridge inverse,
