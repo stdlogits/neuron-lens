@@ -209,10 +209,10 @@ def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tenso
 
 def to_vector(c: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
     """Covectors ``[n, d]`` to unit vectors for the R-lens through ``read_metric``'s ``G``, each row first at unit length
-    in ``G``."""
+    in ``G``; a zero row stays zero."""
     c = c / ((c @ G) * c).sum(-1, keepdim=True).clamp_min(1e-30).sqrt()
     v = c @ G
-    return v / v.norm(dim=-1, keepdim=True)
+    return v / v.norm(dim=-1, keepdim=True).clamp_min(1e-30)
 
 
 def polar(K: torch.Tensor) -> torch.Tensor:
