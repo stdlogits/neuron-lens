@@ -1,5 +1,5 @@
-"""Label every neuron pole and attention head with Claude Haiku 5.5 from its lens reads and top
-contexts: the catalog's ``labels`` tables (pipeline stage 10).
+"""Label every unit (neuron poles, attention heads, attention neurons' poles, a sparse model's experts) with Claude Haiku
+5.5 from its lens reads and top contexts: the catalog's ``labels`` tables (pipeline stage 10).
 
 **Neurons** (``--side neurons``): the evidence card per neuron (both poles) shows, for each pole, one input read and one
 write read of ``neurons/reads``, the ones its model's reading plan (``arch.PLANS``) picks for the neuron's layer: the read
@@ -39,6 +39,14 @@ in-context output read. ``check`` tests the labels blind on ``CHECK_PER_BAND`` r
   in-context output read, not on the card) and picks the head's ``writes`` label out of four from
   its band (chance 25%).
 
+**Experts** (``--side experts``, a sparse model's): the card per expert shows how often the router chooses it (its
+routed share and mean routing weight) and how often it fires, its router read (``experts/reads``' ``router_*``, the
+router's margin over the experts' mean, by the plan's input side as a neuron's input read), its mean map's OV read
+(``ov_*``, by the plan's head side, with its copying score and what it suppresses), its drivers of output and of
+routing (``experts/drivers``), each list to 24 tokens, and its first 5 top contexts. The plan's choices were rated on
+neurons and heads; an expert's card borrows them until experts' reads are rated. Labels: ``fires``, ``routed`` and
+``writes``, into ``experts/labels``.
+
 The prompts are ``scripts/prompts/<side>.md`` with ``scripts/prompts/<model>/<side>.md`` filled in. Stages (under ``data/labels/<model>/<side>/``;
 nothing is sent to the API without an explicit stage):
 
@@ -53,7 +61,8 @@ nothing is sent to the API without an explicit stage):
 - ``status``, ``collect`` (labels to ``labels/L<layer>.jsonl``), ``retry`` (failed or unparsed
   requests: as they were the first time, card by card once a request has failed twice, so a card the API refuses
   costs only its own labels);
-- ``shards``: the ``labels`` table, ``neurons/labels/L<layer>.parquet`` or ``heads/labels.parquet``; a pole or head
+- ``shards``: the ``labels`` table, ``neurons/labels/L<layer>.parquet``, ``heads/labels.parquet`` or
+  ``experts/labels.parquet``; a unit
   left without a label gets empty labels, NaN confidences and a note saying why; ``labelled_on`` names the model whose
   cards were labelled, the model itself;
 - ``inherit`` (a base model, no API): its post-trained sibling's labels tables row for row, ``labelled_on`` the
@@ -93,7 +102,9 @@ from neuron_lens.catalog import (
     context,
     corpus_doc_tokens,
     doc_tokens,
+    expert_table,
     head_table,
+    load_experts,
     load_heads,
     load_layer,
     neuron_keys,
@@ -105,15 +116,17 @@ from neuron_lens.paths import DATA, ROOT, SUMMARY
 
 NAME = arch.stem(MODEL)
 LAYERS = arch.text_config(MODEL).num_hidden_layers
-FOLDER = {"neurons": "neurons", "heads": "heads", "attn": "attn_neurons"}  # a side's folder in labels/ and prompts/
+FOLDER = {"neurons": "neurons", "heads": "heads", "attn": "attn_neurons", "experts": "experts"}  # a side's folder in labels/ and prompts/
 OUT = {side: DATA / "labels" / NAME / d for side, d in FOLDER.items()}
 TEMPLATE = {side: ROOT / "scripts" / "prompts" / f"{d}.md" for side, d in FOLDER.items()}  # shared by every model
 PROMPT = {side: ROOT / "scripts" / "prompts" / NAME / f"{d}.md" for side, d in FOLDER.items()}  # the model's own
 SITE = {"neurons": "mlp", "attn": "attn"}  # the sides whose units have poles, and their catalog site
 LABELLER, SCORER = "claude-haiku-5-5", "claude-sonnet-5-5"
 PRICE = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}  # $/MTok, Haiku's batch prices
-PER_REQUEST = {"neurons": 10, "heads": 8, "attn": 10}  # cards per request
-FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "attn": ("fires", "writes")}
+PER_REQUEST = {"neurons": 10, "heads": 8, "attn": 10, "experts": 8}  # cards per request
+FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "attn": ("fires", "writes"),
+          "experts": ("fires", "routed", "writes")}
+KEYS = {"heads": ("layer", "head"), "experts": ("layer", "expert")}  # a unit's key, on the sides without poles
 MAX_TOKENS = 12000
 MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,000 and 256 MB
 SILENT = 0.05  # act_top under this: near-silent (§8, §13)
@@ -125,9 +138,10 @@ SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
 SLICES = ("dclm", "zh", "code", "chat")
 READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z": "in·R z",
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
-        **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate") for x in ("S", "S_z", "R", "R_z")}}
+        **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
+           for x in ("S", "S_z", "R", "R_z")}}
 ID = {"neurons": re.compile(r"^L(\d+) n(\d+) ([+−-])(?:\s.*)?$"), "heads": re.compile(r"^L(\d+)[hH](\d+)(?:\s.*)?$"),
-      "attn": re.compile(r"^L(\d+) a(\d+) ([+−-])(?:\s.*)?$")}
+      "attn": re.compile(r"^L(\d+) a(\d+) ([+−-])(?:\s.*)?$"), "experts": re.compile(r"^L(\d+)[eE](\d+)(?:\s.*)?$")}
 # The reading plan, per model: by depth, (last layer, the read a card shows, the prompt's line on it), for the input
 # and the write side of a neuron, and of a head (its OV read); the layer from which a
 # peaked write gets its note (§5); its depths are `arch.PLANS`. A card shows one read a side: the one raters found
@@ -196,6 +210,13 @@ def at_depth(side: str, layer: int):
     return next((reads, line) for last, reads, line in PLAN[side] if layer <= last)
 
 
+# An expert's card reads its router as a neuron's input is read and its mean map as a head's OV map, by the same depths
+# (``arch.PLANS``), until experts' reads get a rating of their own.
+ROUTER = {"read_S": "router_S", "read_S_z": "router_S_z", "read_R": "router_R", "read_R_z": "router_R_z"}
+X_S = "the tokens that make the router choose the expert, at its position or a few before"
+X_R = "the concept around where the router chooses it, and late often the word about to come next"
+X_OV_S = "OV·S, its write's footprint (as if the token it reads were there), is the better write read this early"
+X_OV_R = "OV·R, what reading a token makes the expert say, is the write read"
 V_IN = ("the tokens whose value drives the channel, at the positions the head reads in a gated attention layer and held "
         "over a few positions in a Gated DeltaNet layer (whose value reads name the drivers less often)")
 G_IN = "the tokens at the firing position that open the channel's gate"
@@ -210,6 +231,19 @@ def depth_table(side: str) -> str:
             first = last + 1
     if side == "heads":
         return "\n".join(f"- {span}: {line}." for span, _, line in spans(PLAN["heads"]))
+    if side == "experts":
+        def merged(plan, name):  # adjacent depths that show the same read say the same thing
+            out = []
+            for last, read, _ in plan:
+                if out and name(out[-1][1]) == name(read):
+                    out[-1] = (last, read, None)
+                else:
+                    out.append((last, read, None))
+            return out
+        router = "\n".join(f"- {span}, {READ[ROUTER[r]]}: {X_S if lens(r) == 'S' else X_R}."
+                           for span, r, _ in spans(merged(PLAN["in"], lambda r: ROUTER[r])))
+        ov = "\n".join(f"- {span}: {X_OV_S if r == 'ov_S' else X_OV_R}." for span, r, _ in spans(merged(PLAN["heads"], str)))
+        return f"The router read on each card, by depth:\n{router}\n\nThe OV read on each card, by depth:\n{ov}"
     writes = "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"]))
     if side == "attn":
         g = PLAN["gate_last"]
@@ -478,10 +512,56 @@ def head_cards() -> None:
     print(f"{time.strftime('%H:%M:%S')} {len(rows)} head cards -> {OUT['heads'] / 'cards'}")
 
 
+def expert_cards() -> None:
+    """A sparse model's expert cards: how often the router chooses it and how often it fires, its router read (as a
+    neuron's input read at its depth), its mean map's OV read (as a head's), its drivers of output and of routing, and its
+    first top contexts."""
+    tok = tokenizer()
+    cache = {}
+
+    def dec(i: int) -> str:
+        if i not in cache:
+            t = tok.decode([i], skip_special_tokens=True).replace("\n", "⏎").replace("\r", "␍")
+            cache[i] = t if t.strip() else repr(t)
+        return cache[i]
+
+    def tokens(r: dict, name: str) -> str:
+        return grouped([dec(i) for i in r[f"{name}_ids"] if i >= 0][:SHOW])[0]
+
+    rows = load_experts().to_pylist()
+    (OUT["experts"] / "cards").mkdir(parents=True, exist_ok=True)
+    by_layer = collections.defaultdict(list)
+    for r in rows:
+        layer, e = r["layer"], r["expert"]
+        router, ov = ROUTER[at_depth("in", layer)[0]], head_plan(layer)[0]
+        lines = [f"## layer {layer}, expert {e}",
+                 f"- routed to at {r['routed']:.1e} of positions, mean routing weight {r['weight']:.2f}"]
+        if r["routed"] == 0:
+            lines.append("- never routed to in the corpus: only its weights are read")
+        else:
+            lines.append(firing_line(r))
+        lines += [f"- {READ[router]}: {tokens(r, router)}",
+                  f"- {'OV·R' if ov == 'ov_R' else 'OV·S'}, copying score {r[f'{ov}_copy']:+.2f}",
+                  f"  - copies most: {tokens(r, ov)}",
+                  f"  - suppresses most: {tokens(r, f'{ov}_neg')}"]
+        if r["routed"] > 0:
+            lines += [f"- drivers of its output: {tokens(r, 'drivers')}",
+                      f"- drivers of its routing: {tokens(r, 'routes')}"]
+            lines += [f"  - context: {c}" for c in str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+        by_layer[layer].append({"layer": layer, "unit": e, "card": "\n".join(lines)})
+    for layer, cs in by_layer.items():
+        with open(OUT["experts"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
+            fh.writelines(json.dumps(c, ensure_ascii=False) + "\n" for c in cs)
+    print(f"{time.strftime('%H:%M:%S')} {len(rows)} expert cards -> {OUT['experts'] / 'cards'}")
+
+
 def cards(args) -> None:
     system_prompt(args.side)  # refuses a model without a plan or a prompt
     if args.side == "heads":
         head_cards()
+        return
+    if args.side == "experts":
+        expert_cards()
         return
     (OUT[args.side] / "cards").mkdir(parents=True, exist_ok=True)
     work, layers = ((partial(cards_layer, flipped=args.flipped), range(LAYERS)) if args.side == "neurons"
@@ -538,7 +618,7 @@ def request(side: str, cid: str, part: list, system: str, thinking: str) -> dict
     extra = {} if thinking == "on" else {"thinking": {"type": "disabled"}}  # allowed at effort high or below
     n = len(part)
     what = {"neurons": f"{n} neuron{'s' * (n > 1)}, {2 * n} poles", "heads": f"{n} head{'s' * (n > 1)}",
-            "attn": f"{n} attention neuron{'s' * (n > 1)}, {2 * n} poles"}[side]
+            "attn": f"{n} attention neuron{'s' * (n > 1)}, {2 * n} poles", "experts": f"{n} expert{'s' * (n > 1)}"}[side]
     return {"custom_id": cid, "params": {
         "model": LABELLER, "max_tokens": MAX_TOKENS, "output_config": {"effort": "low"}, **extra,
         "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
@@ -572,7 +652,7 @@ def parse(side: str, text: str, part: list):
         if not m or not all(isinstance(o.get(k), dict) and "label" in o[k] for k in fields):
             continue
         key = (int(m[1]), int(m[2]), 1 if m[3] == "+" else -1) if side in SITE else (int(m[1]), int(m[2]))
-        rec = dict(zip(("layer", "neuron", "pole") if side in SITE else ("layer", "head"), key))
+        rec = dict(zip(("layer", "neuron", "pole") if side in SITE else KEYS[side], key))
         for k in fields:
             rec[k] = str(o[k]["label"])
             try:
@@ -752,10 +832,10 @@ def shards(args) -> None:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 o = json.loads(line)
-                got[(o["layer"], o["neuron"], o["pole"]) if side in SITE else (o["layer"], o["head"])] = o
+                got[(o["layer"], o["neuron"], o["pole"]) if side in SITE else tuple(o[k] for k in KEYS[side])] = o
 
     def blank(key) -> dict:
-        names = ("layer", "neuron", "pole") if side in SITE else ("layer", "head")
+        names = ("layer", "neuron", "pole") if side in SITE else KEYS[side]
         return dict(zip(names, key)) | {k: "" for k in fields} | {f"{k}_conf": float("nan") for k in fields} | {
             "note": why.get(key, "no label: not collected")}
     missing = sorted(carded - set(got))
@@ -780,9 +860,10 @@ def shards(args) -> None:
             rows = [here[(layer, n, 1)] for n in range(f)] + [here[(layer, n, -1)] for n in range(f)]
             write(neuron_keys(layer, f, site=SITE[side]) | columns(rows), path)
     else:
-        keys = pq.read_table(head_table("reads"), columns=["layer", "head", "kv_head"])
-        rows = [got[(layer, h)] for layer, h in zip(keys.column("layer").to_pylist(), keys.column("head").to_pylist())]
-        write({k: keys.column(k) for k in keys.column_names} | columns(rows), head_table("labels"))
+        table = (lambda t: head_table(t)) if side == "heads" else (lambda t: expert_table(t))
+        keys = pq.read_table(table("reads"), columns=["layer", "head", "kv_head"] if side == "heads" else list(KEYS[side]))
+        rows = [got[u] for u in zip(*(keys.column(k).to_pylist() for k in KEYS[side]))]
+        write({k: keys.column(k) for k in keys.column_names} | columns(rows), table("labels"))
     print(f"{time.strftime('%H:%M:%S')} {side}/labels written" + (f", {len(missing)} without a label" if missing else ""))
 
 
@@ -803,16 +884,17 @@ def inherit(args) -> None:
         raise SystemExit(f"{MODEL} has no post-trained sibling to inherit labels from")
     side = args.side
     site = SITE.get(side)
+    table = head_table if side == "heads" else expert_table
     pairs = ([(neuron_table("labels", layer, sib, site), neuron_table("labels", layer, site=site))
               for layer in (range(LAYERS) if side == "neurons" else attn_neurons.layers(MODEL))]
-             if site else [(head_table("labels", sib), head_table("labels"))])
-    keys = ("layer", "neuron", "pole") if site else ("layer", "head")
+             if site else [(table("labels", sib), table("labels"))])
+    keys = ("layer", "neuron", "pole") if site else KEYS[side]
     for src, dst in pairs:
         t = pq.read_table(src)
         if site:
             mine = pq.read_table(neuron_table("acts", int(t.column("layer")[0].as_py()), site=site), columns=list(keys))
         else:
-            mine = pq.read_table(head_table("reads"), columns=list(keys))
+            mine = pq.read_table(table("reads"), columns=list(keys))
         if any(mine.column(k).to_pylist() != t.column(k).to_pylist() for k in keys):
             raise SystemExit(f"{src} and {MODEL}'s catalog list different units")
         if t.column("labelled_on")[0].as_py() != arch.stem(sib):
