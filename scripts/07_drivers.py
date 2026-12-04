@@ -261,7 +261,7 @@ def main() -> None:
                 model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
                 del full_cache, snap
-                if dev.type == "cuda":
+                if torch.device(dev).type == "cuda":
                     torch.cuda.empty_cache()
                 batch = docs[:, None, AT:].repeat(1, len(ids), 1)
                 batch[:, :, 0] = ids
