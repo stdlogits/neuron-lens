@@ -1482,6 +1482,9 @@ def main() -> None:
     if args.lenses is not None:
         upload_lenses(MODEL, tuple(args.lenses.split(",")))
         return
+    if not (args.branch or args.dry_run):  # 3.0: the 2.x repos' main is what Drowse, the site and others read until the release
+        raise SystemExit("until the 3.0 release, a full release goes to a --branch (or --dry-run); --tables and --lenses "
+                         "send a model's files to its 3.0 home")
     parts = set(filter(None, args.parts.split(",")))
     if parts - set(PARTS):
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")
