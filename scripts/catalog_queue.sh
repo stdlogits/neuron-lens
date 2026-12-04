@@ -8,9 +8,9 @@
 # A model whose catalog is released (stdlogits/neuron-lens) keeps the tables no lens touches (acts, drivers, edges,
 # labels, lineage; the causal sample) and fetches them; its stages are the ones that read the lenses: 06's heads pass
 # (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17, 08, the reads-at-firings check and the
-# steering check's score. A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 16, the edges check
+# steering check's score, and 18 (tokens). A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 18, 16, the edges check
 # (checks/edges_in_context.py: measure, then score) and the steering check (checks/causal_lens.py measure, score). A
-# gated attention's model adds its attention neurons (06 --site attn, 07's heads group). A table missing from a release
+# gated attention's model adds its attention neurons (06 --site attn, 17 --parts attn, 07's heads group). A table missing from a release
 # (drivers, edges, the causal sample) is made here. A sparse model runs 06, 07 and 17's neurons in layer groups of a
 # quarter of its layers, 17 and the edges check keeping OFFLOAD (default 24) layers on the GPU.
 #
@@ -166,6 +166,8 @@ for i in "${!specs[@]}"; do
     else
         run "firings_$s" "$m" python scripts/17_firings.py --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
     fi
+    [ "$gated" = 1 ] && [ $ok = 1 ] &&
+        { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn "${offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" firings,sources
     # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons ride the heads group)
@@ -182,6 +184,7 @@ for i in "${!specs[@]}"; do
     up "drivers_$s" "$m" drivers
     run "reads_$s" "$m" python scripts/08_reads.py && up "reads_$s" "$m" reads
     run "reads_at_firings_$s" "$m" python scripts/checks/reads_at_firings.py
+    run "tokens_$s" "$m" python scripts/18_tokens.py && up "tokens_$s" "$m" tokens
     if ! have edges; then
         run "edges_$s" "$m" python scripts/16_edges.py && up "edges_$s" "$m" edges
         run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
