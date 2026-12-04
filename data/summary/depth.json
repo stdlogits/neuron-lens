@@ -9,7 +9,8 @@
    "heads_early": 3,
    "heads_late": 20,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_gate_last": -1
   },
   "bands": [
    {
@@ -44,7 +45,8 @@
    "heads_early": 3,
    "heads_late": 20,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_gate_last": -1
   },
   "bands": [
    {
@@ -74,7 +76,8 @@
    "heads_early": 4,
    "heads_late": 26,
    "s_read": "read_S_z",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_gate_last": -1
   },
   "bands": [
    {
@@ -109,7 +112,8 @@
    "heads_early": 8,
    "heads_late": 28,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_gate_last": -1
   },
   "bands": [
    {
@@ -144,7 +148,8 @@
    "heads_early": 4,
    "heads_late": 28,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_gate_last": -1
   },
   "bands": [
    {
@@ -179,7 +184,8 @@
    "heads_early": 13,
    "heads_late": 33,
    "s_read": "read_S",
-   "heads_early_read": "ov_R"
+   "heads_early_read": "ov_R",
+   "attn_gate_last": -1
   },
   "bands": [
    {
@@ -196,6 +202,37 @@
     "role": "motor",
     "first": 33,
     "last": 47
+   }
+  ]
+ },
+ "qwen3.5-2b": {
+  "plan": {
+   "layers": 24,
+   "s_last": 6,
+   "assoc_last": 13,
+   "write_edge": 0,
+   "late": 14,
+   "heads_early": 3,
+   "heads_late": 17,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_gate_last": 3
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 6
+   },
+   {
+    "role": "association",
+    "first": 7,
+    "last": 13
+   },
+   {
+    "role": "motor",
+    "first": 14,
+    "last": 23
    }
   ]
  }

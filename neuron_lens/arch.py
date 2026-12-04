@@ -411,8 +411,13 @@ class Plan:
     coherence, blind to the lens, at 15-16 layers of each model (``checks/depth_reads.py``), and the plan takes the most
     coherent. The write read is the R-lens's at every depth (it also predicts steering, §3, §19). The head lines follow
     each model's census of head reads (§10, §11, §19); the next-word edge is Qwen3-8B's L21 at the same relative depth
-    in the other Qwen3 sizes, and Gemma 4's L33 (§15). ``10_labels.py`` writes the lines; the depth bands (``bands``)
-    and the site's are cut from the same edges."""
+    in the other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's edges come from its census of reads at firings (§8,
+    ``checks/reads_at_firings.py``): the input read is the S-lens's through the last layer of the opening run where
+    ``read_S`` names a pole's drivers for at least as many poles as ``read_R``, and the next-word edge is the first layer
+    where ``write_R`` names what follows the firings for over 10% of poles (the same rule puts Qwen3's 3.0 censuses' edge
+    two or three layers after the edges above); its head edges are the Qwen3 ladder's at the same relative depth until a
+    census of its heads. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the
+    same edges."""
     layers: int
     s_last: int  # the input read is the S-lens's through this layer (-1: at no depth)
     assoc_last: int  # then the R-lens's, with the line that it often names an associated concept, through this layer
@@ -422,6 +427,8 @@ class Plan:
     heads_late: int  # the late heads' line from this layer
     s_read: str = "read_S"  # the S-lens input read: plain, or its z read (Qwen3-4B)
     heads_early_read: str = "ov_S"
+    attn_gate_last: int = -1  # attention neurons' cards show their gate's S read through this layer (§31: it names the
+    # token early and not after); their value read is the S-lens's and their write the R-lens's at every depth
 
 
 PLANS = {
@@ -432,6 +439,9 @@ PLANS = {
     "qwen3-14b": Plan(40, s_last=8, assoc_last=11, write_edge=7, late=23, heads_early=4, heads_late=28),
     "gemma-4-12b": Plan(48, s_last=-1, assoc_last=19, write_edge=11, late=33, heads_early=13, heads_late=33,
                         heads_early_read="ov_R"),
+    # read_S ≥ read_R through L6 (0.37 against 0.32), write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16);
+    # gate_S names the peak tokens for 30-73% of poles at L0-L3 and 9% at L4
+    "qwen3.5-2b": Plan(24, s_last=6, assoc_last=13, write_edge=0, late=14, heads_early=3, heads_late=17, attn_gate_last=3),
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 
@@ -447,8 +457,8 @@ def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     its line changes: sensory while the input read is the S-lens's, association while the R-lens's carries the
     association line, workspace after, and motor from where writes often name the next word. Motor holds where it
     starts first (Qwen3-1.7B's association line runs to L18 and its next-word writes from L16: no workspace band); a
-    model without an S-lens input read (Gemma 4) has no sensory band. A model without a plan (Pythia, Qwen3-32B, Qwen3.5)
-    gets quarters, named by their layers."""
+    model without an S-lens input read (Gemma 4) has no sensory band. A model without a plan (Pythia, OLMo 3, Qwen3.5's
+    other sizes so far) gets quarters, named by their layers."""
     p = plan(model_id)
     if p is None:
         n = text_config(model_id).num_hidden_layers
