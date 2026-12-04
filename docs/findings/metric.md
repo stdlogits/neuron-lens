@@ -80,7 +80,8 @@ were junk while its write reads were fine.
   - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
     attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`.
     Whether `qk_self_R`'s query, a covector of the unembedding pulled back, should take it too is left open; `08_reads.py`
-    prints its AUROC both ways.
+    prints its AUROC both ways. On Qwen3-8B under the penultimate lens, against duplicate-token heads, it is 0.68 with
+    `σ ⊙ w`'s query and 0.73 with `S # Q⁻¹`'s (`data/summary/reads_qwen3-8b`).
 - **Vectors against footprints: the lens's polar factor.** `write_S` sets a write, a vector, against the S-lens's token
   footprints `K ē_v`, vectors too: which input token would put the write there. That is an inverse problem, and the
   transpose (`ē_v · Kᵀ w`, the Euclidean read) answers it only where `K` doesn't stretch. A ridge inverse,

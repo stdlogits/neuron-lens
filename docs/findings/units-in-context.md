@@ -196,10 +196,10 @@ duplicate-token score past 0.3 (§10).
 
 | band | `ov_R` | `ov_copy` | `ov_S` | `qk_S` | token mode: query / attended | pattern |
 |---|---|---|---|---|---|---|
-| sensory L0-L3 | 0.00 | 0.01 | 0.00 | 0.00 | 0.32 / 0.52 | 0.16 |
+| sensory L0-L3 | 0.01 | 0.01 | 0.00 | 0.00 | 0.32 / 0.52 | 0.16 |
 | association L4-L8 | 0.01 | 0.01 | 0.00 | 0.00 | 0.13 / 0.30 | 0.05 |
-| workspace L9-L20 | 0.01 | 0.01 | 0.00 | 0.01 | 0.06 / 0.09 | 0.08 |
-| motor L21-L35 | 0.16 | 0.09 | 0.00 | 0.05 | 0.19 / 0.19 | 0.05 |
+| workspace L9-L20 | 0.00 | 0.01 | 0.00 | 0.01 | 0.06 / 0.09 | 0.08 |
+| motor L21-L35 | 0.16 | 0.09 | 0.00 | 0.05 | 0.19 / 0.18 | 0.05 |
 | all | 0.07 | 0.05 | 0.00 | 0.02 | 0.15 / 0.21 | 0.07 |
 
 ![What each head's reads name](../figures/14_head_census.png)

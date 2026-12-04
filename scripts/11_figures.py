@@ -681,8 +681,8 @@ def fig_amplified() -> None:
            "steering effect. "
            "In context: of all poles, the share whose write promotes the token after their top firings, net of chance.",
            "findings §4; data/summary/causal_lens_qwen3-8b.json (steering), reads_at_firings_qwen3-8b.json (in context)",
-           "From L5, 95-100% of random poles' writes predict their steering effect; before L22, at most 4% of poles "
-           "promote what follows their own firings, rising to 31-32% at L28-L29. The same reads pass one test and not the "
+           "From L5, 95-100% of random poles' writes predict their steering effect; before L22, at most 6% of poles "
+           "promote what follows their own firings, rising to 34-35% at L28-L29. The same reads pass one test and not the "
            "other: a write's average push is what steering shows, and one firing's context decides the rest (figure 9).")
 
 
