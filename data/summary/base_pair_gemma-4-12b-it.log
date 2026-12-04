@@ -1,0 +1,101 @@
+base_pair: google/gemma-4-12B against google/gemma-4-12B-it, neuron n against neuron n (findings §32)
+
+acts
+L 0 same-index r median 0.66 (IQR 0.54-0.76; >0.8 0.18); sample best 0.66, 2nd 0.29, same index best 0.92
+L 1 same-index r median 0.53 (IQR 0.39-0.64; >0.8 0.04); sample best 0.55, 2nd 0.22, same index best 0.84
+L 2 same-index r median 0.34 (IQR 0.23-0.45; >0.8 0.00); sample best 0.37, 2nd 0.26, same index best 0.65
+L 3 same-index r median 0.21 (IQR 0.12-0.33; >0.8 0.00); sample best 0.29, 2nd 0.23, same index best 0.43
+L 4 same-index r median 0.19 (IQR 0.11-0.30; >0.8 0.01); sample best 0.27, 2nd 0.24, same index best 0.32
+L 5 same-index r median 0.24 (IQR 0.15-0.36; >0.8 0.01); sample best 0.31, 2nd 0.27, same index best 0.43
+L 6 same-index r median 0.49 (IQR 0.39-0.58; >0.8 0.04); sample best 0.48, 2nd 0.32, same index best 0.85
+L 7 same-index r median 0.61 (IQR 0.53-0.69; >0.8 0.14); sample best 0.61, 2nd 0.36, same index best 0.92
+L 8 same-index r median 0.48 (IQR 0.33-0.63; >0.8 0.10); sample best 0.47, 2nd 0.29, same index best 0.82
+L 9 same-index r median 0.39 (IQR 0.19-0.61; >0.8 0.05); sample best 0.46, 2nd 0.29, same index best 0.58
+L10 same-index r median 0.10 (IQR 0.04-0.18; >0.8 0.03); sample best 0.22, 2nd 0.20, same index best 0.21
+L11 same-index r median 0.30 (IQR 0.15-0.48; >0.8 0.06); sample best 0.32, 2nd 0.18, same index best 0.64
+L12 same-index r median 0.10 (IQR 0.03-0.24; >0.8 0.01); sample best 0.29, 2nd 0.21, same index best 0.29
+L13 same-index r median 0.24 (IQR 0.14-0.43; >0.8 0.04); sample best 0.28, 2nd 0.15, same index best 0.69
+L14 same-index r median 0.17 (IQR 0.09-0.29; >0.8 0.00); sample best 0.20, 2nd 0.12, same index best 0.62
+L15 same-index r median 0.18 (IQR 0.11-0.28; >0.8 0.00); sample best 0.18, 2nd 0.11, same index best 0.74
+L16 same-index r median 0.16 (IQR 0.10-0.24; >0.8 0.00); sample best 0.17, 2nd 0.11, same index best 0.68
+L17 same-index r median 0.18 (IQR 0.12-0.29; >0.8 0.00); sample best 0.19, 2nd 0.12, same index best 0.76
+L18 same-index r median 0.26 (IQR 0.20-0.35; >0.8 0.00); sample best 0.26, 2nd 0.12, same index best 0.93
+L19 same-index r median 0.27 (IQR 0.22-0.34; >0.8 0.00); sample best 0.27, 2nd 0.10, same index best 0.95
+L20 same-index r median 0.17 (IQR 0.13-0.22; >0.8 0.00); sample best 0.16, 2nd 0.09, same index best 0.85
+L21 same-index r median 0.14 (IQR 0.10-0.20; >0.8 0.00); sample best 0.16, 2nd 0.10, same index best 0.77
+L22 same-index r median 0.12 (IQR 0.08-0.16; >0.8 0.00); sample best 0.14, 2nd 0.10, same index best 0.64
+L23 same-index r median 0.09 (IQR 0.06-0.13; >0.8 0.00); sample best 0.11, 2nd 0.09, same index best 0.55
+L24 same-index r median 0.12 (IQR 0.09-0.16; >0.8 0.00); sample best 0.12, 2nd 0.09, same index best 0.68
+L25 same-index r median 0.11 (IQR 0.08-0.15; >0.8 0.00); sample best 0.12, 2nd 0.09, same index best 0.66
+L26 same-index r median 0.08 (IQR 0.05-0.12; >0.8 0.00); sample best 0.11, 2nd 0.09, same index best 0.40
+L27 same-index r median 0.06 (IQR 0.04-0.10; >0.8 0.00); sample best 0.10, 2nd 0.09, same index best 0.30
+L28 same-index r median 0.08 (IQR 0.05-0.12; >0.8 0.00); sample best 0.12, 2nd 0.10, same index best 0.29
+L29 same-index r median 0.08 (IQR 0.04-0.12; >0.8 0.00); sample best 0.11, 2nd 0.10, same index best 0.46
+L30 same-index r median 0.12 (IQR 0.08-0.19; >0.8 0.00); sample best 0.13, 2nd 0.09, same index best 0.67
+L31 same-index r median 0.16 (IQR 0.11-0.25; >0.8 0.00); sample best 0.16, 2nd 0.11, same index best 0.77
+L32 same-index r median 0.13 (IQR 0.08-0.19; >0.8 0.00); sample best 0.16, 2nd 0.12, same index best 0.52
+L33 same-index r median 0.16 (IQR 0.10-0.26; >0.8 0.01); sample best 0.19, 2nd 0.12, same index best 0.61
+L34 same-index r median 0.13 (IQR 0.09-0.19; >0.8 0.00); sample best 0.15, 2nd 0.11, same index best 0.65
+L35 same-index r median 0.11 (IQR 0.08-0.16; >0.8 0.00); sample best 0.14, 2nd 0.11, same index best 0.57
+L36 same-index r median 0.18 (IQR 0.14-0.23; >0.8 0.00); sample best 0.18, 2nd 0.11, same index best 0.89
+L37 same-index r median 0.16 (IQR 0.12-0.21; >0.8 0.00); sample best 0.17, 2nd 0.10, same index best 0.85
+L38 same-index r median 0.12 (IQR 0.08-0.16; >0.8 0.00); sample best 0.14, 2nd 0.10, same index best 0.60
+L39 same-index r median 0.12 (IQR 0.08-0.16; >0.8 0.00); sample best 0.13, 2nd 0.10, same index best 0.58
+L40 same-index r median 0.11 (IQR 0.07-0.16; >0.8 0.00); sample best 0.13, 2nd 0.10, same index best 0.55
+L41 same-index r median 0.08 (IQR 0.05-0.11; >0.8 0.00); sample best 0.10, 2nd 0.09, same index best 0.42
+L42 same-index r median 0.13 (IQR 0.10-0.17; >0.8 0.00); sample best 0.14, 2nd 0.10, same index best 0.74
+L43 same-index r median 0.12 (IQR 0.09-0.16; >0.8 0.00); sample best 0.13, 2nd 0.09, same index best 0.73
+L44 same-index r median 0.07 (IQR 0.04-0.11; >0.8 0.00); sample best 0.10, 2nd 0.09, same index best 0.26
+L45 same-index r median 0.07 (IQR 0.04-0.11; >0.8 0.00); sample best 0.12, 2nd 0.11, same index best 0.21
+L46 same-index r median 0.07 (IQR 0.03-0.12; >0.8 0.00); sample best 0.13, 2nd 0.11, same index best 0.20
+L47 same-index r median 0.06 (IQR 0.03-0.12; >0.8 0.00); sample best 0.14, 2nd 0.13, same index best 0.14
+
+weights
+L 0 down cos 0.952 (p10 0.895) Δ 0.43 ×1.21  gate cos 0.980 (p10 0.961) Δ 0.21 ×1.04  up cos 0.968 (p10 0.952) Δ 0.24 ×1.03  q cos 0.974 (p10 0.959) Δ 0.20 ×1.04  o cos 0.974 (p10 0.947) Δ 0.24 ×1.06  layer_scalar [0.05419921875] → [0.052978515625]
+L 1 down cos 0.945 (p10 0.923) Δ 0.41 ×1.18  gate cos 0.972 (p10 0.956) Δ 0.23 ×1.04  up cos 0.971 (p10 0.959) Δ 0.24 ×1.04  q cos 0.968 (p10 0.945) Δ 0.26 ×1.02  o cos 0.972 (p10 0.957) Δ 0.25 ×1.05  layer_scalar [0.1728515625] → [0.166015625]
+L 2 down cos 0.725 (p10 0.607) Δ 2.84 ×3.45  gate cos 0.781 (p10 0.680) Δ 1.21 ×1.81  up cos 0.791 (p10 0.688) Δ 1.26 ×1.88  q cos 0.630 (p10 0.490) Δ 1.40 ×1.84  o cos 0.739 (p10 0.678) Δ 1.26 ×1.80  layer_scalar [0.2890625] → [0.255859375]
+L 3 down cos 0.692 (p10 0.549) Δ 2.89 ×3.46  gate cos 0.700 (p10 0.577) Δ 1.39 ×1.91  up cos 0.731 (p10 0.609) Δ 1.37 ×1.91  q cos 0.577 (p10 0.388) Δ 1.59 ×1.97  o cos 0.713 (p10 0.654) Δ 1.48 ×2.02  layer_scalar [0.5234375] → [0.515625]
+L 4 down cos 0.614 (p10 0.484) Δ 3.00 ×3.49  gate cos 0.630 (p10 0.523) Δ 1.41 ×1.84  up cos 0.656 (p10 0.564) Δ 1.45 ×1.89  q cos 0.567 (p10 0.375) Δ 1.58 ×1.92  o cos 0.736 (p10 0.670) Δ 1.35 ×1.91  layer_scalar [0.416015625] → [0.376953125]
+L 5 down cos 0.695 (p10 0.510) Δ 2.81 ×3.38  gate cos 0.605 (p10 0.502) Δ 1.44 ×1.84  up cos 0.639 (p10 0.550) Δ 1.48 ×1.89  q cos 0.530 (p10 0.404) Δ 1.68 ×1.98  o cos 0.615 (p10 0.509) Δ 2.12 ×2.57  layer_scalar [0.376953125] → [0.35546875]
+L 6 down cos 0.918 (p10 0.892) Δ 0.45 ×1.12  gate cos 0.953 (p10 0.925) Δ 0.30 ×1.03  up cos 0.966 (p10 0.951) Δ 0.27 ×1.03  q cos 0.958 (p10 0.917) Δ 0.30 ×1.03  o cos 0.977 (p10 0.968) Δ 0.22 ×1.03  layer_scalar [0.33984375] → [0.345703125]
+L 7 down cos 0.924 (p10 0.891) Δ 0.42 ×1.10  gate cos 0.949 (p10 0.912) Δ 0.29 ×1.03  up cos 0.966 (p10 0.947) Δ 0.27 ×1.03  q cos 0.951 (p10 0.915) Δ 0.32 ×1.03  o cos 0.978 (p10 0.970) Δ 0.21 ×1.03  layer_scalar [0.30078125] → [0.296875]
+L 8 down cos 0.626 (p10 0.457) Δ 2.66 ×3.14  gate cos 0.652 (p10 0.500) Δ 1.31 ×1.77  up cos 0.691 (p10 0.565) Δ 1.27 ×1.73  q cos 0.624 (p10 0.481) Δ 1.40 ×1.82  o cos 0.725 (p10 0.638) Δ 1.21 ×1.71  layer_scalar [0.375] → [0.201171875]
+L 9 down cos 0.492 (p10 0.325) Δ 4.42 ×4.83  gate cos 0.603 (p10 0.470) Δ 1.71 ×2.13  up cos 0.586 (p10 0.486) Δ 1.66 ×2.07  q cos 0.566 (p10 0.431) Δ 1.48 ×1.80  o cos 0.740 (p10 0.670) Δ 1.28 ×1.83  layer_scalar [0.169921875] → [0.126953125]
+L10 down cos 0.282 (p10 0.096) Δ 2.90 ×3.04  gate cos 0.362 (p10 0.126) Δ 1.75 ×1.85  up cos 0.490 (p10 0.250) Δ 1.56 ×1.77  q cos 0.451 (p10 0.264) Δ 1.63 ×1.81  o cos 0.530 (p10 0.415) Δ 1.29 ×1.50  layer_scalar [0.25390625] → [0.10400390625]
+L11 down cos 0.716 (p10 0.504) Δ 3.53 ×4.17  gate cos 0.384 (p10 0.258) Δ 1.59 ×1.70  up cos 0.457 (p10 0.338) Δ 1.50 ×1.68  q cos 0.297 (p10 0.167) Δ 1.58 ×1.57  o cos 0.365 (p10 0.225) Δ 1.84 ×2.03  layer_scalar [0.005340576171875] → [0.004547119140625]
+L12 down cos 0.941 (p10 0.916) Δ 0.44 ×1.22  gate cos 0.972 (p10 0.966) Δ 0.25 ×1.06  up cos 0.973 (p10 0.968) Δ 0.24 ×1.05  q cos 0.971 (p10 0.950) Δ 0.26 ×1.05  o cos 0.973 (p10 0.968) Δ 0.24 ×1.06  layer_scalar [0.68359375] → [0.6875]
+L13 down cos 0.944 (p10 0.914) Δ 0.43 ×1.21  gate cos 0.971 (p10 0.959) Δ 0.26 ×1.07  up cos 0.972 (p10 0.963) Δ 0.25 ×1.05  q cos 0.964 (p10 0.937) Δ 0.28 ×1.05  o cos 0.973 (p10 0.962) Δ 0.25 ×1.06  layer_scalar [0.625] → [0.6171875]
+L14 down cos 0.671 (p10 0.539) Δ 3.59 ×4.16  gate cos 0.715 (p10 0.608) Δ 1.50 ×2.03  up cos 0.699 (p10 0.607) Δ 1.70 ×2.23  q cos 0.644 (p10 0.470) Δ 1.67 ×2.13  o cos 0.717 (p10 0.654) Δ 1.73 ×2.30  layer_scalar [0.91796875] → [0.88671875]
+L15 down cos 0.671 (p10 0.547) Δ 3.53 ×4.11  gate cos 0.685 (p10 0.588) Δ 1.61 ×2.13  up cos 0.678 (p10 0.586) Δ 1.72 ×2.23  q cos 0.612 (p10 0.460) Δ 1.68 ×2.12  o cos 0.736 (p10 0.652) Δ 1.67 ×2.27  layer_scalar [0.79296875] → [0.609375]
+L16 down cos 0.670 (p10 0.548) Δ 3.54 ×4.12  gate cos 0.684 (p10 0.584) Δ 1.61 ×2.12  up cos 0.667 (p10 0.577) Δ 1.74 ×2.24  q cos 0.598 (p10 0.472) Δ 1.63 ×2.07  o cos 0.706 (p10 0.641) Δ 1.70 ×2.25  layer_scalar [0.7578125] → [0.72265625]
+L17 down cos 0.728 (p10 0.578) Δ 3.34 ×3.97  gate cos 0.699 (p10 0.573) Δ 1.51 ×2.01  up cos 0.681 (p10 0.589) Δ 1.71 ×2.22  q cos 0.612 (p10 0.484) Δ 1.73 ×2.16  o cos 0.644 (p10 0.567) Δ 2.39 ×2.92  layer_scalar [0.72265625] → [0.765625]
+L18 down cos 0.936 (p10 0.907) Δ 0.42 ×1.17  gate cos 0.957 (p10 0.929) Δ 0.31 ×1.07  up cos 0.962 (p10 0.943) Δ 0.28 ×1.05  q cos 0.958 (p10 0.928) Δ 0.30 ×1.05  o cos 0.970 (p10 0.958) Δ 0.26 ×1.05  layer_scalar [0.7578125] → [0.765625]
+L19 down cos 0.937 (p10 0.908) Δ 0.42 ×1.17  gate cos 0.950 (p10 0.928) Δ 0.33 ×1.06  up cos 0.957 (p10 0.940) Δ 0.29 ×1.05  q cos 0.956 (p10 0.911) Δ 0.31 ×1.05  o cos 0.970 (p10 0.956) Δ 0.26 ×1.06  layer_scalar [0.73828125] → [0.73046875]
+L20 down cos 0.684 (p10 0.538) Δ 3.11 ×3.68  gate cos 0.685 (p10 0.557) Δ 1.44 ×1.93  up cos 0.691 (p10 0.582) Δ 1.53 ×2.03  q cos 0.652 (p10 0.504) Δ 1.64 ×2.13  o cos 0.777 (p10 0.681) Δ 1.41 ×2.04  layer_scalar [0.765625] → [0.5859375]
+L21 down cos 0.674 (p10 0.557) Δ 3.13 ×3.69  gate cos 0.645 (p10 0.531) Δ 1.59 ×2.04  up cos 0.648 (p10 0.560) Δ 1.62 ×2.07  q cos 0.589 (p10 0.467) Δ 1.60 ×2.03  o cos 0.770 (p10 0.680) Δ 1.48 ×2.08  layer_scalar [0.7265625] → [0.6875]
+L22 down cos 0.650 (p10 0.541) Δ 3.07 ×3.60  gate cos 0.629 (p10 0.520) Δ 1.57 ×1.99  up cos 0.638 (p10 0.554) Δ 1.61 ×2.04  q cos 0.584 (p10 0.450) Δ 1.63 ×2.03  o cos 0.753 (p10 0.689) Δ 1.55 ×2.16  layer_scalar [0.734375] → [0.74609375]
+L23 down cos 0.698 (p10 0.536) Δ 2.70 ×3.25  gate cos 0.613 (p10 0.480) Δ 1.41 ×1.77  up cos 0.636 (p10 0.542) Δ 1.52 ×1.93  q cos 0.670 (p10 0.511) Δ 1.51 ×2.00  o cos 0.716 (p10 0.619) Δ 2.21 ×2.81  layer_scalar [0.7265625] → [0.7578125]
+L24 down cos 0.896 (p10 0.872) Δ 0.50 ×1.13  gate cos 0.927 (p10 0.907) Δ 0.38 ×1.05  up cos 0.941 (p10 0.926) Δ 0.34 ×1.03  q cos 0.932 (p10 0.870) Δ 0.36 ×1.03  o cos 0.965 (p10 0.953) Δ 0.27 ×1.05  layer_scalar [0.8203125] → [0.82421875]
+L25 down cos 0.893 (p10 0.868) Δ 0.50 ×1.13  gate cos 0.925 (p10 0.904) Δ 0.38 ×1.05  up cos 0.940 (p10 0.925) Δ 0.34 ×1.03  q cos 0.930 (p10 0.894) Δ 0.37 ×1.04  o cos 0.964 (p10 0.949) Δ 0.28 ×1.06  layer_scalar [0.828125] → [0.828125]
+L26 down cos 0.641 (p10 0.545) Δ 2.68 ×3.19  gate cos 0.633 (p10 0.510) Δ 1.29 ×1.66  up cos 0.649 (p10 0.556) Δ 1.36 ×1.77  q cos 0.648 (p10 0.500) Δ 1.33 ×1.78  o cos 0.772 (p10 0.713) Δ 1.25 ×1.85  layer_scalar [0.71484375] → [0.65625]
+L27 down cos 0.617 (p10 0.534) Δ 2.83 ×3.33  gate cos 0.599 (p10 0.496) Δ 1.44 ×1.80  up cos 0.607 (p10 0.526) Δ 1.49 ×1.86  q cos 0.605 (p10 0.484) Δ 1.43 ×1.88  o cos 0.775 (p10 0.707) Δ 1.40 ×2.02  layer_scalar [0.68359375] → [0.6953125]
+L28 down cos 0.624 (p10 0.516) Δ 2.79 ×3.28  gate cos 0.588 (p10 0.460) Δ 1.55 ×1.91  up cos 0.590 (p10 0.495) Δ 1.54 ×1.89  q cos 0.558 (p10 0.415) Δ 1.55 ×1.92  o cos 0.753 (p10 0.667) Δ 1.30 ×1.87  layer_scalar [0.6484375] → [0.6484375]
+L29 down cos 0.680 (p10 0.541) Δ 2.46 ×3.00  gate cos 0.592 (p10 0.434) Δ 1.48 ×1.84  up cos 0.598 (p10 0.497) Δ 1.49 ×1.84  q cos 0.661 (p10 0.326) Δ 1.41 ×1.85  o cos 0.689 (p10 0.488) Δ 2.11 ×2.64  layer_scalar [0.59375] → [0.6015625]
+L30 down cos 0.892 (p10 0.863) Δ 0.51 ×1.13  gate cos 0.907 (p10 0.878) Δ 0.42 ×1.04  up cos 0.927 (p10 0.909) Δ 0.38 ×1.03  q cos 0.916 (p10 0.869) Δ 0.40 ×1.03  o cos 0.960 (p10 0.940) Δ 0.29 ×1.03  layer_scalar [0.72265625] → [0.72265625]
+L31 down cos 0.904 (p10 0.873) Δ 0.48 ×1.13  gate cos 0.911 (p10 0.882) Δ 0.41 ×1.04  up cos 0.931 (p10 0.913) Δ 0.37 ×1.03  q cos 0.916 (p10 0.858) Δ 0.40 ×1.04  o cos 0.965 (p10 0.934) Δ 0.29 ×1.04  layer_scalar [0.70703125] → [0.69921875]
+L32 down cos 0.603 (p10 0.509) Δ 2.77 ×3.25  gate cos 0.596 (p10 0.472) Δ 1.37 ×1.74  up cos 0.613 (p10 0.515) Δ 1.45 ×1.82  q cos 0.603 (p10 0.417) Δ 1.34 ×1.72  o cos 0.730 (p10 0.606) Δ 1.27 ×1.78  layer_scalar [0.6484375] → [0.5546875]
+L33 down cos 0.683 (p10 0.596) Δ 2.87 ×3.45  gate cos 0.618 (p10 0.512) Δ 1.46 ×1.87  up cos 0.631 (p10 0.548) Δ 1.52 ×1.93  q cos 0.520 (p10 0.410) Δ 1.52 ×1.83  o cos 0.695 (p10 0.592) Δ 1.35 ×1.83  layer_scalar [0.62890625] → [0.62890625]
+L34 down cos 0.657 (p10 0.585) Δ 3.05 ×3.60  gate cos 0.569 (p10 0.489) Δ 1.56 ×1.94  up cos 0.592 (p10 0.531) Δ 1.61 ×1.99  q cos 0.505 (p10 0.383) Δ 1.52 ×1.83  o cos 0.753 (p10 0.643) Δ 1.45 ×2.03  layer_scalar [0.7578125] → [0.75]
+L35 down cos 0.682 (p10 0.576) Δ 3.01 ×3.58  gate cos 0.611 (p10 0.523) Δ 1.52 ×1.91  up cos 0.581 (p10 0.514) Δ 1.67 ×2.04  q cos 0.530 (p10 0.154) Δ 1.49 ×1.83  o cos 0.584 (p10 0.492) Δ 2.31 ×2.76  layer_scalar [0.78125] → [0.76171875]
+L36 down cos 0.919 (p10 0.892) Δ 0.46 ×1.17  gate cos 0.934 (p10 0.908) Δ 0.38 ×1.06  up cos 0.947 (p10 0.927) Δ 0.34 ×1.04  q cos 0.921 (p10 0.876) Δ 0.39 ×1.02  o cos 0.947 (p10 0.924) Δ 0.33 ×1.04  layer_scalar [0.81640625] → [0.828125]
+L37 down cos 0.916 (p10 0.891) Δ 0.47 ×1.17  gate cos 0.940 (p10 0.918) Δ 0.36 ×1.06  up cos 0.949 (p10 0.932) Δ 0.33 ×1.04  q cos 0.912 (p10 0.868) Δ 0.41 ×1.02  o cos 0.953 (p10 0.921) Δ 0.33 ×1.04  layer_scalar [0.84375] → [0.84765625]
+L38 down cos 0.624 (p10 0.532) Δ 3.09 ×3.62  gate cos 0.634 (p10 0.572) Δ 1.46 ×1.91  up cos 0.611 (p10 0.566) Δ 1.59 ×2.00  q cos 0.454 (p10 0.348) Δ 1.56 ×1.76  o cos 0.621 (p10 0.545) Δ 1.44 ×1.84  layer_scalar [0.828125] → [0.80859375]
+L39 down cos 0.626 (p10 0.554) Δ 3.04 ×3.57  gate cos 0.627 (p10 0.570) Δ 1.53 ×1.98  up cos 0.607 (p10 0.566) Δ 1.57 ×1.98  q cos 0.459 (p10 0.353) Δ 1.55 ×1.76  o cos 0.579 (p10 0.505) Δ 1.52 ×1.89  layer_scalar [0.8359375] → [0.83984375]
+L40 down cos 0.637 (p10 0.578) Δ 3.03 ×3.58  gate cos 0.610 (p10 0.565) Δ 1.49 ×1.93  up cos 0.612 (p10 0.577) Δ 1.55 ×1.96  q cos 0.479 (p10 0.320) Δ 1.51 ×1.73  o cos 0.695 (p10 0.511) Δ 1.43 ×1.91  layer_scalar [0.76953125] → [0.796875]
+L41 down cos 0.625 (p10 0.572) Δ 3.03 ×3.57  gate cos 0.605 (p10 0.566) Δ 1.48 ×1.89  up cos 0.609 (p10 0.579) Δ 1.54 ×1.94  q cos 0.624 (p10 0.127) Δ 1.39 ×1.84  o cos 0.759 (p10 0.455) Δ 2.14 ×2.81  layer_scalar [0.81640625] → [0.78125]
+L42 down cos 0.904 (p10 0.892) Δ 0.49 ×1.16  gate cos 0.936 (p10 0.928) Δ 0.35 ×1.05  up cos 0.948 (p10 0.942) Δ 0.32 ×1.04  q cos 0.939 (p10 0.876) Δ 0.36 ×1.02  o cos 0.941 (p10 0.917) Δ 0.34 ×1.03  layer_scalar [0.87109375] → [0.8828125]
+L43 down cos 0.902 (p10 0.890) Δ 0.49 ×1.16  gate cos 0.933 (p10 0.927) Δ 0.36 ×1.04  up cos 0.946 (p10 0.939) Δ 0.33 ×1.04  q cos 0.956 (p10 0.912) Δ 0.31 ×1.02  o cos 0.943 (p10 0.920) Δ 0.34 ×1.03  layer_scalar [0.83203125] → [0.84375]
+L44 down cos 0.602 (p10 0.568) Δ 3.06 ×3.57  gate cos 0.597 (p10 0.572) Δ 1.41 ×1.81  up cos 0.625 (p10 0.597) Δ 1.50 ×1.93  q cos 0.543 (p10 0.434) Δ 1.42 ×1.72  o cos 0.636 (p10 0.496) Δ 1.44 ×1.88  layer_scalar [0.8515625] → [0.84375]
+L45 down cos 0.592 (p10 0.545) Δ 3.10 ×3.58  gate cos 0.577 (p10 0.551) Δ 1.44 ×1.81  up cos 0.612 (p10 0.578) Δ 1.53 ×1.94  q cos 0.475 (p10 0.303) Δ 1.38 ×1.61  o cos 0.777 (p10 0.502) Δ 1.35 ×1.90  layer_scalar [0.796875] → [0.79296875]
+L46 down cos 0.616 (p10 0.545) Δ 3.00 ×3.51  gate cos 0.560 (p10 0.513) Δ 1.40 ×1.73  up cos 0.621 (p10 0.568) Δ 1.51 ×1.91  q cos 0.494 (p10 0.350) Δ 1.33 ×1.56  o cos 0.802 (p10 0.515) Δ 1.32 ×1.90  layer_scalar [0.72265625] → [0.671875]
+L47 down cos 0.641 (p10 0.517) Δ 2.94 ×3.47  gate cos 0.529 (p10 0.427) Δ 1.47 ×1.76  up cos 0.615 (p10 0.532) Δ 1.51 ×1.90  q cos 0.454 (p10 0.371) Δ 1.39 ×1.55  o cos 0.491 (p10 0.419) Δ 1.84 ×2.11  layer_scalar [0.05322265625] → [0.0478515625]

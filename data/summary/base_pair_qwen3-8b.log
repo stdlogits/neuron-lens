@@ -1,0 +1,77 @@
+base_pair: Qwen/Qwen3-8B-Base against Qwen/Qwen3-8B, neuron n against neuron n (findings §32)
+
+acts
+L 0 same-index r median 0.98 (IQR 0.97-0.99; >0.8 1.00); sample best 0.98, 2nd 0.20, same index best 1.00
+L 1 same-index r median 0.96 (IQR 0.95-0.98; >0.8 0.92); sample best 0.97, 2nd 0.64, same index best 0.59
+L 2 same-index r median 0.95 (IQR 0.94-0.96; >0.8 0.96); sample best 0.95, 2nd 0.90, same index best 0.66
+L 3 same-index r median 0.96 (IQR 0.92-0.97; >0.8 0.94); sample best 0.96, 2nd 0.36, same index best 0.87
+L 4 same-index r median 0.97 (IQR 0.95-0.98; >0.8 1.00); sample best 0.97, 2nd 0.22, same index best 0.93
+L 5 same-index r median 0.96 (IQR 0.95-0.97; >0.8 1.00); sample best 0.96, 2nd 0.15, same index best 1.00
+L 6 same-index r median 0.95 (IQR 0.95-0.96; >0.8 1.00); sample best 0.95, 2nd 0.14, same index best 1.00
+L 7 same-index r median 0.94 (IQR 0.94-0.95; >0.8 1.00); sample best 0.94, 2nd 0.13, same index best 1.00
+L 8 same-index r median 0.94 (IQR 0.93-0.94; >0.8 1.00); sample best 0.94, 2nd 0.10, same index best 1.00
+L 9 same-index r median 0.93 (IQR 0.92-0.94; >0.8 1.00); sample best 0.93, 2nd 0.10, same index best 1.00
+L10 same-index r median 0.92 (IQR 0.92-0.93; >0.8 1.00); sample best 0.92, 2nd 0.11, same index best 1.00
+L11 same-index r median 0.92 (IQR 0.91-0.93; >0.8 1.00); sample best 0.92, 2nd 0.12, same index best 1.00
+L12 same-index r median 0.91 (IQR 0.90-0.92; >0.8 1.00); sample best 0.91, 2nd 0.11, same index best 1.00
+L13 same-index r median 0.90 (IQR 0.90-0.91; >0.8 1.00); sample best 0.91, 2nd 0.10, same index best 1.00
+L14 same-index r median 0.89 (IQR 0.88-0.90; >0.8 0.99); sample best 0.89, 2nd 0.09, same index best 1.00
+L15 same-index r median 0.88 (IQR 0.86-0.89; >0.8 0.99); sample best 0.88, 2nd 0.09, same index best 1.00
+L16 same-index r median 0.86 (IQR 0.85-0.88; >0.8 0.97); sample best 0.87, 2nd 0.09, same index best 1.00
+L17 same-index r median 0.85 (IQR 0.83-0.87; >0.8 0.95); sample best 0.86, 2nd 0.10, same index best 1.00
+L18 same-index r median 0.84 (IQR 0.82-0.87; >0.8 0.91); sample best 0.84, 2nd 0.09, same index best 1.00
+L19 same-index r median 0.84 (IQR 0.82-0.87; >0.8 0.89); sample best 0.84, 2nd 0.09, same index best 1.00
+L20 same-index r median 0.85 (IQR 0.82-0.88; >0.8 0.88); sample best 0.85, 2nd 0.10, same index best 1.00
+L21 same-index r median 0.85 (IQR 0.82-0.88; >0.8 0.87); sample best 0.85, 2nd 0.09, same index best 1.00
+L22 same-index r median 0.87 (IQR 0.84-0.90; >0.8 0.95); sample best 0.87, 2nd 0.11, same index best 1.00
+L23 same-index r median 0.89 (IQR 0.86-0.92; >0.8 0.99); sample best 0.89, 2nd 0.13, same index best 1.00
+L24 same-index r median 0.90 (IQR 0.88-0.92; >0.8 0.99); sample best 0.90, 2nd 0.14, same index best 1.00
+L25 same-index r median 0.90 (IQR 0.89-0.92; >0.8 0.99); sample best 0.90, 2nd 0.14, same index best 1.00
+L26 same-index r median 0.90 (IQR 0.89-0.92; >0.8 1.00); sample best 0.90, 2nd 0.15, same index best 1.00
+L27 same-index r median 0.90 (IQR 0.89-0.92; >0.8 1.00); sample best 0.91, 2nd 0.14, same index best 1.00
+L28 same-index r median 0.90 (IQR 0.89-0.92; >0.8 1.00); sample best 0.91, 2nd 0.16, same index best 1.00
+L29 same-index r median 0.90 (IQR 0.89-0.92; >0.8 1.00); sample best 0.90, 2nd 0.16, same index best 1.00
+L30 same-index r median 0.90 (IQR 0.88-0.92; >0.8 1.00); sample best 0.90, 2nd 0.16, same index best 1.00
+L31 same-index r median 0.89 (IQR 0.88-0.91; >0.8 1.00); sample best 0.89, 2nd 0.15, same index best 1.00
+L32 same-index r median 0.89 (IQR 0.87-0.91; >0.8 1.00); sample best 0.89, 2nd 0.14, same index best 1.00
+L33 same-index r median 0.89 (IQR 0.87-0.90; >0.8 0.99); sample best 0.89, 2nd 0.14, same index best 1.00
+L34 same-index r median 0.88 (IQR 0.86-0.90; >0.8 0.93); sample best 0.88, 2nd 0.15, same index best 1.00
+L35 same-index r median 0.83 (IQR 0.79-0.87; >0.8 0.72); sample best 0.83, 2nd 0.19, same index best 1.00
+
+weights
+L 0 down cos 0.998 (p10 0.997) Δ 0.07 ×0.99  gate cos 0.998 (p10 0.997) Δ 0.07 ×0.99  up cos 0.997 (p10 0.997) Δ 0.07 ×0.99  q cos 0.998 (p10 0.996) Δ 0.07 ×0.99  o cos 0.998 (p10 0.996) Δ 0.07 ×0.99
+L 1 down cos 0.998 (p10 0.941) Δ 0.07 ×0.99  gate cos 0.999 (p10 0.998) Δ 0.05 ×0.99  up cos 0.988 (p10 0.968) Δ 0.07 ×0.99  q cos 0.997 (p10 0.996) Δ 0.07 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 2 down cos 0.997 (p10 0.986) Δ 0.07 ×0.99  gate cos 0.998 (p10 0.996) Δ 0.06 ×0.99  up cos 0.994 (p10 0.975) Δ 0.06 ×0.99  q cos 0.997 (p10 0.996) Δ 0.07 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 3 down cos 0.997 (p10 0.951) Δ 0.07 ×0.99  gate cos 0.999 (p10 0.998) Δ 0.05 ×0.99  up cos 0.996 (p10 0.965) Δ 0.07 ×0.99  q cos 0.997 (p10 0.995) Δ 0.07 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 4 down cos 0.997 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.999 (p10 0.998) Δ 0.05 ×0.99  up cos 0.997 (p10 0.994) Δ 0.08 ×0.99  q cos 0.997 (p10 0.995) Δ 0.07 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 5 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.999 (p10 0.997) Δ 0.06 ×0.99  up cos 0.997 (p10 0.997) Δ 0.07 ×0.99  q cos 0.997 (p10 0.995) Δ 0.07 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 6 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.998 (p10 0.997) Δ 0.06 ×0.99  up cos 0.997 (p10 0.997) Δ 0.07 ×0.99  q cos 0.997 (p10 0.996) Δ 0.07 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 7 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.998 (p10 0.997) Δ 0.06 ×0.99  up cos 0.997 (p10 0.997) Δ 0.08 ×0.99  q cos 0.997 (p10 0.995) Δ 0.07 ×0.99  o cos 0.998 (p10 0.996) Δ 0.07 ×0.99
+L 8 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.997 (p10 0.996) Δ 0.08 ×0.99  up cos 0.997 (p10 0.997) Δ 0.08 ×0.99  q cos 0.997 (p10 0.995) Δ 0.08 ×0.99  o cos 0.998 (p10 0.997) Δ 0.07 ×0.99
+L 9 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.997 (p10 0.996) Δ 0.07 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.997 (p10 0.993) Δ 0.08 ×0.99  o cos 0.997 (p10 0.995) Δ 0.07 ×0.99
+L10 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.997 (p10 0.996) Δ 0.08 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.997 (p10 0.995) Δ 0.08 ×0.99  o cos 0.998 (p10 0.996) Δ 0.07 ×0.99
+L11 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.997 (p10 0.996) Δ 0.08 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.996 (p10 0.994) Δ 0.08 ×0.99  o cos 0.997 (p10 0.996) Δ 0.07 ×0.99
+L12 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.997 (p10 0.995) Δ 0.08 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.996 (p10 0.992) Δ 0.09 ×0.99  o cos 0.998 (p10 0.996) Δ 0.07 ×0.99
+L13 down cos 0.996 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.996 (p10 0.994) Δ 0.09 ×0.99  up cos 0.997 (p10 0.995) Δ 0.08 ×0.99  q cos 0.996 (p10 0.991) Δ 0.09 ×0.99  o cos 0.997 (p10 0.995) Δ 0.08 ×0.99
+L14 down cos 0.996 (p10 0.995) Δ 0.09 ×0.99  gate cos 0.996 (p10 0.994) Δ 0.09 ×0.99  up cos 0.997 (p10 0.995) Δ 0.08 ×0.99  q cos 0.996 (p10 0.993) Δ 0.09 ×0.99  o cos 0.997 (p10 0.996) Δ 0.07 ×0.99
+L15 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.996 (p10 0.990) Δ 0.09 ×0.99  o cos 0.997 (p10 0.996) Δ 0.07 ×0.99
+L16 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.995 (p10 0.989) Δ 0.10 ×0.99  o cos 0.997 (p10 0.995) Δ 0.08 ×0.99
+L17 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.995 (p10 0.989) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.07 ×0.99
+L18 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.994) Δ 0.09 ×0.99  q cos 0.995 (p10 0.989) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.07 ×0.99
+L19 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.994 (p10 0.992) Δ 0.10 ×0.99  up cos 0.996 (p10 0.994) Δ 0.09 ×0.99  q cos 0.995 (p10 0.988) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.07 ×0.99
+L20 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.994 (p10 0.992) Δ 0.11 ×0.99  up cos 0.996 (p10 0.994) Δ 0.09 ×0.99  q cos 0.994 (p10 0.987) Δ 0.10 ×0.99  o cos 0.997 (p10 0.995) Δ 0.08 ×0.99
+L21 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.994 (p10 0.992) Δ 0.11 ×0.99  up cos 0.996 (p10 0.994) Δ 0.09 ×0.99  q cos 0.995 (p10 0.987) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.08 ×0.99
+L22 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.994 (p10 0.992) Δ 0.10 ×0.99  up cos 0.996 (p10 0.994) Δ 0.09 ×0.99  q cos 0.994 (p10 0.987) Δ 0.10 ×0.99  o cos 0.997 (p10 0.995) Δ 0.07 ×0.99
+L23 down cos 0.996 (p10 0.994) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.992) Δ 0.10 ×0.99  up cos 0.996 (p10 0.994) Δ 0.09 ×0.99  q cos 0.995 (p10 0.990) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.08 ×0.99
+L24 down cos 0.996 (p10 0.995) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.995 (p10 0.988) Δ 0.10 ×0.99  o cos 0.997 (p10 0.995) Δ 0.08 ×0.99
+L25 down cos 0.996 (p10 0.995) Δ 0.09 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.995 (p10 0.991) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.08 ×0.99
+L26 down cos 0.997 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.994 (p10 0.987) Δ 0.11 ×0.99  o cos 0.996 (p10 0.994) Δ 0.09 ×0.99
+L27 down cos 0.997 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.09 ×0.99  q cos 0.994 (p10 0.987) Δ 0.11 ×0.99  o cos 0.996 (p10 0.994) Δ 0.09 ×0.99
+L28 down cos 0.997 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.996 (p10 0.995) Δ 0.08 ×0.99  q cos 0.995 (p10 0.989) Δ 0.10 ×0.99  o cos 0.996 (p10 0.995) Δ 0.08 ×0.99
+L29 down cos 0.997 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.994) Δ 0.10 ×0.99  up cos 0.997 (p10 0.995) Δ 0.08 ×0.99  q cos 0.995 (p10 0.988) Δ 0.10 ×0.99  o cos 0.996 (p10 0.994) Δ 0.09 ×0.99
+L30 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.994) Δ 0.10 ×0.99  up cos 0.997 (p10 0.995) Δ 0.08 ×0.99  q cos 0.995 (p10 0.989) Δ 0.10 ×0.99  o cos 0.996 (p10 0.994) Δ 0.09 ×0.99
+L31 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.994) Δ 0.10 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.995 (p10 0.991) Δ 0.10 ×0.99  o cos 0.996 (p10 0.995) Δ 0.09 ×0.99
+L32 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.994) Δ 0.10 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.995 (p10 0.989) Δ 0.10 ×0.99  o cos 0.996 (p10 0.995) Δ 0.09 ×0.99
+L33 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.994 (p10 0.986) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.08 ×0.99
+L34 down cos 0.997 (p10 0.996) Δ 0.08 ×0.99  gate cos 0.995 (p10 0.993) Δ 0.10 ×0.99  up cos 0.997 (p10 0.996) Δ 0.08 ×0.99  q cos 0.994 (p10 0.987) Δ 0.10 ×0.99  o cos 0.997 (p10 0.995) Δ 0.08 ×0.99
+L35 down cos 0.997 (p10 0.995) Δ 0.08 ×0.99  gate cos 0.996 (p10 0.994) Δ 0.09 ×0.99  up cos 0.997 (p10 0.996) Δ 0.07 ×0.99  q cos 0.995 (p10 0.992) Δ 0.10 ×0.99  o cos 0.997 (p10 0.996) Δ 0.08 ×0.99

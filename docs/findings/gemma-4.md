@@ -242,6 +242,41 @@ over heads (*label writers*). Per-head values are in `heads/image` and `heads/au
 **Limits.** 64 documents a modality in one prompt; zeroing a head measures what the model loses
 without it, not all it does. With the model near chance on sound, the audio results say little.
 
+### §32. Gemma 4 12B IT's neurons are not its base's
+
+**Setup** (`checks/base_pair.py`). A base model against its post-trained sibling, neuron n against neuron n
+(post-training keeps the indices). Activations: the Pearson r of each neuron's activation (`down_proj`'s input) between
+the two models over the same 96 documents (the first full 256-token rows of the dclm, zh and code activation slices, a
+third each; from position 1), and for 256 random base neurons a layer, their r against every post-trained neuron of the
+layer. Weights: the cosine of each unit's vector between the models (a neuron's gate and up rows and its `down_proj`
+column, an attention channel's query row and output column) and each matrix's change `|ΔW| / |W_base|`. Gemma 4 12B
+and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, weights for the 0.6B, 1.7B and 8B).
+
+- **Qwen3's bases have their siblings' neurons.** The same-index r has a median of 0.81-0.98 by layer (1.7B) and
+  0.83-0.98 (8B), over 0.8 for 61-100% of a layer's neurons. The same index is a sampled base neuron's best match for
+  99-100% of them in the 1.7B and the 8B past L4 (59-93% at L1-L4, where a near-duplicate neuron scores nearly as high:
+  runner-up r 0.22-0.90). Every unit's vector keeps a cosine of 0.98 or more, each matrix changes by 5-18% of its norm,
+  and norms stay within 2% (§19 reads what that change says).
+- **Gemma 4's are not.** The same-index r has a median of 0.49-0.66 at L0-L1 and L6-L7, 0.19-0.48 at L2-L5 and L8-L9,
+  and 0.06-0.30 from L10 on, over 0.8 for at most 18% of a layer's neurons (at most 6% past L9). The same index is
+  still the best match far more often than chance (14-95% of sampled neurons by layer, 93-95% at L18-L19), at r around
+  0.1-0.3 with the runner-up at 0.09-0.36: an echo of the base's neuron, not the same neuron.
+- **Its weights moved by layer, in a period of six.** Gemma 4 12B's attention is global at L5, L11, ..., L47 and
+  sliding-window between. In the two local layers after each global one (L0-L1, L6-L7, ..., L42-L43), every matrix
+  changed modestly, if more than Qwen3's: per-unit cosines 0.89-0.98, changes 20-51% of the norm, norms
+  ×1.02-1.22, `layer_scalar` within 4%. In the global layer and the three local layers before it, every matrix
+  changed direction and grew: cosines 0.28-0.80, changes 1.2-4.4 times the base's norm, `down_proj` ×3.0-4.8 and the
+  others ×1.5-2.9, with `layer_scalar` ×0.41-1.06.
+- **Even the layers whose weights held fire differently** (r 0.10-0.27 at L12-L43's held pairs): a layer's input
+  carries every earlier layer's change.
+
+So Gemma 4 12B's base gets labels of its own, while Qwen3's bases take their siblings' (`10_labels.py inherit`); its
+IT reads through its base's reading plan until its own reads are rated (`arch.plan`).
+
+**Limits.** One Gemma pair and two Qwen3 pairs (the Qwen3.5 and OLMo pairs are unmeasured); 96 documents. A same-index
+r says whether a neuron fires at the same positions, not whether its reads or its label match. The weights don't say why
+the change follows the attention layout.
+
 ## Open questions
 
 - Why Gemma 4's early writes barely move the output at their natural scale (§15), and why its weight edges at L1-L11 name

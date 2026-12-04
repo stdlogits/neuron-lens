@@ -447,8 +447,9 @@ ROLES = ("sensory", "association", "workspace", "motor")
 
 
 def plan(model_id: str) -> Plan | None:
-    """The model's reading plan; a base model and its post-trained model share one (§19: the same neurons, close reads),
-    keyed by the name without ``-base`` (Qwen3) or ``-it`` (Gemma 4, whose base was labelled first)."""
+    """The model's reading plan, keyed by the name without ``-base`` (Qwen3) or ``-it`` (Gemma 4, whose base was
+    labelled first). Qwen3's bases share their post-trained model's (§19, §32: the same neurons, close reads); Gemma 4's
+    IT, whose neurons aren't its base's (§32), uses its base's plan until its own reads are rated."""
     return PLANS.get(stem(model_id).removesuffix("-base").removesuffix("-it"))
 
 
