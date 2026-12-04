@@ -16,6 +16,14 @@ confidence, and a note. Thinking is off by default. The first full run (2026-10-
 earlier card: up to eight reads of 64 tokens with strength percentiles): 44,244 requests of 10 neurons, $105.41 at batch
 prices with thinking on (effort low), checked blind on 100 poles (``checks/haiku_blind.py``, §13).
 
+**Attention neurons** (``--side attn``, a model with gated attention: Qwen3.5; findings §31): the card per channel
+shows, while its model's plan says the gate reads the token (``attn_gate_last``), the channel's gate read once (it is
+the same for both poles), then for each pole its value read (``value_S``, the one that names its drivers best at every
+depth, §31), its write read (as a neuron's), the other lens's agreement, the tokens both sides share, the firing line and
+its first 5 top contexts. A pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its
+value read, as a neuron's shadow loses its input read. Labels: ``fires`` and ``writes``, as a neuron pole's, into
+``attn_neurons/labels``. The prompt is ``scripts/prompts/attn_neurons.md`` with the model's own file.
+
 **Heads** (``--side heads``): the card per head shows its attention pattern scores, how often it fires, one OV read
 (what it copies and suppresses: through the S-lens early, the R-lens after, as its model's plan says; §10), its QK reads
 (what it attends to, the tokens that seek themselves, and from L1 those a query about to say them seeks), its exact
@@ -76,7 +84,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from neuron_lens import arch
+from neuron_lens import arch, attn_neurons
 from neuron_lens.catalog import (
     HELD_OUT,
     MODEL,
@@ -97,24 +105,29 @@ from neuron_lens.paths import DATA, ROOT, SUMMARY
 
 NAME = arch.stem(MODEL)
 LAYERS = arch.text_config(MODEL).num_hidden_layers
-OUT = {side: DATA / "labels" / NAME / side for side in ("neurons", "heads")}
-TEMPLATE = {side: ROOT / "scripts" / "prompts" / f"{side}.md" for side in OUT}  # shared by every model
-PROMPT = {side: ROOT / "scripts" / "prompts" / NAME / f"{side}.md" for side in OUT}  # the model's own: about it, examples
+FOLDER = {"neurons": "neurons", "heads": "heads", "attn": "attn_neurons"}  # a side's folder in labels/ and prompts/
+OUT = {side: DATA / "labels" / NAME / d for side, d in FOLDER.items()}
+TEMPLATE = {side: ROOT / "scripts" / "prompts" / f"{d}.md" for side, d in FOLDER.items()}  # shared by every model
+PROMPT = {side: ROOT / "scripts" / "prompts" / NAME / f"{d}.md" for side, d in FOLDER.items()}  # the model's own
+SITE = {"neurons": "mlp", "attn": "attn"}  # the sides whose units have poles, and their catalog site
 LABELLER, SCORER = "claude-haiku-5-5", "claude-sonnet-5-5"
 PRICE = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}  # $/MTok, Haiku's batch prices
-PER_REQUEST = {"neurons": 10, "heads": 8}  # cards per request
-FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes")}
+PER_REQUEST = {"neurons": 10, "heads": 8, "attn": 10}  # cards per request
+FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "attn": ("fires", "writes")}
 MAX_TOKENS = 12000
 MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,000 and 256 MB
 SILENT = 0.05  # act_top under this: near-silent (§8, §13)
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
 HUB = 0.03  # a raw read's token in this share of the layer's top 64s is a hub (§7)
 INPUTS, WRITES = ("read_S", "read_S_z", "read_R", "read_R_z"), ("write_R", "write_R_z", "write_S", "write_S_z")
+VALUES, GATES = ("value_S", "value_S_z", "value_R", "value_R_z"), ("gate_S", "gate_S_z", "gate_R", "gate_R_z")
 SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
 SLICES = ("dclm", "zh", "code", "chat")
 READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z": "in·R z",
-        "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z"}
-ID = {"neurons": re.compile(r"^L(\d+) n(\d+) ([+−-])(?:\s.*)?$"), "heads": re.compile(r"^L(\d+)[hH](\d+)(?:\s.*)?$")}
+        "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
+        **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate") for x in ("S", "S_z", "R", "R_z")}}
+ID = {"neurons": re.compile(r"^L(\d+) n(\d+) ([+−-])(?:\s.*)?$"), "heads": re.compile(r"^L(\d+)[hH](\d+)(?:\s.*)?$"),
+      "attn": re.compile(r"^L(\d+) a(\d+) ([+−-])(?:\s.*)?$")}
 # The reading plan, per model: by depth, (last layer, the read a card shows, the prompt's line on it), for the input
 # and the write side of a neuron, and of a head (its OV read); the layer from which a
 # peaked write gets its note (§5); its depths are `arch.PLANS`. A card shows one read a side: the one raters found
@@ -159,7 +172,7 @@ def reading_plan(model_id: str) -> dict | None:
                  (p.late - 1, "ov_R", H_MID + "; under the head's average query the QK reads say little about these heads"),
                  (p.heads_late - 1, "ov_R", H_MID + "; some heads already seek what they are about to say"),
                  (last, "ov_R", "late heads often attend to what they copy; " + H_LATE)]
-    return {"in": ins, "out": outs, "heads": heads, "late": p.late}
+    return {"in": ins, "out": outs, "heads": heads, "late": p.late, "gate_last": p.attn_gate_last}
 
 
 W_EARLY_OF = {"gemma-4-12b": "what its push would make the model say; at these layers a push at its natural size barely "
@@ -183,6 +196,11 @@ def at_depth(side: str, layer: int):
     return next((reads, line) for last, reads, line in PLAN[side] if layer <= last)
 
 
+V_IN = ("the tokens whose value drives the channel, at the positions the head reads in a gated attention layer and held "
+        "over a few positions in a Gated DeltaNet layer (whose value reads name the drivers less often)")
+G_IN = "the tokens at the firing position that open the channel's gate"
+
+
 def depth_table(side: str) -> str:
     """The prompt's guide to the reads by depth, from the plan: what the card shows at each depth and how far it goes."""
     def spans(plan):
@@ -192,6 +210,14 @@ def depth_table(side: str) -> str:
             first = last + 1
     if side == "heads":
         return "\n".join(f"- {span}: {line}." for span, _, line in spans(PLAN["heads"]))
+    writes = "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"]))
+    if side == "attn":
+        g = PLAN["gate_last"]
+        gate = (f"- layers 0-{g}, gate·S (once per card, shared by both poles): {G_IN}. From layer {g + 1} the card shows "
+                "no gate read: there a head's gates open and shut together, and what is left to each channel says little "
+                "about the token." if g >= 0 else "- the card shows no gate read: this model's gates read no token.")
+        return (f"The value read on each card is {READ['value_S']} at every depth: {V_IN}.\n\nThe gate read:\n{gate}"
+                f"\n\nThe write read on each card, by depth:\n{writes}")
     return ("The input read on each card, by depth:\n" + "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["in"]))
             + "\n\nThe write read on each card, by depth:\n"
             + "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"])))
@@ -284,7 +310,7 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
             for pole, r, partner, on_lobe in ((1, rows[n], rows[f + n], lobe[n]), (-1, rows[f + n], rows[n], lobe[f + n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 shadow = on_lobe > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
-                toks = {b: [dec(i) for i in r[b + "_ids"] if i not in hub[b]] for b in used}
+                toks = {b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]] for b in used}
                 stems = {b: {stem(x) for x in toks[b]} - {""} for b in used}
                 if shadow:
                     lines.append(f"This pole fires on the activation's negative lobe, a faint shadow of the {'−' if pole > 0 else '+'} pole: "
@@ -296,6 +322,86 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
                     if sh:
                         lines.append(f"{READ[other[b][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
                 sh = set() if shadow else stems[main_in] & stems[main_out]
+                if sh:
+                    lines.append("shared by both sides: " + " | ".join(sorted(sh)[:16]))
+                if layer >= PLAN["late"] and bisect.bisect_left(kurt, r["vocab_kurt"]) >= 0.9 * len(kurt):
+                    lines.append("write shape: peaked, " + ("a next-word predictor" if r["vocab_skew"] > 0
+                                                           else "its bottom tokens may be the next word it suppresses"))
+                lines.append(firing_line(r))
+                if r["act_top"] < SILENT:
+                    lines.append("- near-silent: no top context recorded")
+                else:
+                    lines += [f"  - context: {c}" for c in str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+            fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
+    return layer
+
+
+KIND = {"full_attention": "a gated attention layer", "linear_attention": "a Gated DeltaNet layer"}
+
+
+def cards_attn_layer(layer: int) -> int:
+    """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles, and shown while
+    the plan's ``attn_gate_last`` says it reads the token), then per pole its value read, its write read, the other lens's
+    agreement, the firing line and the top contexts, as a neuron's card. A pole on the DeltaNet gate's negative lobe (its
+    ``silu``) that is a faint shadow of its partner loses its value read, as a neuron's shadow loses its input read."""
+    tok = tokenizer()
+    cache = {}
+
+    def dec(i: int) -> str:
+        if i not in cache:
+            t = tok.decode([i], skip_special_tokens=True).replace("\n", "⏎").replace("\r", "␍")
+            cache[i] = t if t.strip() else repr(t)
+        return cache[i]
+
+    main_out, _ = at_depth("out", layer)
+    gate_on = layer <= PLAN["gate_last"]
+    main_in = ["value_S"] + (["gate_S"] if gate_on else [])
+    other = {"value_S": ["value_R", "value_R_z"], "gate_S": ["gate_R", "gate_R_z"],
+             main_out: [b for b in WRITES if lens(b) != lens(main_out)]}
+    used = [*main_in, main_out, *(c for b in [*main_in, main_out] for c in other[b])]
+    t = load_layer(layer, site="attn")
+    f = t.num_rows // 2
+    hub = {}
+    for b in used:
+        c = collections.Counter()
+        for ids in t.column(b + "_ids").to_pylist():
+            c.update(set(ids))
+        hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= HUB}
+    kurt = sorted(t.column("vocab_kurt").to_pylist())
+    keep = ["head", "channel", "vocab_skew", "vocab_kurt", "act_top", "neg_lobe", "rate", *(f"rate_{s}" for s in SLICES),
+            "contexts"] + [b + "_ids" for b in used]
+    rows = t.select(keep).to_pylist()
+    kind = KIND.get(arch.layout(MODEL)[layer].kind)
+    with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
+        for n in range(f):
+            r0 = rows[n]
+            toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
+            stems = lambda r, b: {stem(x) for x in toks(r, b)} - {""}
+            shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
+                else "(empty: the channel's value row is zero, so this read names nothing; take where it fires from the contexts)"
+            lines = [f"## layer {layer}, attention neuron {n} (head {r0['head']}, channel {r0['channel']})"]
+            if kind:
+                lines.append(f"- {kind}")
+            if gate_on:
+                lines.append(f"{READ['gate_S']}: " + shown(r0, "gate_S"))
+                sh = stems(r0, "gate_S") & set().union(*(stems(r0, c) for c in other["gate_S"]))
+                if sh:
+                    lines.append(f"{READ['gate_R']} agrees on: " + " | ".join(sorted(sh)[:16]))
+            for pole, r, partner in ((1, rows[n], rows[f + n]), (-1, rows[f + n], rows[n])):
+                lines.append(f"\n### {'+' if pole > 0 else '−'}")
+                shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
+                if shadow:
+                    lines.append(f"This pole fires on the gate's negative lobe, a faint shadow of the {'−' if pole > 0 else '+'} "
+                                 "pole: its value read would name what that pole fires on, so the card leaves it out.")
+                sides = [main_out] if shadow else ["value_S", main_out]
+                for b in sides:
+                    lines.append(f"{READ[b]}: " + shown(r, b))
+                for b in sides:
+                    sh = stems(r, b) & set().union(*(stems(r, c) for c in other[b]))
+                    if sh:
+                        lines.append(f"{READ[other[b][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
+                ins = set() if shadow else stems(r, "value_S") | (stems(r0, "gate_S") if gate_on else set())
+                sh = ins & stems(r, main_out)
                 if sh:
                     lines.append("shared by both sides: " + " | ".join(sorted(sh)[:16]))
                 if layer >= PLAN["late"] and bisect.bisect_left(kurt, r["vocab_kurt"]) >= 0.9 * len(kurt):
@@ -334,7 +440,7 @@ def head_cards() -> None:
     L = max(r["layer"] for r in rows) + 1
 
     def tokens(r: dict, name: str) -> str:
-        return grouped([dec(i) for i in r[f"{name}_ids"]][:SHOW])[0]
+        return grouped([dec(i) for i in r[f"{name}_ids"] if i >= 0][:SHOW])[0]
 
     layout = arch.layout(MODEL)
     mixed = len({x.kind for x in layout}) > 1
@@ -372,9 +478,11 @@ def cards(args) -> None:
     if args.side == "heads":
         head_cards()
         return
-    (OUT["neurons"] / "cards").mkdir(parents=True, exist_ok=True)
+    (OUT[args.side] / "cards").mkdir(parents=True, exist_ok=True)
+    work, layers = ((partial(cards_layer, flipped=args.flipped), range(LAYERS)) if args.side == "neurons"
+                    else (cards_attn_layer, attn_neurons.layers(MODEL)))
     with Pool(args.workers) as pool:
-        for layer in pool.imap_unordered(partial(cards_layer, flipped=args.flipped), range(LAYERS)):
+        for layer in pool.imap_unordered(work, layers):
             print(f"{time.strftime('%H:%M:%S')} L{layer:02d} cards", flush=True)
 
 
@@ -424,7 +532,8 @@ def part_of(allc: dict, cid: str) -> list:
 def request(side: str, cid: str, part: list, system: str, thinking: str) -> dict:
     extra = {} if thinking == "on" else {"thinking": {"type": "disabled"}}  # allowed at effort high or below
     n = len(part)
-    what = (f"{n} neuron{'s' * (n > 1)}, {2 * n} poles" if side == "neurons" else f"{n} head{'s' * (n > 1)}")
+    what = {"neurons": f"{n} neuron{'s' * (n > 1)}, {2 * n} poles", "heads": f"{n} head{'s' * (n > 1)}",
+            "attn": f"{n} attention neuron{'s' * (n > 1)}, {2 * n} poles"}[side]
     return {"custom_id": cid, "params": {
         "model": LABELLER, "max_tokens": MAX_TOKENS, "output_config": {"effort": "low"}, **extra,
         "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
@@ -439,7 +548,7 @@ def cost(usage: dict, price: dict = PRICE) -> float:
 
 def parse(side: str, text: str, part: list):
     """The request's labels, one per pole or head, or None if any is missing."""
-    want = ({(layer, n, s) for layer, n, _ in part for s in (1, -1)} if side == "neurons"
+    want = ({(layer, n, s) for layer, n, _ in part for s in (1, -1)} if side in SITE
             else {(layer, h) for layer, h, _ in part})
     fields, got = FIELDS[side], {}
     for line in text.splitlines():
@@ -457,8 +566,8 @@ def parse(side: str, text: str, part: list):
         m = ID[side].match(str(o.get("id", "")).strip())
         if not m or not all(isinstance(o.get(k), dict) and "label" in o[k] for k in fields):
             continue
-        key = (int(m[1]), int(m[2]), 1 if m[3] == "+" else -1) if side == "neurons" else (int(m[1]), int(m[2]))
-        rec = dict(zip(("layer", "neuron", "pole") if side == "neurons" else ("layer", "head"), key))
+        key = (int(m[1]), int(m[2]), 1 if m[3] == "+" else -1) if side in SITE else (int(m[1]), int(m[2]))
+        rec = dict(zip(("layer", "neuron", "pole") if side in SITE else ("layer", "head"), key))
         for k in fields:
             rec[k] = str(o[k]["label"])
             try:
@@ -624,8 +733,8 @@ def shards(args) -> None:
     table is a KeyError."""
     side, fields = args.side, FIELDS[args.side]
     s, allc = load_state(side), chunks(side)
-    unit = (lambda layer, u, p: (layer, u, p)) if side == "neurons" else (lambda layer, u, p: (layer, u))
-    signs = (1, -1) if side == "neurons" else (None,)
+    unit = (lambda layer, u, p: (layer, u, p)) if side in SITE else (lambda layer, u, p: (layer, u))
+    signs = (1, -1) if side in SITE else (None,)
     carded = {unit(layer, u, p) for part in allc.values() for layer, u, _ in part for p in signs}
     why = {}
     for cid in s.get("failed", []):
@@ -638,10 +747,10 @@ def shards(args) -> None:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 o = json.loads(line)
-                got[(o["layer"], o["neuron"], o["pole"]) if side == "neurons" else (o["layer"], o["head"])] = o
+                got[(o["layer"], o["neuron"], o["pole"]) if side in SITE else (o["layer"], o["head"])] = o
 
     def blank(key) -> dict:
-        names = ("layer", "neuron", "pole") if side == "neurons" else ("layer", "head")
+        names = ("layer", "neuron", "pole") if side in SITE else ("layer", "head")
         return dict(zip(names, key)) | {k: "" for k in fields} | {f"{k}_conf": float("nan") for k in fields} | {
             "note": why.get(key, "no label: not collected")}
     missing = sorted(carded - set(got))
@@ -655,16 +764,16 @@ def shards(args) -> None:
         cols["note"] = pa.array([r["note"] for r in rows])
         cols["labelled_on"] = pa.array([NAME] * len(rows))
         return cols
-    if side == "neurons":
+    if side in SITE:
         for layer in sorted({k[0] for k in carded}):
-            path = neuron_table("labels", layer)
+            path = neuron_table("labels", layer, site=SITE[side])
             here = {k: v for k, v in got.items() if k[0] == layer and k in carded}
             have = {(r["layer"], r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()} if path.exists() else {}
             f = max(n for _, n, _ in (have.keys() | here.keys())) + 1
             if len(here) < 2 * f:  # carded in part: the rest stay as they were
                 here = have | here
             rows = [here[(layer, n, 1)] for n in range(f)] + [here[(layer, n, -1)] for n in range(f)]
-            write(neuron_keys(layer, f) | columns(rows), path)
+            write(neuron_keys(layer, f, site=SITE[side]) | columns(rows), path)
     else:
         keys = pq.read_table(head_table("reads"), columns=["layer", "head", "kv_head"])
         rows = [got[(layer, h)] for layer, h in zip(keys.column("layer").to_pylist(), keys.column("head").to_pylist())]
@@ -688,13 +797,15 @@ def inherit(args) -> None:
     if sib is None:
         raise SystemExit(f"{MODEL} has no post-trained sibling to inherit labels from")
     side = args.side
-    pairs = ([(neuron_table("labels", layer, sib), neuron_table("labels", layer)) for layer in range(LAYERS)]
-             if side == "neurons" else [(head_table("labels", sib), head_table("labels"))])
-    keys = ("layer", "neuron", "pole") if side == "neurons" else ("layer", "head")
+    site = SITE.get(side)
+    pairs = ([(neuron_table("labels", layer, sib, site), neuron_table("labels", layer, site=site))
+              for layer in (range(LAYERS) if side == "neurons" else attn_neurons.layers(MODEL))]
+             if site else [(head_table("labels", sib), head_table("labels"))])
+    keys = ("layer", "neuron", "pole") if site else ("layer", "head")
     for src, dst in pairs:
         t = pq.read_table(src)
-        if side == "neurons":
-            mine = pq.read_table(neuron_table("acts", int(t.column("layer")[0].as_py())), columns=list(keys))
+        if site:
+            mine = pq.read_table(neuron_table("acts", int(t.column("layer")[0].as_py()), site=site), columns=list(keys))
         else:
             mine = pq.read_table(head_table("reads"), columns=list(keys))
         if any(mine.column(k).to_pylist() != t.column(k).to_pylist() for k in keys):
@@ -851,7 +962,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("cards", "pilot", "submit", "status", "collect", "retry", "shards", "inherit", "check"))
     ap.add_argument("--summary-only", action="store_true", help="check: re-summarize the saved head check, no batch")
-    ap.add_argument("--side", choices=("neurons", "heads"), default="neurons")
+    ap.add_argument("--side", choices=tuple(FOLDER), default="neurons")
     ap.add_argument("--thinking", choices=("on", "off"), default="off")
     ap.add_argument("--n", type=int, default=60, help="pilot requests")
     ap.add_argument("--cap", type=float, default=90.0, help="most the projected full run may cost, dollars")
