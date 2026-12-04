@@ -59,7 +59,17 @@ Per layer in ``data/summary/head_sources_<model>.json``.
 entering the layer's mixer at the firing (what its gate reads; through the previous layer's ``out``, from L1),
 ``attn_*``, the layer's whole attention output there (through the lens at the point the heads write, as ``heads/firings``'
 ``attn_*``), ``pred``; ``n_firings``. An attention neuron reads its value at every position its head attends to, so there
-is no one source to read (a head's ``src``), and its ``sources`` table is still to come.
+is no one source to read (a head's ``src``).
+
+``attn_neurons/sources/L<layer>.parquet`` (``--parts attn``), at each attention neuron pole's first ``N_CONTEXTS`` top
+firings, what drives it through each input (``neuron_lens.sources.AttnSources``), per channel ``c`` of ``v`` (its value,
+along its own channel of what the head mixes) and ``g`` (its gate's pre-activation at the firing): the shares and lists
+the heads' table has, and ``with_*``, the poles firing at the firing's position. Per layer in
+``data/summary/attn_sources_<model>.json``.
+
+In a model with attention neurons, every ``driven`` list of heads (the neurons', heads' and attention neurons' sources)
+has an attention neuron twin, ``driven_attn_layer``, ``driven_attn_neuron``, ``driven_attn_pole``, ``driven_attn_share``
+(per channel in the head tables): the same parts kept by attention neuron, each in the pole its activation's sign gives.
 
 The neurons' pass saves every ``--save-minutes`` and resumes there; the checkpoints go with the tables.
 
@@ -105,11 +115,23 @@ from neuron_lens.catalog import (
     write,
     write_heads,
 )
-from neuron_lens.firings import Accumulator, HeadAccumulator, firing_plan, head_firing_plan
+from neuron_lens.firings import (
+    Accumulator,
+    HeadAccumulator,
+    firing_plan,
+    head_firing_plan,
+)
 from neuron_lens.neurons import softcap
 from neuron_lens.paths import DATA, LOGS, ROOT, SUMMARY
 from neuron_lens.readout import layer_reads, s_tops
-from neuron_lens.sources import HeadSources, Sources, load_fp32_stack, remove_fp32, restore_fp32
+from neuron_lens.sources import (
+    AttnSources,
+    HeadSources,
+    Sources,
+    load_fp32_stack,
+    remove_fp32,
+    restore_fp32,
+)
 from neuron_lens.weights import tensors
 
 R_FIT, S_FIT = arch.fits(MODEL)
@@ -285,7 +307,8 @@ def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what:
 
 
 def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
-    """``attn_neurons/firings/L<layer>.parquet``: the residual at each attention neuron pole's top firings, read."""
+    """``attn_neurons/firings/L<layer>.parquet``, the residual at each attention neuron pole's top firings, read, and
+    ``attn_neurons/sources/L<layer>.parquet``, what drives them: one stack for both."""
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
     rows = len(site_signs(MODEL, "attn")) * attn_neurons.width(MODEL)
@@ -298,14 +321,31 @@ def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     acc = HeadAccumulator(plan, dict.fromkeys(layers, rows), stack.config.hidden_size, args.device,
                           centred=arch.centred(MODEL), sites=("before", "attn", "pred"))
     over_docs(stack, acc, docs, args, "attention neuron firings")
+    src = AttnSources(stack, args.device, sum(len(d) for d in docs), layers)
+    t0 = time.perf_counter()
+    src.run(docs)
     remove_fp32(stack)
     del stack
+    src.stack = src.flow = None
     gc.collect()
     torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    print(f"{time.strftime('%H:%M:%S')} attention neurons: {int(src.count.sum())} firings' sources in {time.perf_counter() - t0:.0f}s", flush=True)
+    summary = {M: v for M, v in src.summary().items() if M in layers}
+    for M in sorted(summary)[::max(1, len(summary) // 8)]:
+        print(f"L{M}: {summary[M]}", flush=True)
+    print("largest error per channel:", {c: max(v[c]["err"] for v in summary.values()) for c in src.channels}, flush=True)
     if args.docs is not None:
         for l in layers:
             print(f"L{l}: {int((acc.count[l] > 0).sum())} attention neuron poles with a firing in {args.docs} documents")
+            src.table(l)
         return
+    for l in layers:
+        write(src.table(l), neuron_table("sources", l, site="attn"))
+    p = SUMMARY / f"attn_sources_{STEM}.json"
+    prev = json.loads(p.read_text()) if p.exists() else {}
+    prev |= {str(k): v for k, v in summary.items()}
+    p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
+    del src
     keep, unembed, gamma, emb = readout(args.device)
     dev = args.device
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
@@ -317,7 +357,7 @@ def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         m = {k: v[fired].to(dev) for k, v in acc.means(l).items()}
         cols = neuron_keys(l, rows // len(site_signs(MODEL, "attn")), site="attn")
         cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
-        add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))  # noqa: E731
+        add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
         for site, J, K in (("before", J_out[l - 1] if l > 0 else None, K_out[l - 1] if l > 0 else None),
                            ("attn", J_w[l], K_w[l])):
             if K is None:  # the residual entering L0 is the embedding: no lens to read it through
@@ -459,6 +499,7 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
     src.run(docs)
     remove_fp32(stack)
     del stack
+    src.stack = src.flow = None
     gc.collect()
     torch.cuda.empty_cache() if torch.cuda.is_available() else None
     print(f"{time.strftime('%H:%M:%S')} heads: {int(src.count.sum())} firings in {time.perf_counter() - t0:.0f}s", flush=True)
@@ -484,7 +525,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass): Qwen3-14B's is 91 GB on disk, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings)")
+    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
