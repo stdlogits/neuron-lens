@@ -13,7 +13,8 @@ sets (``σ`` is positive; ``silu(z)``'s negative lobe is shallow). Each has thre
 
 - ``value``: the value row it reads at the positions its head attends to (gated attention: its key-value head's row
   ``W_V[kv(h) · d_head + c]``; DeltaNet: its own, the convolution's taps summed, ``arch._delta_rows``), a covector at
-  the attention's input, times the input norm's scale;
+  the attention's input, times the input norm's scale (a channel whose taps sum to zero reads nothing from a held
+  token: its row is zero, and its value reads are empty);
 - ``gate``: the row its gate reads at its own position (gated attention: ``q_proj``'s gate half; DeltaNet: ``z``'s
   row), a covector there;
 - ``write``: its column of the output projection, a vector at the MLP's input (times a post-attention norm's scale

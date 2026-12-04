@@ -129,7 +129,8 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
             g = torch.einsum("ckd,cd->ck", table[tt], v[s:s + CHUNK]).float()
             z[s:s + CHUNK] = ((g - mean[tt]) / std[tt]).cpu()
         stat = (z * ok).sum(1) / ok.sum(1).clamp_min(1)
-        out.append(torch.where(ok.sum(1) >= MIN_FIRINGS, stat, torch.nan))
+        live = v.float().norm(dim=1).cpu() > 0  # a zero row (a DeltaNet channel's taps summing to zero) reads nothing
+        out.append(torch.where((ok.sum(1) >= MIN_FIRINGS) & live, stat, torch.nan))
     return out[0], out[1]
 
 
@@ -270,7 +271,7 @@ def attn(dev) -> tuple[list[str], dict]:
         wd, s2 = u["write"], u["s2"]
         poled = lambda x: torch.cat([x, -x]).half()  # noqa: E731  # both poles' rows of a signed direction
         both = lambda x: torch.cat([x, x]).half()  # noqa: E731  # the gate, open on both poles
-        unit = lambda x: x / x.norm(dim=1, keepdim=True)  # noqa: E731
+        unit = lambda x: x / x.norm(dim=1, keepdim=True).clamp_min(1e-30)  # noqa: E731
         r = rms_norm_columns(transport(wd, J_w[layer] if layer < len(J_w) else None), gamma, centre=CENTRE).T
         K = K_w[layer].to(dev)
         sw = unit(wd.T @ (metric.polar(K) @ K))

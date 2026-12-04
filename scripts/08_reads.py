@@ -314,17 +314,20 @@ def attn_reads(layers: list[int], dev) -> None:
         G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
         for name, c, sg in (("value", u["value"], signs), ("gate", u["gate"], (1,))):
             rows = lambda x: x if len(sg) == 2 else torch.cat([x, x])  # noqa: E731  # both poles' rows
+            # a zero row reads nothing (a DeltaNet channel whose convolution's taps sum to zero): empty lists
+            dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]
+            out = lambda x, ids, val: put(cols, x, ids.masked_fill(dead, -1), val.masked_fill(dead, float("nan")))  # noqa: E731
             if layer:
                 r = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=sg, k=TOP,
                                 kz=TOP, softcap=CAP, centre=CENTRE)
-                put(cols, f"{name}_R", keep[rows(by_sign(r["ids"], sg))], rows(by_sign(r["probs"], sg)))
-                put(cols, f"{name}_R_z", keep[rows(by_sign(r["zids"], sg))], rows(by_sign(r["z"], sg)))
+                out(f"{name}_R", keep[rows(by_sign(r["ids"], sg))], rows(by_sign(r["probs"], sg)))
+                out(f"{name}_R_z", keep[rows(by_sign(r["zids"], sg))], rows(by_sign(r["z"], sg)))
             else:
                 empty(cols, f"{name}_R", 2 * f)
             cs = c @ K_in if K_in is not None else c
-            st = s_tops(cs / cs.norm(dim=1, keepdim=True), emb, sg, TOP)
+            st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, sg, TOP)
             for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
-                put(cols, x, keep[rows(torch.cat([st[kind, y][0] for y in sg]))], rows(torch.cat([st[kind, y][1] for y in sg])))
+                out(x, keep[rows(torch.cat([st[kind, y][0] for y in sg]))], rows(torch.cat([st[kind, y][1] for y in sg])))
         write(cols, neuron_table("reads", layer, site="attn"))
         print(f"{time.strftime('%H:%M:%S')} attention neurons L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s",
               flush=True)
