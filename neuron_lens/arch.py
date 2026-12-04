@@ -620,13 +620,14 @@ def seq_tag(model_id: str) -> str:
 
 
 def fits(model_id: str) -> tuple[str, str]:
-    """``(R fit, S fit)`` of record: the model's DCLM fit files in ``data/fits/`` (``02_fit.py``),
+    """``(R fit, S fit)`` of record: the model's DCLM fit files in ``data/fits/`` (``02_fit.py``; the R-lens's ends at
+    the penultimate layer, ``L<n−1>``),
     else, where they are not on this machine, the released lenses (``hub``). ``NEURON_LENS_FITS``
     (``<R fit>,<S fit>``, either ``hub``) sets them instead, to run a stage with other lenses."""
     if os.environ.get("NEURON_LENS_FITS"):
         return tuple(os.environ["NEURON_LENS_FITS"].split(","))
-    names = tuple(f"{lens}-{stem(model_id)}-L{text_config(model_id).num_hidden_layers}-dclm{seq_tag(model_id)}"
-                  for lens in "rs")
+    n = text_config(model_id).num_hidden_layers
+    names = tuple(f"{lens}-{stem(model_id)}-L{n - (lens == 'r')}-dclm{seq_tag(model_id)}" for lens in "rs")
     return names if all((FITS / f"{x}.pt").exists() for x in names) else ("hub", "hub")
 
 

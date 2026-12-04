@@ -13,10 +13,11 @@ model's device unless ``--acc-device`` says otherwise (Qwen3-8B: 9.5 GB for the 
 for the S-lens, each with two targets; ``--targets`` fits one). Export R-lenses to Drowse with
 ``04_export_rlens.py``.
 
-A lens can be moved one block in from its fixed end, as the J-lens's penultimate variant: ``--layers N`` with ``N`` one
-short of the model fits the R-lens to the penultimate layer's output (``r-<model>-L<N>-…``; the layers past its target
-read with the logit lens), ``--source 1`` seeds the S-lens at layer 1's input (``s-<model>-L<n>-from1-…``; the layers
-below it read with the embeddings). ``lenses.means`` fills those layers in.
+The R-lens of record ends one block in from the output, at the penultimate layer's output (the residual the last block
+reads; the J-lens's penultimate variant): by default an R fit loads the first ``n − 1`` blocks (``r-<model>-L<n−1>-…``)
+and the last block's units read with the logit lens. ``--layers N`` sets another target (``N`` = the model's depth fits
+to the final residual). ``--source 1`` seeds the S-lens at layer 1's input (``s-<model>-L<n>-from1-…``; the layers
+below it read with the embeddings). ``lenses.means`` fills the layers outside a lens's span in.
 
 Several GPUs: one process per GPU with ``--shard i/n`` (documents ``i, i + n, ...``) and
 ``CUDA_VISIBLE_DEVICES=i``, each writing its own file; ``Accumulator.merge`` (or the
@@ -238,8 +239,8 @@ def main() -> None:
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--revision", default="main", help="the model repo's branch or commit: a training checkpoint")
     ap.add_argument("--layers", type=int, default=None,
-                    help="first N decoder layers (default all): an R-lens fitted to layer N − 1's output, the "
-                         "penultimate lens with N one short of the model")
+                    help="first N decoder layers: an R-lens fitted to layer N − 1's output (default: one short of "
+                         "the model for the R-lens, its lens of record's penultimate target; all for the others)")
     ap.add_argument("--source", type=int, default=0,
                     help="S-lens: seed at this layer's input (layer N − 1's output) instead of the embeddings, "
                          "the S-lens without its first N blocks (fit name -from<N>)")
@@ -282,6 +283,9 @@ def main() -> None:
     if args.rules != "relp" and args.modality == "text":
         raise SystemExit("text fits use the RelP rules")
     args.shard, args.n_shards = (int(x) for x in args.shard.split("/"))
+    if args.layers is None and args.lens == "R":  # the R-lens of record ends at the penultimate layer's output
+        args.layers = AutoConfig.from_pretrained(args.model, revision=args.revision).get_text_config() \
+            .num_hidden_layers - 1
     if args.detach:
         argv = [a for a in sys.argv[1:] if a != "--detach"]
         LOGS.mkdir(exist_ok=True)
