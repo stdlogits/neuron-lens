@@ -143,7 +143,7 @@ def main() -> None:
              f"(channel / rotated = ratio), {len(docs)} DCLM documents ({sum(len(d) - SKIP for d in docs):,} positions), "
              f"in {time.perf_counter() - t0:.0f}s. out: the output projection's input; pre: before the gate; gate: mean "
              "σ(g), share under 0.1, the head's shared share of its variance, the logits' participation ratio "
-             f"(of {geo[0].head_dim})"]
+             f"(of a gated head's {max(l.head_dim for l in geo)} dimensions)"]
     for r in rows:
         s = f"L{r['layer']:<2d} {r['kind']:16s} out {r['out']['ratio']:5.2f} ({r['out']['basis']['median']:.2f} / " \
             f"{r['out']['rot']['median']:.2f})"

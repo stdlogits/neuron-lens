@@ -18,6 +18,8 @@ stage reads it from here.
     python -m neuron_lens.catalog show 21 1180 -          # layer, neuron, pole
     python -m neuron_lens.catalog head 20 17              # layer, head
     python -m neuron_lens.catalog search 'Bible|圣经' [--column write_R_str] [--layers 8-20]
+
+``--site attn`` shows and searches attention neurons instead (``show 3 517 +`` is layer 3's attention neuron 517).
 """
 import argparse
 import functools
@@ -350,13 +352,14 @@ def main() -> None:
     ap.add_argument("--layers", default=None, help="a-b or a,b,c")
     ap.add_argument("--column", default="write_R_str")
     ap.add_argument("--limit", type=int, default=40)
+    ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="attn: a gated attention's neurons")
     args = ap.parse_args()
+    unit = "n" if args.site == "mlp" else "a"
     if args.what == "show":
         layer, neuron = int(args.args[0]), int(args.args[1])
-        from neuron_lens.arch import signs
-        for pole in signs(MODEL) if len(args.args) < 3 else [1 if args.args[2] == "+" else -1]:
-            print(f"\nL{layer} n{neuron} {'+' if pole > 0 else '−'}")
-            show(entry(layer, neuron, pole))
+        for pole in site_signs(MODEL, args.site) if len(args.args) < 3 else [1 if args.args[2] == "+" else -1]:
+            print(f"\nL{layer} {unit}{neuron} {'+' if pole > 0 else '−'}")
+            show(entry(layer, neuron, pole, site=args.site))
     elif args.what == "head":
         layer, head = int(args.args[0]), int(args.args[1])
         print(f"\nL{layer}h{head}")
@@ -364,7 +367,7 @@ def main() -> None:
     else:
         pattern = re.compile(args.args[0])
         if args.layers is None:
-            layers = range(len(list((catalog_dir() / "neurons" / "reads").glob("L*.parquet"))))
+            layers = sorted(int(p.stem[1:]) for p in (catalog_dir() / SITES[args.site] / "reads").glob("L*.parquet"))
         elif "-" in args.layers:
             a, b = args.layers.split("-")
             layers = range(int(a), int(b) + 1)
@@ -372,12 +375,11 @@ def main() -> None:
             layers = [int(x) for x in args.layers.split(",")]
         hits = 0
         for layer in layers:
-            col = load_layer(layer).column(args.column).to_pylist()
-            from neuron_lens.arch import n_poles
-            f = len(col) // n_poles(MODEL)
+            col = load_layer(layer, site=args.site).column(args.column).to_pylist()
+            f = len(col) // len(site_signs(MODEL, args.site))
             for row, s in enumerate(col):
                 if s and pattern.search(s):
-                    print(f"L{layer} n{row % f} {'+' if row < f else '−'}  {s}")
+                    print(f"L{layer} {unit}{row % f} {'+' if row < f else '−'}  {s}")
                     hits += 1
                     if hits >= args.limit:
                         return
