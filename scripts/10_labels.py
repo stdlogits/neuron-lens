@@ -45,7 +45,9 @@ router's margin over the experts' mean, by the plan's input side as a neuron's i
 (``ov_*``, by the plan's head side, with its copying score and what it suppresses), its drivers of output and of
 routing (``experts/drivers``), each list to 24 tokens, and its first 5 top contexts. The plan's choices were rated on
 neurons and heads; an expert's card borrows them until experts' reads are rated. Labels: ``fires``, ``routed`` and
-``writes``, into ``experts/labels``.
+``writes``, into ``experts/labels``. ``check --side experts`` tests them as the heads' are, among experts with 4
+held-out firings: the firing test with ``fires`` and ``routed``, the writes judge with ``experts/firings``' ``out_R_z``
+(what the expert's own output promotes there).
 
 The prompts are ``scripts/prompts/<side>.md`` with ``scripts/prompts/<model>/<side>.md`` filled in. Stages (under ``data/labels/<model>/<side>/``;
 nothing is sent to the API without an explicit stage):
@@ -68,13 +70,13 @@ nothing is sent to the API without an explicit stage):
 - ``inherit`` (a base model, no API): its post-trained sibling's labels tables row for row, ``labelled_on`` the
   sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's neurons track the 1.7B's at r 0.81-0.98
   by layer, where a pruned model's track its parent's at 0.2-0.4, so the pruned models are labelled on their own cards);
-- ``check`` (heads): the blind check, into ``data/summary/labels_heads_<model>.{json,md}`` (the
-  card's section).
+- ``check`` (``--side heads`` or ``experts``): the blind check, into
+  ``data/summary/labels_<side>_<model>.{json,md}`` (the card's section).
 
     python scripts/10_labels.py cards --side heads
     python scripts/10_labels.py pilot --side heads [--thinking on|off]
     python scripts/10_labels.py submit --side heads --cap 5
-    python scripts/10_labels.py collect --side heads; ... shards --side heads; ... check
+    python scripts/10_labels.py collect --side heads; ... shards --side heads; ... check --side heads
 
 The API key comes from ``ANTHROPIC_API_KEY`` or ``~/.config/anthropic/api_key``.
 """
@@ -903,62 +905,100 @@ def inherit(args) -> None:
     print(f"{time.strftime('%H:%M:%S')} {side}/labels from {sib}: {len(pairs)} tables")
 
 
-# The blind check of the head labels.
+# The blind check of the head and expert labels.
 
-SCORE_SYSTEM = """You test descriptions of attention heads in a language model against text. Each context shows \
+SCORE_SYSTEM = {
+    "heads": """You test descriptions of attention heads in a language model against text. Each context shows \
 a position where some head's output was large: the query token in ⟦ ⟧, where the context ends, and the token that \
 head attended to most in ⟪ ⟫ (when it attended to the query itself, only ⟦ ⟧ is shown). Given one head's description, say for each context \
 how likely it is that this head produced it: some of the contexts are this head's, the others another head's. \
-Reply with one JSON line and nothing else: {"p": [p1, ..., pn]}, a probability from 0 to 1 per context, in order."""
+Reply with one JSON line and nothing else: {"p": [p1, ..., pn]}, a probability from 0 to 1 per context, in order.""",
+    "experts": """You test descriptions of the experts of a mixture-of-experts layer in a language model against \
+text. Each context shows a position where some expert's output was large: its token in ⟦ ⟧, where the context ends. \
+Given one expert's description, say for each context how likely it is that this expert produced it: some of the \
+contexts are this expert's, the others another expert's. Reply with one JSON line and nothing else: \
+{"p": [p1, ..., pn]}, a probability from 0 to 1 per context, in order."""}
 
-JUDGE_SYSTEM = """You match descriptions of attention heads to what the heads write. You see the tokens a head's \
+JUDGE_SYSTEM = {
+    "heads": """You match descriptions of attention heads to what the heads write. You see the tokens a head's \
 output most promotes when it fires in real text (each token's score compared with the other heads of its layer), \
 and four descriptions of what a head writes, A to D. Exactly one describes this head. Reply with one JSON line and \
-nothing else: {"pick": "A"} (or B, C, D)."""
+nothing else: {"pick": "A"} (or B, C, D).""",
+    "experts": """You match descriptions of the experts of a mixture-of-experts layer to what the experts write. You \
+see the tokens an expert's output most promotes when it fires in real text (each token's score compared with the other \
+experts of its layer), and four descriptions of what an expert writes, A to D. Exactly one describes this expert. \
+Reply with one JSON line and nothing else: {"pick": "A"} (or B, C, D)."""}
+
+# What the check reads of each side: the unit's name and mark, its tables, the label shown beside `fires` and how, and
+# the in-context output read the judge sees (``heads/firings``' ``attn_R_z``; ``experts/firings``' ``out_R_z``, its own
+# output's), neither on the card.
+CHECKED = {
+    "heads": {"unit": "head", "mark": "h", "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
+              "written": "attn_R_z"},
+    "experts": {"unit": "expert", "mark": "e", "load": load_experts, "table": expert_table,
+                "second": ("routed", "The router chooses it for"), "written": "out_R_z"},
+}
 
 
 def check(args) -> None:
-    if args.summary_only:  # the saved per-head scores, summarized again
-        result = json.loads((SUMMARY / f"labels_heads_{NAME}.json").read_text())
-        lines = summarize(result["heads"], result)
-        (SUMMARY / f"labels_heads_{NAME}.json").write_text(json.dumps(result, indent=1))
-        (SUMMARY / f"labels_heads_{NAME}.md").write_text("\n".join(lines) + "\n")
+    side = args.side
+    c_ = CHECKED[side]
+    unit, key = c_["unit"], KEYS[side]
+    path = lambda ext: SUMMARY / f"labels_{side}_{NAME}.{ext}"
+    if args.summary_only:  # the saved per-unit scores, summarized again
+        result = json.loads(path("json").read_text())
+        lines = summarize(side, result[side], result)
+        path("json").write_text(json.dumps(result, indent=1))
+        path("md").write_text("\n".join(lines) + "\n")
         print("\n".join(lines))
         return
-    rows = load_heads().to_pylist()
-    lab = {(r["layer"], r["head"]): r for r in pq.read_table(head_table("labels")).to_pylist()}
+    if not BANDS:
+        raise SystemExit(f"{MODEL} has no reading plan (arch.PLANS), so no depth bands to check by")
+    lab = {tuple(r[k] for k in key): r for r in pq.read_table(c_["table"]("labels")).to_pylist()}
+    written = c_["written"]
+    # a unit the check can test: labelled, with CHECK_SHOWN held-out firings and an in-context output read (an expert
+    # the router seldom chooses may have neither)
+    rows = [r for r in c_["load"]().to_pylist()
+            if lab.get(tuple(r[k] for k in key), {}).get("fires")
+            and sum(d >= 0 for d in r["top_doc"][N_CONTEXTS:HELD_OUT]) >= CHECK_SHOWN and r[f"{written}_ids"][0] >= 0]
     tok = tokenizer()
     docs = doc_tokens(torch_load(acts_path())) if acts_path().exists() else corpus_doc_tokens()
     rng = random.Random(1030)
     by_band = {b: [r for r in rows if b[0] <= r["layer"] <= b[1]] for b in BANDS}
+    second, second_line = c_["second"]
     reqs, meta = [], {}
     for b, pool in by_band.items():
-        for r in rng.sample(pool, CHECK_PER_BAND):
+        if len(pool) < 4:
+            continue
+        for r in rng.sample(pool, min(CHECK_PER_BAND, len(pool))):
             other, third = rng.sample([x for x in pool if x is not r], 2)
             ctx = []
             for src, truth in ((r, 1), (other, 0)):
-                held = list(range(N_CONTEXTS, min(HELD_OUT, len(src["top_doc"]))))
+                held = [j for j in range(N_CONTEXTS, min(HELD_OUT, len(src["top_doc"]))) if src["top_doc"][j] >= 0]
                 for j in rng.sample(held, CHECK_SHOWN):
-                    ctx.append((context(tok, docs[src["top_doc"][j]], src["top_pos"][j], src["src_pos"][j], after=0), truth))
+                    at = src["src_pos"][j] if "src_pos" in src else None
+                    ctx.append((context(tok, docs[src["top_doc"][j]], src["top_pos"][j], at, after=0), truth))
             rng.shuffle(ctx)
-            hid = f"L{r['layer']}h{r['head']}"
+            uid = f"L{r['layer']}{c_['mark']}{r[key[1]]}"
+            own = lab[tuple(r[k] for k in key)]
             text = "\n".join(f"{i + 1}. {c}" for i, (c, _) in enumerate(ctx))
-            for arm, desc in (("own", lab[r["layer"], r["head"]]), ("control", lab[third["layer"], third["head"]])):
-                reqs.append({"custom_id": f"fire_{arm}_{hid}", "params": {
-                    "model": SCORER, "max_tokens": 2000, "system": SCORE_SYSTEM,
-                    "messages": [{"role": "user", "content": f"The head fires: {desc['fires']}\nIt attends to: "
-                                  f"{desc['attends']}\n\nContexts:\n{text}"}]}})
+            for arm, desc in (("own", own), ("control", lab[tuple(third[k] for k in key)])):
+                reqs.append({"custom_id": f"fire_{arm}_{uid}", "params": {
+                    "model": SCORER, "max_tokens": 2000, "system": SCORE_SYSTEM[side],
+                    "messages": [{"role": "user", "content": f"The {unit} fires: {desc['fires']}\n{second_line}: "
+                                  f"{desc[second]}\n\nContexts:\n{text}"}]}})
             options = [r] + rng.sample([x for x in pool if x is not r], 3)
             rng.shuffle(options)
             answer = "ABCD"[options.index(r)]
-            written = " | ".join(r["attn_R_z_str"].split(" | ")[:8])
-            more = " | ".join(tok.decode([i]).replace("\n", "⏎") for i in r["attn_R_z_ids"][8:24])
-            reqs.append({"custom_id": f"write_{hid}", "params": {
-                "model": SCORER, "max_tokens": 2000, "system": JUDGE_SYSTEM,
-                "messages": [{"role": "user", "content": f"What the head's output promotes: {written} ‖ {more}\n\n"
-                              + "\n".join(f"{k}. {lab[o['layer'], o['head']]['writes']}" for k, o in zip("ABCD", options))}]}})
-            meta[hid] = {"band": f"L{b[0]}-L{b[1]}", "truth": [t for _, t in ctx], "answer": answer,
-                         "conf": {k: lab[r["layer"], r["head"]][f"{k}_conf"] for k in FIELDS["heads"]}}
+            top = " | ".join(r[f"{written}_str"].split(" | ")[:8])
+            more = " | ".join(tok.decode([i]).replace("\n", "⏎") for i in r[f"{written}_ids"][8:24] if i >= 0)
+            reqs.append({"custom_id": f"write_{uid}", "params": {
+                "model": SCORER, "max_tokens": 2000, "system": JUDGE_SYSTEM[side],
+                "messages": [{"role": "user", "content": f"What the {unit}'s output promotes: {top} ‖ {more}\n\n"
+                              + "\n".join(f"{k}. {lab[tuple(o[x] for x in key)]['writes']}"
+                                          for k, o in zip("ABCD", options))}]}})
+            meta[uid] = {"band": f"L{b[0]}-L{b[1]}", "truth": [t for _, t in ctx], "answer": answer,
+                         "conf": {k: own[f"{k}_conf"] for k in FIELDS[side]}}
     c = client()
     batch = c.messages.batches.create(requests=reqs)
     print(f"check batch {batch.id}: {len(reqs)} requests", flush=True)
@@ -972,21 +1012,21 @@ def check(args) -> None:
             except json.JSONDecodeError:
                 got[res.custom_id] = None
     per = {}
-    for hid, mt in meta.items():
+    for uid, mt in meta.items():
         out = {"band": mt["band"]}
         for arm in ("own", "control"):
-            p = (got.get(f"fire_{arm}_{hid}") or {}).get("p")
+            p = (got.get(f"fire_{arm}_{uid}") or {}).get("p")
             if isinstance(p, list) and len(p) == len(mt["truth"]):
                 out[arm] = auroc([float(x) for x in p], mt["truth"])
-        pick = (got.get(f"write_{hid}") or {}).get("pick")
+        pick = (got.get(f"write_{uid}") or {}).get("pick")
         if pick in tuple("ABCD"):
             out["writes"] = float(pick == mt["answer"])
         out["conf"] = mt["conf"]
-        per[hid] = out
-    result = {"heads": per, "batch": batch.id, "scorer": SCORER, "per_band": CHECK_PER_BAND, "shown": CHECK_SHOWN}
-    lines = summarize(per, result)
-    (SUMMARY / f"labels_heads_{NAME}.json").write_text(json.dumps(result, indent=1))
-    (SUMMARY / f"labels_heads_{NAME}.md").write_text("\n".join(lines) + "\n")
+        per[uid] = out
+    result = {side: per, "batch": batch.id, "scorer": SCORER, "per_band": CHECK_PER_BAND, "shown": CHECK_SHOWN}
+    lines = summarize(side, per, result)
+    path("json").write_text(json.dumps(result, indent=1))
+    path("md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
 
@@ -1002,14 +1042,29 @@ def auroc(p: list[float], truth: list[int]) -> float:
     return sum((a > b) + 0.5 * (a == b) for a in pos for b in neg) / (len(pos) * len(neg))
 
 
-def summarize(per: dict, result: dict) -> list[str]:
-    """The card's section on the head labels, from the check, by depth band (``arch.depth_bands``). The judge picks one
-    `writes` label of four, so its AUROC for the head's own label against the three others is 1 when it picks it and
+CARD = {  # what the summary says each side's labels and cards hold
+    "heads": ("`fires` (where its output is large), `attends` (what it attends to there) and `writes` (what its output "
+              "promotes), each with a confidence 0-1, and `note`. The cards show the head's pattern scores, how often it "
+              "fires, one OV read for its depth, its QK reads and its drivers as query and key (24 tokens each), and its "
+              "first 5 top contexts; nothing about its other top firings."),
+    "experts": ("`fires` (where its output is large), `routed` (what the router chooses it for) and `writes` (what its "
+                "output promotes), each with a confidence 0-1, and `note`. The cards show how often the router chooses "
+                "it and how often it fires, its router read, its mean map's OV read, its drivers of output and of "
+                "routing (24 tokens each), and its first 5 top contexts; nothing about its other top firings."),
+}
+
+
+def summarize(side: str, per: dict, result: dict) -> list[str]:
+    """The card's section on a side's labels, from the check, by depth band (``arch.depth_bands``). The judge picks one
+    `writes` label of four, so its AUROC for the unit's own label against the three others is 1 when it picks it and
     1/3 when it picks another (the own label loses to that one and ties the other two): chance is 0.5."""
+    c_ = CHECKED[side]
+    unit, second, written = c_["unit"], c_["second"][0], c_["written"]
     roles = arch.depth_bands(MODEL)
-    band_of = lambda hid: next(f"{r} L{lo}-L{hi}" for r, (lo, hi) in roles.items() if lo <= int(hid[1:].split("h")[0]) <= hi)
-    for hid, v in per.items():
-        v["band"] = band_of(hid)
+    layer_of = lambda uid: int(re.match(r"L(\d+)", uid)[1])
+    band_of = lambda uid: next(f"{r} L{lo}-L{hi}" for r, (lo, hi) in roles.items() if lo <= layer_of(uid) <= hi)
+    for uid, v in per.items():
+        v["band"] = band_of(uid)
         if "writes" in v:
             v["writes_auroc"] = 1.0 if v["writes"] else 1 / 3
 
@@ -1019,21 +1074,17 @@ def summarize(per: dict, result: dict) -> list[str]:
     own, ctl, wr = stat("own"), stat("control"), stat("writes_auroc")
     result["summary"] = {"firing": own, "control": ctl, "writes_auroc": wr, "writes_picked": stat("writes"),
                          "bands": {b: {k: stat(k, b)[0] for k in ("own", "control", "writes_auroc")}
-                                   for b in dict.fromkeys(band_of(hid) for hid in sorted(per, key=lambda h: int(h[1:].split("h")[0])))}}
-    lines = ["Every head described by Claude Haiku 5.5 from its card (batch API, effort low, no thinking):",
-             "`fires` (where its output is large), `attends` (what it attends to there) and `writes` (what its",
-             "output promotes), each with a confidence 0-1, and `note`. The cards show the head's pattern scores,",
-             "how often it fires, one OV read for its depth, its QK reads and its drivers as query and key (24 tokens",
-             "each), and its first 5 top contexts; nothing about its other top firings.",
-             f"The prompt is `scripts/prompts/heads.md` with `scripts/prompts/{NAME}/heads.md` on GitHub.", "",
-             f"**Checked blind** on {len(per)} random heads, {result['per_band']} a band, by Claude Sonnet 5.5:", "",
-             (f"- **Firing:** given a head's `fires` and `attends` labels and {2 * result['shown']} contexts, "
-              f"{result['shown']} of its held-out top firings (ranks 6-24) and {result['shown']} of another head of its band, "
-              f"the scorer separates them at AUROC {own[0]:.2f} [{own[1]:.2f}, {own[2]:.2f}]; a third head's labels on the "
-              f"same contexts score {ctl[0]:.2f}."),
-             (f"- **Writes:** given what the head's firings actually promote in context (`attn_R_z`, not on the card), a "
-              f"judge picks the head's `writes` label among four from its band: AUROC {wr[0]:.2f} [{wr[1]:.2f}, {wr[2]:.2f}] "
-              f"for its own label against the other three (chance 0.5)."), "",
+                                   for b in dict.fromkeys(band_of(uid) for uid in sorted(per, key=layer_of))}}
+    lines = [f"Every {unit} described by Claude Haiku 5.5 from its card (batch API, effort low, no thinking): {CARD[side]}",
+             f"The prompt is `scripts/prompts/{side}.md` with `scripts/prompts/{NAME}/{side}.md` on GitHub.", "",
+             f"**Checked blind** on {len(per)} random {side}, {result['per_band']} a band, by Claude Sonnet 5.5:", "",
+             (f"- **Firing:** given {'a' if unit == 'head' else 'an'} {unit}'s `fires` and `{second}` labels and "
+              f"{2 * result['shown']} contexts, {result['shown']} of its held-out top firings (ranks 6-24) and "
+              f"{result['shown']} of another {unit} of its band, the scorer separates them at AUROC {own[0]:.2f} "
+              f"[{own[1]:.2f}, {own[2]:.2f}]; a third {unit}'s labels on the same contexts score {ctl[0]:.2f}."),
+             (f"- **Writes:** given what the {unit}'s firings actually promote in context (`{written}`, not on the card), "
+              f"a judge picks the {unit}'s `writes` label among four from its band: AUROC {wr[0]:.2f} [{wr[1]:.2f}, "
+              f"{wr[2]:.2f}] for its own label against the other three (chance 0.5)."), "",
              "| band | firing AUROC | control | writes AUROC |", "|---|---|---|---|"]
     for b, v in result["summary"]["bands"].items():
         lines.append(f"| {b} | {v['own']:.2f} | {v['control']:.2f} | {v['writes_auroc']:.2f} |")
@@ -1048,7 +1099,7 @@ def torch_load(path):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("cards", "pilot", "submit", "status", "collect", "retry", "shards", "inherit", "check"))
-    ap.add_argument("--summary-only", action="store_true", help="check: re-summarize the saved head check, no batch")
+    ap.add_argument("--summary-only", action="store_true", help="check: re-summarize the saved check, no batch")
     ap.add_argument("--side", choices=tuple(FOLDER), default="neurons")
     ap.add_argument("--thinking", choices=("on", "off"), default="off")
     ap.add_argument("--n", type=int, default=60, help="pilot requests")
@@ -1056,8 +1107,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--flipped", action="store_true", help="cards: only the neurons with a pole on SiLU's negative lobe")
     args = ap.parse_args()
-    if args.what == "check":
-        args.side = "heads"
+    if args.what == "check" and args.side not in CHECKED:
+        raise SystemExit("check tests --side heads or --side experts (the neurons' labels: scripts/checks/relabel_check.py)")
     OUT[args.side].mkdir(parents=True, exist_ok=True)
     {"cards": cards, "pilot": pilot, "submit": submit, "status": status, "collect": collect,
      "retry": retry, "shards": shards, "inherit": inherit, "check": check}[args.what](args)

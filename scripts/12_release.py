@@ -548,9 +548,9 @@ def pick(fam: str, kind: str, f: dict) -> tuple[str | None, dict | None]:
 
 
 def labelled(x: dict) -> list[str]:
-    """The sides (neurons, heads) the model's catalog has labels for, from its record's configs."""
+    """The sides (neurons, heads, experts) the model's catalog has labels for, from its record's configs."""
     names = {c for c, *_ in x.get("configs", [])}
-    return [s for s in ("neurons", "heads") if f"{x['dir']}-{s}-labels" in names]
+    return [s for s in ("neurons", "heads", "experts") if f"{x['dir']}-{s}-labels" in names]
 
 
 def config_rows(x: dict, config: str) -> int | None:
@@ -1251,7 +1251,6 @@ def conventions_text(fam: str, f: dict) -> str:
 def labels_text(fam: str, f: dict) -> str:
     """The labels tables the family's records show, by Claude Haiku 5.5, and the blind checks of those the checks ran on."""
     poles = [m for m, x in f.items() if "neurons" in labelled(x)]
-    heads = [m for m, x in f.items() if "heads" in labelled(x)]
     out = []
     if poles:
         blind = "\n\n![Random poles read blind](figures/15_lens_blind.png)" if fam == "qwen3" else ""
@@ -1265,18 +1264,24 @@ it takes row for row (post-training keeps every unit, and a base neuron's activa
 0.8-0.98 by layer in Qwen3-1.7B). A handful of poles have empty labels.
 {label_check_text(poles)}{blind}
 """)
-    if heads:
+    for side, unit, fields in (
+            ("heads", "head", ("`fires` (where the head's output is large), `attends` (what it attends to there) and "
+                               "`writes` (what its output promotes)")),
+            ("experts", "expert", ("`fires` (where the expert's output is large), `routed` (what the router chooses it "
+                                   "for) and `writes` (what its output promotes)"))):
+        ms = [m for m, x in f.items() if side in labelled(x)]
+        if not ms:
+            continue
         checks = []
-        for m in heads:
-            path = SUMMARY / f"labels_heads_{arch.stem(m)}.md"
+        for m in ms:
+            path = SUMMARY / f"labels_{side}_{arch.stem(m)}.md"
             text = path.read_text() if path.exists() else ""
             if "**Checked blind**" in text:
-                checks.append(f"**{name(m)}'s head labels, checked blind**" + text.split("**Checked blind**", 1)[1].rstrip())
+                checks.append(f"**{name(m)}'s {unit} labels, checked blind**" + text.split("**Checked blind**", 1)[1].rstrip())
         out.append(f"""
-### `<model>-heads-labels`: a label for every head
+### `<model>-{side}-labels`: a label for every {unit}
 
-The labels tables of {listing(map(name, heads))}, by Claude Haiku 5.5: `fires` (where the head's output is large),
-`attends` (what it attends to there) and `writes` (what its output promotes), each with a confidence 0-1, `note` and
+The labels tables of {listing(map(name, ms))}, by Claude Haiku 5.5: {fields}, each with a confidence 0-1, `note` and
 `labelled_on`, as for the poles.
 """ + "".join(f"\n{c}\n" for c in checks))
     return "".join(out)
