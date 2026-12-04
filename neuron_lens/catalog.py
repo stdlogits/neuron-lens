@@ -4,7 +4,9 @@
   first, then ``−``, with ``layer``, ``neuron`` and ``pole`` in front;
 - ``attn_neurons/<table>/L<layer>.parquet``: the same for a gated attention's neurons (``neuron_lens.attn_neurons``),
   with ``head`` and ``channel`` after the keys, in the layers whose mixer output is gated;
-- ``heads/<table>.parquet``: a row per query head, with ``layer``, ``head`` and ``kv_head`` in front.
+- ``heads/<table>.parquet``: a row per query head, with ``layer``, ``head`` and ``kv_head`` in front;
+- ``experts/<table>.parquet``: a sparse model's, a row per (layer, expert) of its sparse layers, ``layer`` and
+  ``expert`` in front.
 
 Tables, each from one pipeline stage: ``acts`` (``06_activations.py``), ``drivers``
 (``07_drivers.py``), ``reads`` (``08_reads.py``), ``labels`` (``10_labels.py``), and for neurons
@@ -17,6 +19,7 @@ stage reads it from here.
 
     python -m neuron_lens.catalog show 21 1180 -          # layer, neuron, pole
     python -m neuron_lens.catalog head 20 17              # layer, head
+    python -m neuron_lens.catalog expert 12 37            # layer, expert (a sparse model's)
     python -m neuron_lens.catalog search 'Bible|圣经' [--column write_R_str] [--layers 8-20]
 
 ``--site attn`` shows and searches attention neurons instead (``show 3 517 +`` is layer 3's attention neuron 517).
@@ -303,6 +306,25 @@ def entry(layer: int, neuron: int, pole: int, model: str = MODEL, site: str = "m
     return {k: v[0] for k, v in t.slice(row, 1).to_pydict().items()}
 
 
+def load_experts(model: str = MODEL) -> pa.Table:
+    """A sparse model's expert tables side by side, one row per (layer, expert)."""
+    cols = {}
+    for t in TABLES:
+        path = expert_table(t, model)
+        if path.exists():
+            tab = pq.read_table(path)
+            for name in tab.column_names:
+                cols.setdefault(name, tab.column(name))
+    return pa.table(cols)
+
+
+def expert_entry(layer: int, expert: int, model: str = MODEL) -> dict:
+    t = load_experts(model)
+    row = next(i for i, (l, e) in enumerate(zip(t.column("layer").to_pylist(), t.column("expert").to_pylist()))
+               if (l, e) == (layer, expert))
+    return {k: v[0] for k, v in t.slice(row, 1).to_pydict().items()}
+
+
 def head_entry(layer: int, head: int, model: str = MODEL) -> dict:
     t = load_heads(model)
     row = next(i for i, (l, h) in enumerate(zip(t.column("layer").to_pylist(), t.column("head").to_pylist()))
@@ -316,14 +338,16 @@ def edge_list(e: dict, side: str, k: int = 6, value: str = "push") -> str:
     return " | ".join(f"L{l} n{n} {'+' if p > 0 else '−'} {v:.2f}" for l, n, p, v in list(rows)[:k] if l >= 0)
 
 
-def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push") -> str:
-    """A unit's first ``k`` related heads on one side (``in_head``, ``v_out_head``, ``driven_head``) as ``L12h3 1.23``."""
+def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push", mark: str = "h") -> str:
+    """A unit's first ``k`` related heads on one side (``in_head``, ``v_out_head``, ``driven_head``) as ``L12h3 1.23``;
+    or experts (``in_expert``, ``o_out_expert``) with ``mark`` ``e``, as ``L12e37 1.23``."""
     rows = zip(e[f"{side}_layer"], e[side], e[f"{side}_{value}"])
-    return " | ".join(f"L{l}h{h} {v:.2f}" for l, h, v in list(rows)[:k] if l >= 0)
+    return " | ".join(f"L{l}{mark}{h} {v:.2f}" for l, h, v in list(rows)[:k] if l >= 0)
 
 
 def show(e: dict) -> None:
-    skip_prefix = ("top_", "src_pos", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_", "v_out_", "q_out_", "k_out_")
+    skip_prefix = ("top_", "src_pos", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_", "v_out_", "q_out_", "k_out_",
+                   "o_in_", "r_in_", "o_out_", "r_out_", "o_driven_", "r_driven_", "mean_c")
     for k, v in e.items():
         if k.endswith(("_ids", "_val")) or k.startswith(skip_prefix):
             continue
@@ -334,20 +358,28 @@ def show(e: dict) -> None:
             print(f"  {k:14s} {v:.4g}" if isinstance(v, float) else f"  {k:14s} {v}")
     for side, value, name in (("in", "push", "in edges"), ("out", "push", "out edges"),
                               ("v_in", "push", "v in edges"), ("q_in", "push", "q in edges"), ("k_in", "push", "k in edges"),
-                              ("driven", "share", "driven by"), ("with", "lift", "fires with")):
+                              ("o_in", "push", "o in edges"), ("r_in", "push", "r in edges"),
+                              ("driven", "share", "driven by"), ("o_driven", "share", "o driven by"),
+                              ("r_driven", "share", "r driven by"), ("with", "lift", "fires with")):
         if f"{side}_layer" in e:
             print(f"  {name:14s} {edge_list(e, side, value=value)}")
     for side, value, name in (("in_head", "push", "in head edges"), ("v_out_head", "push", "v out heads"),
                               ("q_out_head", "push", "q out heads"), ("k_out_head", "push", "k out heads"),
                               ("v_in_head", "push", "v in heads"), ("q_in_head", "push", "q in heads"),
-                              ("k_in_head", "push", "k in heads")):
+                              ("k_in_head", "push", "k in heads"), ("o_in_head", "push", "o in heads"),
+                              ("r_in_head", "push", "r in heads")):
         if f"{side}_layer" in e:
             print(f"  {name:14s} {head_edge_list(e, side, value=value)}")
+    for side, name in (("in_expert", "in experts"), ("o_in_expert", "o in experts"), ("r_in_expert", "r in experts"),
+                       ("v_in_expert", "v in experts"), ("q_in_expert", "q in experts"), ("k_in_expert", "k in experts"),
+                       ("o_out_expert", "o out experts"), ("r_out_expert", "r out experts")):
+        if f"{side}_layer" in e:
+            print(f"  {name:14s} {head_edge_list(e, side, mark='e')}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("show", "head", "search"))
+    ap.add_argument("what", choices=("show", "head", "expert", "search"))
     ap.add_argument("args", nargs="*")
     ap.add_argument("--layers", default=None, help="a-b or a,b,c")
     ap.add_argument("--column", default="write_R_str")
@@ -364,6 +396,10 @@ def main() -> None:
         layer, head = int(args.args[0]), int(args.args[1])
         print(f"\nL{layer}h{head}")
         show(head_entry(layer, head))
+    elif args.what == "expert":
+        layer, expert = int(args.args[0]), int(args.args[1])
+        print(f"\nL{layer}e{expert}")
+        show(expert_entry(layer, expert))
     else:
         pattern = re.compile(args.args[0])
         if args.layers is None:
