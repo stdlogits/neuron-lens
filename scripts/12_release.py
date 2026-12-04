@@ -645,7 +645,10 @@ def plan_text(m: str) -> str:
     inp += f", which often names an associated concept through L{p.assoc_last}"
     write = ("the write read is `write_R` at every depth" + (f", which steering follows less closely before L{p.write_edge}"
                                                              if p.write_edge else "") + f"; from L{p.late} writes often name the next word")
-    heads = (f"a head's output reads with `{p.heads_early_read}` through L{p.heads_early} and `ov_R` after, and from "
+    heads = ("a head's weight reads average its gate out and name what it does at its firings barely above chance "
+             "(findings §31), so its labels rest on its contexts, drivers and attention scores"
+             if any(lay.gated for lay in arch.layout(m)) else
+             f"a head's output reads with `{p.heads_early_read}` through L{p.heads_early} and `ov_R` after, and from "
              f"L{p.heads_late} its query reads what its position is about to say (`qk_self_R`)")
     return f"{inp}; {write}; {heads}"
 

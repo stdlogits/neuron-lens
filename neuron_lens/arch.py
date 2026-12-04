@@ -414,8 +414,9 @@ class Plan:
     in the other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's next-word edge comes from its census of reads at firings
     (§8, ``checks/reads_at_firings.py``): the first layer where ``write_R`` names what follows the firings for over 10% of
     poles (the same rule puts Qwen3-8B's at L23, two layers after the edge above); its head edges are the Qwen3 ladder's
-    at the same relative depth until a census of its heads. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the
-    same edges."""
+    at the same relative depth, and its census of heads finds their weight reads weak at every depth (§31), so its
+    cards take one head line throughout. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's
+    are cut from the same edges."""
     layers: int
     s_last: int  # the input read is the S-lens's through this layer (-1: at no depth)
     assoc_last: int  # then the R-lens's, with the line that it often names an associated concept, through this layer

@@ -165,6 +165,12 @@ H_EARLY = "OV·S, the write's footprint (as if the attended token were there), i
 H_MID = "OV·R, what reading a token makes the head say, is the write read"
 H_LATE = ("OV·R most often names what late heads copy, and 'seeks what it is about to say' tracks where they look: with a "
           "negative copying score, copy suppression")
+# A gated head's (Qwen3.5) weight reads average its gate out, and the census finds its OV and QK reads naming what it
+# does at its firings barely above chance at every depth (findings §31), so one line holds everywhere
+H_GATED = ("OV·R, what reading a token makes the head say, is the write read, but it averages over the head's gate, "
+           "which sets what each channel passes at each position: in this model a head's OV and QK reads name what it "
+           "does at its firings barely more often than chance. Take the labels from the contexts, the drivers and the "
+           "attention scores, and lean on the OV read only where it agrees with them")
 
 
 def reading_plan(model_id: str) -> dict | None:
@@ -182,7 +188,9 @@ def reading_plan(model_id: str) -> dict | None:
             + [(p.late - 1, "write_R", W_MID), (last, "write_R", W_LATE)])
     heads = [(p.heads_early, p.heads_early_read, H_EARLY_OF.get(NAME, H_EARLY)), (p.heads_late - 1, "ov_R", H_MID),
              (last, "ov_R", H_LATE)]
-    if NAME == "qwen3-8b":  # finer head lines, at its S-lens input edge and its next-word edge
+    if any(lay.gated for lay in arch.layout(model_id)):
+        heads = [(last, "ov_R", H_GATED)]
+    elif NAME == "qwen3-8b":  # finer head lines, at its S-lens input edge and its next-word edge
         heads = [(p.s_last, "ov_S", H_EARLY + ", and the QK reads track real attention best at layer 0"),
                  (p.heads_early, "ov_S", "OV·S is still the better write read, though OV·R carries signal from about layer 4"),
                  (p.late - 1, "ov_R", H_MID + "; under the head's average query the QK reads say little about these heads"),
