@@ -169,6 +169,10 @@ From L16 the two mostly share 5-9 of their top 12.
 - **The Han lean is in the layer-contrastive reads.** Raw `write_R` holds 0.18-0.35 Han under either lens; `write_R_z`
   and `read_R_z` hold 0.31-0.46 under the whole-model lens at L0-L18 and 0.05-0.20 under the penultimate one, near the
   kept tokens' 0.20 from L18.
+- **Token rows show the same lean** (§28). Through the whole model's map the token reads gain Han characters and, in the
+  8B, hex-byte and accented-fragment noise; the bases' last block sends a concept to its Chinese tokens (58-63% Han, 0-3%
+  at the penultimate layer). It also narrows the 8B's forward reads to specific associates (` cancer` → `leukemia`,
+  `chemotherapy` where the penultimate map reads `health`, `medical`).
 
 **Limits.** One model so far; the lenses of record are refitted to the penultimate layer for every model, and the same
 comparison on the larger ones goes here. Some of `read_R`'s gain may be the language shift where a pole's drivers are

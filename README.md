@@ -480,12 +480,14 @@ state map does. Exploratory ([§27](docs/findings/residual-geometry.md#27-units-
 
 ### XI. End to end
 
-**28. Token rows read end to end.** Every S-lens's last target is its model's end-to-end token map, so embedding and
-unembedding rows read through it with no new fit. Through it a token reads as what it leads to (` Paris` → `Philippe`,
-`France`; ` Trump` → `Ivanka`, `Melania`; ` cancer` → `leukemia`, `tumor`), where the logit lens returns its own
-spellings, or in the untied 8B noise. Post-training barely moves the rows (r 0.99) and moves what the blocks make of them
-more (median r 0.88), mostly in language: the bases read a concept in Chinese (58-63% of their top reads are Han,
-against 10-16% after), and a few words change sense (` sorry` from sadness to apology, ` cannot` gains refusal).
+**28. Token rows read end to end.** Every S-lens's target at the penultimate layer is its model's token map up to the
+last block, so embedding and unembedding rows read through it with no new fit. Through it a token reads as what it leads
+to (` Paris` → `France`, `Jean`; ` Trump` → `Biden`, `Hillary`; ` king` ← `throne`, `royal`), where the logit lens
+returns its own spellings, or in the untied 8B noise; the 8B reads a token's topic in common words (` cancer` → `health`,
+`medical`, `drug`). The last block adds specific associates (` cancer` → `leukemia`, `chemotherapy`) and noise.
+Post-training barely moves the rows (r 0.99) or the reads through the map (median r 0.93-0.94). Through the whole model
+it moves them more, mostly in language: the bases' last block sends a concept to its Chinese tokens (58-63% of their top
+reads are Han, against 10-16% after post-training and 0-3% up to the last block).
 Exploratory ([§28](docs/findings/tokens.md#28-token-rows-read-end-to-end)).
 
 ### Limits
