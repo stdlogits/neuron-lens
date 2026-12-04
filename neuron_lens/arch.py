@@ -20,7 +20,8 @@ its per-token z unchanged; the eigenvalue scores leave it out, as they leave the
 scale out.
 
 ``lens_means(model_id, ...)`` loads the lens means the checks read: from fit files (``02_fit.py``)
-when present, else the released lenses on the Hub (``stdlogits/rs-lenses``, ``12_release.py``).
+when present, else from the Hub: the R-lens of record from the model's 3.0 home (``homes``), the S-lens and the scale,
+which 3.0 carries unchanged, from ``stdlogits/rs-lenses`` (``12_release.py``).
 """
 import dataclasses
 import functools
@@ -67,6 +68,16 @@ def stem(model_id: str) -> str:
 
 
 FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "pythia")  # the release's repos, one per family
+REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the 2.x release, every model
+V3 = "v3"  # the branch of REPO and DATASET that holds the Qwen3 family's 3.0 files until those repos become its own
+
+
+def homes(model_id: str) -> tuple[str, str, str | None]:
+    """``(lens repo, dataset, branch)`` the model's 3.0 files go to (``12_release.py``): its family's repos, new and
+    private until the release; the Qwen3 family's are ``REPO`` and ``DATASET`` themselves at ``V3`` (they become its
+    repos at the release, so its unchanged files never move)."""
+    fam = family(model_id)
+    return (REPO, DATASET, V3) if fam == "qwen3" else (f"{REPO}-{fam}", f"{DATASET}-{fam}", None)
 
 
 def family(model_id: str) -> str:
@@ -306,8 +317,11 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
                parts=("K_out", "K_mid", "J_out", "J_mid")) -> dict:
     """``K_out``, ``K_mid`` (``[L, d, d_in]``: embeddings, or for the image and audio S-lenses
     ``basis`` directions, to each layer's output and MLP input), ``J_out`` (``[L − 1, d, d]``, each
-    layer's output below the last) and ``J_mid`` (``[L, d, d]``). From the fit files when given and
-    present, else the release; ``sub``: "" (text), "image/" or "audio/" (released media lenses)."""
+    layer's output below the last) and ``J_mid`` (``[L, d, d]``). From the fit files when given and present, else from
+    the Hub: a fit ``hub`` from the 2.x release (``REPO``, the whole-model R-lens), any other R-lens from the model's 3.0
+    home (``homes``: the penultimate R-lens of record; an error until its lenses are there) and the S-lens from ``REPO``
+    (3.0 carries it unchanged, and a box's stages read it while the model's lenses upload); ``sub``: "" (text),
+    "image/" or "audio/" (released media lenses)."""
     fit = {"K": s_fit, "J": r_fit}
     out = {}
     for lens in ("K", "J"):  # each lens from its fit when given and present
@@ -321,7 +335,8 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
     files = {"K_out": "s-lens/out.pt", "K_mid": "s-lens/mid.pt", "J_out": "r-lens/lens.pt", "J_mid": "r-lens/mid.pt"}
     n = text_config(model_id).num_hidden_layers
     for k in (k for k in parts if k not in out):
-        x = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{stem(model_id)}/{sub}{files[k]}"),
+        repo, _, rev = homes(model_id) if k[0] == "J" and r_fit != "hub" else (REPO, None, None)
+        x = torch.load(hf_hub_download(repo, f"{stem(model_id)}/{sub}{files[k]}", revision=rev),
                        weights_only=True, map_location="cpu", mmap=True)
         m = x["K" if k.startswith("K") else "J"]
         out[k] = torch.stack([m[l].float() for l in range(n - 1 if k == "J_out" else n)])
@@ -616,13 +631,14 @@ def cap(model_id: str, logits: torch.Tensor) -> torch.Tensor:
 
 def lens(model_id: str, kind: str, fit: str | None):
     """A lens mean by layer, indexable by layer: ``kind`` ``R_out``, ``R_mid``, ``S_out`` or
-    ``S_mid``, from the fit ``data/fits/<fit>.pt`` or, for ``hub``/``None``, the release."""
+    ``S_mid``, from the fit ``data/fits/<fit>.pt`` or, for ``home``/``None``, the Hub's lens of record (``lens_means``),
+    for ``hub`` the 2.x release."""
     lens_kind = {"R_out": "J_out", "R_mid": "J_mid", "S_out": "K_out", "S_mid": "K_mid"}[kind]
-    if fit and fit != "hub":
+    if fit and fit not in ("home", "hub"):
         from neuron_lens.lenses import load_fits, means
         metas, acc = load_fits([FITS / f"{fit}.pt"], kind[0], model_id)
         return means(acc, metas[0], kind[2:])
-    return lens_means(model_id, parts=(lens_kind,))[lens_kind]
+    return lens_means(model_id, *((fit, None) if kind[0] == "R" else (None, fit)), parts=(lens_kind,))[lens_kind]
 
 
 def seq_tag(model_id: str) -> str:
@@ -633,14 +649,15 @@ def seq_tag(model_id: str) -> str:
 
 def fits(model_id: str) -> tuple[str, str]:
     """``(R fit, S fit)`` of record: each lens's DCLM fit file in ``data/fits/`` (``02_fit.py``; the R-lens's ends at
-    the penultimate layer, ``L<n−1>``), else, where it is not on this machine, the released lens (``hub``), each lens
-    on its own (a box that refits one lens reads the other from the release). ``NEURON_LENS_FITS`` (``<R fit>,<S
-    fit>``, either ``hub``) sets them instead, to run a stage with other lenses."""
+    the penultimate layer, ``L<n−1>``), else, where it is not on this machine, the lens of record on the Hub (``home``:
+    ``lens_means``), each lens on its own (a box that refits one lens reads the other from the Hub).
+    ``NEURON_LENS_FITS`` (``<R fit>,<S fit>``, either ``home``, or ``hub`` for the 2.x release) sets them instead, to
+    run a stage with other lenses."""
     if os.environ.get("NEURON_LENS_FITS"):
         return tuple(os.environ["NEURON_LENS_FITS"].split(","))
     n = text_config(model_id).num_hidden_layers
     names = tuple(f"{lens}-{stem(model_id)}-L{n - (lens == 'r')}-dclm{seq_tag(model_id)}" for lens in "rs")
-    return tuple(x if (FITS / f"{x}.pt").exists() else "hub" for x in names)
+    return tuple(x if (FITS / f"{x}.pt").exists() else "home" for x in names)
 
 
 if __name__ == "__main__":

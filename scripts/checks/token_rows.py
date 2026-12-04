@@ -1,13 +1,15 @@
-"""Embedding and unembedding rows read end to end, through the S-lens's last ``out`` target (findings §28).
+"""Embedding and unembedding rows read end to end, through the S-lens's ``out`` target at the penultimate layer, where the
+R-lens of record ends (findings §28, §30).
 
-The S-lens's ``out`` at the last layer is ``T = (1/N) Σ_t Σ_{s≤t} ∂h_final(t)/∂e(s)``, the same double sum over valid
-position pairs as an R-lens seeded at ``h_final`` and read at the embeddings, so it is the end-to-end token map, already
-fitted: the R-lens at the embedding point and the S-lens at the unembedding point at once.
+The S-lens's ``out`` there is ``T = (1/N) Σ_t Σ_{s≤t} ∂h_⋆(t)/∂e(s)`` (``h_⋆`` the penultimate layer's output), the same
+double sum over valid position pairs as an R-lens seeded at ``h_⋆`` and read at the embeddings, so it is the token map
+to the R-lens's target, already fitted: the R-lens at the embedding point and the S-lens at the unembedding point at
+once, and the catalog's (``18_tokens.py``).
 
 - **forward** (embedding rows): token ``v``'s centred row ``x_v = e_v − ē`` through ``T``, read as the R-lens reads a
   write, ``W_U (γ ⊙ norm(T x_v))``, z-scored per output token over every kept row: what token ``v`` makes the model
   say, at its own position and later.
-- **backward** (unembedding rows): output token ``u``'s covector ``c_u = γ ⊙ W_U[u]`` at ``h_final``, pulled back,
+- **backward** (unembedding rows): output token ``u``'s covector ``c_u = γ ⊙ W_U[u]`` at ``h_⋆``, pulled back,
   ``c_u T``, at unit length against the centred embeddings (as 08's ``read_S``), z-scored per input token over every
   kept output token: which input tokens, here or earlier, make the model say ``u``.
 
@@ -70,9 +72,9 @@ def main() -> None:
     del w, E
     R_fit, S_fit = arch.fits(MODEL)
     K_out, J_out = arch.lens(MODEL, "S_out", S_fit), arch.lens(MODEL, "R_out", R_fit)
-    T = K_out[n - 1].float()
+    T = K_out[n - 2].float()  # embeddings → the penultimate layer's output, the R-lens's target
     consistency = {L: round(((J_out[L].float() @ K_out[L].float() - T).norm() / T.norm()).item(), 3)
-                   for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 2})}
+                   for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 3})}
     del K_out, J_out
     maps = {"logit": None, "E2E": T.to(dev), "E2E-I": (T - torch.eye(len(T))).to(dev)}
     rows, cols = single(tok, ROWS, pos), single(tok, COLS, pos)

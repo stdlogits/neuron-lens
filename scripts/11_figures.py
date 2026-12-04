@@ -1003,8 +1003,8 @@ def fig_two_models() -> None:
 
 
 def fig_gemma_steering() -> None:
-    fig, j = steering_panels(GEMMA_STEM, {"hub": ("R-lens (of record)", 0), "logit": ("logit lens", 3)}, GEMMA_LAYERS)
-    s1, lg, aw = j["steer 1x"]["hub"], j["steer 1x"]["logit"], j["ablate win"]["hub"]
+    fig, j = steering_panels(GEMMA_STEM, {"record": ("R-lens (of record)", 0), "logit": ("logit lens", 3)}, GEMMA_LAYERS)
+    s1, lg, aw = j["steer 1x"]["record"], j["steer 1x"]["logit"], j["ablate win"]["record"]
     at = lambda t, layer: t["r_med"][t["layer"].index(layer)]
     lead = [at(s1, layer) - at(lg, layer) for layer in range(11, 31)]
     ctrl = max(abs(v) for t in (s1, aw) for v in t["control_med"])
