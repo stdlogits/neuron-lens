@@ -67,7 +67,8 @@ MLP input (``neuron_lens.heads``).
   ranks among the keys it favours as a query whose position holds it (its S-lens footprint as the query too),
   and the scalar ``qk_self_S`` the median of that z over tokens, which finds duplicate-token heads (§10);
   ``qk_self_R``: the same with the query the R-lens direction at ``L − 1``'s output that promotes the token
-  (the covector ``W_U diag(γ_f) J^out_{L−1}`` as a vector in the metric, the position is about to say it), which finds the late heads that look up
+  (the covector ``W_U diag(γ_f) J^out_{L−1}`` as a vector through the R-lens's polar factor in the metric, ``S # Q⁻¹``
+  as ``read_R``'s; the position is about to say it), which finds the late heads that look up
   earlier copies of what is about to be said, with a negative ``ov_R_copy`` the copy suppressors (§10; from L1,
   empty at L0);
 - ``qk_ctx_rho``: Spearman over tokens between ``qk_S`` and the attention each key token receives
@@ -377,7 +378,6 @@ def heads(dev) -> None:
          for k in ("ov_R", "ov_S", "qk_S", "qk_self_S", "qk_self_R", "beta_S", "decay_S", "beta_R", "decay_R",
                    "gate_S", "gate_R")}
     score = {k: torch.full((L, H), float("nan")) for k in ("ov_R_copy", "ov_S_copy")}
-    self_R_G = torch.full((L, H), float("nan"))  # qk_self_R's median with the query through S # Q⁻¹, to judge the metric
     for layer, g in enumerate(geo):
         Hl, kvh, hd, kd = g.q_heads, g.kv_heads, g.head_dim, g.kd
         qk = head_weights(MODEL, g, st, dev)  # a DeltaNet's SiLU ratio and an output gate averaged over positions
@@ -435,20 +435,15 @@ def heads(dev) -> None:
         z["qk_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0)).T.half().cpu()
         z["qk_self_S"][layer, :Hl] = own_token_z(Kr, Qv).T.half().cpu()
         del Qv
-        if layer:  # the query the position's R-lens direction (what it says, a covector, as a vector), the key its footprint
-            Ru = arch.centre(metric.vector(Wu @ J_out[layer - 1].to(dev), metric.s2(MODEL, "in", layer, dev)), MODEL)
-            Ru = Ru / Ru.norm(dim=1, keepdim=True)
-            if An is not None:
-                Ru = Ru @ An
-            Qr = torch.einsum("hij,vhj->vhi", Aq, query(Ru).view(V, Hl, kd))
-            z["qk_self_R"][layer, :Hl] = own_token_z(Kr, Qr).T.half().cpu()
+        if layer:  # the query the position's R-lens direction (what it says: a read row through the R-lens, as a vector
+            # through the lens's polar factor in the metric, as read_R), the key its footprint
             Jl = J_out[layer - 1].to(dev)
             Ru = arch.centre(metric.to_vector(Wu @ Jl, metric.read_metric(MODEL, Jl, metric.s2(MODEL, "in", layer, dev))), MODEL)
             Ru = Ru / Ru.norm(dim=1, keepdim=True)
             if An is not None:
                 Ru = Ru @ An
             Qr = torch.einsum("hij,vhj->vhi", Aq, query(Ru).view(V, Hl, kd))
-            self_R_G[layer, :Hl] = own_token_z(Kr, Qr).float().median(0).values.cpu()
+            z["qk_self_R"][layer, :Hl] = own_token_z(Kr, Qr).T.half().cpu()
             del Ru, Qr, Jl
         # a DeltaNet's write strength's and decay's rows, a gated head's shared gate direction (the mean of its
         # channels' unit gate rows, attn_neurons.units): footprint z through S, and (from L1) logit z through R
@@ -513,13 +508,12 @@ def heads(dev) -> None:
              (f"qk_self_S against duplicate-token heads (duplicate > 0.3, {int(is_dup.sum())} heads): AUROC "
               f"{auroc(real(med['qk_self_S']), is_dup):.2f}, Spearman with the duplicate score "
               f"{spearman(real(med['qk_self_S']), dup):+.2f}; qk_self_R {auroc(med['qk_self_R'][late], extra['duplicate'][late] > 0.3):.2f} "
-              f"(from L1; with the query through S # Q⁻¹: {auroc(self_R_G[late], extra['duplicate'][late] > 0.3):.2f})"),
+              "(from L1)"),
              "", ("by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean "
                   "(own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; "
                   "qk_self_S and qk_self_R medians")]
     table = {"qk_self_S_auroc": auroc(real(med["qk_self_S"]), is_dup),
-             "qk_self_R_auroc": auroc(med["qk_self_R"][late], extra["duplicate"][late] > 0.3),
-             "qk_self_R_G_auroc": auroc(self_R_G[late], extra["duplicate"][late] > 0.3), "bands": {}}
+             "qk_self_R_auroc": auroc(med["qk_self_R"][late], extra["duplicate"][late] > 0.3), "bands": {}}
     for lo, hi in BANDS + ((0, L - 1),):
         s = slice(lo, hi + 1)
         b = lambda x, s=s: x[s][grid[s]]  # the band's heads

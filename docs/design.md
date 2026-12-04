@@ -218,8 +218,8 @@ its vector for the R-lens (below), and `norm` the final RMSNorm with its weight 
   `<model>/scale.pt`). For a neuron, `v` is its raw rows times the residual's scale, `σ ⊙ (ŵ_gate ± ŵ_up)`: between the
   row itself in the norm's frame (`w / γ`, which needs a floor where `γ ≈ 0`) and the diagonal Haufe pattern
   (`σ² γ ⊙ w`; Haufe et al. 2014). The same metric gives the cosines their lengths, the orthogonal writes their
-  projection, `16_edges.py` its cosines and pushes, and `qk_self_R` its query. A read row read through the R-lens
-  (`read_R`; an attention neuron's `value_R`, `gate_R`; a head's `gate_R`, `beta_R`, `decay_R`; an expert's
+  projection, and `16_edges.py` its cosines and pushes. A read row read through the R-lens (`read_R`; an attention
+  neuron's `value_R`, `gate_R`; a head's `gate_R`, `beta_R`, `decay_R`, and `qk_self_R`'s query; an expert's
   `router_R`) goes one step further, through the R-lens's polar factor taken in that metric, `v = (S # Q⁻¹) c`
   (`metric.read_metric`, the geometric mean), with `S = diag(s²)` and `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄`
   the kept tokens' unembedding rows times the final norm's weight, centred): the residual's metric, and the one that
@@ -282,7 +282,7 @@ A head's token maps are read between its own read and write points (§10): a tok
   under the head's mean query (what it attends to, whatever the query); `qk_self_S`: each token's z in
   its own row with its footprint as the query too (a position holding `v` seeks `v`: duplicate-token
   heads); `qk_self_R`: the same diagonal with the query the R-lens direction at `L − 1`'s output that
-  promotes `v`, the covector `W_U diag(γ_f) J^out_{L−1}` as a vector in the metric (a position about to say `v` seeks
+  promotes `v`, the covector `W_U diag(γ_f) J^out_{L−1}` as a vector through `S # Q⁻¹` (a position about to say `v` seeks
   earlier copies of `v`, the QK half of copy suppression), from L1. The query reads what a position says, so it takes the R-lens; the
   key and the value read what a position holds, so they take the S-lens (the lens rule holds: R `out` at
   `L − 1`). The diagonal's z come from the mean and covariance of the keys' projections, as OV's. The
