@@ -1,4 +1,4 @@
-"""Exact token drivers of every neuron pole and attention head, in real contexts (pipeline stage 7).
+"""Exact token drivers of every neuron pole, attention neuron pole and attention head, in real contexts (pipeline stage 7).
 
 Every kept token (``catalog.kept``) goes into 8 real documents (4 DCLM, 2 code, 2 chat: the first
 full-length ones of the activation slices) at position 24, in place of the token there, with the
@@ -11,6 +11,10 @@ continues from their cache.
 - **Neurons** (``neurons/drivers/L<layer>.parquet``): per pole, the 64 tokens with the largest
   activation at their own position (``drivers``), and summed over it and the 16 after
   (``drivers_sum``). A − pole's drivers are the most negative activations.
+- **Attention neurons** (``attn_neurons/drivers/L<layer>.parquet``, a gated attention's channels,
+  ``neuron_lens.attn_neurons``): the same two lists of their activations, the output projection's input, with the
+  heads: at the token the channel's gate and query side (and the value it reads from itself), summed over the 16
+  after also where later positions read the token's value.
 - **Heads** (``heads/drivers.parquet``): the 64 tokens with the largest output norm
   ``|W_O^h z|`` at their own position, as the query (``drivers``), and the 64 that receive the most
   attention from the 16 positions after them, as the key (``keys``), the mean over those queries. A Gated DeltaNet's
@@ -34,7 +38,7 @@ import time
 
 import torch
 
-from neuron_lens import anatomy, arch, experts
+from neuron_lens import anatomy, arch, attn_neurons, experts
 from neuron_lens.layers import delta_pattern
 from neuron_lens.catalog import (
     MODEL,
@@ -166,8 +170,11 @@ def main() -> None:
         del wo
     else:
         gram = []
+    al = {l: i for i, l in enumerate(attn_neurons.layers(MODEL))} if heads else {}  # attention neurons, with the heads
+    fa = attn_neurons.width(MODEL)
     best = {k: torch.full(shape, -torch.inf, device=dev) for k, shape in
-            (("at", (len(layers), P, f, TOP)), ("sum", (len(layers), P, f, TOP)), ("h_out", (L, H, TOP)), ("h_key", (L, H, TOP)))}
+            (("at", (len(layers), P, f, TOP)), ("sum", (len(layers), P, f, TOP)), ("h_out", (L, H, TOP)), ("h_key", (L, H, TOP)))
+            + ((("a_at", (len(al), 2, fa, TOP)), ("a_sum", (len(al), 2, fa, TOP))) if al else ())}
     best_ids = {k: torch.zeros(v.shape, dtype=torch.int32, device=dev) for k, v in best.items()}
     cur, stash = {}, {}
 
@@ -176,10 +183,18 @@ def main() -> None:
         best_ids[key][l] = torch.cat([best_ids[key][l], ids.to(torch.int32).expand_as(val)], -1).gather(-1, j)
         best[key][l] = v
 
-    def drivers(l: int, reduced: dict) -> None:
+    def drivers(l: int, reduced: dict, site: str = "mlp") -> None:
+        row, pre, sg = (nl[l], "", signs) if site == "mlp" else (al[l], "a_", (1, -1))
         for key, v in reduced.items():
-            for p, sign in enumerate(signs):
-                merge(key, (nl[l], p), sign * v.T, cur["ids"])
+            for p, sign in enumerate(sg):
+                merge(pre + key, (row, p), sign * v.T, cur["ids"])
+
+    def out_hook(l: int):
+        def hook(m, x):
+            stash[l] = x[0]
+            if l in al:
+                drivers(l, pole_drivers(x[0].float().unflatten(0, (D, -1))), "attn")
+        return hook
 
     def neuron(l: int):
         def hook(m, x):
@@ -230,7 +245,7 @@ def main() -> None:
             elif l in nl:
                 anatomy.module(m, p.down).register_forward_pre_hook(neuron(l))
             if heads:
-                anatomy.module(m, p.out).register_forward_pre_hook(lambda mod, x, l=l: stash.__setitem__(l, x[0]))
+                anatomy.module(m, p.out).register_forward_pre_hook(out_hook(l))
             if heads and not p.deltanet:
                 attention(m).register_forward_hook(attention_hook(l))
         full_cache = copy.deepcopy(prefix)
@@ -266,6 +281,12 @@ def main() -> None:
     if not heads:
         print(f"{time.strftime('%H:%M:%S')} drivers of L{lo}-L{hi} written, {time.time() - t0:.0f}s", flush=True)
         return
+    for l, i in al.items():
+        cols = neuron_keys(l, fa, site="attn")
+        for key, name in (("a_at", "drivers"), ("a_sum", "drivers_sum")):
+            put(cols, name, torch.cat([best_ids[key][i, p] for p in range(2)]).cpu(),
+                torch.cat([best[key][i, p] for p in range(2)]).cpu())
+        write(cols, neuron_table("drivers", l, site="attn"))
     cols = head_keys()
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
         put(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())

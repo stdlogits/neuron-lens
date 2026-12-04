@@ -27,7 +27,7 @@ in-context output read. ``check`` tests the labels blind on ``CHECK_PER_BAND`` r
   contexts, 4 of its held-out firings and 4 of another head of its band, shuffled, and gives each
   the probability that it is the described head's: the AUROC per head, against the same contexts
   scored under a third head's labels;
-- **writes:** a judge sees what a head's firings actually write (``heads/acts``' ``out_R_z``, the
+- **writes:** a judge sees what a head's firings actually write (``heads/firings``' ``attn_R_z``, the
   in-context output read, not on the card) and picks the head's ``writes`` label out of four from
   its band (chance 25%).
 
@@ -715,8 +715,8 @@ def check(args) -> None:
             options = [r] + rng.sample([x for x in pool if x is not r], 3)
             rng.shuffle(options)
             answer = "ABCD"[options.index(r)]
-            written = " | ".join(r["out_R_z_str"].split(" | ")[:8])
-            more = " | ".join(tok.decode([i]).replace("\n", "⏎") for i in r["out_R_z_ids"][8:24])
+            written = " | ".join(r["attn_R_z_str"].split(" | ")[:8])
+            more = " | ".join(tok.decode([i]).replace("\n", "⏎") for i in r["attn_R_z_ids"][8:24])
             reqs.append({"custom_id": f"write_{hid}", "params": {
                 "model": SCORER, "max_tokens": 2000, "system": JUDGE_SYSTEM,
                 "messages": [{"role": "user", "content": f"What the head's output promotes: {written} ‖ {more}\n\n"
@@ -795,7 +795,7 @@ def summarize(per: dict, result: dict) -> list[str]:
               f"{result['shown']} of its held-out top firings (ranks 6-24) and {result['shown']} of another head of its band, "
               f"the scorer separates them at AUROC {own[0]:.2f} [{own[1]:.2f}, {own[2]:.2f}]; a third head's labels on the "
               f"same contexts score {ctl[0]:.2f}."),
-             (f"- **Writes:** given what the head's firings actually promote in context (`out_R_z`, not on the card), a "
+             (f"- **Writes:** given what the head's firings actually promote in context (`attn_R_z`, not on the card), a "
               f"judge picks the head's `writes` label among four from its band: AUROC {wr[0]:.2f} [{wr[1]:.2f}, {wr[2]:.2f}] "
               f"for its own label against the other three (chance 0.5)."), "",
              "| band | firing AUROC | control | writes AUROC |", "|---|---|---|---|"]

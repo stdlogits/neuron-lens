@@ -196,9 +196,9 @@ def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tenso
     readout's offset, findings §21), and ``G`` is at unit mean diagonal."""
     dev = J.device
     work = dev if dev.type == "cuda" else torch.device("cpu")  # fp64: not on MPS
-    Jd = J.to(work, torch.float64)
+    Jd = J.to(work).double()  # moved, then widened: MPS can't hold the fp64 copy
     Q = Jd.T @ readout_gram(model_id).to(work) @ Jd
-    sh = s2.to(work, torch.float64).sqrt()
+    sh = s2.to(work).double().sqrt()
     Qs = sh[:, None] * Q * sh[None, :]
     kap, U = torch.linalg.eigh((Qs + Qs.T) / 2)
     kap = kap.clamp_min(0)

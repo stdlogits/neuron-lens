@@ -1,4 +1,4 @@
-"""Activations of every MLP neuron and attention head over the activation corpora (pipeline stage 6).
+"""Activations of every MLP neuron, attention neuron and attention head over the activation corpora (pipeline stage 6).
 
 One forward pass per batch of documents, eager attention in bf16, over every document of
 ``05_act_corpus.py``'s slices (web, Chinese, Python, chat), up to 256 tokens each. Collected:
@@ -10,6 +10,10 @@ One forward pass per batch of documents, eager attention in bf16, over every doc
   pole, the top ``TOP`` documents by its extreme in the document, with the position and the gate
   pre-activation there (``neg_lobe``: the activation-weighted share of its firings on SiLU's negative lobe,
   below zero);
+- **attention neurons** (``--site attn``, a pass of their own: a gated attention's channels,
+  ``neuron_lens.attn_neurons``, Qwen3.5's), at each gated layer's output projection input, the gate applied, collected
+  as the neurons are: per pole the same sums, counts and top documents, with the gate's pre-activation at each
+  (``neg_lobe``: the share on ``silu(z)``'s negative lobe, DeltaNet's; 0 for gated attention, whose ``σ`` has none);
 - **heads,** at each layer's ``o_proj`` input, from position 16 (where the lenses start; a head
   with few keys attends sharply): the norm of each head's output ``W_O^h z``, counted on the same
   grid, and its top ``TOP`` documents, each with the position it attends to most past the sink
@@ -66,14 +70,13 @@ fit an 80 GB GPU in one pass; four groups of ten layers do. On the CPU the total
 layer for the four slices' counts (700 MB for the 35B-A3B).
 
 The state is saved to ``data/acts/<model>.pt`` every ``--save-minutes`` and resumes from there.
-Once the pass is complete, the script writes the acts tables, ``neurons/acts/L<layer>.parquet``
-and ``heads/acts.parquet``, and ``docs.parquet`` (each document's slice and line in the slice's
-corpus file); a rerun rebuilds them. The heads' ``out_R_z`` reads their firings' outputs through
-the R-lens from the MLP input. ``cur_mode`` and ``next_mode``: the share of a pole's top firings on its
+Once the pass is complete, the script writes the acts tables, ``neurons/acts/L<layer>.parquet``,
+``attn_neurons/acts/L<layer>.parquet`` (their state in ``data/acts/<model>-attn.pt``) and ``heads/acts.parquet``, and ``docs.parquet`` (each document's slice and line in the slice's
+corpus file); a rerun rebuilds them. ``cur_mode`` and ``next_mode``: the share of a pole's top firings on its
 most common peak token, or before its most common next token; for a head, ``cur_mode`` and ``src_mode``,
 on its most common query token, or attending most to its most common token (findings §8, §11).
 
-    python scripts/06_activations.py [--detach] [--docs N] [--layers a-b]
+    python scripts/06_activations.py [--detach] [--docs N] [--layers a-b] [--site attn]
 """
 import argparse
 import functools
@@ -89,7 +92,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, experts
+from neuron_lens import anatomy, arch, attn_neurons, experts
 from neuron_lens.layers import delta_pattern
 try:
     from neuron_lens import kernels
@@ -114,18 +117,16 @@ from neuron_lens.catalog import (
     kept,
     neuron_keys,
     neuron_table,
-    put,
+    site_signs,
     tokenizer,
     write,
     write_heads,
 )
 from neuron_lens.corpus import ACT_SLICES, act_docs
 from neuron_lens.paths import LOGS, ROOT
-from neuron_lens.readout import rms_norm_columns
 from neuron_lens.rules import attention
 from neuron_lens.stats import modal_share
 from neuron_lens.transport import SKIP_FIRST
-from neuron_lens.weights import tensors
 
 SEQ = 256
 NEURON_FROM, HEAD_FROM = 1, SKIP_FIRST
@@ -136,7 +137,6 @@ MERGE_EVERY = 4  # batches buffered before merging neuron top-k (cuts GPU→CPU 
 CHUNK = 2048  # positions per counting step
 REP_SEQS, REP_LEN = 64, 64
 FIRST_K = 3
-R_FIT = arch.fits(MODEL)[0]
 ACTS = acts_path()
 
 
@@ -173,13 +173,17 @@ def buffers(L: int, nl: int, f: int, E: int, H: int, kvh: int, hd: int, V: int, 
 
 
 class Collector:
-    def __init__(self, model, n_slices: int, device, layers: list[int] | None = None, heads: bool = True):
+    def __init__(self, model, n_slices: int, device, layers: list[int] | None = None, heads: bool = True,
+                 site: str = "mlp"):
+        """``site``: the units the neuron buffers hold, the MLP's neurons or (``attn``, without the heads) a gated
+        attention's (``neuron_lens.attn_neurons``)."""
         cfg = model.config  # the decoder stack's (text) config
         L, H = cfg.num_hidden_layers, arch.max_heads(MODEL)  # heads: a grid, each layer's first
-        f = experts.stack_width(model)  # a sparse layer's: its experts' neurons side by side, then its shared expert's
+        # a sparse layer's: its experts' neurons side by side, then its shared expert's
+        f = experts.stack_width(model) if site == "mlp" else attn_neurons.width(MODEL)
         layers = list(range(L)) if layers is None else layers
-        self.nl, self.heads = {l: i for i, l in enumerate(layers)}, heads  # a neuron layer's row in the neuron buffers
-        sparse = [lay.mlp.experts for lay in model.layers if experts.sparse(lay)]
+        self.nl, self.heads, self.site = {l: i for i, l in enumerate(layers)}, heads, site  # a layer's row in the neuron buffers
+        sparse = [lay.mlp.experts for lay in model.layers if experts.sparse(lay)] if site == "mlp" else []
         self.E, self.I = (sparse[0].num_experts, sparse[0].intermediate_dim) if sparse else (0, 0)
         kvh, hd = arch.padded(MODEL)  # per-layer statistics sit in the leading block of these
         d, V = cfg.hidden_size, cfg.vocab_size
@@ -194,8 +198,8 @@ class Collector:
                       for k, (shape, integer, per) in self.spec.items()}
         self.seg = {k: torch.zeros(shape, dtype=torch.int32 if integer else torch.float32, device=device)
                     for k, (shape, integer, per) in self.spec.items()}
-        k, P = TOP, arch.n_poles(MODEL)
-        self.signs = arch.signs(MODEL)
+        self.signs = site_signs(MODEL, site)
+        k, P = TOP, len(self.signs)
         nl = len(layers)
         self.top = {"val": torch.full((nl, P, k, f), -torch.inf, device=device),
                     "doc": torch.zeros((nl, P, k, f), dtype=torch.int32, device=device),
@@ -544,6 +548,8 @@ class Collector:
         self.seg["offset"][l, :H, :T].index_add_(1, self.ctx["delta"][:T, :T].flatten(), af.sum(0).reshape(H, -1))
 
     def hooks(self, model) -> list:
+        if self.site == "attn":
+            return [h for l, layer in enumerate(model.layers) if l in self.nl for h in self.attn_hooks(l, layer)]
         hs = []
         for l, layer in enumerate(model.layers):
             p = anatomy.parts(layer)
@@ -558,6 +564,14 @@ class Collector:
         gate, down = anatomy.module(layer, p.gate), anatomy.module(layer, p.down)
         return [gate.register_forward_hook(lambda m, x, out, l=l: self.stash.__setitem__(("gate", l), out)),
                 down.register_forward_pre_hook(lambda m, x, l=l: self.neuron(l, x[0]))]
+
+    def attn_hooks(self, l: int, layer) -> list:
+        """The attention neurons' activations (the output projection's input) and their gates' pre-activations."""
+        g = self.geo[l]
+        stash = lambda m, x, out, l=l: self.stash.__setitem__(("gate", l), attn_neurons.gate_of(out, g))  # noqa: E731
+        return [attn_neurons.gate_module(layer, g).register_forward_hook(stash),
+                anatomy.module(layer, anatomy.parts(layer).out).register_forward_pre_hook(
+                    lambda m, x, l=l: self.neuron(l, x[0]))]
 
     def mixer_hooks(self, l: int, layer, p) -> list:
         """The heads' outputs (the output projection's input), the input norm's scaling, the q/k norms' sums, an output
@@ -628,9 +642,16 @@ class _Stop(Exception):
 
 
 def neuron_layers(saved: dict) -> list[int]:
-    """The layers whose neurons a saved pass holds (``--layers``; all by default)."""
+    """The layers whose units a saved pass holds (``--layers``; all by default; an attention pass's gated layers)."""
+    if "unit_layers" in saved["meta"]:
+        return saved["meta"]["unit_layers"]
     lo, hi = saved["meta"].get("layers", (0, saved["state"]["top"]["val"].shape[0] - 1))
     return list(range(lo, hi + 1))
+
+
+def attn_path(path):
+    """Where the attention neurons' state saves, beside the pass from layer 0's."""
+    return path.with_name(f"{path.stem}-attn.pt")
 
 
 def group_path(lo: int, hi: int, n_layers: int):
@@ -640,11 +661,18 @@ def group_path(lo: int, hi: int, n_layers: int):
 
 
 def collect(args, docs: list) -> dict:
+    """The pass (``--site``: the MLP's neurons and, from layer 0, the heads; or a gated attention's neurons), resumed
+    from its saved state; returns that state when done."""
     device = args.device
     tok = tokenizer()
     L = arch.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
-    heads, path = lo == 0, group_path(lo, hi, L)
+    site = args.site
+    heads = lo == 0 and site == "mlp"
+    layers = list(range(lo, hi + 1)) if site == "mlp" else [l for l in attn_neurons.layers(MODEL) if lo <= l <= hi]
+    path = group_path(lo, hi, L) if site == "mlp" else attn_path(ACTS)
+    if not layers:
+        raise SystemExit(f"{MODEL} has no gated attention: no attention neurons")
     if str(device).startswith("cuda"):
         torch.set_float32_matmul_precision("high")
     lm, model = arch.load_model(MODEL, device, eager=heads)  # eager attention only when collecting heads
@@ -654,12 +682,15 @@ def collect(args, docs: list) -> dict:
             "neuron_from": NEURON_FROM, "head_from": HEAD_FROM, "edges": EDGES.tolist(), "top_docs": TOP,
             "batch_docs": args.batch_docs, "dtype": str(lm.dtype).removeprefix("torch."),
             "attention": lm.config._attn_implementation}
-    if (lo, hi) != (0, L - 1):
+    if site == "attn":
+        meta |= {"site": "attn", "unit_layers": layers}
+    elif (lo, hi) != (0, L - 1):
         meta["layers"] = [lo, hi]
-    col = Collector(model, len(ACT_SLICES), device, list(range(lo, hi + 1)), heads)
+    col = Collector(model, len(ACT_SLICES), device, layers, heads, site)
+
     def halt(*_):
         raise _Stop
-    stop = [] if heads or hi == L - 1 else [model.layers[hi].register_forward_hook(halt)]
+    stop = [] if heads or layers[-1] == L - 1 else [model.layers[layers[-1]].register_forward_hook(halt)]
 
     def run(**kw) -> None:
         try:
@@ -753,7 +784,7 @@ def collect(args, docs: list) -> dict:
     col.extra["inv_freq"] = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
     for h in hooks + stop:
         h.remove()
-    print(f"{time.strftime('%H:%M:%S')} done: {int(col.total['n'].sum())} neuron positions, {len(rows)} documents", flush=True)
+    print(f"{time.strftime('%H:%M:%S')} done: {int(col.total['n'].sum())} positions, {len(rows)} documents", flush=True)
     return save("done")
 
 
@@ -810,8 +841,9 @@ def head_modes(saved: dict) -> dict:
 
 
 def neuron_tables(saved: dict, workers: int = 1) -> None:
-    """One ``neurons/acts`` table per layer of the pass (``neuron_layers``); with ``workers`` > 1, layers in forked
-    processes (the per-pole contexts are Python string work, ~45 s a layer for Gemma 4's 30,720 poles)."""
+    """One ``neurons/acts`` table per layer of the pass (``neuron_layers``; an attention pass's: ``attn_neurons/acts``);
+    with ``workers`` > 1, layers in forked processes (the per-pole contexts are Python string work, ~45 s a layer for
+    Gemma 4's 30,720 poles)."""
     L = len(neuron_layers(saved))
     _SAVED["s"] = saved
     if workers <= 1:
@@ -831,7 +863,7 @@ def _neuron_layer(li: int) -> None:
     NaN; so is ``first_max``, NaN where no token alone routes to it."""
     torch.set_num_threads(1)
     saved = _SAVED["s"]
-    layer = neuron_layers(saved)[li]
+    layer, site = neuron_layers(saved)[li], saved["meta"].get("site", "mlp")
     tok = tokenizer()
     dec = functools.cache(lambda i: tok.decode([i]))
     dec_r = functools.cache(lambda i: repr(dec(i)))
@@ -847,7 +879,10 @@ def _neuron_layer(li: int) -> None:
     E = E_s.sum(0)
     mean = st["sum"][:, li].sum(0) / n
     std = (st["sumsq"][:, li].sum(0) / n - mean.pow(2)).clamp_min(0).sqrt()
-    cols = neuron_keys(layer, f)
+    cols = neuron_keys(layer, f, site=site)
+    # where a gate's pre-activation below zero turns the activation's sign: SiLU's negative lobe (an MLP's, a DeltaNet's
+    # silu(z)); gated attention's σ has none
+    lobed = site == "mlp" or arch.layout(MODEL)[layer].deltanet
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in ACT_SLICES],
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")}
     P = top["val"].shape[1]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
@@ -870,7 +905,7 @@ def _neuron_layer(li: int) -> None:
         after = start[docs] + poss + 1  # the token after each firing; past its document's end, none
         following = torch.where(after < start[docs + 1], flat[after.clamp_max(len(flat) - 1)].long(), -1)
         size = val.clamp_min(0)  # activation-weighted, so a pole's weak tail of top firings doesn't decide its side
-        acc["neg_lobe"].append((size * (top["gate"][li, p] < 0)).sum(0).double() / size.sum(0).clamp_min(1e-9))
+        acc["neg_lobe"].append((size * (top["gate"][li, p] < 0) * lobed).sum(0).double() / size.sum(0).clamp_min(1e-9))
         val_l, peak_l, foll_l = val.T.tolist(), peak.T.tolist(), following.T.tolist()
         docs_l, poss_l = docs.T.tolist(), poss.T.tolist()
         before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
@@ -915,10 +950,11 @@ def _neuron_layer(li: int) -> None:
     cols["first_tokens"] = pa.array([" | ".join(f"{dec_r(ft_l[p][j][nn])} {fv_l[p][j][nn]:.3g}" for j in range(FIRST_K)
                                                 if fv_l[p][j][nn] > float("-inf"))
                                      for p in range(P) for nn in range(f)])
-    cols["first_chat"] = pa.array(torch.cat([s * extra["first_chat"][li] for s in arch.signs(MODEL)]).numpy())
+    cols["first_chat"] = pa.array(torch.cat([s * extra["first_chat"][li] for s in site_signs(MODEL, site)]).numpy())
     cols |= {k: pa.array(v.float().numpy()) for k, v in neuron_modes(saved, li).items()}
-    write(cols, neuron_table("acts", layer))
-    print(f"{time.strftime('%H:%M:%S')} neurons/acts L{layer} in {time.perf_counter() - t0:.0f}s", flush=True)
+    path = neuron_table("acts", layer, site=site)
+    write(cols, path)
+    print(f"{time.strftime('%H:%M:%S')} {path.parent.parent.name}/acts L{layer} in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def head_tables(saved: dict, device) -> None:
@@ -958,23 +994,6 @@ def head_tables(saved: dict, device) -> None:
     cols["contexts"] = pa.array([" ‖ ".join(context(tok, flat[start[docs[l, h, j]]:start[docs[l, h, j] + 1]], int(pos[l, h, j]),
                                                     int(src[l, h, j])) for j in range(N_CONTEXTS))
                                  for l in range(L) for h in range(H)])
-    # The firings' outputs through the R-lens from where heads write (the MLP input; a parallel block's output),
-    # each token's logit z-scored across the layer's firings, averaged over the head's.
-    keep = kept()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))
-    unembed = head[nm["unembed"]][keep].to(device, torch.float16)
-    gamma = arch.final_scale(MODEL, device)
-    J = arch.head_write_lens(MODEL, "R", R_FIT)
-    ids, vals = torch.full((L, H, TOP), -1), torch.full((L, H, TOP), float("nan"))
-    for l, g in enumerate(arch.layout(MODEL)):
-        O = top["h_out"][l, :g.q_heads].reshape(g.q_heads * K, -1).to(device, torch.float32).T  # [d, H·K]
-        lg = arch.cap(MODEL, unembed @ rms_norm_columns(J[l].to(device) @ O, gamma, centre=arch.centred(MODEL)).half()).float()
-        z = (lg - lg.mean(1, keepdim=True)) / lg.std(1, keepdim=True).clamp_min(1e-6)
-        mz = z.view(-1, g.q_heads, K).mean(-1).T  # [H, V]
-        v, i = mz.topk(TOP, dim=1)
-        ids[l, :g.q_heads], vals[l, :g.q_heads] = keep[i.cpu()], v.cpu()
-    put(cols, "out_R_z", ids.flatten(0, 1), vals.flatten(0, 1))
     cols |= {k: pa.array(v.float().numpy()) for k, v in head_modes(saved).items()}
     write_heads(cols, head_table("acts"))
     print(f"{time.strftime('%H:%M:%S')} heads/acts written", flush=True)
@@ -1037,6 +1056,10 @@ def main() -> None:
                     help="processes writing the neuron tables, one layer each (forked)")
     ap.add_argument("--layers", default=None,
                     help="a-b: the neurons of these layers alone (default all); the group from layer 0 also collects the heads")
+    ap.add_argument("--site", choices=("mlp", "attn"), default="mlp",
+                    help="attn: a gated attention's neurons (neuron_lens.attn_neurons), a pass of their own")
+    ap.add_argument("--tables", action="store_true",
+                    help="with --docs, write the tables too (into the catalog: a smoke test on a scratch catalog)")
     args = ap.parse_args()
     if args.detach:
         LOGS.mkdir(exist_ok=True)
@@ -1054,10 +1077,12 @@ def main() -> None:
         ACTS = ACTS.with_name(f"{ACTS.stem}-smoke{args.docs}.pt")
     docs = act_docs(tokenizer(), SEQ, NEURON_FROM + 8, args.docs)
     saved = collect(args, docs)
-    if args.docs is not None:  # the tables are the catalog's; a partial pass must not replace them
+    if args.docs is not None and not args.tables:  # the tables are the catalog's; a partial pass must not replace them
         print(f"smoke test done: {ACTS.name} saved, tables not written", flush=True)
         return
     neuron_tables(saved, args.table_workers)
+    if args.site == "attn":
+        return
     if "e_val" in saved["state"]["top"]:
         expert_tables(saved)
     if neuron_layers(saved)[0] == 0:
