@@ -15,13 +15,13 @@
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "rows_sha": "231cf16168ec994c",
    "t_max": 128,
-   "S_docs": 1000,
-   "S_mid": "0.01-0.10",
-   "S_out": "0.01-0.11",
    "R_docs": 1000,
    "R": "0.01-0.08",
    "R_mid": "0.01-0.08",
-   "R_target": 46
+   "R_target": 46,
+   "S_docs": 1000,
+   "S_mid": "0.01-0.10",
+   "S_out": "0.01-0.11"
   },
   "image": {
    "R_docs": 512,
@@ -45,5 +45,92 @@
    "R_carried": true,
    "S_carried": true
   }
+ },
+ "configs": [
+  [
+   "gemma-4-12b-it-neurons-acts",
+   "gemma-4-12b-it/neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   1474560
+  ],
+  [
+   "gemma-4-12b-it-neurons-drivers",
+   "gemma-4-12b-it/neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   1474560
+  ],
+  [
+   "gemma-4-12b-it-neurons-reads",
+   "gemma-4-12b-it/neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   1474560
+  ],
+  [
+   "gemma-4-12b-it-neurons-edges",
+   "gemma-4-12b-it/neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   1474560
+  ],
+  [
+   "gemma-4-12b-it-neurons-firings",
+   "gemma-4-12b-it/neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   1474560
+  ],
+  [
+   "gemma-4-12b-it-neurons-sources",
+   "gemma-4-12b-it/neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   1443840
+  ],
+  [
+   "gemma-4-12b-it-heads-acts",
+   "gemma-4-12b-it/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   768
+  ],
+  [
+   "gemma-4-12b-it-heads-drivers",
+   "gemma-4-12b-it/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   768
+  ],
+  [
+   "gemma-4-12b-it-heads-reads",
+   "gemma-4-12b-it/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   768
+  ],
+  [
+   "gemma-4-12b-it-heads-edges",
+   "gemma-4-12b-it/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   768
+  ],
+  [
+   "gemma-4-12b-it-heads-firings",
+   "gemma-4-12b-it/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   768
+  ],
+  [
+   "gemma-4-12b-it-heads-sources",
+   "gemma-4-12b-it/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   768
+  ],
+  [
+   "gemma-4-12b-it-tokens-reads",
+   "gemma-4-12b-it/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   123777
+  ]
+ ],
+ "docs": 63992,
+ "positions": 15400287,
+ "kept": 123777,
+ "held": {
+  "lenses": true,
+  "catalog": true
  }
 }
