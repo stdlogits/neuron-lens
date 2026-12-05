@@ -443,15 +443,23 @@ PLANS = {
     # s_last at L6); write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16); gate_S names the peak tokens for
     # 30-73% of poles at L0-L3 and 9% at L4
     "qwen3.5-2b": Plan(24, s_last=4, assoc_last=11, write_edge=0, late=14, heads_early=3, heads_late=17, attn_gate_last=3),
+    # rated (Claude and Gemini, 16 layers): read_S the more coherent at L0, L7 and L9 (0.44-0.56 against 0.12-0.31), read_R
+    # at L3 and from L11, and the census names peak tokens with read_S at L0-L2 and L10 (0.49 against 0.04); read_R agrees
+    # with the contexts for 0-50% of poles through L27 and 69-75% at L31-L36. Its write and next-word edges are its base's,
+    # where its steering also turns (median r 0.08 to 0.36 at L11, 0.55 to 0.65 at L33), and its heads' census has its
+    # base's shape (OV·R past chance only late)
+    "gemma-4-12b-it": Plan(48, s_last=10, assoc_last=30, write_edge=11, late=33, heads_early=13, heads_late=33,
+                           heads_early_read="ov_R"),
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 
 
 def plan(model_id: str) -> Plan | None:
-    """The model's reading plan, keyed by the name without ``-base`` (Qwen3, Qwen3.5) or ``-it`` (Gemma 4, whose base
-    was labelled first). Qwen3's and Qwen3.5's bases share their post-trained model's (§19, §32: the same neurons, close
-    reads); Gemma 4's IT, whose neurons aren't its base's (§32), uses its base's plan until its own reads are rated."""
-    return PLANS.get(stem(model_id).removesuffix("-base").removesuffix("-it"))
+    """The model's reading plan: its own, else its family name's without ``-base``. Qwen3's and Qwen3.5's bases share
+    their post-trained model's (§19, §32: the same neurons, close reads); Gemma 4 12B's base and IT each have their own,
+    since the IT's neurons aren't its base's (§32)."""
+    s = stem(model_id)
+    return PLANS.get(s) or PLANS.get(s.removesuffix("-base"))
 
 
 def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
@@ -459,7 +467,7 @@ def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     its line changes: sensory while the input read is the S-lens's, association while the R-lens's carries the
     association line, workspace after, and motor from where writes often name the next word. Motor holds where it
     starts first (Qwen3-1.7B's association line runs to L18 and its next-word writes from L16: no workspace band); a
-    model without an S-lens input read (Gemma 4) has no sensory band. A model without a plan (Pythia, OLMo 3, Qwen3.5's
+    model without an S-lens input read (Gemma 4 12B's base) has no sensory band. A model without a plan (Pythia, OLMo 3, Qwen3.5's
     other sizes so far) gets quarters, named by their layers."""
     p = plan(model_id)
     if p is None:

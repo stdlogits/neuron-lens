@@ -185,7 +185,7 @@ def reading_plan(model_id: str) -> dict | None:
     ins = (([(p.s_last, p.s_read, s_line)] if p.s_last >= 0 else [])
            + ([(p.assoc_last, "read_R", R_ASSOC)] if p.assoc_last > p.s_last else []) + [(last, "read_R", R_IN)])
     outs = (([(p.write_edge - 1, "write_R", W_EARLY_OF.get(NAME, W_EARLY))] if p.write_edge > 0 else [])
-            + [(p.late - 1, "write_R", W_MID), (last, "write_R", W_LATE)])
+            + [(p.late - 1, "write_R", W_MID), (last, "write_R", W_LATE_OF.get(NAME, W_LATE))])
     heads = [(p.heads_early, p.heads_early_read, H_EARLY_OF.get(NAME, H_EARLY)), (p.heads_late - 1, "ov_R", H_MID),
              (last, "ov_R", H_LATE)]
     if any(lay.gated for lay in arch.layout(model_id)):
@@ -199,10 +199,14 @@ def reading_plan(model_id: str) -> dict | None:
     return {"in": ins, "out": outs, "heads": heads, "late": p.late, "gate_last": p.attn_gate_last}
 
 
-W_EARLY_OF = {"gemma-4-12b": "what its push would make the model say; at these layers a push at its natural size barely "
-                             "moves the output, and steering doesn't follow the read"}
-H_EARLY_OF = {"gemma-4-12b": "early heads often attend by token identity or position: the pattern scores and the contexts "
-                             "show it best"}
+W_EARLY_OF = dict.fromkeys(("gemma-4-12b", "gemma-4-12b-it"), "what its push would make the model say; at these layers a "
+                           "push at its natural size barely moves the output, and steering doesn't follow the read")
+# Gemma 4 12B IT's late writes name the token after their firings for a tenth of poles at most, its base's for a quarter
+# or more under the same lens (findings §32)
+W_LATE_OF = {"gemma-4-12b-it": "what its push makes the model say; in this model that is seldom the word right after its "
+                               "firings, so a writes label names the read's theme rather than a next word"}
+H_EARLY_OF = dict.fromkeys(("gemma-4-12b", "gemma-4-12b-it"), "early heads often attend by token identity or position: the "
+                           "pattern scores and the contexts show it best")
 PLAN = reading_plan(MODEL)  # None for a model without a reading plan: its cards are refused
 BANDS = tuple(arch.bands(MODEL)) if PLAN else ()  # the head check's bands (arch.depth_bands)
 CHECK_PER_BAND = 20
