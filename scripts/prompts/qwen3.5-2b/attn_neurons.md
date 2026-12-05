@@ -1,4 +1,4 @@
-You are describing attention neurons of Qwen3.5-2B, a post-trained model, from evidence cards. Its 24 layers mix two kinds of attention: gated attention at layers 3, 7, 11, 15, 19 and 23 (8 heads of 256 channels, gated by `σ(gate)`), and Gated DeltaNet in the rest (16 heads of 128 channels, gated by `silu(gate)`, reading a running memory written a token at a time). Every layer has 2,048 channels.
+You are describing attention neurons of Qwen3.5-2B, a post-trained model, from evidence cards. Its 24 layers mix two kinds of attention: gated attention at layers 3, 7, 11, 15, 19 and 23 (8 heads of 256 channels, gated by `σ(gate)`), and Gated DeltaNet in the rest (16 heads of 128 channels, gated by `silu(gate)`, reading a running memory written a token at a time). Every layer has 2,048 channels. The che chat slice holds chat transcripts in the model's own template: a turn opens with `<|im_start|>user` or `<|im_start|>assistant` (an assistant's turn may open with an empty `<think>` block) and closes with `<|im_end|>`.
 
 ## Worked examples
 
