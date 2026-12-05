@@ -77,6 +77,23 @@ were junk while its write reads were fine.
     0.04 to 0.11 at L0-L3, 0.09 to 0.22 at L4-L8, 0.16 to 0.23 at L9-L20 and 0.27 to 0.30 at L21-L35 (0.18 to 0.25
     over all), and the share past the mismatched pairs' 99% point alike. The gain is largest early and smallest late, as
     on Qwen3-1.7B; the write and S tests, which the metric doesn't touch, are unchanged.
+  - **The floor is set for early layers, and late it costs some poles their reads.** Raising it moves `S # Q⁻¹` toward
+    `S`, i.e. `σ ⊙ w`. A weak direction of the readout Gram is one the model rarely says, and late, where `Q` is the
+    unembedding's geometry, the 10% floor amplifies those: under the penultimate R-lens, for 4-7 of 28 sampled poles a
+    layer at Qwen3-4B's L29-L31 and Qwen3-0.6B's L20-L24, `read_R` turns a legible theme into subword pieces, and the
+    lens read under `σ ⊙ w` names it (4B L29, an insects-and-mammals pole: `mammals`, `Species`, `genera` against
+    `ection`, `mammals`, `晰`, `Industry`; 0.6B L24, a fruit-and-vegetables pole: `avocado`, `食材`, `vegetables` against
+    `皿`, `avocado`, `汁`, `榴`). Swept on seven models (Qwen3 0.6B-8B, Qwen3.5-2B, OLMo 3 7B Instruct, Gemma 4 12B IT; two
+    or three layers in each half; `polar_metrics.py read --floors`, `data/summary/read_metric_floor.json`), a floor at
+    the mean (f = 1) raises net at 14 of the 15 layers in the models' second halves, by up to 0.10 (Gemma 4 L36 the
+    exception, −0.01), and lowers it early by up to 0.04 (Qwen3-4B L5 0.37 → 0.33) with more hub tokens (0.20 → 0.29).
+    By eye at Qwen3-8B's L4 and L8 f = 1 is mixed, adding a pole's neighbours in meaning (`Nietzsche`, `existential`)
+    and losing others to punctuation and whitespace. A floor ramped with depth, f = 0.1 · 10^(l/(L−1)), loses no more
+    than 0.008 at any layer tested (Gemma 4 L36) and gains up to 0.09 late (Qwen3-4B L31 0.24 → 0.33, Qwen3-1.7B L23
+    0.27 → 0.35, Qwen3-8B L30 0.36 → 0.43). The catalog keeps one floor at every depth, and its late `read_R` is the
+    weaker for it in the Qwen3s, where it trails `σ ⊙ w` from about two thirds of the way in (0.6B L20-L24 by 0.05-0.06,
+    4B L29-L31 by 0.01-0.03, 8B L30 by 0.11, and the 1.7B above); in Qwen3.5-2B it is within 0.01 of `σ ⊙ w` or ahead
+    late, and in OLMo 3 and Gemma 4 ahead.
   - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
     attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`, and
     `qk_self_R`'s query, the unembedding's covectors pulled back. For that query it separates duplicate-token heads as

@@ -18,14 +18,18 @@ units-covariant form, the lens's polar factor taken in S rather than the raw bas
     write_S:  M = S^-½ polar(S^-½ K) S^-½ = S⁻¹ # P⁻¹      (the catalog's polar is S = I; the mirror of σ⊙w, M = S⁻¹)
     read_R:   v = S^½ (S^½ Q S^½)^-½ S^½ c = (S # Q⁻¹) c    (Q⁻½ is S = I; σ⊙w is Q → S⁻¹)
 Whatever is inverted is floored at FLOOR of its mean eigenvalue, as metric.polar floors K Kᵀ; Q's floor takes its mean
-without its loudest eigenvalue (the massive-activation offset, findings §21). Scored as ``checks/read_metric.py``: net of
-chance on the exact drivers, and each read's hub share. Writes ``data/summary/polar_metrics_{read,write}_<model>.{log,json}``.
+without its loudest eigenvalue (the massive-activation offset, findings §21). ``--floors`` adds ``S # Q⁻¹`` arms at other
+floors (f × that mean; as f grows the metric goes to S, i.e. σ⊙w), and ``ramp`` one that ramps with depth, f = FLOOR ·
+10^(l/(L−1)) (§29's floor sweep). Scored as ``checks/read_metric.py``: net of chance on the exact drivers, and each read's
+hub share. Writes ``data/summary/polar_metrics_{read,write}_<model>.{log,json}``.
 
     python scripts/checks/polar_metrics.py write --layers 0,2,4,6,8,22
     NEURON_LENS_MODEL=Qwen/Qwen3-1.7B python scripts/checks/polar_metrics.py read --layers 2,5,8,11,14,17,20,23,26 \
         --r-fits pen=r-qwen3-1.7b-L27-dclm
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/polar_metrics.py read --layers 6,12,18,24,30,36,42,46 \
         --r-fits record=hub
+    NEURON_LENS_MODEL=Qwen/Qwen3-4B python scripts/checks/polar_metrics.py read --layers 5,8,29,31 \
+        --r-fits pen=home --floors 0.3,1,3,10,ramp
 """
 import argparse
 import functools
@@ -75,8 +79,8 @@ def fn(kap: torch.Tensor, U: torch.Tensor, p: float) -> torch.Tensor:
     return (U * kap.pow(p)) @ U.T
 
 
-def floor_of(kap: torch.Tensor, skip_top: int = 0) -> float:
-    return FLOOR * kap[:len(kap) - skip_top].mean().item()
+def floor_of(kap: torch.Tensor, skip_top: int = 0, share: float = FLOOR) -> float:
+    return share * kap[:len(kap) - skip_top].mean().item()
 
 
 def gmean(A_eig, B: torch.Tensor, pa: float) -> torch.Tensor:
@@ -194,7 +198,7 @@ def write(layers: list[int], r_fits: dict) -> None:
         (SUMMARY / f"polar_metrics_write_{STEM}.json").write_text(json.dumps({"r_fits": r_fits, "scores": res, "show": show}))
 
 
-def read(layers: list[int], r_fits: dict) -> None:
+def read(layers: list[int], r_fits: dict, floors: tuple[str, ...] = ()) -> None:
     out = SUMMARY / f"polar_metrics_read_{STEM}.log"
     out.write_text("")
     log(out, f"read_R at layer L's MLP input, {MODEL}: net (exact drivers) / hub; R-lenses {r_fits}")
@@ -204,6 +208,7 @@ def read(layers: list[int], r_fits: dict) -> None:
     unembed, gamma = head[nm["unembed"]][keep].to(DEV, torch.float16), head[nm["norm"]].to(DEV, torch.float32)
     K_mid = arch.lens(MODEL, "S_mid", arch.fits(MODEL)[1])
     J_mids = {tag: arch.lens(MODEL, "R_mid", fit) for tag, fit in r_fits.items()}
+    n_layers = arch.text_config(MODEL).num_hidden_layers
     g = torch.Generator().manual_seed(0)
     res, show = {}, {}
     for layer in layers:
@@ -231,6 +236,10 @@ def read(layers: list[int], r_fits: dict) -> None:
             kqs, Uqs = eig(Qs)
             maps[f"R polar in s² (S # Q⁻¹) · {tag}"] = (
                 unit_diag(sh[:, None] * fn(kqs + floor_of(kqs, skip_top=1), Uqs, -0.5) * sh[None, :]).to(DEV), J)
+            for f in floors:
+                share = FLOOR * 10 ** (layer / (n_layers - 1)) if f == "ramp" else float(f)
+                maps[f"S # Q⁻¹ f={f} · {tag}"] = (
+                    unit_diag(sh[:, None] * fn(kqs + floor_of(kqs, 1, share), Uqs, -0.5) * sh[None, :]).to(DEV), J)
         w = directions(MODEL, layer, DEV)
         ca, cb = w["gate"], w["up"]
         lobe = lobe_signs(layer)
@@ -271,6 +280,12 @@ if __name__ == "__main__":
     ap.add_argument("--layers", required=True)
     ap.add_argument("--r-fits", default=None, help="tag=fit,...: the R-lenses whose readout Gram Q the balanced metric "
                                                    "uses and, for read_R, that transport (default the record's)")
+    ap.add_argument("--floors", default="", help="read: S # Q⁻¹ arms at these floors (shares of the mean eigenvalue, "
+                                                 "or 'ramp'), beside the catalog's")
     a = ap.parse_args()
     r_fits = dict(x.split("=") for x in a.r_fits.split(",")) if a.r_fits else {"record": arch.fits(MODEL)[0]}
-    (write if a.stage == "write" else read)([int(x) for x in a.layers.split(",")], r_fits)
+    layers = [int(x) for x in a.layers.split(",")]
+    if a.stage == "write":
+        write(layers, r_fits)
+    else:
+        read(layers, r_fits, tuple(x for x in a.floors.split(",") if x))
