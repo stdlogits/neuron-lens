@@ -102,7 +102,7 @@
   [
    "qwen3-30b-a3b-experts-acts",
    "qwen3-30b-a3b/experts/acts.parquet",
-   "every expert's routing statistics and top firings",
+   "every expert's routing and output statistics and top firings",
    6144
   ],
   [
@@ -113,5 +113,9 @@
   ]
  ],
  "docs": 63990,
- "positions": 15367795
+ "positions": 15367795,
+ "held": {
+  "lenses": true,
+  "catalog": true
+ }
 }

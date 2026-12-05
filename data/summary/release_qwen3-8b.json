@@ -125,5 +125,9 @@
  "scale": {
   "docs": 1000,
   "split": "0.01-0.04"
+ },
+ "held": {
+  "lenses": true,
+  "catalog": true
  }
 }

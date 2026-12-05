@@ -1,11 +1,10 @@
-head reads, Qwen/Qwen3-4B: 36 × 32 heads, 103830 tokens; QK statistics over 63990 documents, 66350 tokens seen 10+ times as keys
+head reads, Qwen/Qwen3-4B: 1152 heads in 36 layers, 103830 tokens; QK statistics over 63990 documents, 66350 tokens seen 10+ times as keys
 
-qk_self_S against duplicate-token heads (duplicate > 0.3, 33 heads): AUROC 0.95, Spearman with the duplicate score +0.45; qk_self_R 0.65 (from L1)
+qk_self_S against duplicate-token heads (duplicate > 0.3, 33 heads): AUROC 0.95, Spearman with the duplicate score +0.45; qk_self_R 0.85 (from L1)
 
 by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
-  L0-8: ctx +0.19/+0.06 (0.34/0.10)  align +0.014/+0.003 (+ 0.03/0.01, − 0.01/0.00)  copy R +0.10 S +0.61  self S +0.36 R +0.14
-  L9-12: ctx +0.19/+0.12 (0.45/0.28)  align +0.004/-0.007 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.15 S +0.59  self S +1.17 R +0.34
-  L13-20: ctx +0.06/+0.05 (0.06/0.04)  align +0.008/+0.011 (+ 0.02/0.02, − 0.00/0.00)  copy R +0.09 S +0.37  self S +1.50 R +0.35
-  L21-27: ctx +0.09/+0.04 (0.08/0.01)  align +0.025/-0.000 (+ 0.05/0.02, − 0.00/0.00)  copy R +0.37 S +0.47  self S +1.51 R +0.44
-  L28-35: ctx +0.25/+0.04 (0.48/0.05)  align +0.070/-0.009 (+ 0.23/0.02, − 0.06/0.03)  copy R +0.16 S +0.25  self S +1.30 R +0.41
-  L0-35: ctx +0.16/+0.05 (0.27/0.08)  align +0.026/+0.000 (+ 0.07/0.01, − 0.02/0.01)  copy R +0.16 S +0.45  self S +1.36 R +0.35
+  L0-5: ctx +0.21/+0.05 (0.36/0.08)  align +0.013/+0.002 (+ 0.03/0.00, − 0.01/0.00)  copy R +0.09 S +0.59  self S +0.13 R +0.01
+  L6-8: ctx +0.16/+0.08 (0.30/0.15)  align +0.019/+0.002 (+ 0.03/0.01, − 0.01/0.00)  copy R +0.12 S +0.61  self S +0.77 R +0.05
+  L9-20: ctx +0.10/+0.07 (0.19/0.12)  align +0.005/+0.003 (+ 0.01/0.01, − 0.00/0.00)  copy R +0.11 S +0.46  self S +1.46 R +0.25
+  L21-35: ctx +0.18/+0.04 (0.29/0.03)  align +0.046/-0.006 (+ 0.14/0.01, − 0.03/0.01)  copy R +0.27 S +0.32  self S +1.42 R +0.30
+  L0-35: ctx +0.16/+0.05 (0.27/0.08)  align +0.024/-0.001 (+ 0.07/0.01, − 0.02/0.01)  copy R +0.16 S +0.45  self S +1.36 R +0.25
