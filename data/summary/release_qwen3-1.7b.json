@@ -114,9 +114,19 @@
    "qwen3-1.7b/heads/sources.parquet",
    "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
    448
+  ],
+  [
+   "qwen3-1.7b-tokens-reads",
+   "qwen3-1.7b/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   103830
   ]
  ],
  "docs": 63990,
  "positions": 15367795,
- "kept": 103830
+ "kept": 103830,
+ "held": {
+  "lenses": true,
+  "catalog": true
+ }
 }

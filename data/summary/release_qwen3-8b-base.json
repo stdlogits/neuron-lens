@@ -106,5 +106,9 @@
  ],
  "docs": 63990,
  "positions": 15367795,
- "kept": 103830
+ "kept": 103830,
+ "held": {
+  "lenses": true,
+  "catalog": true
+ }
 }
