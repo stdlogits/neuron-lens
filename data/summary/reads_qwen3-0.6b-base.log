@@ -1,10 +1,10 @@
-head reads, Qwen/Qwen3-0.6B-Base: 28 × 16 heads, 103830 tokens; QK statistics over 63990 documents, 66350 tokens seen 10+ times as keys
+head reads, Qwen/Qwen3-0.6B-Base: 448 heads in 28 layers, 103830 tokens; QK statistics over 63990 documents, 66350 tokens seen 10+ times as keys
 
-qk_self_S against duplicate-token heads (duplicate > 0.3, 17 heads): AUROC 0.96, Spearman with the duplicate score +0.43; qk_self_R 0.80 (from L1)
+qk_self_S against duplicate-token heads (duplicate > 0.3, 17 heads): AUROC 0.96, Spearman with the duplicate score +0.43; qk_self_R 0.81 (from L1)
 
 by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
-  L0-6: ctx +0.18/+0.05 (0.43/0.12)  align +0.025/-0.013 (+ 0.08/0.01, − 0.07/0.04)  copy R +0.26 S +0.72  self S +1.14 R +0.51
-  L7-13: ctx +0.21/+0.15 (0.54/0.38)  align +0.028/+0.004 (+ 0.04/0.02, − 0.02/0.03)  copy R +0.22 S +0.54  self S +2.28 R +1.13
-  L14-20: ctx +0.25/+0.18 (0.61/0.47)  align +0.052/+0.023 (+ 0.10/0.08, − 0.03/0.04)  copy R +0.29 S +0.37  self S +2.23 R +0.97
-  L21-27: ctx +0.40/+0.10 (0.70/0.21)  align +0.173/+0.007 (+ 0.43/0.06, − 0.11/0.05)  copy R +0.39 S +0.32  self S +1.65 R +1.07
-  L0-27: ctx +0.26/+0.12 (0.57/0.30)  align +0.070/+0.005 (+ 0.16/0.04, − 0.06/0.04)  copy R +0.29 S +0.50  self S +1.85 R +0.96
+  L0-5: ctx +0.18/+0.05 (0.42/0.12)  align +0.022/-0.016 (+ 0.10/0.01, − 0.06/0.03)  copy R +0.31 S +0.74  self S +0.78 R +0.23
+  L6-8: ctx +0.18/+0.08 (0.44/0.12)  align +0.037/+0.007 (+ 0.02/0.00, − 0.00/0.00)  copy R +0.19 S +0.54  self S +2.27 R +0.86
+  L9-15: ctx +0.23/+0.19 (0.63/0.51)  align +0.026/+0.005 (+ 0.04/0.02, − 0.02/0.02)  copy R +0.12 S +0.48  self S +2.09 R +0.78
+  L16-27: ctx +0.33/+0.13 (0.64/0.30)  align +0.129/+0.019 (+ 0.30/0.08, − 0.07/0.05)  copy R +0.43 S +0.35  self S +1.88 R +0.69
+  L0-27: ctx +0.26/+0.12 (0.57/0.30)  align +0.071/+0.007 (+ 0.17/0.04, − 0.05/0.03)  copy R +0.29 S +0.50  self S +1.85 R +0.69
