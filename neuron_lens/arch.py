@@ -443,6 +443,13 @@ PLANS = {
     # s_last at L6); write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16); gate_S names the peak tokens for
     # 30-73% of poles at L0-L3 and 9% at L4
     "qwen3.5-2b": Plan(24, s_last=4, assoc_last=11, write_edge=0, late=14, heads_early=3, heads_late=17, attn_gate_last=3),
+    # rated (Claude and Gemini, 16 layers, Pearson 0.85): read_S the more coherent through L8 (1.19-1.44 against
+    # 0.56-1.06), read_R from L9 (1.44 against 0.81); read_R agrees with the contexts for 31-56% of poles through L15 and
+    # 75-100% at L16 and L18, so its association line runs to L15 and motor (from L14) holds. write_R over 10% from L14
+    # (0.04, 0.12, 0.13, 0.25 at L13-L16); steering's median r is 0.60 at L0; gate_S names the peak tokens for 34-73% of
+    # poles at L0-L3 and 19% at L4 (gate_R 26%). Its census has the 2B's shape, the head edges the 2B's
+    "qwen3.5-0.8b": Plan(24, s_last=8, assoc_last=15, write_edge=0, late=14, heads_early=3, heads_late=17,
+                         attn_gate_last=3),
     # rated (Claude and Gemini, 16 layers): read_S the more coherent at L0, L7 and L9 (0.44-0.56 against 0.12-0.31), read_R
     # at L3 and from L11, and the census names peak tokens with read_S at L0-L2 and L10 (0.49 against 0.04); read_R agrees
     # with the contexts for 0-50% of poles through L27 and 69-75% at L31-L36. Its write and next-word edges are its base's,
