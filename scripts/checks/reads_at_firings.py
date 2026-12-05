@@ -143,13 +143,18 @@ def band_rows(per: list[dict], L: int) -> dict:
     return out
 
 
+def half(x: torch.Tensor) -> torch.Tensor:
+    """fp16 on an accelerator, fp32 on the CPU, whose fp16 matmuls run on one core about a hundred times slower."""
+    return x.to(torch.float32 if x.device.type == "cpu" else torch.float16)
+
+
 def vocab(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The kept tokens' unembedding rows (fp16), the final norm's scale, and their centred embeddings (fp16)."""
+    """The kept tokens' unembedding rows (``half``), the final norm's scale, and their centred embeddings (``half``)."""
     keep, nm = kept(), arch.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
-    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
+    unembed = half(head[nm["unembed"]][keep].to(dev))
     emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
-    return unembed, arch.final_scale(MODEL, dev), (emb - emb.mean(0)).to(dev, torch.float16)
+    return unembed, arch.final_scale(MODEL, dev), half((emb - emb.mean(0)).to(dev))
 
 
 def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
@@ -233,11 +238,11 @@ def neurons(dev) -> tuple[list[str], dict]:
         rr = rms_norm_columns(transport(p["vec"].T, J_mid[layer]), gamma, centre=CENTRE).T
         cs = c @ K_mid[layer].to(dev)
         del p, K, PK
-        poled = lambda x: torch.cat([sg * x for sg in SIGNS]).half()  # a write's poles
+        poled = lambda x: half(torch.cat([sg * x for sg in SIGNS]))  # a write's poles
         stats = {"write_R": mean_z(poled(r), unembed, k_nxt, ok_nxt, perm),
                  "write_S": mean_z(poled(sw), emb, k_cur, ok_cur, perm),
-                 "read_R": mean_z(rr.half(), unembed, k_drv, k_drv >= 0, perm),
-                 "read_S": mean_z((cs / cs.norm(dim=1, keepdim=True)).half(), emb, k_cur, ok_cur, perm),
+                 "read_R": mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm),
+                 "read_S": mean_z(half(cs / cs.norm(dim=1, keepdim=True)), emb, k_cur, ok_cur, perm),
                  "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm),
                  "write_orth_S": mean_z(poled(so), emb, k_cur, ok_cur, perm)}
         row = detectors(layer, fr)
@@ -269,8 +274,8 @@ def attn(dev) -> tuple[list[str], dict]:
         perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(2)])
         u = attn_neurons.units(MODEL, layer, dev)  # as 08_reads.py
         wd, s2 = u["write"], u["s2"]
-        poled = lambda x: torch.cat([x, -x]).half()  # noqa: E731  # both poles' rows of a signed direction
-        both = lambda x: torch.cat([x, x]).half()  # noqa: E731  # the gate, open on both poles
+        poled = lambda x: half(torch.cat([x, -x]))  # noqa: E731  # both poles' rows of a signed direction
+        both = lambda x: half(torch.cat([x, x]))  # noqa: E731  # the gate, open on both poles
         unit = lambda x: x / x.norm(dim=1, keepdim=True).clamp_min(1e-30)  # noqa: E731
         r = rms_norm_columns(transport(wd, J_w[layer] if layer < len(J_w) else None), gamma, centre=CENTRE).T
         K = K_w[layer].to(dev)
