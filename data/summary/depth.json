@@ -240,5 +240,41 @@
     "last": 23
    }
   ]
+ },
+ "gemma-4-12b-it": {
+  "plan": {
+   "layers": 48,
+   "s_last": 10,
+   "assoc_last": 30,
+   "write_edge": 11,
+   "late": 33,
+   "heads_early": 13,
+   "heads_late": 33,
+   "s_read": "read_S",
+   "heads_early_read": "ov_R",
+   "attn_gate_last": -1
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 10
+   },
+   {
+    "role": "association",
+    "first": 11,
+    "last": 30
+   },
+   {
+    "role": "workspace",
+    "first": 31,
+    "last": 32
+   },
+   {
+    "role": "motor",
+    "first": 33,
+    "last": 47
+   }
+  ]
  }
 }

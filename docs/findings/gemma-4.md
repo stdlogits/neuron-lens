@@ -273,13 +273,22 @@ and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, wei
   others ×1.5-2.9, with `layer_scalar` ×0.41-1.06.
 - **Even the layers whose weights held fire differently** (r 0.10-0.27 at L12-L43's held pairs): a layer's input
   carries every earlier layer's change.
+- **Its late writes reach the output less directly** (`checks/reads_at_firings.py`; §3's steering). Under the same
+  penultimate R-lens, the base's `write_R` names the token after its firings for 26-27% of poles at L33, L36 and L40,
+  the IT's for 6-10% (11% at most at any layer); its `read_R` names the exact drivers for 27-49% there against 38-65%.
+  Steering through its last layers follows even the logit lens less closely: a median r of 0.25 at L33 and 0.79 at
+  L46, against the base's 0.65 and 0.94 (the base's measured on 24 poles a layer, the IT's on 32). Blind raters scored
+  its R-lens lists below its base's at every depth (Claude 0.95-1.04 against 1.47-1.54 on §8's 0-2 scale, the base's
+  read through the whole-model lens, which on the base names drivers and next tokens as the penultimate one does).
 
 So Gemma 4 12B's base gets labels of its own, while Qwen3's and Qwen3.5's bases take their siblings'
-(`10_labels.py inherit`); its IT reads through its base's reading plan until its own reads are rated (`arch.plan`).
+(`10_labels.py inherit`), and each Gemma has its own reading plan (§8); the IT's tells its labeller that a late write
+seldom names the next word.
 
 **Limits.** One Gemma pair, two Qwen3 pairs and one Qwen3.5 pair (the other sizes are taken to follow their family's;
 OLMo's pairs are unmeasured); in Qwen3.5 the weights compare the MLPs and the full-attention layers' query and output
-channels, not the DeltaNet layers' projections; 96 documents. A same-index r says whether a neuron fires at the same
+channels, not the DeltaNet layers' projections; 96 documents. The base's census under the penultimate lens covers six
+late layers (L20-L46). A same-index r says whether a neuron fires at the same
 positions, not whether its reads or its label match. The weights don't say why the change follows the attention layout.
 
 ## Open questions
