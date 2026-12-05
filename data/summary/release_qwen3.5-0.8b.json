@@ -5,5 +5,9 @@
  "d_model": 1024,
  "neurons": 3584,
  "heads": 16,
- "total_heads": 336
+ "total_heads": 336,
+ "held": {
+  "lenses": false,
+  "catalog": false
+ }
 }

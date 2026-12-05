@@ -20,5 +20,9 @@
    "rows_sha": "3a0052b22a2b5f37",
    "t_max": 512
   }
+ },
+ "held": {
+  "lenses": false,
+  "catalog": false
  }
 }

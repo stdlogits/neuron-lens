@@ -22,5 +22,9 @@
    "S_mid": "0.00-0.08",
    "S_out": "0.00-0.09"
   }
+ },
+ "held": {
+  "lenses": false,
+  "catalog": false
  }
 }

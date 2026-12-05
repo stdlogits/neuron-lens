@@ -27,7 +27,9 @@ source row (the media are not re-hosted).
 
 What a card says about a model (its geometry, the lenses' fits, the catalog's configs and row counts) is its release
 record, ``data/summary/release_<model>.json``, updated by every run that builds or sends its files (``record``), so a run
-for one model rebuilds its family's cards from all of them. The GPU boxes send each model's files to its home as its
+for one model rebuilds its family's cards from all of them. A card lists the models whose files its repo holds (``held``,
+as ``hub_facts`` last found them) and names the rest under its title, so a family's repos can go public as they fill;
+a family with no catalog at its home yet gets no catalog card. The GPU boxes send each model's files to its home as its
 stages finish (``--lenses``, ``--tables``; ``scripts/catalog_queue.sh``), and ``--hub-facts`` reads their facts back
 from there: the lenses' and the scale's from the pickles in their files (``header``, without the matrices), the
 catalog's from the parquet files' footers. The cards embed figures from ``docs/figures/`` (``11_figures.py``), uploaded to ``figures/`` in each
@@ -383,10 +385,12 @@ def geometry(model: str) -> dict:
     return g
 
 
-def record(model: str, lenses: dict | None = None, scale: dict | None = None, catalog: dict | None = None) -> dict:
+def record(model: str, lenses: dict | None = None, scale: dict | None = None, catalog: dict | None = None,
+           held: dict | None = None) -> dict:
     """Merge into the model's release record (``data/summary/release_<model>.json``) over its geometry, write it and
     return it: ``lenses``, ``write_lenses``' facts by modality (a side fitted here replaces the record's; a carried
-    side keeps the facts the record had); ``scale``, ``write_scale``'s (the same); ``catalog``, ``catalog_facts``'."""
+    side keeps the facts the record had); ``scale``, ``write_scale``'s (the same); ``catalog``, ``catalog_facts``';
+    ``held``, whether its home holds its lenses and its catalog (``hub_facts``), which the cards list."""
     path = SUMMARY / f"release_{arch.stem(model)}.json"
     facts = (json.loads(path.read_text()) if path.exists() else {}) | geometry(model)
     if lenses:
@@ -398,6 +402,8 @@ def record(model: str, lenses: dict | None = None, scale: dict | None = None, ca
         facts["scale"] = facts.get("scale", {}) | scale if scale.get("carried") else scale
     if catalog:
         facts |= catalog
+    if held:
+        facts["held"] = facts.get("held", {}) | held
     path.write_text(json.dumps(facts, indent=1) + "\n")
     return facts
 
@@ -455,7 +461,7 @@ def hub_facts(model: str) -> dict:
     except Exception:  # a family repo not made yet
         held = False
     return record(model, lenses={"text": r | s} if r or s else None, scale=scale or None,
-                  catalog=catalog_facts(model, root, fs) if held else None)
+                  catalog=catalog_facts(model, root, fs) if held else None, held={"lenses": bool(r or s), "catalog": held})
 
 
 def remote_changes(repo: str, repo_type: str, built: list[str], stale: list[str], root: Path, stem: str, branch: str | None) -> None:
@@ -534,6 +540,26 @@ def repo_link(repo: str, dataset: bool = False) -> str:
 def family_facts(fam: str) -> dict:
     """``{model: release record}`` for the family's models with a record, in the cards' order."""
     return {m: json.loads(p.read_text()) for m in FAMILY_MODELS[fam] if (p := SUMMARY / f"release_{arch.stem(m)}.json").exists()}
+
+
+def on_card(f: dict, part: str) -> dict:
+    """The family's records a card lists: those whose home holds the ``part`` (``lenses``, ``catalog``), as ``hub_facts``
+    last found it; a record it never checked counts as held. A model with a record from an earlier release and nothing at
+    its home yet stays off the cards until its files land."""
+    return {m: x for m, x in f.items() if x.get("held", {}).get(part, True)}
+
+
+def to_come(card: str, f: dict, shown: set[str], extra: tuple[str, ...] = ()) -> str:
+    """``card`` with a note under its title naming what of the family's release its repo doesn't hold yet: the models
+    with a record that ``shown`` (the card's models) leaves out, then ``extra``. A release of the whole family has none."""
+    rest = [model_link(m) for m in f if m not in shown] + list(extra)
+    if not rest:
+        return card
+    head, _, body = card.partition("\n# ")
+    title, _, after = body.partition("\n")
+    items = rest[0] if len(rest) == 1 else ", ".join(rest[:-1]) + " and " + rest[-1]
+    return (f"{head}\n# {title}\n\n> This repo is filling in ahead of the release, and the text describes the whole family: "
+            f"{items} will land here as {'its' if len(rest) == 1 else 'their'} files are ready.\n{after}")
 
 
 def pick(fam: str, kind: str, f: dict) -> tuple[str | None, dict | None]:
@@ -2011,6 +2037,11 @@ def main() -> None:
     if not parts and not args.hub_facts:
         record(MODEL)  # its geometry, for a model new to the cards
     f = family_facts(fam)
+    sent = ({"lenses"} if parts & {"lenses", "r", "s", "scale"} else set()) | ({"catalog"} if "catalog" in parts else set())
+    if sent:  # what this run sends, its home holds once it is done
+        f[MODEL]["held"] = f[MODEL].get("held", {}) | dict.fromkeys(sent, True)
+    f_lens, f_cat = on_card(f, "lenses"), on_card(f, "catalog")
+    with_catalog = any("configs" in x for x in f_cat.values())
 
     # The family's cards, and the figures they show, for both repos.
     date = time.strftime("%Y-%m-%d")
@@ -2018,11 +2049,16 @@ def main() -> None:
         shutil.rmtree(root / "figures", ignore_errors=True)
         for n in names:
             link(FIGURES / n, root / "figures" / n)
-    (lens_root / "README.md").write_text(lens_card(fam, f, date))
+    (lens_root / "README.md").write_text(to_come(lens_card(fam, f_lens, date), f,
+                                                 {m for m, x in f_lens.items() if x.get("lenses") or x.get("scale")}))
+    cat_shown = {m for m, x in f_cat.items() if "configs" in x}
+    media = () if fam != "gemma-4" or any("-neurons-image" in c for m in cat_shown for c, *_ in f[m]["configs"]) \
+        else ("the image and sound tables",)
     stale = ["figures/*"] + ([f"{stem}/*", f"{stem}/**"] if built else [])
     if args.dry_run:
-        (data_root / "README.md").write_text(catalog_card(fam, f, "(dry run)", date))
-        print(f"dry run: {fam}'s cards in {lens_root} and {data_root}")
+        if with_catalog:
+            (data_root / "README.md").write_text(to_come(catalog_card(fam, f_cat, "(dry run)", date), f, cat_shown, media))
+        print(f"dry run: {fam}'s cards in {lens_root}" + (f" and {data_root}" if with_catalog else " (no catalog on the Hub yet)"))
         if args.from_branch:
             for repo, kind, part in ((lens_repo, "model", "lenses"), (dataset, "dataset", "catalog")):
                 if part in parts:
@@ -2030,7 +2066,7 @@ def main() -> None:
         elif built:
             remote_changes(dataset, "dataset", built, stale, data_root, stem, branch)
         return
-    for repo, kind in ((lens_repo, "model"), (dataset, "dataset")):
+    for repo, kind in ((lens_repo, "model"), (dataset, "dataset"))[:2 if with_catalog else 1]:
         api.create_repo(repo, repo_type=kind, private=True, exist_ok=True)
         if branch:
             api.create_branch(repo, repo_type=kind, branch=branch, exist_ok=True)
@@ -2042,7 +2078,10 @@ def main() -> None:
                       if lens_files else "Cards and figures")
     lens_rev = api.repo_info(lens_repo, revision=branch).sha[:10]
     print(f"{time.strftime('%H:%M:%S')} {lens_repo}@{branch or 'main'} at {lens_rev}", flush=True)
-    (data_root / "README.md").write_text(catalog_card(fam, f, lens_rev, date))
+    if not with_catalog:
+        print(f"{fam}: no catalog on the Hub yet, so no catalog card", flush=True)
+        return
+    (data_root / "README.md").write_text(to_come(catalog_card(fam, f_cat, lens_rev, date), f, cat_shown, media))
     if args.from_branch and "catalog" in parts:
         copy_branch(dataset, "dataset", stem, args.from_branch, branch, dry_run=False)
     api.upload_folder(repo_id=dataset, repo_type="dataset", folder_path=data_root, revision=branch,
