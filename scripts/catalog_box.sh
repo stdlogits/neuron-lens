@@ -7,13 +7,13 @@
 #   hf auth login                   # or export HF_TOKEN: Gemma 4 is gated
 #   bash scripts/catalog_box.sh
 #
-# Installs the package and torch (uv picks the CUDA build; set TORCH_ARGS if it cannot, for example
-# TORCH_ARGS="--index-url https://download.pytorch.org/whl/cu128"), builds any corpus or token count not already in
-# data/ (at the revisions in data/corpus/*.provenance.json; each model's chat slice and counts), and starts
+# Installs the package with its media and fla extras and torch (uv picks the CUDA build; set TORCH_ARGS if it cannot,
+# for example TORCH_ARGS="--index-url https://download.pytorch.org/whl/cu128"), builds any corpus or token count not
+# already in data/ (at the revisions in data/corpus/*.provenance.json; each model's chat slice and counts), and starts
 # scripts/catalog_queue.sh detached for the models, which downloads each at its turn; SETUP_ONLY=1 stops before the
-# queue (then start one queue per GPU, as its header says). Progress is in logs/catalog_queue.log, each stage's
-# output in logs/<stage>_<model>.log. A rerun of the queue skips finished stages and resumes the long ones from
-# their checkpoints.
+# queue (then start one queue per GPU, as its header says). Progress is in logs/catalog_queue.log, each stage's output
+# in logs/<stage>_<model>.log. A rerun of the queue skips finished stages and resumes the long ones from their
+# checkpoints.
 #
 # When the queue is done, copy the results to the machine that keeps the catalog and destroy the box:
 #
@@ -37,7 +37,11 @@ export PATH="$HOME/.local/bin:$PATH"
 UV=uv
 [ -d .venv ] || $UV venv --python 3.13 .venv
 source .venv/bin/activate
-$UV pip install --quiet ${TORCH_ARGS:---torch-backend auto} -e '.[media]'
+$UV pip install --quiet ${TORCH_ARGS:---torch-backend auto} -e '.[media]' ninja setuptools wheel
+# The fla extra: HF's forward passes through Gated DeltaNet (Qwen3.5's catalog stages) take flash-linear-attention's
+# kernels and causal-conv1d's convolution when they are installed, torch's slower paths otherwise (the fits run
+# neuron_lens/kernels.py either way). causal-conv1d compiles against the torch above, so it builds unisolated, with nvcc
+$UV pip install --quiet --no-build-isolation-package causal-conv1d -e '.[media,fla]'
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch; assert torch.cuda.is_available(), 'no CUDA'; print('torch', torch.__version__, 'cuda', torch.version.cuda, torch.cuda.get_device_properties(0).total_memory >> 30, 'GiB')"
 hf auth whoami > /dev/null || { echo "log in first (hf auth login, or export HF_TOKEN): Gemma 4 is gated"; exit 1; }
