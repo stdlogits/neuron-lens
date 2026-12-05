@@ -1,0 +1,9 @@
+head reads, google/gemma-4-12B-it: 768 heads in 48 layers, 123777 tokens; QK statistics over 63992 documents, 66824 tokens seen 10+ times as keys
+
+qk_self_S against duplicate-token heads (duplicate > 0.3, 13 heads): AUROC 0.89, Spearman with the duplicate score +0.29; qk_self_R 0.95 (from L1)
+
+by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
+  L0-19: ctx +0.17/+0.04 (0.35/0.07)  align +0.002/+0.000 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.03 S +0.67  self S +1.77 R +0.13
+  L20-32: ctx -0.03/-0.04 (0.00/0.00)  align -0.008/-0.006 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.10 S +0.78  self S +2.39 R +0.07
+  L33-47: ctx +0.07/-0.02 (0.12/0.00)  align +0.037/-0.010 (+ 0.10/0.01, − 0.00/0.02)  copy R +0.08 S +0.71  self S +2.67 R +0.22
+  L0-47: ctx +0.08/-0.00 (0.18/0.03)  align +0.010/-0.005 (+ 0.03/0.00, − 0.00/0.01)  copy R +0.06 S +0.71  self S +2.31 R +0.13
