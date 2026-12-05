@@ -1,0 +1,15 @@
+google/gemma-4-12B: the neuron census (checks/reads_at_firings.py, shares at a 5% false discovery rate) at six layers under the whole-model R-lens (hub, the 2.x release) and the penultimate one (r-gemma-4-12b-L47-dclm), one code path and read metric (S # Q⁻¹) in both arms; the band summary needs every layer, so only the per-layer lines
+== whole
+neurons L20: silent 0.00 read_R 0.39 read_S 0.00 write_R 0.00 write_S 0.00 write_orth_R 0.00 write_orth_S 0.00
+neurons L33: silent 0.00 read_R 0.38 read_S 0.18 write_R 0.27 write_S 0.00 write_orth_R 0.19 write_orth_S 0.00
+neurons L36: silent 0.00 read_R 0.62 read_S 0.11 write_R 0.28 write_S 0.00 write_orth_R 0.23 write_orth_S 0.00
+neurons L40: silent 0.00 read_R 0.52 read_S 0.03 write_R 0.27 write_S 0.00 write_orth_R 0.24 write_orth_S 0.00
+neurons L44: silent 0.00 read_R 0.08 read_S 0.00 write_R 0.08 write_S 0.00 write_orth_R 0.08 write_orth_S 0.00
+neurons L46: silent 0.00 read_R 0.06 read_S 0.00 write_R 0.13 write_S 0.00 write_orth_R 0.10 write_orth_S 0.00
+== pen
+neurons L20: silent 0.00 read_R 0.50 read_S 0.00 write_R 0.00 write_S 0.00 write_orth_R 0.00 write_orth_S 0.00
+neurons L33: silent 0.00 read_R 0.38 read_S 0.18 write_R 0.27 write_S 0.00 write_orth_R 0.21 write_orth_S 0.00
+neurons L36: silent 0.00 read_R 0.65 read_S 0.11 write_R 0.26 write_S 0.00 write_orth_R 0.22 write_orth_S 0.00
+neurons L40: silent 0.00 read_R 0.58 read_S 0.03 write_R 0.27 write_S 0.00 write_orth_R 0.25 write_orth_S 0.00
+neurons L44: silent 0.00 read_R 0.14 read_S 0.00 write_R 0.08 write_S 0.00 write_orth_R 0.08 write_orth_S 0.00
+neurons L46: silent 0.00 read_R 0.08 read_S 0.00 write_R 0.13 write_S 0.00 write_orth_R 0.12 write_orth_S 0.00

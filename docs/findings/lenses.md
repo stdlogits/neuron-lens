@@ -208,11 +208,31 @@ metric `S # Q⁻¹` in both arms, bands as the 8B's summaries cut them, and 24 s
 | L23 n2816 + (comparatives before `than`) | 莫过于, 足够, 不算, 还算, resent, ossed, fairly | 足够, fairly, 莫过于, Quite, Enough, 不算, 够 |
 | L16 n4339 − (academic degrees, theses) | 之人, 个体, 第一百, 汝, 营, 未成年人, 发起 | Hu, Innoc, Portable, Hercules, Purs, Scre, 之人 |
 
-**Limits.** Two models, one family; the lenses of record are refitted to the penultimate layer for every model, and
-this comparison on another family goes here. In the 1.7B some of `read_R`'s gain may be the language shift where a
-pole's drivers are English; the reads that turn legible are not that, and in the 8B `read_R` gains with no shift. The S-lens is unchanged (seeded at the embeddings); an S-lens seeded
-at layer 1 and read against each token's mean residual there was tested beside it and not adopted (its gains rest mostly
-on that basis, and the footprints of every S read would need it).
+**On Gemma 4 12B's base** (48 layers; the penultimate lens `--layers 47`), the factoring and the census at six layers,
+with `read_R` under `S # Q⁻¹` in both arms (`data/summary/lens_ends_gemma-4-12b`,
+`reads_at_firings_gemma-4-12b-lens-ends.log`):
+
+| test | L20 | L33 | L36 | L40 | L44 | L46 |
+|---|---|---|---|---|---|---|
+| `read_R` names the pole's exact drivers (share at 5% FDR) | 0.39 → 0.50 | 0.38 → 0.38 | 0.62 → 0.65 | 0.52 → 0.58 | 0.08 → 0.14 | 0.06 → 0.08 |
+| `write_R` promotes what follows a firing (share at 5% FDR) | 0.00 → 0.00 | 0.27 → 0.27 | 0.28 → 0.26 | 0.27 → 0.27 | 0.08 → 0.08 | 0.13 → 0.13 |
+
+- **The factoring holds, more loosely.** The last layer's `layer_scalar` (0.053) scales down everything the last block
+  outputs, so the penultimate lens is 15-18 times the whole-model lens's size. With each map's scale fitted out (reads
+  are scale-free), the composite sits 0.05-0.33 from the whole-model lens (the sine of the angle between them; 0.05-0.09
+  from L21, most at L0-L4) and the penultimate lens 0.50-0.67 through L45; in the Qwen3s the raw distances, which bound
+  these sines from above, are at most 0.074 and 0.38. The last block's own averaged map is nearly orthogonal to the
+  identity (sine 0.985), where the 8B's sits within 0.21 of it.
+- **`read_R` gains or ties at all six layers,** most at L20 and L44.
+- **`write_R` doesn't move.** In both Qwen3s its gain sat where the motor band starts; Gemma's starts at L33 (§8), where
+  `write_R` is already 0.27 under either lens, and the layers just before it weren't run.
+
+**Limits.** Two Qwen3 models in full, and Gemma 4's base in part (the factoring and the census at six layers: no
+steering, Han shares or reading by eye); the lenses of record are refitted to the penultimate layer for every model. In
+the 1.7B some of `read_R`'s gain may be the language shift where a pole's drivers are English; the reads that turn
+legible are not that, and in the 8B `read_R` gains with no shift. The S-lens is unchanged (seeded at the embeddings); an
+S-lens seeded at layer 1 and read against each token's mean residual there was tested beside it and not adopted (its
+gains rest mostly on that basis, and the footprints of every S read would need it).
 
 ## Open questions
 

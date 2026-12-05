@@ -4,8 +4,10 @@ read through the whole-model lens's last block, the *composite* ``J_whole[n−2]
 through the last block's averaged map).
 
 - ``distance``: per layer and target, the Frobenius distance of the penultimate lens and of the composite from the
-  whole-model lens, relative to it. The composite at ``mid[n−1]`` is the whole-model lens's own (the last block's MLP
-  input lies past the penultimate target).
+  whole-model lens, relative to it; the same with each map's scale fitted out (the sine of the angle between the
+  flattened maps, ``min_c ‖c J − J_whole‖ / ‖J_whole‖``), since reads are scale-free and a model can scale its last
+  block's output (Gemma 4's ``layer_scalar``); and each map's size against the whole-model lens's. The composite at
+  ``mid[n−1]`` is the whole-model lens's own (the last block's MLP input lies past the penultimate target).
 - ``run <script> [args]``: a pipeline stage or check with the R-lens of record replaced by the composite
   (``NEURON_LENS_FITS=composite,<S fit>`` for the stages, the spec ``composite`` for ``causal_lens.py``'s lenses), so the
   catalog's tests score it as they score the two lenses (``08_reads.py``, ``reads_at_firings.py``, ``causal_lens.py
@@ -65,15 +67,22 @@ def distance(whole: str, pen: str) -> tuple[list[str], dict]:
         W, P = arch.lens(MODEL, f"R_{target}", whole), arch.lens(MODEL, f"R_{target}", pen)
         rows = []
         for l in range(len(comp[target])):
-            w = W[l].float()
-            rows.append({"layer": l, "pen": round(((P[l].float() - w).norm() / w.norm()).item(), 4),
-                         "composite": round(((comp[target][l] - w).norm() / w.norm()).item(), 4)})
+            w, row = W[l].float(), {"layer": l}
+            for k, j in (("pen", P[l].float()), ("composite", comp[target][l])):
+                cos = ((j * w).sum() / (j.norm() * w.norm())).item()
+                row |= {k: round(((j - w).norm() / w.norm()).item(), 4),
+                        f"{k}_sin": round(max(0.0, 1 - cos * cos) ** 0.5, 4),
+                        f"{k}_size": round((j.norm() / w.norm()).item(), 3)}
+            rows.append(row)
         out[target] = rows
-    lines = [(f"{MODEL}: distance from the whole-model R-lens ({whole}), ‖J − J_whole‖ / ‖J_whole‖ by layer, of the "
-              f"penultimate lens ({pen}) and of the composite (the penultimate lens through the whole lens's last block)")]
+    lines = [(f"{MODEL}: distance from the whole-model R-lens ({whole}) by layer, of the penultimate lens ({pen}) and "
+              f"of the composite (the penultimate lens through the whole lens's last block): ‖J − J_whole‖ / "
+              f"‖J_whole‖; sin, the same with the scale fitted out; size, ‖J‖ / ‖J_whole‖")]
     for target, rows in out.items():
-        lines += [f"{target} penultimate " + " ".join(f"{r['pen']:.3f}" for r in rows),
-                  f"{target} composite   " + " ".join(f"{r['composite']:.3f}" for r in rows)]
+        for k, name in (("pen", "penultimate"), ("composite", "composite")):
+            lines += [f"{target} {name:11s}      " + " ".join(f"{r[k]:.3f}" for r in rows),
+                      f"{target} {name:11s} sin  " + " ".join(f"{r[k + '_sin']:.3f}" for r in rows),
+                      f"{target} {name:11s} size " + " ".join(f"{r[k + '_size']:.3f}" for r in rows)]
     return lines, {"whole": whole, "pen": pen, **out}
 
 
