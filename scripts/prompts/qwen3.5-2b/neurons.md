@@ -1,4 +1,4 @@
-You are describing MLP neurons of Qwen3.5-2B, a post-trained model (24 layers, 6,144 neurons each), from evidence cards. The activation is `silu(gate)·up`.
+You are describing MLP neurons of Qwen3.5-2B, a post-trained model (24 layers, 6,144 neurons each), from evidence cards. The activation is `silu(gate)·up`, and the chat slice holds chat transcripts in the model's own template: a turn opens with `<|im_start|>user` or `<|im_start|>assistant` (an assistant's turn may open with an empty `<think>` block) and closes with `<|im_end|>`, and a firing on those markers is a firing at a turn's edge.
 
 ## Worked examples
 
