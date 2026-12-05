@@ -74,11 +74,11 @@ for an attention neuron: L3 a165 + is channel 165 of layer 3's output projection
   of its motor band's OV·R, so the floor alone doesn't hold the 2B's at zero. The uncorrected rate (p ≤ 0.05, 5% by
   chance) is the measure. OV·S, the early heads' write read, holds for 8% of the first band's heads (Qwen3-1.7B's 22%
   and Qwen3-8B's 20% under the same lenses), OV·R for 1-10% by band, 10% in the motor band (33% and 32%), and QK·S
-  names the attended token for 0-7% at every depth (5-22% and 16%). The pattern and the detectors read as Qwen3's do: a third of a head's firings
-  share a query or attended token for 11-35% of heads by band. A head's OV map is its mean over positions, which
-  averages its gate out, while its channels' value and write reads (above) keep the gate's split; so a Qwen3.5 head's
-  labels rest on its contexts, and its channels' reads carry what its own miss. The 2B's and 0.8B's bases, under the
-  2.x lenses, read the same (OV·R 16-17% in the last quarter).
+  names the attended token for 0-7% at every depth (5-22% and 16%). The pattern and the detectors read as Qwen3's do:
+  a third of a head's firings share a query or attended token for 11-35% of heads by band. A head's OV map is its mean
+  over positions, which averages its gate out, while its channels' value and write reads (above) keep the gate's
+  split; so a Qwen3.5 head's labels rest on its contexts, and its channels' reads carry what its own miss. The 2B's and
+  0.8B's bases, under the 2.x lenses, read the same (OV·R 16-17% in the last quarter).
 - **By eye** (four random firing poles per gated layer and two per sampled DeltaNet layer). Early gated channels read
   one topic on every side. L3 a165 + fires in gambling text (bet365, 博彩公司, 时时彩), and its value (`casino`,
   `betting`, `gambling`), gate (`casino`, `博彩`, `赌场`) and write (`gambling`, `赌博`, `wager`) all read gambling. L3
