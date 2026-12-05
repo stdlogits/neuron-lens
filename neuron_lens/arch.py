@@ -406,17 +406,17 @@ def logits(lm, hidden: torch.Tensor) -> torch.Tensor:
 
 @dataclass(frozen=True)
 class Plan:
-    """A model's reading plan (findings §8): which read a label card shows at each depth, and where its prompt's
-    lines change. The input edges were set by reading: two raters of different lineages rated each weight read's
-    coherence, blind to the lens, at 15-16 layers of each model (``checks/depth_reads.py``), and the plan takes the most
-    coherent. The write read is the R-lens's at every depth (it also predicts steering, §3, §19). The head lines follow
-    each model's census of head reads (§10, §11, §19); the next-word edge is Qwen3-8B's L21 at the same relative depth
-    in the other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's next-word edge comes from its census of reads at firings
-    (§8, ``checks/reads_at_firings.py``): the first layer where ``write_R`` names what follows the firings for over 10% of
-    poles (the same rule puts Qwen3-8B's at L23, two layers after the edge above); its head edges are the Qwen3 ladder's
-    at the same relative depth, and its census of heads finds their weight reads weak at every depth (§31), so its
-    cards take one head line throughout. ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's
-    are cut from the same edges."""
+    """A model's reading plan (findings §8): which read a label card shows at each depth, and where its prompt's lines
+    change. The input edges were set by reading: two raters of different lineages rated each weight read's coherence,
+    blind to the lens, at 15-16 layers of each model (``checks/depth_reads.py``), and the plan takes the most coherent.
+    The write read is the R-lens's at every depth (it also predicts steering, §3, §19). The head lines follow each
+    model's census of head reads (§10, §11, §19); the next-word edge is Qwen3-8B's L21 at the same relative depth in the
+    other Qwen3 sizes, and Gemma 4's L33 (§15). Qwen3.5's and OLMo 3's next-word edges come from their census of reads
+    at firings (§8, ``checks/reads_at_firings.py``): the first layer where ``write_R`` names what follows the firings
+    for over 10% of poles (the same rule puts Qwen3-8B's at L23, two layers after the edge above). OLMo 3's head edges
+    follow its census of head reads; Qwen3.5's are the Qwen3 ladder's at the same relative depth, and its census of
+    heads finds their weight reads weak at every depth (§31), so its cards take one head line throughout.
+    ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the same edges."""
     layers: int
     s_last: int  # the input read is the S-lens's through this layer (-1: at no depth)
     assoc_last: int  # then the R-lens's, with the line that it often names an associated concept, through this layer
@@ -450,6 +450,13 @@ PLANS = {
     # base's shape (OV·R past chance only late)
     "gemma-4-12b-it": Plan(48, s_last=10, assoc_last=30, write_edge=11, late=33, heads_early=13, heads_late=33,
                            heads_early_read="ov_R"),
+    # rated (Claude and Gemini, 16 layers, Pearson 0.84): read_S the more coherent through L7 (0.56-1.19 against
+    # 0.19-0.31; read_S_z ahead at L7, behind at L0) and level with read_R at L9-L10, where the census still names peak
+    # tokens with read_S for 42-62% of poles against 1-2%; read_R from L13, agreeing with the contexts for 25-50% of
+    # poles through L24 and 75-81% at L27-L29. write_R over 10% from L19 (0.07 at L18, 0.14 at L19); steering's median r
+    # passes 0.4 at L9 (0.24-0.38 at L1-L8). The heads' census: OV·S past p 0.05 for 25-44% of heads at L0-L5 and 3-22%
+    # after, OV·R for 22-59% from L18, QK·S highest at L24-L25
+    "olmo-3-7b-instruct": Plan(32, s_last=10, assoc_last=26, write_edge=9, late=19, heads_early=5, heads_late=24),
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 
@@ -467,8 +474,8 @@ def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     its line changes: sensory while the input read is the S-lens's, association while the R-lens's carries the
     association line, workspace after, and motor from where writes often name the next word. Motor holds where it
     starts first (Qwen3-1.7B's association line runs to L18 and its next-word writes from L16: no workspace band); a
-    model without an S-lens input read (Gemma 4 12B's base) has no sensory band. A model without a plan (Pythia, OLMo 3, Qwen3.5's
-    other sizes so far) gets quarters, named by their layers."""
+    model without an S-lens input read (Gemma 4 12B's base) has no sensory band. A model without a plan (Pythia, OLMo 3's
+    other checkpoints, Qwen3.5's other sizes so far) gets quarters, named by their layers."""
     p = plan(model_id)
     if p is None:
         n = text_config(model_id).num_hidden_layers
