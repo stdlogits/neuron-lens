@@ -27,7 +27,10 @@ scored.
 
 - ``value_S``, ``value_R``: the value row on the pole's sign, through the S-lens at the attention's input (L0: the
   embeddings) and the R-lens from there (from L1), names the tokens that drive the pole from the positions after them
-  (``drivers_sum``): the value is read at the positions the head attends to, which a firing doesn't record;
+  (``drivers_sum``);
+- ``value_S_looked``, ``value_R_looked``: the same reads name the token each top firing looked at (``17_firings.py``'s
+  ``src_pos``: the position with the largest share of the channel's mixed value), where the value reads; ``write_R_looked``:
+  the write promotes it (the channel copies what it reads, as a head's ``ov_copy``). Where the sources tables exist;
 - ``gate_S``: the gate row's own part (its head's shared direction out) names the peak tokens of the top firings, where
   the gate reads; ``gate_R``: its R-lens read names the pole's exact drivers at their own position (``drivers``);
 - ``write_R``, ``write_S``: the column through the R-lens from the MLP input promotes the tokens that follow the
@@ -102,7 +105,8 @@ CHUNK = 2048
 BANDS = tuple(arch.bands(MODEL))
 SIGNS, CENTRE = arch.signs(MODEL), arch.centred(MODEL)  # the poles; a LayerNorm's centring  # Qwen3-8B's five, else quarters
 TESTS = ("read_R", "read_S", "write_R", "write_S", "write_orth_R", "write_orth_S")
-ATTN_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S")
+ATTN_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S", "value_R_looked", "value_S_looked",
+              "write_R_looked")
 HEAD_TESTS = ("ov_R", "ov_copy", "ov_S", "qk_S")
 PATTERN = {"prev": 0.5, "self": 0.5, "induction": 0.3, "duplicate": 0.3}
 
@@ -158,8 +162,8 @@ def vocab(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
 
 def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
-    """A layer's poles' top firings from its ``acts`` table (padding where a pole has fewer): which fired, the kept
-    index of the token under each and of the token after it, and the near-silent and detector flags."""
+    """A layer's poles' top firings from its ``acts`` table (padding where a pole has fewer): which fired and in which
+    document, the kept index of the token under each and of the token after it, and the near-silent and detector flags."""
     tt = pq.read_table(table("acts", layer, site=site), columns=["top_doc", "top_pos", "top_val"])
     val, doc, pos = column(tt, "top_val").float(), column(tt, "top_doc").long(), column(tt, "top_pos").long()
     fired = val > 0
@@ -167,7 +171,8 @@ def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
     cur, nxt = firing_tokens(flat, start, doc, pos).long(), firing_tokens(flat, start, doc, pos, 1).long()
     acts = pq.read_table(table("acts", layer, site=site), columns=["act_top", "cur_mode", "next_mode"]).to_pydict()
     k_cur, k_nxt = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in (cur, nxt))
-    return {"cur": k_cur, "nxt": k_nxt, "ok_cur": fired & (k_cur >= 0), "ok_nxt": fired & (k_nxt >= 0),
+    return {"fired": fired, "doc": doc, "cur": k_cur, "nxt": k_nxt, "ok_cur": fired & (k_cur >= 0),
+            "ok_nxt": fired & (k_nxt >= 0),
             "silent": torch.tensor(acts["act_top"]) < SILENT, "cur_mode": torch.tensor(acts["cur_mode"]),
             "next_mode": torch.tensor(acts["next_mode"])}
 
@@ -289,12 +294,23 @@ def attn(dev) -> tuple[list[str], dict]:
                  "gate_S": mean_z(both(sg), emb, fr["cur"], fr["ok_cur"], perm),
                  "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm),
                  "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
+        src = neuron_table("sources", layer, site="attn")
+        looked = src.exists()
+        if looked:  # the token each top firing looked at
+            sp = column(pq.read_table(src, columns=["src_pos"]), "src_pos").long()
+            t = torch.where(sp >= 0, firing_tokens(flat, start, fr["doc"], sp.clamp_min(0)), -1).long()
+            k_look = torch.where(t >= 0, kidx[t.clamp_min(0)], -1)
+            ok_look = fr["fired"] & (k_look >= 0)
+            stats |= {"value_S_looked": mean_z(poled(sv), emb, k_look, ok_look, perm),
+                      "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm)}
         if layer:  # the read rows as vectors in the metric through the R-lens from the attention's input
             J, G = J_out[layer - 1].to(dev), metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2)
             rv, rg = (rms_norm_columns(transport(metric.to_vector(c, G).T, J), gamma, centre=CENTRE).T
                       for c in (u["value"], u["gate"]))
             stats |= {"value_R": mean_z(poled(rv), unembed, k_sum, k_sum >= 0, perm),
                       "gate_R": mean_z(both(rg), unembed, k_drv, k_drv >= 0, perm)}
+            if looked:
+                stats["value_R_looked"] = mean_z(poled(rv), unembed, k_look, ok_look, perm)
         del u, wd, r, K, sw, sv, sg
         row = detectors(layer, fr)
         score(stats, row, fr["silent"], unit_q, attn_neurons.grid_rows(MODEL, layer), 2 * W)
