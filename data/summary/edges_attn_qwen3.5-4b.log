@@ -1,0 +1,6 @@
+attention neuron edges, Qwen/Qwen3.5-4B: share of attention neuron poles with an edge, median top |cos|
+  mlp_to_attn_v    0.89   0.156
+  mlp_to_attn_g    0.86   0.128
+  attn_to_attn_v   0.86   0.148
+  attn_to_attn_g   0.80   0.127
+  attn_to_mlp      0.94   0.216
