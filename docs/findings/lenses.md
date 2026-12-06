@@ -304,11 +304,18 @@ every third layer, against the agreement of one fit's even and odd halves (two l
   DeltaNet layers (up to 0.010). The S-lens's largest step is L19's attention too (0.070 to 0.090; at 128 tokens 0.145
   to 0.185). This is consistent with a DeltaNet head's decaying state, which forgets within a short window, against
   softmax attention, which can reach any earlier token, so its averaged pattern keeps spreading as documents lengthen.
+- **Steering doesn't separate the two lengths in the 0.8B** (`data/summary/causal_lens_qwen3.5-0.8b.log`). Its
+  catalog, read again through its 128-token lenses, scores steering (§3) on the same poles and contexts as the 512-token
+  catalog: the logit lens's scores match to the digit. The lens of record's median correlation with the steered change
+  moves by at most 0.02 at 1× (lower at L0-L2) and 0.04 at 4× (L0, 0.40 to 0.36), and by less elsewhere. Its share of
+  poles whose write read predicts the steering is 0.14 at 1× and 0.13 at 4× at both lengths. The census of reads at
+  firings (§8) moves by at most 0.03 over all layers, for both neurons and attention neurons.
 
 **Limits.** Two models, from families that differ in vocabulary, width and training as well as in the mixer; one
-corpus, 1,000 documents; the neurons' raw write and read reads at every third layer. No causal test (steering, §3) ran
-at either length, so this measures how far a lens moves, not which length reads better. A lens averages the model's
-derivatives over the documents it is given, and the length is part of that choice.
+corpus, 1,000 documents; the neurons' raw write and read reads at every third layer. The causal test ran at both
+lengths only for the 0.8B, whose lens moves least, so for the softmax model this measures how far a lens moves, not
+which length reads better. A lens averages the model's derivatives over the documents it is given, and the length is
+part of that choice.
 
 ## Open questions
 

@@ -15,7 +15,7 @@ through the last block's averaged map).
 - ``han --roots <a>,<b>``: the share of Han characters in the top 16 of each R read in two catalogs' ``neurons/reads``
   tables (each root a data directory), by layer, against their share of the kept tokens.
 
-``--whole`` names the whole-model fit (``data/fits/<stem>.pt``, default ``r-<model>-L<n>-dclm<tag>``; ``hub`` for the
+``--whole`` names the whole-model fit (``data/fits/<stem>.pt``, default ``r-<model>-L<n>-dclm``; ``hub`` for the
 2.x release) and ``--pen`` the penultimate one (default the lens of record, ``arch.fits``). ``distance`` and ``han`` write
 ``data/summary/lens_ends_<model>.{json,log}`` (each part its own keys).
 
