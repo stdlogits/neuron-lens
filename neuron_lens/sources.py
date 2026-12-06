@@ -38,8 +38,9 @@ the LayerNorm's bias). With it the shares still sum to 1. An ungated activation 
 identity rule; no half rule), and in a parallel block (GPT-NeoX's) a layer's MLP reads its input, so its heads' sources
 are the earlier layers'. Where the norms are LayerNorms, the reads are centred and the scale is ``1 / std``.
 """
+import functools
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 
@@ -53,6 +54,7 @@ from neuron_lens.catalog import (
     N_CONTEXTS,
     TOP,
     column,
+    context,
     expert_keys,
     fixed,
     head_keys,
@@ -61,6 +63,7 @@ from neuron_lens.catalog import (
     neuron_dtype,
     neuron_keys,
     neuron_table,
+    tokenizer,
 )
 from neuron_lens.firings import firing_plan
 from neuron_lens.rules import attention, is_centred, mlp_act, norm_eps, norm_weight
@@ -1322,22 +1325,32 @@ class AttnSources(HeadSources):
 
     Each read is one row of the residual entering the layer, weighted by position, so a document's firings split
     together, in one pass over the layers upstream (``split_rows``); a source's part in each upstream head is also kept by
-    attention neuron (``driven_attn``), as the neurons' and heads' tables keep it."""
+    attention neuron (``driven_attn``), as the neurons' and heads' tables keep it.
+
+    **Looked at**, at every top firing (the documents holding the first ``N_CONTEXTS`` are nearly all of them): the
+    position whose residual gives the largest part of the channel's mixed value, ``w_v[s] · (r_v · y_s)`` (the value's
+    shares, which sum to 1), past the document's first (a sink's, as a head's ``src_pos``); the firing's own position
+    when the channel carries its own token (DeltaNet's ``β (k·q) v_t`` term, the convolution's window). A head's
+    ``src_pos`` is where its pattern peaks; an attention neuron's weighs the pattern by what each position's value puts
+    on its channel."""
     channels = ("v", "g")
 
     def __init__(self, stack, dev, positions: int, layers: list[int]):
         self.setup(stack, dev, positions)
         self.W = W = self.flow.attn_width
         plans = []
-        for l in layers:
+        for l in layers:  # every top firing, with its rank: the first N_CONTEXTS are split into sources
             t = pq.read_table(neuron_table("acts", l, site="attn"), columns=["top_doc", "top_pos", "top_val"])
-            d, p, r = firing_plan(column(t, "top_doc", N_CONTEXTS).long(), column(t, "top_pos", N_CONTEXTS).long(),
-                                  column(t, "top_val", N_CONTEXTS))
-            plans.append((d, p, r.long() + l * 2 * W))
-        doc, pos, row = (torch.cat(x) for x in zip(*plans))
+            r, k = (column(t, "top_val") > 0).nonzero(as_tuple=True)
+            plans.append((column(t, "top_doc").long()[r, k], column(t, "top_pos").long()[r, k], r + l * 2 * W, k))
+        doc, pos, row, rank = (torch.cat(x) for x in zip(*plans))
         order = doc.argsort(stable=True)
-        self.doc, self.pos, self.row = doc[order], pos[order], row[order]
+        self.doc, self.pos, self.row, self.rank = doc[order], pos[order], row[order], rank[order]
         self.accumulators(2 * W)
+        self.src_pos = torch.full((self.L * 2 * W, TOP), -1, dtype=torch.int32)
+        self.src_share = torch.full((self.L * 2 * W, TOP), float("nan"))
+        self.looked = torch.zeros(self.L, 4, device=dev)  # per layer: firings, at their own position, 1-3 back, shares' sum
+        self.docs = None
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])  # [L + 1]: the scalars' products up to a layer
 
     def neuron_reads(self, M: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
@@ -1447,8 +1460,9 @@ class AttnSources(HeadSources):
         """The documents holding a firing, ``batch_docs`` at a time (padded at the end, which no earlier position sees)."""
         cap, W2, dev = {}, 2 * self.W, self.dev
         hooks = self.input_hooks(cap, lambda h: h)
+        self.docs = docs
         keep = self.doc < len(docs)
-        doc, pos, row = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long()
+        doc, pos, row, rank = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long(), self.rank[keep]
         uniq = doc.unique_consecutive()
         t0 = time.perf_counter()
         for i in range(0, len(uniq), batch_docs):
@@ -1465,11 +1479,12 @@ class AttnSources(HeadSources):
                 restore_fp32(self.stack)
             lo, hi = int(torch.searchsorted(doc, ds[0])), int(torch.searchsorted(doc, ds[-1], right=True))
             fb = torch.searchsorted(ds, doc[lo:hi]).to(dev)  # each firing's document in the batch
-            ft, fr = pos[lo:hi].to(dev), row[lo:hi].to(dev)
+            ft, fr, fk = pos[lo:hi].to(dev), row[lo:hi].to(dev), rank[lo:hi].to(dev)
             fM = fr // W2
             order = fM.argsort(stable=True)
-            fb, ft, fr, fM = fb[order], ft[order], fr[order], fM[order]
-            R, Wt, own, wts, Ms, ch, fi, db = [], [], [], [], [], [], [], []
+            fb, ft, fr, fM, fk = fb[order], ft[order], fr[order], fM[order], fk[order]
+            split = fk < N_CONTEXTS  # the firings split into sources; every one gets its looked-at position
+            R, Wt, own, wts, Ms, ch, fi, db, seen = [], [], [], [], [], [], [], [], []
             for m in fM.unique().tolist():
                 at_m = (fM == m).nonzero().squeeze(1)
                 with fp32_layer(self.stack, m):  # each layer upcast once a batch
@@ -1477,11 +1492,30 @@ class AttnSources(HeadSources):
                         idx = at_m[fb[at_m] == b]
                         y = cap["y", m][b, :lens[b]]
                         reads = self.neuron_reads(m, fr[idx] % W2, ft[idx], y, self.input_scale(y, m))
+                        r_v, w_v = reads["v"][:2]
+                        part = w_v * (r_v @ y.T)  # [F, T]: each position's share of the channel's mixed value
+                        part[:, 0] = torch.where(ft[idx] > 0, -torch.inf, part[:, 0])  # past the first, as a head's
+                        at = part.argmax(1)
+                        seen.append((idx, at, part.gather(1, at[:, None])[:, 0]))
+                        back = ft[idx] - at
+                        self.looked[m] += torch.stack([torch.ones_like(back), back == 0, (back > 0) & (back <= 3), seen[-1][2]], 1).float().sum(0)
+                        keep = split[idx]
+                        if not keep.any():
+                            continue
+                        idx = idx[keep]
                         for c, (rr, ww, oo, wt) in enumerate(reads.values()):  # per layer, each channel's rows: sorted by layer
+                            rr, ww, oo, wt = rr[keep], ww[keep], oo[keep], wt[keep]
                             R.append(rr), Wt.append(torch.nn.functional.pad(ww, (0, T - lens[b]))), own.append(oo), wts.append(wt)
                             fi.append(idx), Ms.append(torch.full_like(idx, m)), ch.append(torch.full_like(idx, c))
                             db.append(torch.full_like(idx, b))
-            R, Wt, own, wts, Ms, ch, fi, db = (torch.cat(x) for x in (R, Wt, own, wts, Ms, ch, fi, db))
+            idx, at, sh = (torch.cat(x) for x in zip(*seen))
+            self.src_pos[fr[idx].cpu(), fk[idx].cpu()] = at.int().cpu()
+            self.src_share[fr[idx].cpu(), fk[idx].cpu()] = sh.float().cpu()
+            if not R:
+                continue
+            fb, ft, fr, fM = fb[split], ft[split], fr[split], fM[split]  # from here, the split firings alone
+            fi = torch.searchsorted(split.nonzero().squeeze(1), torch.cat(fi))  # their indices among them
+            R, Wt, own, wts, Ms, ch, db = (torch.cat(x) for x in (R, Wt, own, wts, Ms, ch, db))
             s = self.split_rows(cap, Ms, R, Wt, db, (fM, fb, ft))
             total = s["emb"] + s["const"] + own + s["heads"].sum(1) + s["neurons"]
             rows, Mc = fr[fi].cpu(), Ms.cpu()
@@ -1511,4 +1545,31 @@ class AttnSources(HeadSources):
             x.remove()
 
     def table(self, layer: int) -> dict:
-        return neuron_keys(layer, self.W, site="attn") | self.columns([layer])
+        """A layer's rows: the sources' columns (``columns``), and what each top firing looked at: ``src_pos`` and
+        ``src_share`` (``[TOP]``, as the acts table's ``top_doc``; −1 and NaN where none), ``src_tokens`` (the most common
+        tokens there) and ``src_contexts`` (``contexts`` with the looked-at token in ``⟪ ⟫``, as a head's)."""
+        lo, hi = layer * self.per_layer, (layer + 1) * self.per_layer
+        sp = self.src_pos[lo:hi].long()
+        cols = neuron_keys(layer, self.W, site="attn") | self.columns([layer])
+        cols["src_pos"], cols["src_share"] = fixed(sp.int()), fixed(self.src_share[lo:hi])
+        t = pq.read_table(neuron_table("acts", layer, site="attn"), columns=["top_doc", "top_pos"])
+        doc, pos, docs = column(t, "top_doc").long(), column(t, "top_pos").long(), self.docs or []
+        tok = tokenizer()
+        dec = functools.cache(lambda i: tok.decode([i]))
+        doc, pos, sp = doc.tolist(), pos.tolist(), sp.tolist()
+        cols["src_tokens"] = pa.array([" | ".join(f"{dec(x)!r}×{c}" for x, c in Counter(
+            int(docs[d][s_]) for d, s_ in zip(dr, sr) if s_ >= 0).most_common(5)) for dr, sr in zip(doc, sp)])
+        cols["src_contexts"] = pa.array([" ‖ ".join(context(tok, docs[d], p, s_ if s_ >= 0 else None)
+                                                    for d, p, s_ in zip(dr[:N_CONTEXTS], pr[:N_CONTEXTS], sr[:N_CONTEXTS]) if 0 <= d < len(docs))
+                                         for dr, pr, sr in zip(doc, pos, sp)])
+        return cols
+
+    def summary(self) -> dict:
+        """``HeadSources.summary``, and per layer what its top firings looked at (``looked``): how many, the share at
+        their own position (``own``) and 1-3 back (``near``, a DeltaNet convolution's window), and the looked-at
+        position's mean share of the channel's mixed value (``share``)."""
+        out, lk = super().summary(), self.looked.cpu().double()
+        for M in out:
+            n = float(lk[M, 0])
+            out[M]["looked"] = {"n": int(n), **{k: float(lk[M, i]) / max(n, 1) for i, k in ((1, "own"), (2, "near"), (3, "share"))}}
+        return out

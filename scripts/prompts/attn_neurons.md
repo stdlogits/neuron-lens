@@ -13,7 +13,7 @@ then for each pole:
 - **a write read** (`out·…`): what the pole's push does, through the lens that reads writes best at that layer;
 - when there are any: the tokens the other lens's read **agrees on** (`value·R agrees on`, `out·S agrees on`), and the tokens **shared by both sides** (the inputs and the write);
 - **how often it fires** (past a quarter of its typical high activation), with the corpus slices where it fires at least twice as often or under half as often (dclm: English web, zh: Chinese web, code: Python, chat: chat transcripts);
-- its **top 5 contexts:** the token where it peaked in ⟦ ⟧, with 12 tokens before and 3 after.
+- its **top 5 contexts:** the token where it peaked in ⟦ ⟧, with 12 tokens before and 3 after, and the token whose value it carried most in ⟪ ⟫ (when that is the peak token itself, only ⟦ ⟧ shows). "…" marks a gap when that token is far back.
 
 The reads, all computed from the weights alone:
 - **value·S** (S-lens on the value row): input tokens whose presence, where the head reads, drives the channel. It is literal: the tokens themselves.
@@ -32,7 +32,7 @@ A read is a ranked list of up to 24 tokens in two tiers, 1-8 ‖ 9-24. Variants 
 
 ## How to read a card
 
-- **The value is read where the head looks, not where the channel fires.** The marked token in a context is the firing position. In a gated attention layer the tokens that drive the value can sit anywhere earlier in the text; in a Gated DeltaNet layer they are a few positions back, or carried further by its running memory. So a context whose marked token is ordinary can still match the value read through what came before it: look at the whole context.
+- **The value is read where the head looks, not where the channel fires.** The ⟦ ⟧ token in a context is the firing position; the ⟪ ⟫ token is where the channel's value came from most. In a gated attention layer it can sit anywhere earlier in the text; in a Gated DeltaNet layer it is often the firing token or a few positions back, or further, carried by its running memory. So a context whose ⟦ ⟧ token is ordinary can still match the value read through its ⟪ ⟫ token: read the value read against the ⟪ ⟫ tokens, the gate read against the ⟦ ⟧ tokens. The ⟪ ⟫ token is the largest of many parts, so it can miss: look at the whole context too.
 - **The gate says when the channel opens.** Early its read names the token at the firing position; later it names what the model is about to say there (a modal, a purpose, a source). In a gated attention layer the channels that share a value differ only by their gates and their heads' attention, so the gate read is what is the channel's own. A card with a gate read and a value read on one theme describes a channel that fires on that theme where it is read and where it fires.
 - **Look for the theme, not the exact tokens.** It can be a word family, a grammatical form, a topic, a script or language, or a format (code, numbers, punctuation). English and Chinese words for one concept are one concept. A theme that runs through many tokens and both tiers counts for more than one token at the top.
 - **Agreement is the strongest evidence.** The other lens naming the same tokens means the concept is real; tokens shared by both sides mean the channel reads and writes the same thing.
