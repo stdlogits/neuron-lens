@@ -3,24 +3,35 @@
 write read a card shows at each depth, and what its prompt says about them).
 
 ``deck``: for ``N_LAYERS`` layers spread over the model's depth, ``PER_LAYER`` random poles each that fire (``act_top`` at
-least ``SILENT``) and aren't a faint shadow of their partner. Per pole, its top contexts and the eight weight reads as a
-label card shows them (the first 24 tokens, raw reads without the layer's hub tokens, variants merged): the four input
-reads (``read_S``, ``read_S_z``, ``read_R``, ``read_R_z``) shuffled and named I1-I4, the four write reads (``write_R``,
-``write_R_z``, ``write_S``, ``write_S_z``) shuffled and named O1-O4. Poles are shuffled too and named P001..., so a rater
-sees neither the model, the layer nor the lens. ``data/checks/depth_reads/<model>/<round>/deck.md`` is the rater's file;
-the answers, ``key.json``, are kept apart in ``data/summary/depth_reads/<model>/<round>/``, where the ratings go too. ``--layers`` picks the layers instead (a later round, at the depths where the
-first one left the choice open), ``--round`` names the round (``r1`` by default).
+least ``SILENT``) and aren't a faint shadow of their partner. Per pole, its top contexts and its weight reads as a label
+card shows them (the first 24 tokens, raw reads without the layer's hub tokens, variants merged), the input reads
+shuffled and named I1..., the write reads O1..., per site (``READS``):
 
-Raters (fresh agents, each its own deck pass, the instructions in ``RATER``; for the plans of record a Claude Opus
-subagent and Codex, two rounds a model) write one JSON line per pole to the round's ``ratings_<rater>.jsonl``: each list's coherence (2 a clear, specific theme; 1 a loose or partial one; 0 none) and, for
+- neurons (``--site mlp``): ``read_S``, ``read_S_z``, ``read_R``, ``read_R_z`` in, ``write_R``, ``write_R_z``,
+  ``write_S``, ``write_S_z`` out;
+- attention neurons (``--site attn``, findings §31): ``value_S``, ``value_R``, ``gate_S``, ``gate_R`` in (the gate's own
+  part, the same list on both poles of a channel), ``write_R``, ``write_S`` out. The value and the gate read different
+  positions (the attended ones and the unit's own), so each is read apart, as a neuron's ``â ± b̂`` is the extreme
+  direction of two reads of one vector; the raw reads alone, since the question is which lens and which side.
+
+Poles are shuffled too and named P001..., so a rater sees neither the layer nor the lens.
+``data/checks/depth_reads/<model>/<round>/deck.md`` is the rater's file (attention neurons':
+``<model>/attn_neurons/<round>/``); the answers, ``key.json``, are kept apart under ``data/summary/depth_reads/`` at the
+same path, where the ratings go too. ``--layers`` picks the layers instead (a later round, at the depths where the first
+one left the choice open), ``--round`` names the round (``r1`` by default).
+
+Raters (fresh agents, each its own deck pass, the instructions in the deck's head, ``rater``; for the plans of record a
+Claude Opus subagent and Codex or Gemini, two rounds a model) write one JSON line per pole to the round's
+``ratings_<rater>.jsonl``: each list's coherence (2 a clear, specific theme; 1 a loose or partial one; 0 none) and, for
 input lists, whether that theme agrees with where the contexts show the pole firing (1 or 0).
 
-``score``: per sampled layer and read, over every round, the mean coherence and agreement over raters and poles, the raters'
-agreement with each other, and the census beside them, into ``data/summary/depth_reads_<model>.{json,log}``. These are readings of a
-sample (8 poles a layer), a qualitative check on the census, not a measurement of every pole.
+``score``: per sampled layer and read, over every round, the mean coherence and agreement over raters and poles, the
+raters' agreement with each other, and the census beside them, into ``data/summary/depth_reads_<model>.{json,log}``
+(attention neurons': ``depth_reads_attn_<model>``). These are readings of a sample (8 poles a layer), a qualitative
+check on the census, not a measurement of every pole.
 
-    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py deck [--layers 3,6,8 --round r2]
-    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py score
+    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py deck [--site attn] [--layers 3,6,8 --round r2]
+    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py score [--site attn]
 """
 import argparse
 import collections
@@ -31,7 +42,7 @@ import statistics
 from pathlib import Path
 
 from neuron_lens import arch
-from neuron_lens.catalog import MODEL, N_CONTEXTS, load_layer, tokenizer
+from neuron_lens.catalog import MODEL, N_CONTEXTS, SITES, load_layer, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
 spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parents[1] / "10_labels.py")
@@ -41,13 +52,38 @@ spec.loader.exec_module(lb)
 STEM = arch.stem(MODEL)
 L = arch.text_config(MODEL).num_hidden_layers
 N_LAYERS, PER_LAYER, SHOW = 8, 8, 24
-INS = ("read_S", "read_S_z", "read_R", "read_R_z")
-OUTS = ("write_R", "write_R_z", "write_S", "write_S_z")
-DECKS = DATA / "checks" / "depth_reads" / STEM  # what raters read
-OUT = SUMMARY / "depth_reads" / STEM  # the keys and the ratings
-RATER = """You are rating word lists read from the weights of neurons in a language model, one neuron "pole" at a time.
+READS = {  # site -> (input reads, write reads)
+    "mlp": (("read_S", "read_S_z", "read_R", "read_R_z"), ("write_R", "write_R_z", "write_S", "write_S_z")),
+    "attn": (("value_S", "value_R", "gate_S", "gate_R"), ("write_R", "write_S")),
+}
+CENSUS = {"mlp": "neurons", "attn": "attn"}  # the site's part of reads_at_firings_<model>.json
+WORDS = {2: "two", 4: "four"}
+
+
+def decks(site: str) -> Path:
+    """What raters read."""
+    return DATA / "checks" / "depth_reads" / STEM / ("" if site == "mlp" else SITES[site])
+
+
+def answers(site: str) -> Path:
+    """The keys and the ratings."""
+    return SUMMARY / "depth_reads" / STEM / ("" if site == "mlp" else SITES[site])
+
+
+def rater(site: str) -> str:
+    """The rater's instructions, at the head of the deck."""
+    ins, outs = READS[site]
+    i, o = len(ins), len(outs)
+    unit = ('neurons in a language model, one neuron "pole" at a time.' if site == "mlp" else
+            'units in a language model, one unit "pole" at a time. Each unit is a channel of an attention\n'
+            "layer's output: it reads text at the earlier positions its attention looks back to, and at its own position.")
+    where = ("the marked token, the word it belongs to, the words just after it, or what the context is about" if site == "mlp"
+             else "the marked token, the word it belongs to, the words just before or after it, earlier text it may\n"
+                  "look back to, or what the context is about")
+    example = ", ".join(['"pole": "P001"'] + [f'"I{j}": [c, a]' for j in range(1, i + 1)] + [f'"O{j}": c' for j in range(1, o + 1)])
+    return f"""You are rating word lists read from the weights of {unit}
 Each pole shows its top contexts (the token where it fired most is in ⟦ ⟧, with the text around it), then
-four input-side lists (I1-I4: what drives the pole) and four output-side lists (O1-O4: what the pole's output
+{WORDS[i]} input-side lists (I1-I{i}: what drives the pole) and {WORDS[o]} output-side lists (O1-O{o}: what the pole's output
 pushes the model toward). Each list is up to 24 tokens, ranked, in tiers (1-8 ‖ 9-24); ×n merges variants.
 The lists come from different methods, shuffled per pole; nothing tells you which is which, and none is the
 right answer by default.
@@ -59,12 +95,12 @@ For every list, rate coherence:
 - 0: no theme (noise, fragments, unrelated tokens).
 English and Chinese words for one concept count as one theme.
 
-For input lists (I1-I4) only, also rate agreement with the contexts: 1 if the list's theme matches where the
-pole fires: the marked token, the word it belongs to, the words just after it, or what the context is about;
-0 otherwise (or if the list has no theme).
+For input lists (I1-I{i}) only, also rate agreement with the contexts: 1 if the list's theme matches where the
+pole fires: {where}; 0 otherwise (or if the list has no theme).
 
-Judge each list on its own. Rate every pole. Output exactly one JSON object per pole, one per line, nothing else:
-{"pole": "P001", "I1": [coherence, agreement], "I2": [c, a], "I3": [c, a], "I4": [c, a], "O1": c, "O2": c, "O3": c, "O4": c}
+Judge each list on its own. Rate every pole. Output exactly one JSON object per pole, one per line, nothing else
+(c: coherence, a: agreement):
+{{{example}}}
 """
 
 
@@ -72,6 +108,7 @@ def deck(args) -> None:
     rng = random.Random(args.seed)
     tok = tokenizer()
     cache = {}
+    INS, OUTS = READS[args.site]
 
     def dec(i: int) -> str:
         if i not in cache:
@@ -83,7 +120,7 @@ def deck(args) -> None:
               else sorted({round(i * (L - 1) / (N_LAYERS - 1)) for i in range(N_LAYERS)}))
     poles = []
     for layer in layers:
-        t = load_layer(layer)
+        t = load_layer(layer, site=args.site)
         f = t.num_rows // 2
         hub = {}
         for b in INS + OUTS:
@@ -100,14 +137,14 @@ def deck(args) -> None:
                 ok.append(i)
         for i in rng.sample(ok, min(PER_LAYER, len(ok))):
             r = rows[i]
-            lists = {b: lb.grouped([dec(x) for x in r[b + "_ids"] if x not in hub[b]][:SHOW])[0] for b in INS + OUTS}
+            lists = {b: lb.grouped([dec(x) for x in r[b + "_ids"] if x >= 0 and x not in hub[b]][:SHOW])[0] for b in INS + OUTS}
             poles.append({"layer": layer, "neuron": i % f, "pole": 1 if i < f else -1,
                           "contexts": str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS], "lists": lists})
     rng.shuffle(poles)
-    out, deck_dir = OUT / args.round, DECKS / args.round
+    out, deck_dir = answers(args.site) / args.round, decks(args.site) / args.round
     out.mkdir(parents=True, exist_ok=True)
     deck_dir.mkdir(parents=True, exist_ok=True)
-    lines, key = ["# Rating deck", "", RATER], {}
+    lines, key = ["# Rating deck", "", rater(args.site)], {}
     for k, p in enumerate(poles, 1):
         pid = f"P{k:03d}"
         ins, outs = list(INS), list(OUTS)
@@ -119,13 +156,15 @@ def deck(args) -> None:
         lines += [f"I{j + 1}: {p['lists'][b] or '(empty)'}" for j, b in enumerate(ins)]
         lines += [f"O{j + 1}: {p['lists'][b] or '(empty)'}" for j, b in enumerate(outs)]
     (deck_dir / "deck.md").write_text("\n".join(lines) + "\n")
-    (out / "key.json").write_text(json.dumps({"model": MODEL, "layers": layers, "poles": key}, indent=1))
+    (out / "key.json").write_text(json.dumps({"model": MODEL, "site": args.site, "layers": layers, "poles": key}, indent=1))
     print(f"{len(poles)} poles from layers {layers} -> {deck_dir / 'deck.md'}; key in {out}")
 
 
 def score(args) -> None:
+    INS, OUTS = READS[args.site]
+    slots = [f"I{j}" for j in range(1, len(INS) + 1)] + [f"O{j}" for j in range(1, len(OUTS) + 1)]
     key, raters = {"layers": set(), "poles": {}}, collections.defaultdict(list)  # every round's poles, as round/pole
-    for rd in sorted(p.parent for p in OUT.glob("*/key.json")):
+    for rd in sorted(p.parent for p in answers(args.site).glob("*/key.json")):
         k = json.loads((rd / "key.json").read_text())
         key["layers"] |= set(k["layers"])
         key["poles"] |= {f"{rd.name}/{pid}": v for pid, v in k["poles"].items()}
@@ -133,7 +172,7 @@ def score(args) -> None:
             raters[p.stem.removeprefix("ratings_")] += [r | {"pole": f"{rd.name}/{r.get('pole')}"}
                                                         for r in map(json.loads, filter(str.strip, p.read_text().splitlines()))]
     key["layers"] = sorted(key["layers"])
-    census = {r["layer"]: r for r in json.loads((SUMMARY / f"reads_at_firings_{STEM}.json").read_text())["neurons"]["layers"]}
+    census = {r["layer"]: r for r in json.loads((SUMMARY / f"reads_at_firings_{STEM}.json").read_text())[CENSUS[args.site]]["layers"]}
     coh, agr = collections.defaultdict(list), collections.defaultdict(list)  # (layer, read) -> values
     per_rater = collections.defaultdict(dict)  # rater -> (pole, slot) -> coherence
     for name, rows in raters.items():
@@ -141,7 +180,7 @@ def score(args) -> None:
             k = key["poles"].get(r.get("pole"))
             if not k:
                 continue
-            for slot in [f"I{j}" for j in range(1, 5)] + [f"O{j}" for j in range(1, 5)]:
+            for slot in slots:
                 v = r.get(slot)
                 if v is None:
                     continue
@@ -159,14 +198,16 @@ def score(args) -> None:
                 x, y = [per_rater[a][s] for s in both], [per_rater[b][s] for s in both]
                 pairs.append({"raters": [a, b], "lists": len(both), "pearson": statistics.correlation(x, y),
                               "exact": sum(u == v for u, v in zip(x, y)) / len(both)})
-    out = {"model": MODEL, "raters": names, "agreement": pairs, "layers": []}
-    log = [f"depth_reads, {MODEL}: raters {', '.join(names)}; per layer, each read's mean coherence (0-2) and, for input reads, "
-           "agreement with the contexts (0-1), over raters and poles; the census (reads_at_firings net shares of firing poles) beside", ""]
+    out = {"model": MODEL, "site": args.site, "raters": names, "agreement": pairs, "layers": []}
+    unit = "neurons" if args.site == "mlp" else "attention neurons"
+    log = [f"depth_reads, {unit}, {MODEL}: raters {', '.join(names)}; per layer, each read's mean coherence (0-2) and, for input "
+           "reads, agreement with the contexts (0-1), over raters and poles; the census (reads_at_firings net shares of firing "
+           "poles) beside", ""]
     for p in pairs:
         log.append(f"raters {p['raters'][0]} / {p['raters'][1]}: {p['lists']} lists, Pearson {p['pearson']:.2f}, same score {p['exact']:.0%}")
     log.append("")
     log.append("layer  " + "  ".join(f"{b:>15}" for b in INS) + " | " + "  ".join(f"{b:>10}" for b in OUTS)
-               + " | census in·S in·R out·R out·S")
+               + " | census " + " ".join(INS + OUTS))
     for layer in key["layers"]:
         row = {"layer": layer}
         cells_in = []
@@ -181,18 +222,21 @@ def score(args) -> None:
             cells_out.append(f"{row[b]['coherence']:.2f}" if c else "-")
         cr = census.get(layer, {})
         fire = max(1e-9, 1 - cr.get("silent", 0))
-        row["census"] = {k: cr.get(f"{k}_net", 0) / fire for k in ("read_S", "read_R", "write_R", "write_S")}
+        tested = [b for b in INS + OUTS if not b.endswith("_z")]
+        row["census"] = {k: cr.get(f"{k}_net", 0) / fire for k in tested}
         out["layers"].append(row)
         log.append(f"L{layer:<5}" + "  ".join(f"{x:>15}" for x in cells_in) + " | " + "  ".join(f"{x:>10}" for x in cells_out)
-                   + " | " + " ".join(f"{row['census'][k]:.2f}" for k in ("read_S", "read_R", "write_R", "write_S")))
-    (SUMMARY / f"depth_reads_{STEM}.json").write_text(json.dumps(out, indent=1))
-    (SUMMARY / f"depth_reads_{STEM}.log").write_text("\n".join(log) + "\n")
+                   + " | " + " ".join(f"{row['census'][k]:.2f}" for k in tested))
+    stem = f"depth_reads_{STEM}" if args.site == "mlp" else f"depth_reads_attn_{STEM}"
+    (SUMMARY / f"{stem}.json").write_text(json.dumps(out, indent=1))
+    (SUMMARY / f"{stem}.log").write_text("\n".join(log) + "\n")
     print("\n".join(log))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("deck", "score"))
+    ap.add_argument("--site", default="mlp", choices=tuple(READS), help="attn: a gated attention's neurons")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--layers", default=None, help="deck: these layers (comma-separated), not N_LAYERS spread over the depth")
     ap.add_argument("--round", default="r1", help="deck: the round's name, its folder under the model's")
