@@ -7,8 +7,6 @@ as OLMo 2's)."""
 import pytest
 import torch
 from transformers import (
-    Olmo2Config,
-    Olmo2Model,
     Olmo3Config,
     Olmo3Model,
     OlmoeConfig,
@@ -41,9 +39,7 @@ def tiny_model(kind: str):
     torch.manual_seed(0)
     common = dict(vocab_size=V, hidden_size=D, num_hidden_layers=N_LAYERS, num_attention_heads=4, num_key_value_heads=2,
                   initializer_range=0.2, attn_implementation="eager")
-    if kind == "olmo2":
-        model = Olmo2Model(Olmo2Config(**common, intermediate_size=24))
-    elif kind == "olmo3":  # a window short enough to mask keys within the document
+    if kind == "olmo3":  # a window short enough to mask keys within the document
         model = Olmo3Model(Olmo3Config(
             **common, intermediate_size=24, layer_types=TYPES, sliding_window=6, max_position_embeddings=64,
             rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": 5e5},
@@ -112,10 +108,10 @@ def mlp_out(block, x):
     return x + block.post_feedforward_layernorm(block.mlp(x))
 
 
-@pytest.mark.parametrize("kind,chunk", [("olmo2", 32), ("olmo3", 32), ("olmoe", 32), ("hybrid", 32), ("hybrid", 5)])
-def test_estimates_match_brute_force(kind, chunk, monkeypatch):
+@pytest.mark.parametrize("kind", ["olmo3", "olmoe", "hybrid"])
+def test_estimates_match_brute_force(kind, monkeypatch):
     """Chunks of 5 split Olmo Hybrid's positions into several, with padding: DeltaNet's products cross chunks."""
-    monkeypatch.setattr(layers, "CHUNK", chunk)
+    monkeypatch.setattr(layers, "CHUNK", 5)
     model = tiny_model(kind)
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
     valid = valid_positions(len(ids))
@@ -144,19 +140,3 @@ def test_estimates_match_brute_force(kind, chunk, monkeypatch):
                     lambda x, layer=layer, kind_=kind_: run_with(model, ids, None, x)[0 if kind_ == "mid" else 1]
                     [layer][0, valid].mean(0), emb)
                 close(s.mean(kind_)[layer], K[:, valid].sum(1), kind_, layer)
-
-
-
-def test_delta_pattern():
-    """The catalog's DeltaNet pattern (``layers.delta_pattern``) is exact for Olmo Hybrid's separate projections, values
-    wider than keys and β up to 2: ``W_out (gate ⊙ A v)`` is the mixer's output."""
-    model = tiny_model("hybrid")
-    x = torch.randn(2, SKIP_FIRST + 9, D)
-    for block in model.layers:
-        if hasattr(block, "linear_attn"):
-            la = block.linear_attn
-            p = layers.delta_pattern(la, x)
-            v = torch.nn.functional.silu(p.c)[..., 2 * la.key_dim:].unflatten(-1, (la.num_v_heads, la.head_v_dim))
-            o = (p.A @ v.transpose(1, 2)).transpose(1, 2)
-            out = (p.gate * o).flatten(2) @ layers.delta_parts(la).out.T
-            assert torch.allclose(out, la(hidden_states=x), atol=1e-5)

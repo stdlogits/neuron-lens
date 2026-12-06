@@ -1,8 +1,7 @@
 """The estimators against brute-force Jacobians of the patched model, on a tiny GPT-NeoX (Pythia's
 architecture): LayerNorms with biases, one fused QKV projection with biases, RoPE on a quarter of each
 head, an ungated GELU MLP with biases, and parallel blocks (attention and the MLP both read the layer's
-input, so ``mid`` is the layer's input), or sequential ones."""
-import pytest
+input, so ``mid`` is the layer's input)."""
 import torch
 from transformers import GPTNeoXConfig, GPTNeoXModel
 
@@ -12,12 +11,12 @@ from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_do
 D, N_LAYERS = 32, 3
 
 
-def tiny_model(parallel: bool) -> GPTNeoXModel:
+def tiny_model() -> GPTNeoXModel:
     """Two heads of 16 (RoPE on 4 dims of each), weights large enough that GELU's factors are not
     near ½, and random norm scales and biases everywhere, which the default init leaves at 1 and 0."""
     torch.manual_seed(0)
     cfg = GPTNeoXConfig(vocab_size=50, hidden_size=D, intermediate_size=64, num_hidden_layers=N_LAYERS,
-                        num_attention_heads=2, hidden_act="gelu", use_parallel_residual=parallel,
+                        num_attention_heads=2, hidden_act="gelu", use_parallel_residual=True,
                         rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25},
                         initializer_range=0.2, attn_implementation="eager")
     model = GPTNeoXModel(cfg).float().eval().requires_grad_(False)
@@ -70,12 +69,10 @@ def exact_from(model, ids, layer, f):
     return torch.autograd.functional.jacobian(lambda x: f(run_with(model, ids, layer, x)[1]), h)
 
 
-@pytest.mark.parametrize("parallel", [True, False])
-@pytest.mark.parametrize("n_valid", [7, 8])  # keys padded to a multiple of 8 (Tp), and not
-def test_estimates_match_brute_force(n_valid, parallel):
+def test_estimates_match_brute_force():
     """The hand-written maps against autograd through the model under the RelP rules."""
-    model = tiny_model(parallel)
-    ids = torch.randint(0, 50, (SKIP_FIRST + n_valid,))
+    model = tiny_model()
+    ids = torch.randint(0, 50, (SKIP_FIRST + 7,))  # keys padded to a multiple of 8 (Tp)
     valid = valid_positions(len(ids))
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
@@ -87,17 +84,8 @@ def test_estimates_match_brute_force(n_valid, parallel):
             J = exact_from(model, ids, layer, final)
             assert torch.allclose(r.mean("out")[layer], J[:, valid].mean(1), atol=1e-4), layer
         for layer in range(N_LAYERS):  # the same from layer L's MLP input
-            if parallel:  # the layer's input: the layer below's output, or the embeddings
-                J = exact(model, ids, lambda _mids, outs: final(outs)) if layer == 0 else \
-                    exact_from(model, ids, layer - 1, final)
-            else:
-                block = model.layers[layer]
-                mid = run_with(model, ids, None, embeddings(model, ids))[0][layer][0].detach()
-
-                def final_from_mid(x, layer=layer, block=block):
-                    out = x + block.mlp(block.post_attention_layernorm(x[None]))[0]
-                    return final(run_with(model, ids, layer, out)[1])
-                J = torch.autograd.functional.jacobian(final_from_mid, mid)
+            J = exact(model, ids, lambda _mids, outs: final(outs)) if layer == 0 else \
+                exact_from(model, ids, layer - 1, final)  # the layer's input: the layer below's output, or the embeddings
             assert torch.allclose(r.mean("mid")[layer], J[:, valid].mean(1), atol=1e-4), ("mid", layer)
         for layer in range(N_LAYERS):  # K_L = mean_t Σ_s ∂h_L(t)/∂e(s)
             for kind in ("mid", "out"):

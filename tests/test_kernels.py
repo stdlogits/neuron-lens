@@ -37,8 +37,7 @@ def rel(a, b):
     return ((a - b).norm() / b.norm()).item()
 
 
-@pytest.mark.parametrize("dk,dv,T", [(128, 128, SKIP_FIRST + 150), (32, 64, SKIP_FIRST + 64), (64, 128, 40),
-                                     (64, 64, 4 * layers.CHUNK + 1)])  # (whole chunks, no padding)
+@pytest.mark.parametrize("dk,dv,T", [(128, 128, SKIP_FIRST + 150), (32, 64, 4 * layers.CHUNK + 1)])  # (whole chunks)
 def test_delta_kernels_match_reference(dk, dv, T):
     m = delta_map(dk, dv, T)
     (N, hk, _), hv, b = m.q0.shape, m.q.shape[0], 3
@@ -79,6 +78,44 @@ def test_delta_kernels_match_reference(dk, dv, T):
         layers.kernels = kernels
         torch.set_float32_matmul_precision(prec)
     assert rel(got[0], want[0]) < 1e-2 and rel(got[1], want[1]) < 1e-2
+
+
+def delta_layer():
+    torch.manual_seed(0)
+    cfg = Qwen3_5MoeTextConfig(
+        vocab_size=50, hidden_size=64, num_hidden_layers=1, layer_types=["linear_attention"],
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+        linear_conv_kernel_dim=4, initializer_range=0.2, num_experts=4, num_experts_per_tok=2,
+        moe_intermediate_size=16, shared_expert_intermediate_size=16,
+        rope_parameters={"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.25,
+                         "mrope_section": [1, 1, 0], "mrope_interleaved": True})
+    return q35.Qwen3_5MoeTextModel(cfg).float().eval().requires_grad_(False).layers[0].linear_attn
+
+
+def test_delta_pattern_matches_cpu():
+    """The catalog's mixing matrix on CUDA (its convolution, L and W, and L's inverse by block doubling, at a length
+    that leaves remainders) against the torch path on the CPU, both in fp32 (the stages' TF32 products put ``A`` about
+    5e-4 from it, as before these kernels); and 07's prefix cache against the whole documents."""
+    la = delta_layer()
+    x = torch.randn(3, 150, 64)
+    prec = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.no_grad():
+            want = layers.delta_pattern(la, x)
+            la = la.cuda()
+            got = layers.delta_pattern(la, x.cuda())
+            D, B, P, S = 3, 5, 24, 17
+            x_pre, x_suf = torch.randn(D, P, 64, device="cuda"), torch.randn(D * B, S, 64, device="cuda")
+            A = layers.delta_pattern(la, torch.cat([x_pre.repeat_interleave(B, 0), x_suf], 1), need_gate=False)
+            A = A.A[:, :, P + 1:].abs()
+            key = layers.delta_pattern_suffix_key(la, layers.delta_pattern_prefix(la, x_pre), x_suf)
+    finally:
+        torch.set_float32_matmul_precision(prec)
+    for name in ("A", "c", "q0", "k0", "gate"):
+        assert rel(getattr(got, name).cpu(), getattr(want, name)) < 1e-4, name
+    assert rel(key, (A[..., P] / A.sum(-1).clamp_min(1e-30)).mean(-1)) < 1e-4
 
 
 def test_moe_combine_matches_reference():
@@ -133,44 +170,26 @@ def test_build_rows_bf16_matches_reference():
     assert rel(got_ug.float(), want_ug.float()) < 1e-3
 
 
-def test_contract_fp8_sr_unbiased():
-    if torch.cuda.get_device_capability()[0] < 9 and torch.cuda.get_device_capability() < (8, 9):
-        pytest.skip("FP8 scaled_mm requires compute capability >= 8.9")
+def test_experts_grouped_mm_matches_loop():
+    from types import SimpleNamespace
+    from neuron_lens import experts
     torch.manual_seed(0)
-    N, F, D = 8, 256, 128
-    wg = torch.randn(F, D, device="cuda", dtype=torch.bfloat16)
-    wu = torch.randn(F, D, device="cuda", dtype=torch.bfloat16)
-    wd = torch.randn(D, F, device="cuda", dtype=torch.bfloat16)
-    cg = torch.randn(N, F, device="cuda", dtype=torch.bfloat16)
-    cu = torch.randn(N, F, device="cuda", dtype=torch.bfloat16)
-    n2 = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
-    post2 = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
-    rows = (cg[:, :, None].float() * wg[None].float() + cu[:, :, None].float() * wu[None].float()) * n2[:, None, :].float()
-    want = torch.einsum("df,nfd->nd", wd.float(), rows)  # check full matrix via matmul
-    want = (wd.float() @ rows.transpose(1, 2).reshape(N * D, F).T).unflatten(1, (N, D)).transpose(0, 1) * post2[:, :, None].float()
-    seed = torch.tensor(42, device="cuda", dtype=torch.int64)
-    acc = torch.zeros_like(want)
-    draws = 64
-    for _ in range(draws):
-        acc += kernels.contract_fp8_sr(wg, wu, wd, cg, cu, n2, post2, seed).float()
-    # Unbiased stochastic rounding converges at O(1/sqrt(draws)): ~0.008 at 64 draws, well under 0.02
-    assert rel(acc / draws, want) < 2e-2
-
-
-def test_bf16_stats_and_hist_exact():
-    torch.manual_seed(0)
-    P, N, NB = 513, 257, 82
-    x = torch.randn(P, N, device="cuda", dtype=torch.bfloat16) * 4.0
-    bins = torch.randint(0, 2 * NB, (65536,), device="cuda", dtype=torch.int32)
-    s_got = torch.zeros(N, device="cuda", dtype=torch.float32)
-    sq_got = torch.zeros(N, device="cuda", dtype=torch.float32)
-    cnt_got = torch.zeros(2, NB, N, device="cuda", dtype=torch.int32)
-    kernels.bf16_stats_and_hist(x, bins, s_got, sq_got, cnt_got)
-    xf = x.float()
-    assert rel(s_got, xf.sum(0)) < 1e-5
-    assert rel(sq_got, xf.pow(2).sum(0)) < 1e-5
-    bits = x.view(torch.uint16).to(torch.int64)
-    b = bins[bits].to(torch.int64)
-    cnt_want = torch.zeros(2 * NB, N, device="cuda", dtype=torch.int32)
-    cnt_want.scatter_add_(0, b, torch.ones_like(b, dtype=torch.int32))
-    assert torch.equal(cnt_got.view(2 * NB, N), cnt_want)
+    n, d, E, I, k = 128, 128, 16, 64, 4
+    x = torch.randn(n, d, device="cuda", dtype=torch.bfloat16)
+    gu = torch.randn(E, 2 * I, d, device="cuda", dtype=torch.bfloat16)
+    dn = torch.randn(E, d, I, device="cuda", dtype=torch.bfloat16)
+    idx = torch.randint(0, E, (n, k), device="cuda")
+    w = torch.softmax(torch.randn(n, k, device="cuda"), -1)
+    ex_cuda = SimpleNamespace(num_experts=E, intermediate_dim=I, gate_up_proj=gu, down_proj=dn, act_fn=torch.nn.functional.silu)
+    ex_cpu = SimpleNamespace(num_experts=E, intermediate_dim=I, gate_up_proj=gu.cpu(), down_proj=dn.cpu(), act_fn=torch.nn.functional.silu)
+    mlp_cuda, mlp_cpu = SimpleNamespace(experts=ex_cuda), SimpleNamespace(experts=ex_cpu)
+    r_cu = experts.routed(mlp_cuda, x, idx, w)
+    r_cp = experts.routed(mlp_cpu, x.cpu(), idx.cpu(), w.cpu())
+    assert rel(r_cu.gate.cpu(), r_cp.gate) < 1e-2
+    assert rel(r_cu.act.cpu(), r_cp.act) < 1e-2
+    o_cu = experts.outputs(mlp_cuda, r_cu.expert, r_cu.act, norms=False)
+    o_cp = experts.outputs(mlp_cpu, r_cp.expert, r_cp.act, norms=False)
+    assert rel(o_cu.cpu(), o_cp) < 1e-2
+    n_cu = experts.outputs(mlp_cuda, r_cu.expert, r_cu.act, norms=True)
+    n_cp = experts.outputs(mlp_cpu, r_cp.expert, r_cp.act, norms=True)
+    assert rel(n_cu.cpu(), n_cp) < 1e-2

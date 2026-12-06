@@ -126,17 +126,26 @@ def routed(mlp, x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, rows: torch
         flat, pair = flat[sel], pair[sel]
     order = torch.argsort(flat, stable=True)
     flat, pair = flat[order], pair[order]
-    counts = torch.bincount(flat, minlength=E).tolist()
-    r, gate, act = pair // k, [], []
-    start = 0
-    for e, c in enumerate(counts):
-        if c:
-            g, u = F.linear(x[r[start:start + c]], ex.gate_up_proj[e]).chunk(2, dim=-1)
-            gate.append(g.float())
-            act.append(ex.act_fn(g.float()) * u.float())
-        start += c
-    d0 = lambda: torch.zeros(0, I, device=x.device)
-    gate, act = (torch.cat(v) if v else d0() for v in (gate, act))
+    r = pair // k
+    if len(r) == 0:
+        gate = torch.zeros(0, I, device=x.device)
+        act = torch.zeros(0, I, device=x.device)
+    elif x.is_cuda and ex.gate_up_proj.dtype in (torch.bfloat16, torch.float16):
+        offs = torch.bincount(flat, minlength=E).cumsum(0).to(torch.int32)
+        gu = F.grouped_mm(x[r].to(ex.gate_up_proj.dtype), ex.gate_up_proj.transpose(1, 2), offs=offs).float()
+        gate, up = gu[:, :I], gu[:, I:]
+        act = ex.act_fn(gate) * up
+    else:
+        counts = torch.bincount(flat, minlength=E).tolist()
+        gate_l, act_l = [], []
+        start = 0
+        for e, c in enumerate(counts):
+            if c:
+                g, u = F.linear(x[r[start:start + c]], ex.gate_up_proj[e]).chunk(2, dim=-1)
+                gate_l.append(g.float())
+                act_l.append(ex.act_fn(g.float()) * u.float())
+            start += c
+        gate, act = torch.cat(gate_l), torch.cat(act_l)
     rho = w.flatten()[pair].float()
     sh = sg = sw = None
     if shared is not None:
@@ -314,7 +323,16 @@ def outputs(mlp, e: torch.Tensor, act: torch.Tensor, norms: bool = False) -> tor
     computes them, fp32 out; with ``norms``, ``[M]``, their norms, an expert at a time. An expert's output as the MLP
     adds it to the residual: a norm after a sparse MLP isn't covered (``check_outputs``)."""
     W = mlp.experts.down_proj  # [E, d, I]
+    if len(e) == 0:
+        return torch.empty((0,) if norms else (0, W.shape[1]), device=act.device)
     order = torch.argsort(e, stable=True)
+    if W.is_cuda and W.dtype in (torch.bfloat16, torch.float16):
+        offs = torch.bincount(e, minlength=W.shape[0]).cumsum(0).to(torch.int32)
+        o = F.grouped_mm(act[order].to(W.dtype), W.transpose(1, 2), offs=offs).float()
+        vals = o.norm(dim=1) if norms else o
+        out = torch.empty_like(vals)
+        out[order] = vals
+        return out
     out = torch.empty((len(e),) if norms else (len(e), W.shape[1]), device=act.device)
     s = 0
     for k, c in enumerate(torch.bincount(e, minlength=W.shape[0]).tolist()):

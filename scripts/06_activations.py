@@ -499,7 +499,9 @@ class Collector:
         valid = self.ctx["qv"] if side == "q" else self.ctx["kv"]  # v: the values, at the keys
         w = (valid * self.ctx["inv_rho"])[..., None]  # positions, times the input norm's scaling
         self.seg[f"{side}_r"][l, :nh] += (r * w).sum((0, 1))
-        self.seg[f"{side}_m"][l, :nh, :hd, :hd] += torch.einsum("bth,bthi,bthj->hij", r.pow(3) * w, x, x)
+        xt = x.permute(2, 0, 1, 3).reshape(nh, -1, hd)
+        rw = (r.pow(3) * w).permute(2, 0, 1).reshape(nh, -1, 1)
+        self.seg[f"{side}_m"][l, :nh, :hd, :hd] += torch.bmm((xt * rw).mT, xt)
         if side == "q":
             self.seg["q"][l, :nh, :hd] += (out.float() * valid[..., None, None]).sum((0, 1))
 
@@ -522,14 +524,16 @@ class Collector:
         gate, the output norm's scale and rsqrt times ``silu(z)``, per channel."""
         if self.mode not in ("main", "rep"):
             return
-        p = delta_pattern(la, x)
+        p = delta_pattern(la, x, need_gate=(self.mode == "main"))
         if self.mode == "main":
             g, qv, kv, inv = self.geo[l], self.ctx["qv"], self.ctx["kv"], self.ctx["inv_rho"]
             hv, hk, dk = g.q_heads, g.kv_heads, g.kd
             for side, x0, valid in (("q", p.q0, qv), ("k", p.k0, kv)):
                 r = torch.rsqrt(x0.pow(2).sum(-1) + 1e-6)  # [B, T, Hk]: layers._l2's
                 w = (valid * inv)[..., None]
-                rs, ms = (r * w).sum((0, 1)), torch.einsum("bth,bthi,bthj->hij", r.pow(3) * w, x0, x0)
+                xt = x0.permute(2, 0, 1, 3).reshape(hk, -1, dk)
+                rw = (r.pow(3) * w).permute(2, 0, 1).reshape(hk, -1, 1)
+                rs, ms = (r * w).sum((0, 1)), torch.bmm((xt * rw).mT, xt)
                 if side == "q":  # per value head, as each reads its key head's query
                     rs, ms = rs.repeat_interleave(hv // hk), ms.repeat_interleave(hv // hk, 0)
                     mean = (x0 * (r * dk ** -0.5 * valid[..., None])[..., None]).sum((0, 1))

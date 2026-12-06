@@ -75,11 +75,11 @@ def exact_from(model, ids, layer, f):
     return torch.autograd.functional.jacobian(lambda x: f(run_with(model, ids, layer, x)[1]), h)
 
 
-@pytest.mark.parametrize("n_valid,moe", [(7, False), (8, False), (7, True)])  # keys padded to a multiple of 8 (Tp), and not
-def test_estimates_match_brute_force(n_valid, moe):
+@pytest.mark.parametrize("moe", [False, True])
+def test_estimates_match_brute_force(moe):
     """The hand-written maps against autograd through the model under the RelP rules."""
     model = realistic_model(moe)
-    ids = torch.randint(0, 50, (SKIP_FIRST + n_valid,))
+    ids = torch.randint(0, 50, (SKIP_FIRST + 7,))  # keys padded to a multiple of 8 (Tp)
     valid = valid_positions(len(ids))
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)

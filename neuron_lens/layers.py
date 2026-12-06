@@ -451,6 +451,16 @@ def _decay_mask(gc1, gc, S):
     return diff.exp(), (s < t)
 
 
+def _unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
+    """Invert batched unit lower-triangular matrices ``L`` ``[..., T, T]``: by block doubling on CUDA
+    (``kernels.unit_tril_inv``, full fp32), ``torch.linalg.solve_triangular`` elsewhere."""
+    if kernels is not None and L.is_cuda:
+        return kernels.unit_tril_inv(L)
+    T = L.shape[-1]
+    return torch.linalg.solve_triangular(L, torch.eye(T, device=L.device, dtype=L.dtype).expand_as(L),
+                                         upper=False, unitriangular=True)
+
+
 def _delta_primal(la, x, S):
     """The DeltaNet mixer over a document; its output ``[T, d]`` and map."""
     T, dt = x.shape[0], x.dtype
@@ -504,28 +514,38 @@ class DeltaPattern(NamedTuple):
     c: torch.Tensor  # [B, T, C]: the convolution's output, before its SiLU
     q0: torch.Tensor  # [B, T, Hk, dk]: queries and keys before their L2 norms
     k0: torch.Tensor
-    gate: torch.Tensor  # [B, T, Hv, dv]: what multiplies o on its way to the output projection, the output norm's
-    # scale and rsqrt times silu(z)
+    gate: torch.Tensor | None  # [B, T, Hv, dv]: what multiplies o on its way to the output projection, the output
+    # norm's scale and rsqrt times silu(z); None from ``delta_pattern(..., need_gate=False)``
 
 
-def delta_pattern(la, x: torch.Tensor) -> DeltaPattern:
+def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True) -> DeltaPattern:
     """The DeltaNet mixer ``la``'s mixing matrix over documents ``x`` ``[B, T, d]`` (the mixer's input), unrolled as in the
     module docstring: ``A = W L⁻¹ diag(β)``, each head's attention-like pattern, and the parts the catalog's statistics
-    read (``DeltaPattern``). Causal: padding after a document's end changes none of its rows."""
+    read (``DeltaPattern``). Causal: padding after a document's end changes none of its rows. The products with the
+    queries and keys run per key head (value heads share them), and ``L`` and ``W`` are built in one kernel on CUDA."""
     B, T = x.shape[:2]
     hk, hv, dk, dv = la.num_k_heads, la.num_v_heads, la.head_k_dim, la.head_v_dim
     w = delta_parts(la)
-    c = _conv(F.linear(x, w.qkv).float(), la.conv1d.weight.squeeze(1).float())  # [B, T, C]
+    wc = la.conv1d.weight.squeeze(1).float()
+    mixed = F.linear(x, w.qkv)
+    c = kernels.causal_conv1d_ntc(mixed, wc) if kernels is not None and x.is_cuda else _conv(mixed.float(), wc)  # [B, T, C]
     q0, k0, v = F.silu(c).split([la.key_dim, la.key_dim, la.value_dim], -1)
     q0, k0 = q0.view(B, T, hk, dk), k0.view(B, T, hk, dk)
     beta = (w.beta * torch.sigmoid(F.linear(x, w.b).float())).transpose(1, 2)  # [B, Hv, T]
-    g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a).float() + la.dt_bias.float())
-    rep = hv // hk
-    qh = (_l2(q0)[0] * dk ** -0.5).repeat_interleave(rep, 2).transpose(1, 2)  # [B, Hv, T, dk]
-    kh = _l2(k0)[0].repeat_interleave(rep, 2).transpose(1, 2)
-    gam, strict = _decay_mask(g.transpose(1, 2).cumsum(-1), g.transpose(1, 2).cumsum(-1), 0)  # [B, Hv, T, T]
-    L = torch.eye(T, device=x.device) + beta[..., None] * ((kh @ kh.mT) * gam * strict)
-    A = ((qh @ kh.mT) * gam) @ torch.linalg.solve_triangular(L, torch.diag_embed(beta), upper=False, unitriangular=True)
+    gc = (-la.A_log.float().exp() * F.softplus(F.linear(x, w.a).float() + la.dt_bias.float())).transpose(1, 2).cumsum(-1)
+    qh = (_l2(q0)[0] * dk ** -0.5).transpose(1, 2)  # [B, Hk, T, dk]
+    kh = _l2(k0)[0].transpose(1, 2)
+    qk, kk = qh @ kh.mT, kh @ kh.mT  # [B, Hk, T, T]
+    if kernels is not None and x.is_cuda:
+        L, W = kernels.delta_lw(qk, kk, gc, beta, w_dtype=torch.float32)
+    else:
+        rep = hv // hk
+        gam, strict = _decay_mask(gc, gc, 0)  # [B, Hv, T, T]
+        L = torch.eye(T, device=x.device) + beta[..., None] * (kk.repeat_interleave(rep, 1) * gam * strict)
+        W = qk.repeat_interleave(rep, 1) * gam
+    A = W @ (_unit_tril_inv(L) * beta[..., None, :])
+    if not need_gate:
+        return DeltaPattern(A, c, q0, k0, None)
     o = (A @ v.view(B, T, hv, dv).transpose(1, 2)).transpose(1, 2)  # [B, T, Hv, dv]
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon)
     z = F.linear(x, w.z).float().view(B, T, hv, dv)
@@ -564,6 +584,77 @@ def _chunks(gc, q, k, u, beta) -> dict:
                                          upper=False, unitriangular=True)
     return dict(hku=hku, tinv=tinv.contiguous(), qkd=(qc @ kc.mT) * dec, kkd=kkd,  # (the solve may return columns first)
                 qh=((qc * qd[..., None]) @ hku).flatten(1, 2), kh=((kc * qd[..., None]) @ hku).flatten(1, 2))
+
+
+def delta_pattern_prefix(la, x_pre: torch.Tensor) -> dict:
+    """Precompute a DeltaNet layer's prefix state over ``D`` documents ``x_pre`` ``[D, P, d]`` for
+    ``delta_pattern_suffix_key`` (``07_drivers.py``): avoids recomputing the prefix for every token batch."""
+    D, P = x_pre.shape[:2]
+    hk, hv, dk = la.num_k_heads, la.num_v_heads, la.head_k_dim
+    rep = hv // hk
+    w = delta_parts(la)
+    kd = la.key_dim
+    w_qk = w.qkv[:2 * kd].contiguous()
+    wc_qk = la.conv1d.weight.squeeze(1)[:2 * kd].float().contiguous()
+    K = wc_qk.shape[-1]
+    mixed_p = F.linear(x_pre, w_qk).float()  # [D, P, 2·kd]
+    c_p = kernels.causal_conv1d_ntc(mixed_p, wc_qk) if (kernels is not None and x_pre.is_cuda) else _conv(mixed_p, wc_qk)
+    k0_p = F.silu(c_p)[..., kd:].view(D, P, hk, dk)
+    kh_p = _l2(k0_p)[0].transpose(1, 2)  # [D, Hk, P, dk]
+    beta_p = (w.beta * torch.sigmoid(F.linear(x_pre, w.b).float())).transpose(1, 2)  # [D, Hv, P]
+    g_p = (-la.A_log.float().exp() * F.softplus(F.linear(x_pre, w.a).float() + la.dt_bias.float())).transpose(1, 2)
+    gc_p = g_p.cumsum(-1)
+    gam_p, strict_p = _decay_mask(gc_p, gc_p, 0)
+    kk_p = (kh_p @ kh_p.mT).repeat_interleave(rep, 1)
+    L_pp = torch.eye(P, device=x_pre.device) + beta_p[..., None] * (kk_p * gam_p * strict_p)
+    Linv_beta_p = _unit_tril_inv(L_pp) * beta_p[..., None, :]  # [D, Hv, P, P]
+    return {"conv_tail": mixed_p[:, -(K - 1):].contiguous(), "kh_p": kh_p, "gc_p": gc_p,
+            "Linv_beta_p": Linv_beta_p, "w_qk": w_qk, "wc_qk": wc_qk, "w": w}
+
+
+def delta_pattern_suffix_key(la, pre: dict, x_suf: torch.Tensor) -> torch.Tensor:
+    """Exact mean normalized ``|A|`` received by the token at ``P`` from the ``S − 1`` positions after it
+    (``[D·B, Hv]``), given ``delta_pattern_prefix``'s cached prefix and suffix inputs ``x_suf`` ``[D·B, S, d]``."""
+    D, hk, P, dk = pre["kh_p"].shape
+    DB, S = x_suf.shape[:2]
+    B = DB // D
+    hv = la.num_v_heads
+    rep = hv // hk
+    wc_qk, w = pre["wc_qk"], pre["w"]
+    K = wc_qk.shape[-1]
+    mixed_s = F.linear(x_suf, pre["w_qk"])  # [DB, S, 2·kd]
+    tail = pre["conv_tail"][:, None].expand(D, B, K - 1, -1).reshape(DB, K - 1, -1)
+    if kernels is not None and x_suf.is_cuda:
+        c_s = kernels.causal_conv1d_ntc(mixed_s, wc_qk, tail)
+    else:
+        xp = torch.cat((tail, mixed_s.float()), 1)
+        c_s = sum(wc_qk[:, j] * xp[:, j:j + S] for j in range(K))
+    q0_s, k0_s = F.silu(c_s).split([la.key_dim, la.key_dim], -1)
+    qh_s = (_l2(q0_s.view(DB, S, hk, dk))[0] * dk ** -0.5).transpose(1, 2)  # [DB, Hk, S, dk]
+    kh_s = _l2(k0_s.view(DB, S, hk, dk))[0].transpose(1, 2)
+    beta_s = (w.beta * torch.sigmoid(F.linear(x_suf, w.b).float())).transpose(1, 2)  # [DB, Hv, S]
+    g_s = (-la.A_log.float().exp() * F.softplus(F.linear(x_suf, w.a).float() + la.dt_bias.float())).transpose(1, 2)
+    gc_p = pre["gc_p"][:, None].expand(D, B, hv, P).reshape(DB, hv, P)
+    gc_s = gc_p[..., -1:] + g_s.cumsum(-1)
+    gam_ss, strict_ss = _decay_mask(gc_s, gc_s, 0)
+    kk_ss = (kh_s @ kh_s.mT).repeat_interleave(rep, 1)
+    L_ss = torch.eye(S, device=x_suf.device) + beta_s[..., None] * (kk_ss * gam_ss * strict_ss)
+    Linv_ss = _unit_tril_inv(L_ss)
+    W_as = (qh_s[:, :, 1:] @ kh_s.mT).repeat_interleave(rep, 1) * gam_ss[:, :, 1:]  # [DB, Hv, S-1, S]
+    M_as = W_as @ Linv_ss
+    A_as = M_as * beta_s[:, :, None, :]
+    # Multiply directly against [D, H, P, ...] without 128x expansion of kh_p or Linv_beta_p
+    kh_p_t = pre["kh_p"].mT  # [D, Hk, dk, P]
+    qh_d = qh_s[:, :, 1:].view(D, B, hk, S - 1, dk).transpose(1, 2).reshape(D, hk, B * (S - 1), dk)
+    kh_d = kh_s.view(D, B, hk, S, dk).transpose(1, 2).reshape(D, hk, B * S, dk)
+    qk_ap = (qh_d @ kh_p_t).view(D, hk, B, S - 1, P).transpose(1, 2).reshape(DB, hk, S - 1, P)
+    kk_sp = (kh_d @ kh_p_t).view(D, hk, B, S, P).transpose(1, 2).reshape(DB, hk, S, P)
+    gam_sp = (gc_s[..., :, None] - gc_p[..., None, :]).exp()  # [DB, Hv, S, P]
+    L_sp = beta_s[..., None] * (kk_sp.repeat_interleave(rep, 1) * gam_sp)
+    W_ap = qk_ap.repeat_interleave(rep, 1) * gam_sp[:, :, 1:]
+    rhs = (W_ap - M_as @ L_sp).view(D, B, hv, S - 1, P).transpose(1, 2).reshape(D, hv, B * (S - 1), P)
+    A_ap = (rhs @ pre["Linv_beta_p"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
+    return (A_as[..., 0].abs() / (A_ap.abs().sum(-1) + A_as.abs().sum(-1)).clamp_min(1e-30)).mean(-1)
 
 
 def _gated_norm(norm, o):
@@ -875,7 +966,18 @@ def resident(model, i: int) -> None:
 
 # ------------------------------------------------------------------------------- attention
 
-def _attn_jvp(m: Attention, xn: torch.Tensor) -> torch.Tensor:
+def _lin(x: torch.Tensor, w: torch.Tensor, w8=None, seed=None) -> torch.Tensor:
+    """``F.linear(x, w)``, or unbiased SR-FP8 ``kernels.linear_fp8_sr`` when ``w8`` is provided."""
+    if w8 is not None:
+        return kernels.linear_fp8_sr(x, w8[0], w8[1], seed)
+    return F.linear(x, w)
+
+
+def _lin8(x8: torch.Tensor, sx: torch.Tensor, w8, out_dtype: torch.dtype) -> torch.Tensor:
+    return kernels.scaled_linear_fp8(x8, sx, w8[0], w8[1], out_dtype)
+
+
+def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
     """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32. Where the scores read the
     input norm's true derivative (``m.rx``), ``xn`` carries one more channel, ``x · dx / d`` (``jvp``)."""
     dt = m.wo.dtype
@@ -885,61 +987,70 @@ def _attn_jvp(m: Attention, xn: torch.Tensor) -> torch.Tensor:
     b, N, _ = xn.shape
     hk, gn, hd = m.qr.shape
     g = gn // N
+    w8 = (lambda name: None if fp8_w is None else fp8_w.get(name))
+    x8, sx = (kernels.sr_fp8_quant(xn, seed) if fp8_w is not None else (None, None))
     if m.wqkv is not None:  # one fused projection, g = 1
-        dq, dk, dv = F.linear(xn, m.wqkv).view(b, N, hk, 3, hd).float().unbind(3)
+        dq, dk, dv = (_lin8(x8, sx, fp8_w["wqkv"], dt) if fp8_w is not None else F.linear(xn, m.wqkv)).view(b, N, hk, 3, hd).float().unbind(3)
     else:
-        qp = F.linear(xn, m.wq)
+        qp = _lin8(x8, sx, fp8_w["wq"], dt) if fp8_w is not None else F.linear(xn, m.wq)
         if m.sg is None:
             dq = qp.view(b, N, hk * g, hd).float()
         else:
             qp = qp.view(b, N, hk * g, 2 * hd)
             dq, dgate = qp[..., :hd].float(), qp[..., hd:].reshape(b, N, -1).float()
-        dk = F.linear(xn, m.wk).view(b, N, hk, hd).float()
-        dv = dk if m.wv is None else F.linear(xn, m.wv).view(b, N, hk, hd).float()
+        dk = (_lin8(x8, sx, fp8_w["wk"], dt) if fp8_w is not None else F.linear(xn, m.wk)).view(b, N, hk, hd).float()
+        dv = dk if m.wv is None else (_lin8(x8, sx, fp8_w["wv"], dt) if fp8_w is not None else F.linear(xn, m.wv)).view(b, N, hk, hd).float()
     if c is not None:  # the scores' input norm's radial part (_scores_norm)
         dq, dk = dq - c * m.qu, dk - c * m.ku
     if m.wqn is not None:
         dq = _qk_jvp(dq, m.q, m.rq, m.wqn)
-    dq = _rope(dq, m.cos, m.sin).to(dt).view(b, N, hk, g, hd).permute(0, 2, 3, 1, 4).reshape(b, hk, gn, hd)
+    dq = _rope(dq, m.cos, m.sin).to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
     if m.wkn is not None:
         dk = _qk_jvp(dk, m.k, m.rk, m.wkn)
     dk = _rope(dk, m.cos, m.sin)
     if m.rv is not None:
         dv = _norm_jvp(dv, m.v, m.rv, 1.0)
-    dk, dv = dk.to(dt).transpose(1, 2), dv.to(dt).transpose(1, 2)  # [b, Hk, N, hd]
+    dk_t = dk.to(dt).permute(2, 3, 0, 1).reshape(hk, hd, b * N)  # [Hk, hd, b·N]
+    dv_t = dv.to(dt).permute(2, 1, 0, 3).reshape(hk, N, b * hd)  # [Hk, N, b·hd]
     keys = slice(m.s0, m.s0 + N)  # the valid positions, as keys
-    # (einsums, where a fixed operand meets the tangents: no copy of it per tangent)
     tp = m.kr.shape[1]
-    # [b, Hk, g·N, Tp]; keys at valid positions move too (padded, not added in place, so the sum
-    # fuses into the softmax's step)
-    ds = (dq @ m.kc.mT).float() + F.pad(torch.einsum("hqd,bhkd->bhqk", m.qr, dk).float(), (m.s0, tp - m.s0 - N))
-    dp = (m.p * m.scale * (ds - (m.p * ds).sum(-1, keepdim=True))).to(dt)
-    do = (dp @ m.vc + torch.einsum("hqk,bhkd->bhqd", m.p[..., keys], dv))
-    do = do.view(b, hk, g, N, hd).permute(0, 3, 1, 2, 4).reshape(b, N, -1)
+    # Hk-batched BMMs: one huge GEMM per KV head across all b tangents
+    ds = (torch.bmm(dq, m.kc.mT).view(hk, b, gn, tp).float()
+          + F.pad(torch.bmm(m.qr, dk_t).view(hk, gn, b, N).transpose(1, 2).float(), (m.s0, tp - m.s0 - N)))
+    p = m.p[:, None]
+    dp = (p * m.scale * (ds - (p * ds).sum(-1, keepdim=True))).to(dt)
+    do = (torch.bmm(dp.reshape(hk, b * gn, tp), m.vc).view(hk, b, gn, hd)
+          + torch.bmm(m.p[..., keys], dv_t).view(hk, gn, b, hd).transpose(1, 2))
+    do = do.view(hk, b, g, N, hd).permute(1, 3, 0, 2, 4).reshape(b, N, -1)
     if m.sg is not None:  # the output gate, half rule
         do = HALF_RULE_BETA * (do.float() * m.sg + m.o * m.dsg * dgate)
-    return F.linear(do.to(dt), m.wo).float()
+    return _lin(do.to(dt), m.wo, w8("wo"), seed).float()
 
 
-def _attn_vjp(m: Attention, G: torch.Tensor) -> torch.Tensor:
+def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
     """Cotangents at the mixer's output to cotangents at its (normed) input; where ``m.rx``, one more channel: the
     cotangent of ``x · dx / d`` (``vjp`` turns it into the input's)."""
     dt = m.wo.dtype
     b, N, _ = G.shape
     hk, gn, hd = m.qr.shape
     g = gn // N
-    gy = G.to(dt) @ m.wo  # [b, N, Hq·hd]
+    w8 = (lambda name: None if fp8_w is None else fp8_w.get(name))
+    gy = _lin(G.to(dt), m.wo.T, w8("wo_t"), seed)  # [b, N, Hq·hd]
     if m.sg is not None:
         gy = gy.float()
         ggate = HALF_RULE_BETA * gy * m.o * m.dsg
         gy = HALF_RULE_BETA * gy * m.sg
-    go = gy.to(dt).view(b, N, hk, g, hd).permute(0, 2, 3, 1, 4).reshape(b, hk, gn, hd)
+    go = gy.to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
     keys = slice(m.s0, m.s0 + N)
-    gp = (go @ m.vc.mT).float()  # [b, Hk, g·N, Tp]
-    gs = (m.p * (gp - (m.p * gp).sum(-1, keepdim=True)) * m.scale).to(dt)
-    gq = (gs @ m.kc).view(b, hk, g, N, hd).permute(0, 3, 1, 2, 4).reshape(b, N, hk * g, hd)
-    gk = torch.einsum("bhqk,hqd->bkhd", gs[..., keys], m.qr)  # [b, N, Hk, hd]
-    gv = torch.einsum("hqk,bhqd->bkhd", m.p[..., keys], go).float()
+    tp = m.kr.shape[1]
+    gp = torch.bmm(go, m.vc.mT).view(hk, b, gn, tp).float()  # [Hk, b, g·N, Tp]
+    p = m.p[:, None]
+    gs = (p * (gp - (p * gp).sum(-1, keepdim=True)) * m.scale).to(dt)
+    gq = torch.bmm(gs.reshape(hk, b * gn, tp), m.kc).view(hk, b, g, N, hd).permute(1, 3, 0, 2, 4).reshape(b, N, hk * g, hd)
+    gs_k = gs[..., keys].transpose(2, 3).reshape(hk, b * N, gn)
+    gk = torch.bmm(gs_k, m.qr).view(hk, b, N, hd).permute(1, 2, 0, 3)  # [b, N, Hk, hd]
+    go_t = go.view(hk, b, gn, hd).transpose(1, 2).reshape(hk, gn, b * hd)
+    gv = torch.bmm(m.p[..., keys].mT, go_t).view(hk, N, b, hd).permute(2, 1, 0, 3).float()
     gq = _rope(gq.float(), m.cos, -m.sin)
     if m.wqn is not None:
         gq = _qk_vjp(gq, m.q, m.rq, m.wqn)
@@ -950,16 +1061,17 @@ def _attn_vjp(m: Attention, G: torch.Tensor) -> torch.Tensor:
         gv = _norm_vjp(gv, m.v, m.rv, 1.0)
     e = None if m.rx is None else -((gq * m.qu).sum((-2, -1)) + (gk * m.ku).sum((-2, -1)))[..., None]  # [b, N, 1]
     if m.wqkv is not None:  # the fused projection's rows: per head the query, key, value
-        gx = (torch.stack((gq, gk, gv), 3).to(dt).reshape(b, N, -1) @ m.wqkv).float()
+        gx = _lin(torch.stack((gq, gk, gv), 3).to(dt).reshape(b, N, -1), m.wqkv.T, w8("wqkv_t"), seed).float()
         return gx if e is None else torch.cat((gx, e), -1)
     if m.sg is not None:
         gq = torch.cat((gq, ggate.view(b, N, hk * g, hd)), -1)
-    gx = gq.to(dt).reshape(b, N, -1) @ m.wq
+    gx = _lin(gq.to(dt).reshape(b, N, -1), m.wq.T, w8("wq_t"), seed).float()
     if m.wv is None:  # the value is the raw key: both cotangents reach k_proj
-        gx = gx + (gk + gv).to(dt).reshape(b, N, -1) @ m.wk
+        gx = gx + _lin((gk + gv).to(dt).reshape(b, N, -1), m.wk.T, w8("wk_t"), seed).float()
     else:
-        gx = gx + gk.to(dt).reshape(b, N, -1) @ m.wk + gv.to(dt).reshape(b, N, -1) @ m.wv
-    return gx.float() if e is None else torch.cat((gx.float(), e), -1)
+        gx = gx + _lin(gk.to(dt).reshape(b, N, -1), m.wk.T, w8("wk_t"), seed).float() \
+            + _lin(gv.to(dt).reshape(b, N, -1), m.wv.T, w8("wv_t"), seed).float()
+    return gx if e is None else torch.cat((gx, e), -1)
 
 
 # --------------------------------------------------------------------------- Gated DeltaNet
@@ -1066,46 +1178,53 @@ def _delta_core_vjp(m: DeltaNet, go: torch.Tensor):
     return rows(0), rows(1), rows(3), rows(4), rows(2)
 
 
-def _delta_jvp(m: DeltaNet, xn: torch.Tensor) -> torch.Tensor:
-    """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32."""
+def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
+    """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32. With ``fp8_w``
+    (``quantize_mix_fp8``), the input, gate and output projections run as stochastic-rounded FP8 products."""
     dt = m.w_qkv.dtype
     b, N, _ = xn.shape
     hv, dv = m.u.shape[0], m.u.shape[-1]
     hk, dk = m.q0.shape[1:]
+    if fp8_w is not None:
+        x8, sx = kernels.sr_fp8_quant(xn, seed)
+        mixed, z = _lin8(x8, sx, fp8_w["w_qkv"], dt), _lin8(x8, sx, fp8_w["w_z"], dt)
+    else:
+        mixed, z = F.linear(xn, m.w_qkv), F.linear(xn, m.w_z)
     cuda = kernels is not None and xn.is_cuda and kernels.supports(dk, dv)
     if cuda:  # the convolution and L2 norms in one kernel
-        dq, dkk, dvv = kernels.delta_conv_in(m, F.linear(xn, m.w_qkv))
+        dq, dkk, dvv = kernels.delta_conv_in(m, mixed)
     else:
-        dc = _conv(F.linear(xn, m.w_qkv).float(), m.wc) * m.sc  # [b, N, C] (identity rule)
+        dc = _conv(mixed.float(), m.wc) * m.sc  # [b, N, C] (identity rule)
         dq0, dk0, dvv = dc.split([hk * dk, hk * dk, hv * dv], -1)
         dq = _l2_jvp(dq0.view(b, N, hk, dk), m.q0, m.rq0) * dk ** -0.5
         dkk = _l2_jvp(dk0.view(b, N, hk, dk), m.k0, m.rk0)
     db = m.db * F.linear(xn, m.w_b).float()  # [b, N, Hv]
     dg = (m.dga * F.linear(xn, m.w_a).float()).cumsum(1)
     do = (kernels.delta_jvp if cuda else _delta_core_jvp)(m, dq, dkk, dvv.view(b, N, hv, dv), db, dg)
-    dy = do * m.zo + F.linear(xn, m.w_z).view(b, N, hv, dv) * m.zg  # the output norm and gate
-    return F.linear(dy.reshape(b, N, -1).to(dt), m.w_out).float()
+    dy = do * m.zo + z.view(b, N, hv, dv) * m.zg  # the output norm and gate
+    return _lin(dy.reshape(b, N, -1).to(dt), m.w_out, None if fp8_w is None else fp8_w["w_out"], seed).float()
 
 
-def _delta_vjp(m: DeltaNet, G: torch.Tensor) -> torch.Tensor:
-    """Cotangents at the mixer's output to cotangents at its (normed) input."""
+def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
+    """Cotangents at the mixer's output to cotangents at its (normed) input (FP8 products as ``_delta_jvp``'s)."""
     dt = m.w_qkv.dtype
     b, N, _ = G.shape
     hv, dv = m.u.shape[0], m.u.shape[-1]
     hk, dk = m.q0.shape[1:]
-    gy = (G.to(dt) @ m.w_out).view(b, N, hv, dv)
-    gx = ((gy * m.zg).reshape(b, N, -1).to(dt) @ m.w_z).float()
+    w8 = (lambda name: None if fp8_w is None else fp8_w[name])
+    gy = _lin(G.to(dt), m.w_out.T, w8("w_out_t"), seed).view(b, N, hv, dv)
+    gx = _lin((gy * m.zg).reshape(b, N, -1).to(dt), m.w_z.T, w8("w_z_t"), seed).float()
     cuda = kernels is not None and G.is_cuda and kernels.supports(dk, dv)
     gdq, gdk, gdv, gbeta, gdgc = (kernels.delta_vjp if cuda else _delta_core_vjp)(m, gy * m.zo)
     gdg = gdgc.flip(1).cumsum(1).flip(1)
     gx = gx + ((gbeta * m.db).to(dt) @ m.w_b + (gdg * m.dga).to(dt) @ m.w_a).float()
     if cuda:  # the L2 norms and the convolution in one kernel
-        return gx + (kernels.delta_conv_out(m, gdq, gdk, gdv, dt) @ m.w_qkv).float()
+        return gx + _lin(kernels.delta_conv_out(m, gdq, gdk, gdv, dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
     unheads = lambda x: x.unflatten(2, (hk, hv // hk)).sum(3)  # value heads → their key head
     gq0 = _l2_jvp(unheads(gdq) * dk ** -0.5, m.q0, m.rq0).reshape(b, N, -1)
     gk0 = _l2_jvp(unheads(gdk), m.k0, m.rk0).reshape(b, N, -1)
     gc = torch.cat((gq0, gk0, gdv.reshape(b, N, -1)), -1) * m.sc
-    return gx + (_conv_t(gc, m.wc).to(dt) @ m.w_qkv).float()
+    return gx + _lin(_conv_t(gc, m.wc).to(dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
 
 
 # --------------------------------------------------------------------------------- the MLPs
@@ -1337,6 +1456,17 @@ def _dtype(m: Layer) -> torch.dtype:
     return (m.mix.wo if isinstance(m.mix, Attention) else m.mix.w_qkv).dtype
 
 
+def quantize_mix_fp8(m: Layer, seed: torch.Tensor, *, vjp: bool = False) -> dict:
+    """A layer's mixer projections as stochastic-rounded FP8 (``kernels.sr_fp8``), once per layer and document: the
+    weights for ``mix_jvp`` or, transposed, for ``mix_vjp``."""
+    mix, q = m.mix, (lambda w: kernels.sr_fp8(w, seed))
+    if isinstance(mix, DeltaNet):
+        names = ("w_qkv", "w_z", "w_out")
+    else:
+        names = ("wo",) + (("wqkv",) if mix.wqkv is not None else ("wq", "wk") + (("wv",) if mix.wv is not None else ()))
+    return {n + "_t" if vjp else n: q(getattr(mix, n).T if vjp else getattr(mix, n)) for n in names}
+
+
 def _scaled(f, x: torch.Tensor, dt: torch.dtype | None = None, *, rescale: bool = True) -> torch.Tensor:
     """``f(x)`` for a linear ``f``: when ``rescale`` (fp16, whose range ends at 65,504), each tangent
     ``x[i]`` enters at unit maximum (cast to ``dt`` if given; the transposes cast their own) and its
@@ -1348,25 +1478,25 @@ def _scaled(f, x: torch.Tensor, dt: torch.dtype | None = None, *, rescale: bool 
     return f(x if dt is None else x.to(dt)) * s
 
 
-def mix_jvp(m: Layer, X: torch.Tensor) -> torch.Tensor:
+def mix_jvp(m: Layer, X: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
     """Push tangents ``X`` (``[b, N, d]``, fp32) through a layer's mixer (``n1``, mixer, ``post1``)."""
     dt = _dtype(m)
     rescale = dt == torch.float16
     xn = _nj(m.n1, X)
     if isinstance(m.mix, Attention) and m.mix.rx is not None:  # x · dx / d for the scores' input norm, x centred
         xn = torch.cat((xn, (m.mix.rx * X).mean(-1, keepdim=True)), -1)
-    a = _scaled(lambda x: _attn_jvp(m.mix, x) if isinstance(m.mix, Attention) else _delta_jvp(m.mix, x),
-                xn, dt, rescale=rescale)
+    a = _scaled(lambda x: _attn_jvp(m.mix, x, fp8_w, seed) if isinstance(m.mix, Attention)
+                else _delta_jvp(m.mix, x, fp8_w, seed), xn, dt, rescale=rescale)
     return a if m.post1 is None else _nj(m.post1, a)
 
 
-def mix_vjp(m: Layer, G: torch.Tensor) -> torch.Tensor:
+def mix_vjp(m: Layer, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
     """Pull cotangents ``G`` (``[b, N, d]``, fp32) back through a layer's mixer (``post1``, mixer, ``n1``)."""
     rescale = _dtype(m) == torch.float16
     g = G if m.post1 is None else _nt(m.post1, G)
     if not isinstance(m.mix, Attention):
-        return _nt(m.n1, _scaled(lambda x: _delta_vjp(m.mix, x), g, rescale=rescale))
-    gx = _scaled(lambda x: _attn_vjp(m.mix, x), g, rescale=rescale)
+        return _nt(m.n1, _scaled(lambda x: _delta_vjp(m.mix, x, fp8_w, seed), g, rescale=rescale))
+    gx = _scaled(lambda x: _attn_vjp(m.mix, x, fp8_w, seed), g, rescale=rescale)
     if m.mix.rx is None:
         return _nt(m.n1, gx)
     return _nt(m.n1, gx[..., :-1]) + gx[..., -1:] * m.mix.rx / m.mix.rx.shape[-1]

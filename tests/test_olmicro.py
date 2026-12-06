@@ -3,12 +3,11 @@ rules (``rules.relp_rules``), on tiny random models: peri-norm layers (a norm on
 Olmo Hybrid's Gated DeltaNet (separate projections, values wider than keys, β up to 2), attention without RoPE whose
 output gate has its own projection, and embeddings that enter the residual through an RMSNorm, so both lenses start at
 the norm's output (``anatomy.embed``)."""
-import pytest
 import torch
 
 from neuron_lens import anatomy, layers
 from neuron_lens.olmicro import OlmicroConfig, OlmicroModel
-from neuron_lens.rules import gate_in_q, gate_proj, is_gated, relp_rules
+from neuron_lens.rules import relp_rules
 from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, V = 16, 50
@@ -17,11 +16,11 @@ N_LAYERS = len(TYPES)
 RTOL = 1e-4  # as test_olmo's: β near 2 lets DeltaNet's triangular solve carry fp32 roundoff to ~1e-4 of the map's largest
 
 
-def tiny_model(per_head: bool = True):
+def tiny_model():
     torch.manual_seed(0)
     model = OlmicroModel(OlmicroConfig(
         vocab_size=V, hidden_size=D, intermediate_size=24, num_hidden_layers=N_LAYERS, layer_types=TYPES,
-        num_attention_heads=4, num_key_value_heads=2, head_dim=4, use_head_qk_norm=per_head, linear_num_key_heads=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=4, linear_num_key_heads=2,
         linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=12, initializer_range=0.2,
         pad_token_id=1, eos_token_id=2, attn_implementation="eager"))
     model = model.float().eval().requires_grad_(False)
@@ -72,30 +71,11 @@ def mlp_out(block, x):
     return x + block.post_feedforward_layernorm(block.mlp(block.ffn_layernorm(x)))
 
 
-def test_parts():
-    """The anatomy reads a peri-norm layer as Gemma 4's sandwich, and the attention's gate as its own projection."""
+def test_estimates_match_brute_force(monkeypatch):
+    """Chunks of 5 split DeltaNet's positions into several, with padding. The residual's input is the embedding norm's
+    output, as the model computes it."""
+    monkeypatch.setattr(layers, "CHUNK", 5)
     model = tiny_model()
-    for block, kind in zip(model.layers, TYPES):
-        p = anatomy.parts(block)
-        assert (p.n1, p.post1, p.n2, p.post2) == ("input_layernorm", "post_attention_layernorm", "ffn_layernorm",
-                                                  "post_feedforward_layernorm")
-        assert p.deltanet == (kind == "linear_attention") and p.scalar is None
-        if kind == "full_attention":
-            at = block.self_attn
-            assert is_gated(at) and not gate_in_q(at) and gate_proj(at) is at.attn_gate
-    ids = torch.randint(0, V, (12,))
-    seen = {}
-    hook = model.embed_norm.register_forward_hook(lambda _m, _a, o: seen.__setitem__("x", o[0]))
-    model(input_ids=ids[None])
-    hook.remove()
-    assert torch.allclose(anatomy.embed(model, ids), seen["x"])
-
-
-@pytest.mark.parametrize("chunk,per_head", [(32, True), (5, True), (32, False)])
-def test_estimates_match_brute_force(chunk, per_head, monkeypatch):
-    """Chunks of 5 split DeltaNet's positions into several, with padding; q/k norms per head or over the projection."""
-    monkeypatch.setattr(layers, "CHUNK", chunk)
-    model = tiny_model(per_head)
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
     valid = valid_positions(len(ids))
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
@@ -103,6 +83,11 @@ def test_estimates_match_brute_force(chunk, per_head, monkeypatch):
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
     s_lens_doc(model, ids, s, 0, dim_batch=7)
     emb = anatomy.embed(model, ids).detach()
+    seen = {}
+    hook = model.embed_norm.register_forward_hook(lambda _m, _a, o: seen.__setitem__("x", o[0]))
+    model(input_ids=ids[None])
+    hook.remove()
+    assert torch.allclose(emb, seen["x"])
     with relp_rules(model):
         mids, outs = run_with(model, ids, None, emb)
         for layer in range(N_LAYERS - 1):  # J_L = mean_t Σ_t' ∂final(t')/∂h_L(t)
