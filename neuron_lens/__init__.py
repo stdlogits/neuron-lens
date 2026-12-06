@@ -8,3 +8,5 @@ from huggingface_hub import constants as _hub
 # reads the flag when it decides, so this holds whatever was imported first; HF_HUB_DISABLE_XET=0 turns xet back on.
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 _hub.HF_HUB_DISABLE_XET = os.environ["HF_HUB_DISABLE_XET"].upper() in _hub.ENV_VARS_TRUE_VALUES
+
+from neuron_lens import olmicro as _olmicro  # noqa: E402,F401  (registers Olmicro with transformers' Auto classes)

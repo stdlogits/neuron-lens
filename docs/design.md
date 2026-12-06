@@ -112,8 +112,9 @@ outputs. A read anywhere else extrapolates, and the catalog ships none.
   lenses and both targets match brute-force Jacobians of the patched model (1e-4). `tests/test_gemma4.py` does the
   same for small random Gemma 4 models, the media fits' mode included, `tests/test_qwen35.py` for small Qwen3.5
   models, MoE and dense, through HF's own delta-rule kernel, `tests/test_pythia.py` for small GPT-NeoX models,
-  parallel and sequential, and `tests/test_olmo.py` for small OLMo 2, OLMo 3 (sliding layers, YaRN), OLMoE and Olmo
-  Hybrid models. Estimator changes must pass them.
+  parallel and sequential, `tests/test_olmo.py` for small OLMo 2, OLMo 3 (sliding layers, YaRN), OLMoE and Olmo
+  Hybrid models, and `tests/test_olmicro.py` for small Olmicro models (peri-norm, a gate of its own, the embedding
+  norm). Estimator changes must pass them.
 - **Fit files** (`data/fits/<lens>-<model>[-<revision>]-L<layers>-<corpus>[-T<len>][-s<i>of<n>].pt`, a revision for a
   training checkpoint) hold even- and odd-half sums per target. Fits save every 10 minutes, resume when rerun (also onto a longer prefix of the
   corpus), and shard across GPUs (`--shard i/n`); `lenses.load_fits` adds shards and halves.
@@ -774,12 +775,13 @@ the model.
 
 ## OLMo (in progress)
 
-OLMo 2 and 3, OLMoE and Olmo Hybrid (AI2's open models, which publish their data and their training checkpoints) are
-composed from `layers.py`'s components and run through every stage but the labels, which need a reading plan
-(`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of
-all four against brute-force Jacobians, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's lenses are
-released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its checkpoints
-(`checks/mixed_units.py`).
+OLMo 2 and 3, OLMoE, Olmo Hybrid and Olmicro (AI2's open models, which publish their data and their training
+checkpoints) are composed from `layers.py`'s components and run through every stage but the labels, which need a
+reading plan (`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of the first four against brute-force
+Jacobians and `tests/test_olmicro.py` Olmicro's, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's
+lenses are released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its
+checkpoints (`checks/mixed_units.py`). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
+each with its two Hub repos), with no fits yet.
 
 - **Norms on the outputs.** OLMo 2 and 3 norm only their sublayers' outputs (`h + norm(attn(h))`), so each sublayer
   reads the residual itself, the third layout `anatomy.parts` knows, and `post_attention_layernorm` is the attention
@@ -793,6 +795,27 @@ released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and finding
 - **Olmo Hybrid's Gated DeltaNet** comes through separate projections (Qwen3.5's are fused; `rules.delta_parts` reads
   both), with values wider than keys and `β = 2σ(W_b x)` up to 2 (`allow_neg_eigval`). Near 2 the triangular solve
   carries fp32 roundoff to about 2·10⁻⁵ of the largest entry, which the tests' tolerance (10⁻⁴) leaves room for.
+  The checkpoints store its convolution as three (`q_conv1d`, `k_conv1d`, `v_conv1d`), which transformers
+  concatenates as it loads them; the reads from weights alone (`arch._delta_rows`) concatenate them the same way.
+- **Olmicro** (275M to 2.7B, four DeltaNet layers to each attention layer, Olmo Hybrid's DeltaNet) ships modelling
+  code pinned to older transformers, so `neuron_lens/olmicro.py` rebuilds it from transformers' Olmo Hybrid parts,
+  loads the checkpoints' three convolutions as one, and registers it with the Auto classes when the package is
+  imported. On the 275M its logits match the checkpoint's own code to 4·10⁻⁵ (of 25), and `layers.py`'s forward
+  pass matches the model's to 10⁻⁶. It differs from Olmo Hybrid in four places:
+  - **peri-norm**, a norm on each sublayer's input and output (`ffn_layernorm` the MLP's input norm), which
+    `anatomy.parts` reads as Gemma 4's sandwich;
+  - **an embedding norm:** the residual starts at `embed_norm(E · embed_scale)`, so both lenses start at the norm's
+    output; `anatomy.embed` gives the residual's input, and `arch.embed_rows` the rows a token read starts from
+    (Gemma 4's `√d` scaling goes through it too);
+  - **a gate of its own:** the attention's output gate `σ(W_g x)` has its own projection (`attn_gate`), where
+    Qwen3.5's rides in `q_proj`; `layers.py` interleaves its rows with the query's per head, as Qwen3.5's are, so
+    `Attention` keeps one layout, and `arch.Layer.gate_own` tells the attention-neuron stages where the gate is read;
+  - **q/k norms per head**, where Olmo Hybrid's run over the whole projection.
+- **Open: attention neurons of two widths.** Olmicro's DeltaNet layers have twice the attention neurons its
+  attention layers have (8 value heads of 256 against 8 heads of 128), and the attention-neuron stages assume one
+  width a model (`attn_neurons.width` refuses two). Its catalog needs attention-neuron ids on a grid of the widest
+  layer's width, as heads sit on `arch.max_heads`, with each layer's tables listing the units that exist. Its
+  neurons, heads, lens fits and weight reads run as they are.
 
 ## Related work
 

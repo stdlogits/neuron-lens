@@ -15,7 +15,8 @@ from its activations over a large corpus (rate, strength, top firings), and from
 attention is gated (Qwen3.5), its output channels are units too, attention neurons, catalogued as neurons are; each kept
 token's embedding and unembedding rows are read end to end. Units with
 a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are read in
-the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3 and Pythia run through the same stages.
+the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3 and Pythia run through the same stages, and Olmo
+Hybrid and Olmicro are supported, without fits yet.
 `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py` publishes the
 lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
 `stdlogits/neuron-lens-<family>`), one card per repo covering the family's models.
@@ -28,7 +29,8 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
     `kernels.py` (Triton kernels, with `layers.py` as their reference);
   - each model: `anatomy.py` (a layer's norms, mixer and MLP by attribute path), `arch.py` (geometry, weight names, fits
     of record, reading plans, depth bands), `neurons.py` (poles' read and write directions), `metric.py` (the
-    residual's metric), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the model);
+    residual's metric), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the model),
+    `olmicro.py` (Olmicro's modelling, rebuilt for current transformers and registered on import);
   - reading: `readout.py`, `heads.py`, `attn_neurons.py` (a gated attention's channels as units), `lenses.py` (fits,
     released lenses, lens specs for the checks);
   - data: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.catalog` browses it),

@@ -66,7 +66,7 @@ from neuron_lens.catalog import (
     tokenizer,
 )
 from neuron_lens.firings import firing_plan
-from neuron_lens.rules import attention, is_centred, mlp_act, norm_eps, norm_weight
+from neuron_lens.rules import attention, gate_proj, is_centred, mlp_act, norm_eps, norm_weight
 
 RANK = 256  # candidates kept per firing for driven-by
 RANK_WITH = 1024  # ... and for fires-with, where a source shared by several firings needs to survive each
@@ -246,6 +246,7 @@ class Stream:
 
     def __init__(self, stack):
         self.layers, self.embed = stack.layers, stack.get_input_embeddings()
+        self.input = anatomy.residual_input(stack)  # its output is the residual's first term (Olmicro: the embedding norm)
         geo = arch.layout(MODEL)
         self.n_heads = arch.max_heads(MODEL)  # heads on the grid: head h of layer l is l · n_heads + h
         first = stack.layers[0]
@@ -309,7 +310,7 @@ class Stream:
                 if v is not None:
                     cap[key] = at(v)
             return hook
-        out = [self.embed.register_forward_hook(lambda mod, a, o: cap.__setitem__("emb", at(o).float()))]
+        out = [self.input.register_forward_hook(lambda mod, a, o: cap.__setitem__("emb", at(o).float()))]
         for l, lay in enumerate(self.layers[:None if upto is None else upto + 1]):
             out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(store(("z", l))))
             out.append(anatomy.module(lay, anatomy.parts(lay).mixer).register_forward_hook(  # (attention or a DeltaNet)
@@ -1320,8 +1321,8 @@ class AttnSources(HeadSources):
     - **Value** (``v``): with the pattern, the norms' scales and its gate held, the activation is its channel of the head's
       mixed values, linear in the residual at every position the head attends to, as a head's value is (``HeadSources``),
       along the neuron's own channel; a Gated DeltaNet's through ``A`` and the convolution, SiLU's ratio held.
-    - **Gate** (``g``): the gate's pre-activation at the firing's position (gated attention: ``q_proj``'s gate half;
-      DeltaNet: ``z``), linear in the residual there; exact for it, to first order for the gate.
+    - **Gate** (``g``): the gate's pre-activation at the firing's position (gated attention: ``q_proj``'s gate half,
+      Olmicro's ``attn_gate``; DeltaNet: ``z``), linear in the residual there; exact for it, to first order for the gate.
 
     Each read is one row of the residual entering the layer, weighted by position, so a document's firings split
     together, in one pass over the layers upstream (``split_rows``); a source's part in each upstream head is also kept by
@@ -1396,7 +1397,8 @@ class AttnSources(HeadSources):
             own = lambda mod, i, W: (zero if mod is None or mod.bias is None else mod.bias.float()[i]) + (
                 zero if beta is None else W.float() @ beta)
             r_v, w_v, own_v = back(Wv), p * rv * inv[:, 0] / o[:, None], own(getattr(at, "v_proj", None) or at.k_proj, kv * hd + ch, Wv) / o
-            r_g, own_g = back(Wg), own(at.q_proj, (2 * h + 1) * hd + ch, Wg)
+            gp = gate_proj(at)  # the gate's own projection (Olmicro), or q_proj's gate rows (Qwen3.5)
+            r_g, own_g = back(Wg), (own(at.q_proj, (2 * h + 1) * hd + ch, Wg) if gp is None else own(gp, h * hd + ch, Wg))
         pre = (r_g * y[t]).sum(-1) * inv[t, 0] + own_g  # the gate's pre-activation
         sg = torch.where(pre < 0, -1.0, 1.0)
         w_g = torch.zeros(F_, T, device=self.dev)

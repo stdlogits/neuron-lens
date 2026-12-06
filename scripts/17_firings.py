@@ -243,7 +243,7 @@ def readout(dev) -> tuple:
     nm = arch.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
     unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])
     return keep, unembed, arch.final_scale(MODEL, dev), (emb - emb.mean(0)).to(dev, torch.float16)
 
 

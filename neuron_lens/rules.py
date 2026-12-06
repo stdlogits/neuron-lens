@@ -14,7 +14,8 @@ operation, wherever the operation sits:
   ``φ = (1 + tanh(√(2/π)(g + 0.044715 g³)))/2`` for tanh-GELU (Gemma 4), ``φ = Φ``, the normal
   CDF, for GELU (GPT-NeoX's ungated MLP);
 - **half rule:** an elementwise gate on a vector of features passes half of each factor's change
-  (β = 0.5): ``act(g)·up``, DeltaNet's ``norm(o)·silu(z)``, gated attention's ``o·σ(gate)``.
+  (β = 0.5): ``act(g)·up``, DeltaNet's ``norm(o)·silu(z)``, gated attention's ``o·σ(gate)`` (Qwen3.5's gate from
+  ``q_proj``'s rows, Olmicro's from its own projection).
 
 Scalar weights that decide how much of a value or a module passes keep their true derivative:
 softmax attention's, DeltaNet's mixing matrix (its q, k, β and decay), a router's weights over its
@@ -124,9 +125,20 @@ def _mlp(self, x: torch.Tensor) -> torch.Tensor:
     return self.down_proj(prod)
 
 
-def is_gated(at) -> bool:
-    """Gated attention (Qwen3.5): ``q_proj`` gives, per head, the query and an output gate."""
+def gate_proj(at):
+    """Gated attention's own gate projection (Olmicro's ``attn_gate``), or ``None``."""
+    return getattr(at, "attn_gate", None)
+
+
+def gate_in_q(at) -> bool:
+    """``q_proj`` gives, per head, the query's rows and then the output gate's (Qwen3.5)."""
     return hasattr(at, "q_proj") and at.q_proj.weight.shape[0] == 2 * at.config.num_attention_heads * at.head_dim
+
+
+def is_gated(at) -> bool:
+    """Gated attention: an output gate ``σ(gate)`` per channel, from ``q_proj``'s rows (Qwen3.5) or from its own
+    projection (Olmicro)."""
+    return gate_in_q(at) or gate_proj(at) is not None
 
 
 def _check_norm(norm, p) -> None:
@@ -204,14 +216,22 @@ def _proj_scores(self, x: torch.Tensor) -> torch.Tensor:
     return self._rules_orig_forward(self._scores_norm._scores_in)
 
 
-def _gated_attn(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, **kwargs):
+def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_values=None, **kwargs):
+    """Gated attention with q/k norms, RoPE where the layer has it (Olmicro's has none), the half rule on its gate."""
     apply_rotary_pos_emb, eager_attention_forward = _hf(self, "apply_rotary_pos_emb"), _hf(self, "eager_attention_forward")
     shape = hidden_states.shape[:-1]
-    q, gate = torch.chunk(self.q_proj(hidden_states).view(*shape, -1, self.head_dim * 2), 2, dim=-1)
-    q = self.q_norm(q.view(*shape, -1, self.head_dim)).transpose(1, 2)
-    k = self.k_norm(self.k_proj(hidden_states).view(*shape, -1, self.head_dim)).transpose(1, 2)
-    v = self.v_proj(hidden_states).view(*shape, -1, self.head_dim).transpose(1, 2)
-    q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
+    if gate_in_q(self):
+        q, gate = torch.chunk(self.q_proj(hidden_states).view(*shape, -1, self.head_dim * 2), 2, dim=-1)
+    else:
+        q, gate = self.q_proj(hidden_states), gate_proj(self)(hidden_states)
+    heads = (*shape, -1, self.head_dim)
+    normed = lambda norm, x: (norm(x.reshape(heads)) if norm.weight.numel() == self.head_dim  # noqa: E731
+                              else norm(x.reshape(*shape, -1)).view(heads))  # per head, or over the whole projection
+    q = normed(self.q_norm, q).transpose(1, 2)
+    k = normed(self.k_norm, self.k_proj(hidden_states)).transpose(1, 2)
+    v = self.v_proj(hidden_states).view(heads).transpose(1, 2)
+    if position_embeddings is not None:
+        q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
     o, _ = eager_attention_forward(self, q, k, v, attention_mask, scaling=self.scaling)
     o = o.reshape(*shape, -1)
     return self.o_proj(_half(o, torch.sigmoid(gate.reshape(*shape, -1)))), None

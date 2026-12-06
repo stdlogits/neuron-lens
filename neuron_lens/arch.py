@@ -34,7 +34,7 @@ from transformers import AutoConfig
 
 from neuron_lens import anatomy
 from neuron_lens.paths import DATA, FITS, SUMMARY
-from neuron_lens.rules import ZERO_CENTRED, is_centred, is_gated, norm_eps
+from neuron_lens.rules import ZERO_CENTRED, gate_proj, is_centred, is_gated, norm_eps
 from neuron_lens.weights import tensors
 
 QWEN = "Qwen/Qwen3-8B"
@@ -52,6 +52,7 @@ class Layer:
     deltanet: bool = False  # a Gated DeltaNet: each value head has its own value rows, its key head's query and key
     key_dim: int = 0  # the queries' and keys' size, where it differs from head_dim (a DeltaNet's)
     gated: bool = False  # an elementwise gate multiplies each head's output (Qwen3.5's attention; a DeltaNet's silu(z))
+    gate_own: bool = False  # a gated attention's gate has its own projection (Olmicro's attn_gate), not q_proj's rows
 
     @property
     def kd(self) -> int:
@@ -67,7 +68,7 @@ def stem(model_id: str) -> str:
     return model_id.split("/")[-1].lower()
 
 
-FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "pythia")  # the release's repos, one per family
+FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia")  # the release's repos, one per family
 REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the 2.x release, every model
 V3 = "v3"  # the branch of REPO and DATASET that holds the Qwen3 family's 3.0 files until those repos become its own
 
@@ -156,9 +157,10 @@ def layout(model_id: str) -> list[Layer]:
             h = fused.out_features // (3 * hd)
             out.append(Layer(h, h, hd, False, kind, prefix, i))
             continue
-        hq = mix.q_proj.out_features // (hd * (2 if is_gated(mix) else 1))  # a gated q_proj gives the gate's rows too
+        own = gate_proj(mix) is not None
+        hq = mix.q_proj.out_features // (hd * (2 if is_gated(mix) and not own else 1))  # Qwen3.5's q_proj: the gate's rows too
         out.append(Layer(hq, mix.k_proj.out_features // hd, hd, getattr(mix, "v_proj", None) is None, kind, prefix, i,
-                         gated=is_gated(mix)))
+                         gated=is_gated(mix), gate_own=own))
     return out
 
 
@@ -181,9 +183,19 @@ def half_dtype(config) -> torch.dtype:
     return dt if dt in (torch.float16, torch.bfloat16) else torch.bfloat16
 
 
-def embed_scale(model_id: str) -> float:
-    """What the embedding layer multiplies token embeddings by: ``√d`` for Gemma, else 1."""
-    return text_config(model_id).hidden_size ** 0.5 if is_gemma4(model_id) else 1.0
+def embed_rows(model_id: str, E: torch.Tensor) -> torch.Tensor:
+    """Token embedding rows ``[n, d]`` (the checkpoint's) as they enter the residual, in fp32: times ``√d`` for Gemma 4 (its
+    embedding module scales them), times ``embed_scale`` and through the embedding norm for Olmicro (``anatomy.embed``:
+    an RMSNorm of one token's row, so the residual's input is a fixed row per token); else as they are."""
+    E = E.float()
+    if is_gemma4(model_id):
+        return E * text_config(model_id).hidden_size ** 0.5
+    name = anatomy.embed_norm_name(model_id)
+    if name is None:
+        return E
+    norm = anatomy.embed_norm(anatomy.skeleton(model_id)[1])
+    x = E * text_config(model_id).embed_scale
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm_eps(norm)) * tensors(model_id, [name])[name].float().to(E.device)
 
 
 def _weights(model_id: str, lay: Layer, paths: dict, dev) -> dict:
@@ -233,12 +245,15 @@ def _delta_rows(model_id: str, lay: Layer, dev) -> dict:
     p = anatomy.layer_parts(model_id, lay.index)
     la = anatomy.module(anatomy.skeleton(model_id)[1].layers[lay.index], p.mixer)
     m, fused = p.mixer, hasattr(la, "in_proj_qkv")  # Qwen3.5's fused projections, or Olmo Hybrid's separate ones
-    paths = {"conv": (f"{m}.conv1d", "weight"), "b": (f"{m}.{'in_proj_b' if fused else 'b_proj'}", "weight"),
-             "a": (f"{m}.{'in_proj_a' if fused else 'a_proj'}", "weight")}
+    paths = {"b": (f"{m}.{'in_proj_b' if fused else 'b_proj'}", "weight"), "a": (f"{m}.{'in_proj_a' if fused else 'a_proj'}", "weight")}
     paths |= {"qkv": (f"{m}.in_proj_qkv", "weight")} if fused else {s: (f"{m}.{s}_proj", "weight") for s in "qkv"}
+    # one convolution over q, k, v (Qwen3.5), or three in the checkpoint that loading concatenates (Olmo Hybrid, Olmicro)
+    split = f"{lay.prefix}{m}.conv1d.weight" not in anatomy.checkpoint_keys(model_id)
+    paths |= {f"conv_{s}": (f"{m}.{s}_conv1d", "weight") for s in "qkv"} if split else {"conv": (f"{m}.conv1d", "weight")}
     w = _weights(model_id, lay, paths, dev)
     qkv = w["qkv"] if fused else torch.cat([w["q"], w["k"], w["v"]])
-    q, k, v = (qkv * w["conv"].flatten(1).sum(1)[:, None]).split([la.key_dim, la.key_dim, la.value_dim])
+    conv = torch.cat([w[f"conv_{s}"] for s in "qkv"]) if split else w["conv"]
+    q, k, v = (qkv * conv.flatten(1).sum(1)[:, None]).split([la.key_dim, la.key_dim, la.value_dim])
     return {"q": q, "k": k, "v": v, "b": w["b"], "a": w["a"]}
 
 

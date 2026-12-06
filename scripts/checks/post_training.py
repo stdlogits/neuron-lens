@@ -266,7 +266,7 @@ HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 def token_maps(model: str, dev, end: int) -> dict:
     nm = arch.names(model)
     w = tensors(model, sorted(set(nm.values())))
-    E = w[nm["embed"]][KEEP].float() * arch.embed_scale(model)
+    E = arch.embed_rows(model, w[nm["embed"]][KEEP])
     T = arch.lens(model, "S_out", arch.fits(model)[1])[L - end].float()  # 2: the penultimate output, as 18_tokens.py
     return {"X": (E - E.mean(0)).to(dev), "U": w[nm["unembed"]][KEEP].float().to(dev),
             "g": arch.final_scale(model, dev).float(), "T": T.to(dev)}

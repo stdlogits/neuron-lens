@@ -6,8 +6,9 @@ Three layouts of norms (``Parts``):
 
 - **pre-norm**: the mixer reads ``input_layernorm``, the MLP ``post_attention_layernorm`` (Qwen3, Qwen3.5, OLMoE,
   GPT-NeoX's parallel blocks, Olmo Hybrid's DeltaNet layers);
-- **sandwich** (Gemma 4): ``post_attention_layernorm`` norms the attention's output, ``pre_feedforward_layernorm`` the
-  MLP's input and ``post_feedforward_layernorm`` its output, and a ``layer_scalar`` multiplies the layer's output;
+- **sandwich** (Gemma 4, Olmicro): ``post_attention_layernorm`` norms the mixer's output, ``pre_feedforward_layernorm``
+  (Olmicro's ``ffn_layernorm``) the MLP's input and ``post_feedforward_layernorm`` its output, and in Gemma 4 a
+  ``layer_scalar`` multiplies the layer's output;
 - **outputs only** (OLMo 2 and 3, Olmo Hybrid's attention layers): ``post_attention_layernorm`` and
   ``post_feedforward_layernorm`` norm the sublayers' outputs, and each sublayer reads the residual itself.
 
@@ -19,6 +20,10 @@ on the layers of ``skeleton``'s meta-device copy of the model (the module tree, 
 into the checkpoint's tensor name, for the stages that read weights without loading the model (``weights.tensors``):
 the path below the decoder stack, after the checkpoint's own prefix for the stack (Qwen3.5's checkpoints keep the text
 model under ``model.language_model.``, where its causal LM holds it at ``model.``).
+
+The residual's input is the token embedding (Gemma 4's module scales it by √d itself), or, where the stack has an
+``embed_norm`` (Olmicro), the embedding times ``embed_scale`` through that norm: ``embed`` and ``residual_input`` on a loaded
+stack, ``arch.embed_rows`` from the checkpoint.
 """
 import functools
 from dataclasses import dataclass
@@ -50,8 +55,9 @@ class Parts:
 def parts(layer) -> Parts:
     """A decoder layer's parts by attribute path (module docstring)."""
     has = lambda path: module(layer, path) is not None
-    if has("pre_feedforward_layernorm"):
-        norms = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
+    pre_ffn = next((n for n in ("pre_feedforward_layernorm", "ffn_layernorm") if has(n)), None)
+    if pre_ffn is not None:
+        norms = ("input_layernorm", "post_attention_layernorm", pre_ffn, "post_feedforward_layernorm")
     elif not has("input_layernorm"):
         norms = (None, "post_attention_layernorm", None, "post_feedforward_layernorm")
     else:
@@ -65,6 +71,27 @@ def parts(layer) -> Parts:
                  down=None if sparse else first("down_proj", "dense_4h_to_h"),
                  scalar="layer_scalar" if has("layer_scalar") else None,
                  parallel=bool(getattr(layer, "use_parallel_residual", False)))
+
+
+def embed_norm(stack):
+    """The norm token embeddings pass on their way into the residual, after ``embed_scale`` (Olmicro's ``embed_norm``), or
+    ``None``."""
+    return getattr(stack, "embed_norm", None)
+
+
+def residual_input(stack):
+    """The module whose output is the residual's first term: the embedding norm where there is one, else the token
+    embedding."""
+    norm = embed_norm(stack)
+    return stack.get_input_embeddings() if norm is None else norm
+
+
+def embed(stack, ids: torch.Tensor) -> torch.Tensor:
+    """The residual's input for token ``ids``: their embeddings, times ``embed_scale`` and through the embedding norm where
+    the stack has one."""
+    x = stack.get_input_embeddings()(ids)
+    norm = embed_norm(stack)
+    return x if norm is None else norm(x * stack.config.embed_scale)
 
 
 def module(layer, path: str | None):
@@ -166,3 +193,10 @@ def top_names(model_id: str) -> dict:
     head = next((k for k in (_path(lm, lm.get_output_embeddings()) + ".weight", "embed_out.weight") if k in keys), None)
     return {"embed": embed, "unembed": embed if tied or head is None else head,
             "norm": pre + _path(stack, final_norm(stack)) + ".weight"}
+
+
+def embed_norm_name(model_id: str) -> str | None:
+    """The embedding norm's weight name in the checkpoint (Olmicro's), or ``None`` where the model has none."""
+    _, stack = skeleton(model_id)
+    norm = embed_norm(stack)
+    return None if norm is None else stack_prefix(model_id) + _path(stack, norm) + ".weight"
