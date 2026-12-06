@@ -2,19 +2,19 @@
 # The catalog's stages for each model given (default Qwen/Qwen3-8B and google/gemma-4-12B; scripts/catalog_box.sh starts
 # this), model by model, on one GPU. FIT names lenses to fit first (scripts/fit_queue.sh's LENSES, e.g. FIT=R for the
 # R-lens of record alone; unset: none), and a model may carry fit_queue.sh's flags after a colon, as one argument
-# ("Qwen/Qwen3.5-2B:--seq-len 512 --full-length"). The next model's weights and released tables download while this
+# ("Qwen/Qwen3.5-35B-A3B:--dim-batch 128"). The next model's weights and released tables download while this
 # one runs.
 #
-# A model whose catalog is released (stdlogits/neuron-lens) keeps the tables no lens touches (acts, drivers, edges,
-# labels, lineage; the causal sample) and fetches them; its stages are the ones that read the lenses: 06's heads pass
-# (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17, 08, the reads-at-firings check, 18 (tokens)
-# and the steering check's score. A new model runs every stage: 06, 17, 07, 08, the reads-at-firings check, 18, 16, the
-# edges check (checks/edges_in_context.py: measure, then score) and the steering check (checks/causal_lens.py measure,
-# score). A gated attention's model adds its attention neurons (06 --site attn, 17 --parts attn, 07's heads group,
-# 16 --site attn), a sparse model its experts (06's and 07's heads groups, 17 --parts experts, 16 --site experts). A
-# table missing from a release (drivers, edges, the causal sample) is made here. A sparse model runs 06, 07 and 17's
-# neurons in layer groups of a quarter of its layers, 17 and the edges check keeping OFFLOAD (default 24) layers on the
-# GPU. A model's chat slice and token counts are built where this machine lacks them.
+# A model whose catalog is released (its 3.0 home, 12_release.py's homes, else the 2.x stdlogits/neuron-lens) keeps the
+# tables no lens touches (acts, drivers, edges, labels, lineage; the causal sample) and fetches them; its stages are the
+# ones that read the lenses: 06's heads pass (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17,
+# 08, the reads-at-firings check, 18 (tokens) and the steering check's score. A new model runs every stage: 06, 17, 07,
+# 08, the reads-at-firings check, 18, 16, the edges check (checks/edges_in_context.py: measure, then score) and the
+# steering check (checks/causal_lens.py measure, score). A gated attention's model adds its attention neurons (06 --site
+# attn, 17 --parts attn, 07's heads group, 16 --site attn), a sparse model its experts (06's and 07's heads groups, 17
+# --parts experts, 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is made here.
+# A sparse model runs 06, 07 and 17's neurons in layer groups of a quarter of its layers, 17 and the edges check keeping
+# OFFLOAD (default 24) layers on the GPU. A model's chat slice and token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
@@ -62,7 +62,7 @@ up() {  # up <stage> <model> <12_release.py's flags>: in the background, after a
 }
 stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 # the released catalog's tables that no lens touches, its causal sample and token counts, where this machine lacks them
-fetch() {  # fetch <model>; prints "released" when the Hub holds the model's catalog
+fetch() {  # fetch <model>; prints "released" when the Hub holds the model's catalog (its 3.0 home's, else 2.x's)
     local m="$1" s
     s="$(stem "$1")"
     python - "$m" "$s" "$REPO" <<'EOF'
@@ -70,14 +70,21 @@ import shutil, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
+from neuron_lens import arch
 model, s, repo = sys.argv[1:]
 keep = ("neurons/acts/", "neurons/drivers/", "neurons/edges/", "neurons/labels/", "neurons/lineage/", "heads/drivers.",
         "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt")
-try:
-    files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith(f"{s}/")]
-except Exception as e:
-    sys.exit(f"listing {repo}: {e}")
-if not any(f.startswith(f"{s}/neurons/acts/") for f in files):
+for repo, rev in (arch.homes(model)[1:], (repo, None)):
+    try:
+        files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev) if f.startswith(f"{s}/")]
+    except (RepositoryNotFoundError, RevisionNotFoundError):
+        continue
+    except Exception as e:
+        sys.exit(f"listing {repo}: {e}")
+    if any(f.startswith(f"{s}/neurons/acts/") for f in files):
+        break
+else:
     sys.exit(0)
 def get(f):  # one at a time is bound by each file's latency (1 MB/s); eight at once fill the link
     rel = f[len(s) + 1:]
@@ -85,7 +92,7 @@ def get(f):  # one at a time is bound by each file's latency (1 MB/s); eight at 
         rel, Path(f"data/catalog/{s}") / rel)
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(hf_hub_download(repo, f, repo_type="dataset", local_dir="data/hub"), dest)
+        shutil.move(hf_hub_download(repo, f, repo_type="dataset", revision=rev, local_dir="data/hub"), dest)
 with ThreadPoolExecutor(8) as ex:
     list(ex.map(get, [f for f in files if f[len(s) + 1:].startswith(keep)]))
 print("released")

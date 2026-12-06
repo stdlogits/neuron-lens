@@ -1,0 +1,121 @@
+R_out against r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 (its split-half: 0.045 0.044 0.044 0.040 0.040 0.041 0.039 0.037 0.034 0.032 0.029 0.029 0.027 0.026 0.025 0.022 0.021 0.019 0.017 0.016 0.014 0.012 0.011 0.010 0.009 0.008)
+  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 rel   0.388 0.396 0.407 0.337 0.344 0.352 0.350 0.357 0.355 0.286 0.281 0.279 0.270 0.263 0.263 0.236 0.214 0.209 0.194 0.164 0.138 0.114 0.104 0.102 0.091 0.064
+  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 sine  0.276 0.271 0.265 0.254 0.253 0.251 0.254 0.256 0.258 0.226 0.222 0.223 0.217 0.203 0.204 0.191 0.174 0.169 0.163 0.132 0.118 0.100 0.090 0.089 0.080 0.059
+  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 half  0.054 0.054 0.052 0.050 0.051 0.052 0.049 0.046 0.043 0.039 0.036 0.035 0.033 0.031 0.030 0.027 0.025 0.022 0.020 0.018 0.016 0.013 0.012 0.011 0.010 0.008
+R_mid against r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 (its split-half: 0.045 0.044 0.044 0.041 0.040 0.040 0.039 0.037 0.035 0.033 0.030 0.029 0.027 0.026 0.025 0.023 0.021 0.019 0.018 0.017 0.015 0.013 0.011 0.011 0.010 0.009 0.004)
+  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 rel   0.377 0.384 0.399 0.328 0.337 0.343 0.344 0.353 0.349 0.281 0.274 0.273 0.264 0.259 0.256 0.235 0.225 0.209 0.195 0.171 0.145 0.116 0.104 0.102 0.091 0.064 0.009
+  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 sine  0.286 0.275 0.271 0.250 0.250 0.247 0.252 0.254 0.255 0.224 0.218 0.218 0.212 0.199 0.199 0.190 0.181 0.168 0.163 0.139 0.125 0.102 0.091 0.090 0.081 0.060 0.009
+  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 half  0.054 0.053 0.053 0.050 0.050 0.051 0.049 0.046 0.044 0.041 0.037 0.036 0.033 0.031 0.030 0.027 0.025 0.022 0.020 0.019 0.017 0.014 0.013 0.012 0.011 0.009 0.005
+S_out against s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 (its split-half: 0.006 0.007 0.009 0.015 0.018 0.019 0.021 0.022 0.024 0.025 0.027 0.026 0.027 0.028 0.028 0.031 0.029 0.032 0.035 0.035 0.036 0.038 0.038 0.039 0.039 0.038 0.040 0.040)
+  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 rel   0.055 0.076 0.109 0.185 0.202 0.208 0.217 0.232 0.240 0.226 0.252 0.226 0.231 0.237 0.245 0.272 0.256 0.282 0.321 0.325 0.327 0.340 0.341 0.345 0.356 0.370 0.375 0.380
+  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 sine  0.039 0.059 0.095 0.154 0.176 0.188 0.195 0.210 0.218 0.206 0.231 0.219 0.223 0.230 0.237 0.261 0.248 0.273 0.298 0.305 0.300 0.307 0.296 0.296 0.294 0.294 0.274 0.273
+  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 half  0.007 0.009 0.012 0.017 0.019 0.020 0.022 0.024 0.026 0.025 0.027 0.025 0.025 0.026 0.027 0.030 0.027 0.031 0.034 0.034 0.036 0.039 0.040 0.042 0.042 0.042 0.045 0.046
+S_mid against s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 (its split-half: 0.002 0.006 0.008 0.012 0.017 0.018 0.020 0.022 0.024 0.024 0.028 0.026 0.028 0.028 0.029 0.032 0.035 0.033 0.035 0.035 0.036 0.037 0.038 0.039 0.039 0.038 0.040 0.040)
+  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 rel   0.056 0.080 0.102 0.192 0.208 0.217 0.224 0.241 0.248 0.237 0.264 0.235 0.239 0.244 0.252 0.279 0.307 0.288 0.329 0.334 0.335 0.343 0.344 0.348 0.361 0.371 0.376 0.383
+  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 sine  0.036 0.062 0.084 0.155 0.177 0.193 0.197 0.215 0.224 0.214 0.239 0.226 0.230 0.236 0.243 0.266 0.292 0.277 0.303 0.311 0.307 0.310 0.298 0.299 0.297 0.295 0.275 0.274
+  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 half  0.002 0.008 0.010 0.015 0.018 0.020 0.022 0.024 0.026 0.025 0.028 0.025 0.026 0.027 0.028 0.030 0.033 0.031 0.034 0.034 0.036 0.037 0.039 0.041 0.042 0.042 0.045 0.046
+L0 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.49 top-10 0.61  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.90/0.92  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.88/0.91
+L0 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.91 top-10 0.93  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 1.00/1.00  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.99/0.99
+L3 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.54 top-10 0.65  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.91/0.93  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.89/0.92
+L3 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.73 top-10 0.79  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.97/0.98  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.97/0.98
+L6 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.55 top-10 0.66  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.92/0.94  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.90/0.93
+L6 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.63 top-10 0.72  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.95/0.96  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.95/0.95
+L9 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.61 top-10 0.71  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.93/0.95  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.92/0.94
+L9 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.55 top-10 0.64  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.93/0.94  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.91/0.93
+L12 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.59 top-10 0.70  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.93/0.95  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.93/0.95
+L12 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.45 top-10 0.55  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.90/0.92  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.88/0.91
+L15 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.64 top-10 0.74  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.96/0.96  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.95/0.96
+L15 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.42 top-10 0.52  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.90/0.92  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.88/0.91
+L18 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.71 top-10 0.78  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.97/0.97  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.96/0.97
+L18 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.46 top-10 0.56  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.91/0.93  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.90/0.92
+L21 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.87 top-10 0.90  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.98/0.98  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.98/0.98
+L21 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.52 top-10 0.62  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.92/0.93  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.91/0.93
+L24 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.90 top-10 0.92  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.99/0.99  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.99/0.99
+L24 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.49 top-10 0.60  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.91/0.93  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.91/0.93
+L27 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.50 top-10 0.60  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.92/0.94  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.90/0.93
+--- L3 (--show 3 --layers 3)
+L3 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.54 top-10 0.65  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.91/0.93  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.89/0.92
+L3 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.73 top-10 0.79  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.97/0.98  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.97/0.98
+  L3 n1577+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512   ⏎⏎⏎  .⏎⏎⏎⏎  []⏎⏎⏎  ;⏎⏎⏎ ,⏎⏎⏎  ]⏎⏎⏎ ografia  {}⏎⏎⏎
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128  .⏎⏎⏎⏎   ⏎⏎⏎  []⏎⏎⏎  ;⏎⏎⏎ ,⏎⏎⏎  ]⏎⏎⏎ .”⏎⏎⏎⏎ .⏎⏎⏎⏎⏎⏎⏎⏎⏎⏎
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 …⏎⏎⏎ }⏎⏎⏎ ()⏎⏎⏎ )⏎⏎⏎ >⏎⏎⏎ ⏎⏎⏎⏎⏎⏎⏎⏎⏎ ⏎⏎⏎ ␍⏎␍⏎␍⏎
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 …⏎⏎⏎ >⏎⏎⏎ ()⏎⏎⏎ }⏎⏎⏎ ⏎⏎⏎⏎⏎⏎⏎⏎⏎ ⏎⏎⏎ ␍⏎␍⏎␍⏎ )⏎⏎⏎
+  L3 n1577−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 ...)⏎⏎ ...⏎⏎ !)⏎⏎ ):⏎⏎ :⏎⏎ !) !⏎⏎ ...
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 ...)⏎⏎ ...⏎⏎ ..."⏎⏎ ... !)⏎⏎ !) ...) ):⏎⏎
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 enary awy onymous isy arty aye hoe aky
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 enary awy  Haley aye isy ory onymous aky
+  L3 n1722+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512  myself  apologise  ours 跟我说  theirs  Kosovo 我说  Serbia
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128  myself  apologise  ours 我自己 跟我说 我也 我说 /she
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 abh 杭州 杭  Hyderabad 绍兴  lakh 麽 abad
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 abh 杭州 iram 杭 麽 ҳ  Shay  Hyderabad
+  L3 n1722−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 崖 渐 Florida ><!-- [:]⏎ 箴 Beginning -era
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 Florida 崖 渐 Texas  jr 山谷 -era startswith
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 ukt  Sant asti  Warwick asy ast zas agan
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 ukt  Warwick  Sant  Myst asti  jub asy ast
+  L3 n165+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 ..."⏎⏎ …"⏎⏎ ."⏎⏎ ..." ..."⏎  ..."⏎⏎  ..."⏎ …"
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 ..." ..."⏎⏎ ..."⏎ ."⏎⏎  connection  author  partner …"⏎⏎
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 总额 增长率 估算  percentage 涨幅  average 百分 平均水平
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 总额 增长率 估算  percentage 涨幅  average 平均水平 旺季
+  L3 n165−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 数学 总收入 平均每 估算 百分 平均 几何 illion
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 数学 总收入 百分 几何 估算 总额 decimal  maths
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 药师 erate 不超过 三分之一 ánt 容量 最多 %A
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 erate 不超过 药师  amount 三分之一  averaging ánt 几何
+  L3 n1060+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 什么时候 披露  **⏎ ⏎⏎⏎  ⏎⏎⏎⏎⏎ 纸上 OCR  ⏎
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 什么时候 纸上 OCR 字 \xa0⏎ 披露 试卷 成绩单
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512  Vanilla 南瓜 utt  vanilla  pantry thing van chemy
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 南瓜  Vanilla utt  pantry thing  vanilla  sund  vulner
+  L3 n1060−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 .Branch .branch  Parenthood ям 枝 branches  Pole  branches
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 .Branch ям .branch  Parenthood  Pole  further 枝 小儿
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512  branching  Branch  branches  branch Branch branch 分支 _branch
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128  branching  branches  branch  Branch Branch branch 分支 _branch
+--- L15 (--show 15 --layers 15)
+L15 write_R: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 top-1 0.64 top-10 0.74  | halves: r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 0.96/0.96  r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 0.95/0.96
+L15 read_S: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 top-1 0.42 top-10 0.52  | halves: s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 0.90/0.92  s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 0.88/0.91
+  L15 n1577+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 udios  whereas  donde orestation 然后 containers  WANT 就能够
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128  whereas udios  donde orestation containers 就能够 etsk ceiving
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512  arter 晕 认 唆 帚 八字 ogle -angle
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128  arter 帚 晕 八字 _arrow iliary 次要 喃
+  L15 n1577−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 .)⏎⏎ .⏎⏎ 。⏎⏎ .]⏎⏎ !)⏎⏎ !⏎⏎ ).⏎⏎ !).⏎⏎
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 .)⏎⏎ .⏎⏎ .]⏎⏎ 。⏎⏎ !⏎⏎ !)⏎⏎ !).⏎⏎ ！⏎⏎
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 衷 ục  mid ussian  teng 隅 enta agine
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128  mid 衷 隅 enta ussian  teng 视线 agine
+  L15 n1722+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 checked whether  whether @api -checked  Checked _safe  checked
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 whether checked  whether @api -checked  Checked  :], oleans
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 ihn 患儿  pneumonia  Xin  vain  heavenly 婆婆 芪
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 患儿  pneumonia 婆婆 ihn  vain aidu 煎  Xin
+  L15 n1722−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 的一款  featuring 一款 这款  Featuring 经典的 的经典 类似的
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128  featuring 的一款 一款 这款  Featuring 经典的 的经典  sequel
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 ombs  Saudis  Steele  Indy 薪 olics 德拉  dies
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128  dies  dogs  Indy ingers 德尔  teen ceans  drowned
+  L15 n165+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 ..."⏎⏎ ...⏎⏎ …⏎⏎ ......⏎⏎ .⏎⏎  ...⏎⏎ ..." ..."⏎
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 ...⏎⏎ ..."⏎⏎ .⏎⏎ …⏎⏎ ..."  ...⏎⏎ ......⏎⏎ 。⏎⏎
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 loud 不但  equipments  informations imum  persons  programmes mania
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 loud  informations aches  programmes  programme imum  equipments IOS
+  L15 n165−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 iture +', +_ ewhat 金字 soever variably zzle
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 +', iture +_ etheless variably pecially ommen 金字
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 resher 本网站  (*. asted 我的心 本网 endency tober
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 resher 本网站 (ml  (*. caster 我的心 EVER tober
+  L15 n1060+
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 onn zeug  <-> onne hev hores utron (super
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 onn zeug hev  |_| onomous onne hores  <->
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 istinguished 保健 Registr ResourceManager 我省  purchaser .performance  Kingston
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 ResourceManager  Jaime .performance AFP Registr Legendary 我省  Kingston
+  L15 n1060−
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T512 更为 更加  simpler  more  harder  clearer 更有 更具
+    write_R r-qwen3-0.6b-L27-dclm-long-qwen3-0.6b-T128 更为 更加  simpler  more 更 更有 更大  clearer
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T512 itat 对比  simpler 另一个 ivot  rapport etric 另一边
+    read_S s-qwen3-0.6b-L28-dclm-long-qwen3-0.6b-T128 itat 另一边  simpler 另一个 [op oll 对比  rapport
