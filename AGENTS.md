@@ -96,7 +96,8 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   (`checks/lineage.py` maps each to its parent).
 - **Attention neurons** (`attn_neurons.py`): in a layer whose mixer output is gated elementwise, unit `n = h · d_head
   + c` is coordinate `n` of the output projection's input, the gate applied, with poles by sign as a neuron's. The
-  gate fixes a channel basis an ungated head lacks. Heads are to attention neurons as experts are to neurons: the head
+  gate fixes a channel basis an ungated head lacks. Where gated layers differ in width (Olmicro), lists of units
+  number poles on a grid of the widest (`attn_neurons.width`), and each layer's tables list its own. Heads are to attention neurons as experts are to neurons: the head
   holds what its channels share (pattern, QK reads, the gate's shared direction), and every table a neuron has, an
   attention neuron has under `attn_neurons/`, with the stages' `--site attn` or `--parts attn`. Lists of heads driving
   a unit gain `driven_attn_*` twins.

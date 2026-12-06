@@ -333,14 +333,14 @@ def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     ``attn_neurons/sources/L<layer>.parquet``, what drives them: one stack for both."""
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
-    rows = len(site_signs(MODEL, "attn")) * attn_neurons.width(MODEL)
+    rows = {l: len(site_signs(MODEL, "attn")) * attn_neurons.width(MODEL, l) for l in layers}  # each layer's own poles
     plan = {}
     for l in layers:
         t = pq.read_table(neuron_table("acts", l, site="attn"), columns=["top_doc", "top_pos", "top_val"])
         d, p, r = firing_plan(column(t, "top_doc").long(), column(t, "top_pos").long(), column(t, "top_val"))
         plan[l] = (d, p, torch.full_like(p, -1), r)
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
-    acc = HeadAccumulator(plan, dict.fromkeys(layers, rows), stack.config.hidden_size, args.device,
+    acc = HeadAccumulator(plan, rows, stack.config.hidden_size, args.device,
                           centred=arch.centred(MODEL), sites=("before", "attn", "pred"))
     over_docs(stack, acc, docs, args, "attention neuron firings")
     src = AttnSources(stack, args.device, sum(len(d) for d in docs), layers)
@@ -377,7 +377,7 @@ def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         cnt = acc.count[l].cpu()
         fired = cnt > 0
         m = {k: v[fired].to(dev) for k, v in acc.means(l).items()}
-        cols = neuron_keys(l, rows // len(site_signs(MODEL, "attn")), site="attn")
+        cols = neuron_keys(l, attn_neurons.width(MODEL, l), site="attn")
         cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
         add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
         for site, J, K in (("before", J_out[l - 1] if l > 0 else None, K_out[l - 1] if l > 0 else None),

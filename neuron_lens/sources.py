@@ -266,14 +266,16 @@ class Stream:
         self.head_end = torch.tensor([w.shape[1] for w in heads]).cumsum(0).tolist()  # layer l's heads end at this column
         self.head_of = torch.cat([l * self.n_heads + torch.arange(w.shape[1], device=dev) // geo[l].head_dim
                                   for l, w in enumerate(heads)])  # the head each column of all_heads belongs to
-        # a gated layer's columns are its attention neurons (neuron_lens.attn_neurons): their + poles' ids, layer · 2W + n
+        # a gated layer's columns are its attention neurons (neuron_lens.attn_neurons): their + poles' ids on the grid,
+        # layer · 2W + n, W the widest gated layer's width
         self.attn_width = W = attn_neurons.width(MODEL)
         gated = [l for l, g in enumerate(geo) if g.gated]
-        if any(heads[l].shape[1] != W for l in gated):
-            raise ValueError(f"{MODEL}: a gated layer's output projection is not {W} attention neurons wide")
-        starts = [0, *self.head_end[:-1]]
-        self.attn_cols = torch.cat([starts[l] + torch.arange(W) for l in gated] or [torch.zeros(0, dtype=torch.long)]).to(dev)
-        self.attn_ids = torch.cat([l * 2 * W + torch.arange(W) for l in gated] or [torch.zeros(0, dtype=torch.long)]).to(dev)
+        for l in gated:
+            if heads[l].shape[1] != attn_neurons.width(MODEL, l):
+                raise ValueError(f"{MODEL}: L{l}'s output projection isn't {attn_neurons.width(MODEL, l)} units wide")
+        starts, none = [0, *self.head_end[:-1]], [torch.zeros(0, dtype=torch.long)]
+        self.attn_cols = torch.cat([starts[l] + torch.arange(heads[l].shape[1]) for l in gated] or none).to(dev)
+        self.attn_ids = torch.cat([l * 2 * W + torch.arange(heads[l].shape[1]) for l in gated] or none).to(dev)
         self.scalars = torch.tensor([arch.layer_scale(lay) for lay in self.layers], device=dev)
         # the residual's constant (its writes' biases) entering each layer, and each MLP's input
         d = self.all_heads.shape[0]
@@ -287,7 +289,8 @@ class Stream:
     def attn_top(self, pos: torch.Tensor, neg: torch.Tensor, C: int, k: int = RANK) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Per row, the ``k`` attention neuron poles with the largest parts: ``(ids, parts)`` ``[N, k]``, from ``pos``, ``neg``
         ``[N, C]`` (each column's part where its activation is positive, negative) over ``all_heads``' first ``C`` columns;
-        a pole's id is ``layer · 2W + n``, ``+ W`` for its ``−`` pole. ``None`` where no gated layer is among them."""
+        a pole's id is ``layer · 2W + n``, ``+ W`` for its ``−`` pole (``attn_neurons.width``). ``None`` where no gated
+        layer is among them."""
         K = int(torch.searchsorted(self.attn_cols, C))
         if not K:
             return None
@@ -1340,10 +1343,11 @@ class AttnSources(HeadSources):
         self.setup(stack, dev, positions)
         self.W = W = self.flow.attn_width
         plans = []
-        for l in layers:  # every top firing, with its rank: the first N_CONTEXTS are split into sources
+        for l in layers:  # every top firing, with its rank (the first N_CONTEXTS are split into sources), on the grid
             t = pq.read_table(neuron_table("acts", l, site="attn"), columns=["top_doc", "top_pos", "top_val"])
             r, k = (column(t, "top_val") > 0).nonzero(as_tuple=True)
-            plans.append((column(t, "top_doc").long()[r, k], column(t, "top_pos").long()[r, k], r + l * 2 * W, k))
+            row = attn_neurons.grid_rows(MODEL, l)[r] + l * 2 * W
+            plans.append((column(t, "top_doc").long()[r, k], column(t, "top_pos").long()[r, k], row, k))
         doc, pos, row, rank = (torch.cat(x) for x in zip(*plans))
         order = doc.argsort(stable=True)
         self.doc, self.pos, self.row, self.rank = doc[order], pos[order], row[order], rank[order]
@@ -1355,12 +1359,13 @@ class AttnSources(HeadSources):
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])  # [L + 1]: the scalars' products up to a layer
 
     def neuron_reads(self, M: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
-        """Layer ``M``'s attention neuron poles ``j`` (rows of its table) firing at positions ``t``, ``y`` ``[T, d]`` the residual
-        entering the mixer and ``inv`` ``[T, 1]`` its norm's scale: per channel ``(r [F, d], w [F, T], own [F], wt [F])``, each
-        firing's read row, its weight at each position, the read's own constant and what its parts over the sources sum to:
-        1 for the value (a share of the channel's mixed value, which a firing makes large), the pre-activation's size for
-        the gate (its parts signed by it). A gated attention fires with its gate near ``σ(0)`` often enough (some percent of
-        top firings) that shares of the gate itself would be ratios of near-zero numbers."""
+        """Layer ``M``'s attention neuron poles ``j`` (rows of the grid) firing at positions ``t``, ``y`` ``[T, d]`` the
+        residual entering the mixer and ``inv`` ``[T, 1]`` its norm's scale: per channel ``(r [F, d], w [F, T], own [F],
+        wt [F])``, each firing's read row, its weight at each position, the read's own constant and what its parts over
+        the sources sum to: 1 for the value (a share of the channel's mixed value, which a firing makes large), the
+        pre-activation's size for the gate (its parts signed by it). A gated attention fires with its gate near ``σ(0)``
+        often enough (some percent of top firings) that shares of the gate itself would be ratios of near-zero
+        numbers."""
         flow, lay, g = self.flow, self.flow.layers[M], arch.layout(MODEL)[M]
         n, F_, T = j % self.W, len(j), y.shape[0]
         ln = _input_norm(lay)
@@ -1438,7 +1443,7 @@ class AttnSources(HeadSources):
             pp, pn = rw * mix(z.clamp_min(0), o), rw * mix(z.clamp_max(0), o)
             out["heads"][o:].index_add_(1, flow.head_of[a0:a1], pp + pn)
             if geo[l].gated:
-                ids = l * 2 * W + torch.arange(W, device=dev)
+                ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                 aid[o:], aval[o:] = keep_top(aid[o:], aval[o:], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
             a = acts_at(cap, l, B, T)
             A = a * cap["mlp", l][..., None] if ("mlp", l) in cap else a
@@ -1550,10 +1555,12 @@ class AttnSources(HeadSources):
         """A layer's rows: the sources' columns (``columns``), and what each top firing looked at: ``src_pos`` and
         ``src_share`` (``[TOP]``, as the acts table's ``top_doc``; −1 and NaN where none), ``src_tokens`` (the most common
         tokens there) and ``src_contexts`` (``contexts`` with the looked-at token in ``⟪ ⟫``, as a head's)."""
-        lo, hi = layer * self.per_layer, (layer + 1) * self.per_layer
-        sp = self.src_pos[lo:hi].long()
-        cols = neuron_keys(layer, self.W, site="attn") | self.columns([layer])
-        cols["src_pos"], cols["src_share"] = fixed(sp.int()), fixed(self.src_share[lo:hi])
+        here = attn_neurons.grid_rows(MODEL, layer)  # the layer's own rows of the grid's
+        rows = layer * self.per_layer + here
+        sp = self.src_pos[rows].long()
+        cols = {k: v.take(pa.array(here.numpy())) for k, v in self.columns([layer]).items()}
+        cols = neuron_keys(layer, attn_neurons.width(MODEL, layer), site="attn") | cols
+        cols["src_pos"], cols["src_share"] = fixed(sp.int()), fixed(self.src_share[rows])
         t = pq.read_table(neuron_table("acts", layer, site="attn"), columns=["top_doc", "top_pos"])
         doc, pos, docs = column(t, "top_doc").long(), column(t, "top_pos").long(), self.docs or []
         tok = tokenizer()

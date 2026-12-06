@@ -188,7 +188,7 @@ def main() -> None:
     else:
         gram = []
     al = {l: i for i, l in enumerate(attn_neurons.layers(MODEL))} if heads else {}  # attention neurons, with the heads
-    fa = attn_neurons.width(MODEL)
+    fa = attn_neurons.width(MODEL)  # on the grid, each layer's first (attn_neurons.width)
     xl = {l: i for i, l in enumerate(l for l, m in enumerate(model.layers) if anatomy.parts(m).sparse)} if heads else {}
     E = model.layers[next(iter(xl))].mlp.experts.num_experts if xl else 0  # experts, with the heads
     best = {k: torch.full(shape, -torch.inf, device=dev) for k, shape in
@@ -207,7 +207,7 @@ def main() -> None:
         row, pre, sg = (nl[l], "", signs) if site == "mlp" else (al[l], "a_", (1, -1))
         for key, v in reduced.items():
             for p, sign in enumerate(sg):
-                merge(pre + key, (row, p), sign * v.T, cur["ids"])
+                merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, cur["ids"])
 
     def out_hook(l: int):
         def hook(m, x):
@@ -254,7 +254,7 @@ def main() -> None:
                 return
             full = torch.cat([prefix_x[l].repeat_interleave(len(cur["ids"]), 0), x], 1)  # document-major, as the batch
             A = delta_pattern(m, full).A[:, :, AT + 1:].abs()  # [D·B, H, AFTER, T]: the rows after the token
-            head_stats(l, None, (A[..., AT] / A.sum(-1).clamp_min(1e-30)).mean(-1))
+            head_stats(l, out[0] if isinstance(out, tuple) else out, (A[..., AT] / A.sum(-1).clamp_min(1e-30)).mean(-1))
         return hook
     order = token_order()
     t0 = time.time()
@@ -311,10 +311,11 @@ def main() -> None:
         print(f"{time.strftime('%H:%M:%S')} drivers of L{lo}-L{hi} written, {time.time() - t0:.0f}s", flush=True)
         return
     for l, i in al.items():
-        cols = neuron_keys(l, fa, site="attn")
+        w = attn_neurons.width(MODEL, l)
+        cols = neuron_keys(l, w, site="attn")
         for key, name in (("a_at", "drivers"), ("a_sum", "drivers_sum")):
-            put(cols, name, torch.cat([best_ids[key][i, p] for p in range(2)]).cpu(),
-                torch.cat([best[key][i, p] for p in range(2)]).cpu())
+            put(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
+                torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
         write(cols, neuron_table("drivers", l, site="attn"))
     cols = head_keys()
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
