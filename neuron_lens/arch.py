@@ -416,7 +416,11 @@ class Plan:
     for over 10% of poles (the same rule puts Qwen3-8B's at L23, two layers after the edge above). OLMo 3's head edges
     follow its census of head reads; Qwen3.5's are the Qwen3 ladder's at the same relative depth, and its census of
     heads finds their weight reads weak at every depth (§31), so its cards take one head line throughout.
-    ``10_labels.py`` writes the lines; the depth bands (``bands``) and the site's are cut from the same edges."""
+    Attention neurons (§31) take the input read's edge for both their reads, rated the same way (``checks/depth_reads.py
+    --site attn``, Qwen3.5-0.8B and 2B): the value's and the gate's S read through ``s_last``, their R read after, the
+    gate at every depth (``attn_reads``); from ``late`` a card shows the value's S read beside its R read, since a late
+    value often carries a token to copy, whose form the S-lens names. ``10_labels.py`` writes the lines; the depth bands
+    (``bands``) and the site's are cut from the same edges."""
     layers: int
     s_last: int  # the input read is the S-lens's through this layer (-1: at no depth)
     assoc_last: int  # then the R-lens's, with the line that it often names an associated concept, through this layer
@@ -426,8 +430,6 @@ class Plan:
     heads_late: int  # the late heads' line from this layer
     s_read: str = "read_S"  # the S-lens input read: plain, or its z read (Qwen3-4B)
     heads_early_read: str = "ov_S"
-    attn_gate_last: int = -1  # attention neurons' cards show their gate's S read through this layer (§31: it names the
-    # token early and not after); their value read is the S-lens's and their write the R-lens's at every depth
 
 
 PLANS = {
@@ -440,16 +442,18 @@ PLANS = {
                         heads_early_read="ov_R"),
     # rated: read_S the more coherent at L0 and level at L3-L4, read_R from L5 (1.25 against 0.56); read_R agrees with
     # the contexts for 25-62% of poles through L11 and 75-88% at L13 and L16 (the census of reads at firings alone put
-    # s_last at L6); write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16); gate_S names the peak tokens for
-    # 30-73% of poles at L0-L3 and 9% at L4
-    "qwen3.5-2b": Plan(24, s_last=4, assoc_last=11, write_edge=0, late=14, heads_early=3, heads_late=17, attn_gate_last=3),
+    # s_last at L6); write_R over 10% from L14 (0.03, 0.14, 0.18, 0.35 at L13-L16). Attention neurons (Claude and
+    # Gemini, 12 layers, Pearson 0.87): value_S ahead through L3 (1.31 against 0.62), value_R from L5; gate_S ahead at
+    # L1 (1.25 against 1.00), gate_R from L3 (0.88-1.19 at the DeltaNet layers from L5)
+    "qwen3.5-2b": Plan(24, s_last=4, assoc_last=11, write_edge=0, late=14, heads_early=3, heads_late=17),
     # rated (Claude and Gemini, 16 layers, Pearson 0.85): read_S the more coherent through L8 (1.19-1.44 against
     # 0.56-1.06), read_R from L9 (1.44 against 0.81); read_R agrees with the contexts for 31-56% of poles through L15 and
     # 75-100% at L16 and L18, so its association line runs to L15 and motor (from L14) holds. write_R over 10% from L14
-    # (0.04, 0.12, 0.13, 0.25 at L13-L16); steering's median r is 0.60 at L0; gate_S names the peak tokens for 34-73% of
-    # poles at L0-L3 and 19% at L4 (gate_R 26%). Its census has the 2B's shape, the head edges the 2B's
-    "qwen3.5-0.8b": Plan(24, s_last=8, assoc_last=15, write_edge=0, late=14, heads_early=3, heads_late=17,
-                         attn_gate_last=3),
+    # (0.04, 0.12, 0.13, 0.25 at L13-L16); steering's median r is 0.60 at L0. Its census has the 2B's shape, the head
+    # edges the 2B's. Attention neurons (Claude and Gemini, 12 layers, Pearson 0.86): the value's and the gate's S read
+    # level with or ahead of their R read through L7 (value 1.50 against 1.12 there), the R read ahead from L9 (value
+    # 1.31 against 0.88, gate 1.25 against 0.75)
+    "qwen3.5-0.8b": Plan(24, s_last=8, assoc_last=15, write_edge=0, late=14, heads_early=3, heads_late=17),
     # rated (Claude and Gemini, 16 layers): read_S the more coherent at L0, L7 and L9 (0.44-0.56 against 0.12-0.31), read_R
     # at L3 and from L11, and the census names peak tokens with read_S at L0-L2 and L10 (0.49 against 0.04); read_R agrees
     # with the contexts for 0-50% of poles through L27 and 69-75% at L31-L36. Its write and next-word edges are its base's,
@@ -474,6 +478,15 @@ def plan(model_id: str) -> Plan | None:
     since the IT's neurons aren't its base's (§32)."""
     s = stem(model_id)
     return PLANS.get(s) or PLANS.get(s.removesuffix("-base"))
+
+
+def attn_reads(p: Plan, layer: int) -> dict[str, list[str]]:
+    """An attention neuron card's input reads at ``layer`` under plan ``p`` (§31): ``value``, the S-lens's through
+    ``s_last`` and the R-lens's after, from ``late`` with the S read beside it; ``gate``, the value's first lens (L0 has
+    no R read)."""
+    s = layer <= p.s_last or layer == 0
+    return {"value": ["value_S"] if s else ["value_R", "value_S"] if layer >= p.late else ["value_R"],
+            "gate": ["gate_S" if s else "gate_R"]}
 
 
 def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
