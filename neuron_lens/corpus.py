@@ -23,7 +23,7 @@ def lens_docs(path: Path, tok, n: int, seq_len: int, min_len: int, full: bool = 
     """Token rows of the first ``n`` documents of ``path``, each cut to ``DOC_CHARS``
     characters (more for ``seq_len`` past 500) and ``seq_len`` tokens; rows shorter than
     ``min_len`` tokens are dropped. ``full``: the first ``n`` documents that fill ``seq_len``
-    tokens, all of one length (for hybrid models' memories, and one compiled shape)."""
+    tokens, all of one length (one compiled shape)."""
     rows = []
     for r in _rows(path, tok, seq_len):
         if full and len(r) < seq_len:

@@ -608,7 +608,7 @@ been run on a full model yet.
 - **Against the published R-lens** (Blank, Bhatia and Nanda; its rules are in the J++ code's
   `lrp.py`, preset `r+moe`, for Qwen3.6-35B-A3B, the same architecture). Its estimator reads the
   penultimate layer from 25 Pile prompts, skipping 4 positions, with an `out` target only; ours
-  reads the same layer from 1,000 DCLM documents of 512 tokens, skipping 16, with `out` and `mid`
+  reads the same layer from 1,000 DCLM documents of 128 tokens, skipping 16, with `out` and `mid`
   targets and an S-lens. Its rule scope is by module: the token mixers (softmax attention and
   DeltaNet, everything inside them) keep plain autograd. The rules then differ in:
 
@@ -630,10 +630,11 @@ been run on a full model yet.
   faithful than constant routing; MambaLRP holds Mamba's input-dependent parameters and puts the
   half rule on its output gate, which it found more faithful than holding the gate. None of the
   published lenses tested a rule for DeltaNet.
-- **Long documents.** A DeltaNet head holds about `d_k` = 128 keys before they interfere, which
-  128-token documents barely use. Its lenses are fitted on 512-token documents (`02_fit.py
-  --seq-len 512 --full-length`: the first DCLM documents that long, 63% of rows). The cost per
-  document grows linearly with length: about 19 s per 512-token document and lens on an H100.
+- **Document length.** Qwen3.5's lenses take the first 128 tokens of each document, as every family's do. A lens
+  depends on the length beyond its sampling error, but Qwen3.5-0.8B's moves less with it than Qwen3-0.6B's, and its
+  change sits in the late softmax layers rather than the DeltaNet ones (findings §33): the DeltaNet layers give no
+  reason for longer documents than the other families use. A fit's cost per document grows linearly with length in the 0.8B, and
+  five times from 128 to 512 tokens in Qwen3-0.6B.
 - **DeltaNet heads in the catalog.** A head is a value head: its block of the output projection, its own value rows
   and its key head's query and key (Qwen3.5 has two value heads per key head, Olmo Hybrid one). DeltaNet layers have
   twice the heads of Qwen3.5's attention layers, so the stages keep heads in a grid of `arch.max_heads` a layer and

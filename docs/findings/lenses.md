@@ -62,7 +62,7 @@ carry the same noise:
 
 ![A chat-fitted lens against the DCLM halves](../figures/05_chat_lens.png)
 
-**Limits.** One fitting corpus of record and 128-token documents. Split-half agreement measures stability within a
+**Limits.** One fitting corpus of record and 128-token documents (length: §33). Split-half agreement measures stability within a
 corpus, not freedom from it; the chat lens is one alternative.
 
 ### §2. Activations over 15M positions
@@ -245,7 +245,73 @@ shift. The S-lens is unchanged (seeded at the embeddings); an S-lens seeded at l
 mean residual there was tested beside it and not adopted (its gains rest mostly on that basis, and the footprints of
 every S read would need it).
 
+### §33. Document length
+
+**Setup** (`checks/doc_length.py`). Qwen3.5-0.8B (Gated DeltaNet, with softmax attention at every fourth layer, L3, L7,
+…, L23) and, as a control, Qwen3-0.6B (softmax attention throughout). Each model's lenses are fitted on 1,000 DCLM
+documents cut to different lengths: the first rows of DCLM-shuffled that fill 512 tokens under the model's tokenizer,
+so a shorter fit reads a prefix of each document the longest one reads. The 0.8B at 512, 256 and 128 tokens, the 0.6B
+at 512 and 128. Distances are Frobenius, per layer, with the scale fitted out (`sine`; reads are scale-free). Read
+agreement is §1's: the top-1 agreement of each pole's raw `write_R` and `read_S` with the 512-token lens's, both poles,
+every third layer, against the agreement of one fit's even and odd halves (two lenses from different documents).
+
+**By eye, a pole keeps its meaning and its tail moves.** Top five tokens:
+
+| pole | read | 512 tokens | 256 | 128 |
+|---|---|---|---|---|
+| 0.8B L3 n1577 − | write | 掠夺, 抢劫, 盗, stolen, plunder | 掠夺, 抢劫, 盗, 损毁, plunder | 掠夺, 抢劫, 盗, 损毁, 侵占 |
+| 0.8B L3 n1722 + | read | 贪婪, greed, 扫描, preceding, punctuation | 贪婪, greed, 扫描, preceding, 次的 | 贪婪, greed, 次的, preceding, 扫描 |
+| 0.8B L12 n3458 − | write | eline, deline, adherence, 轨迹, 规则 | eline, deline, adherence, 轨迹, 准则 | deline, eline, adherence, 轨迹, 准则 |
+| 0.8B L3 n1577 + | write | moderated, oubted, ±, assador, +/- | ±, oubted, assador, +/-, 回答了 | 回答了, ±, oubted, assador, +/- |
+| 0.6B L3 n1722 + | write | myself, apologise, ours, 跟我说, theirs | | myself, apologise, ours, 我自己, 跟我说 |
+| 0.6B L3 n165 − | write | 数学, 总收入, 平均每, 估算, 百分 | | 数学, 总收入, 百分, 几何, 估算 |
+| 0.6B L15 n1722 − | read | ombs, Saudis, Steele, Indy, 薪 | | dies, dogs, Indy, ingers, 德尔 |
+
+- **The 0.8B's reads at 256 tokens are its 512-token reads reordered,** with about one token of eight swapped; at 128
+  up to three swap. On the sampled pages (8 poles at each of L3 and L12, both reads), every 512-token top token stays
+  in the 256-token top eight, and in the 128-token top eight for 30 of 32 reads: the others are L3 n1577 + (moderated,
+  replaced by 回答了, answered) and a read of noise tokens.
+- **The 0.6B at 128 tokens keeps a clear read's head and redraws a weak one,** most in the S-lens's middle layers,
+  where its reads are least legible (§7).
+
+| layer | 0.8B `write_R`: 256 | 128 | halves | `read_S`: 256 | 128 | halves |
+|---|---|---|---|---|---|---|
+| L0 | 0.79 | 0.59 | 0.94 | 0.93 | 0.84 | 0.98 |
+| L3 | 0.85 | 0.70 | 0.94 | 0.90 | 0.78 | 0.96 |
+| L9 | 0.86 | 0.72 | 0.96 | 0.79 | 0.59 | 0.93 |
+| L15 | 0.92 | 0.85 | 0.98 | 0.82 | 0.67 | 0.96 |
+| L21 | 0.99 | 0.98 | 1.00 | 0.81 | 0.63 | 0.95 |
+
+| layer | 0.6B `write_R`: 128 | halves | `read_S`: 128 | halves |
+|---|---|---|---|---|
+| L0 | 0.49 | 0.88 | 0.91 | 0.99 |
+| L3 | 0.54 | 0.89 | 0.73 | 0.97 |
+| L9 | 0.61 | 0.92 | 0.55 | 0.91 |
+| L15 | 0.64 | 0.95 | 0.42 | 0.88 |
+| L21 | 0.87 | 0.98 | 0.52 | 0.91 |
+
+- **A lens depends on its documents' length beyond its sampling error.** The 0.8B's R-lens at 256 tokens sits 0.10 from
+  the 512-token one at L0 (split-half 0.02), its S-lens 0.03 at L0 to 0.09 at L23 (0.01-0.03); 128 tokens doubles both.
+  The halves agree as closely at every length, so shorter documents give lenses as stable.
+- **The softmax model moves more.** At 128 tokens the 0.6B sits 0.25-0.28 from its 512-token R-lens at L0-L8 (the
+  0.8B: 0.17-0.21) and 0.27-0.31 from its S-lens over its last ten layers (0.15-0.19), and its reads fall further below
+  its halves' agreement at every layer but the S-lens's first. Its halves agree less than the 0.8B's (split-half 0.05
+  early), which the distances, near ten times that, don't feel.
+- **In the 0.8B, the length dependence sits in the late softmax layers.** The R-lens's distance falls in steps across
+  them: 0.064 at L14 to 0.043 at L15, and 0.039 at L18 to 0.009 at L19 (at 128 tokens 0.128 to 0.088 and 0.077 to
+  0.020). From L19, where the lens crosses only DeltaNet layers to its target, both shorter lenses sit within 0.02 of
+  the 512-token one (split-half 0.003-0.006). The earlier attention layers step by 0.003-0.004, no more than the
+  DeltaNet layers (up to 0.010). The S-lens's largest step is L19's attention too (0.070 to 0.090; at 128 tokens 0.145
+  to 0.185). This is consistent with a DeltaNet head's decaying state, which forgets within a short window, against
+  softmax attention, which can reach any earlier token, so its averaged pattern keeps spreading as documents lengthen.
+
+**Limits.** Two models, from families that differ in vocabulary, width and training as well as in the mixer; one
+corpus, 1,000 documents; the neurons' raw write and read reads at every third layer. No causal test (steering, §3) ran
+at either length, so this measures how far a lens moves, not which length reads better. A lens averages the model's
+derivatives over the documents it is given, and the length is part of that choice.
+
 ## Open questions
 
 - What L2-L3 compute at position 0 (§2).
-- Whether J++ filtering (Ayonrinde 2026) or a longer context improves early and mid-network reads.
+- Whether J++ filtering (Ayonrinde 2026) or a longer context improves early and mid-network reads (a longer one
+  changes them, §33).

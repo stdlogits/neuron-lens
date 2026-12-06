@@ -22,11 +22,11 @@ which component a code change should target.
 reference) and bf16, and each configuration's bf16 estimates are compared with fp32's on that
 slice: what bf16 weights and the precision settings cost together.
 
-    python scripts/checks/perf_sweep.py --model Qwen/Qwen3.5-35B-A3B --seq-len 512 \\
-        --dim-batch 16,32,64,128 --tf32 0,1 --compile 0,1
-    python scripts/checks/perf_sweep.py --model Qwen/Qwen3.5-35B-A3B --seq-len 512 --parts --dim-batch 32
-    python scripts/checks/perf_sweep.py --model Qwen/Qwen3.5-35B-A3B --seq-len 512 \\
-        --fp32-layers 4 --dim-batch 32 --tf32 0,1 --compile 0,1
+    python scripts/checks/perf_sweep.py --model Qwen/Qwen3.5-35B-A3B \\
+        --dim-batch 32,64,128,256 --tf32 0,1 --compile 0,1
+    python scripts/checks/perf_sweep.py --model Qwen/Qwen3.5-35B-A3B --parts --dim-batch 128
+    python scripts/checks/perf_sweep.py --model Qwen/Qwen3.5-35B-A3B \\
+        --fp32-layers 4 --dim-batch 128 --tf32 0,1 --compile 0,1
 """
 import argparse
 import gc
@@ -129,7 +129,7 @@ def parts(model, ids, dim_batch: int, repeat: int = 5) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B")
-    ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--seq-len", type=int, default=128)
     ap.add_argument("--lenses", default="R,S")
     ap.add_argument("--dim-batch", default="32")
     ap.add_argument("--tf32", default="1")

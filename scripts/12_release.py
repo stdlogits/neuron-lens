@@ -256,8 +256,7 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     last = n_layers - 1
     facts = {}
     for sub, corpus in [("", "dclm")] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
-        tag = arch.seq_tag(model) if corpus == "dclm" else ""  # Qwen3.5's text lenses: 512-token documents
-        fit = {"r": FITS / f"r-{stem}-L{n_layers - 1}-{corpus}{tag}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}{tag}.pt"}
+        fit = {"r": FITS / f"r-{stem}-L{n_layers - 1}-{corpus}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}.pt"}
         key = sub.strip("/") or "text"
         info = {}
         d = None
@@ -900,8 +899,9 @@ def particulars_lens(fam: str, f: dict) -> str:
 Qwen3.5 interleaves three Gated DeltaNet layers with one gated softmax-attention layer. A DeltaNet layer is read as
 attention: per value head its output is `o = A v`, with `A` the delta rule's mixing matrix (through the queries, keys,
 the write strength β and the decay), a matrix that does not depend on `v`, so the lens maps push tangents through it as
-through softmax attention's pattern. Its value heads are the catalog's heads. Its text lenses are fitted on documents of
-512 tokens rather than 128, since 128 barely exercise the delta rule's forgetting.
+through softmax attention's pattern. Its value heads are the catalog's heads. Its text lenses are fitted on the same
+128-token documents as every family's: a DeltaNet model's lenses move less with the documents' length than a softmax
+model's do (§33).
 
 Both mixers gate their output elementwise (gated attention by `σ(gate)`, DeltaNet by its output norm and `silu(z)`), and
 a gate makes each output channel a unit with a neuron's symmetry (§31): the catalog's attention neurons. Their value

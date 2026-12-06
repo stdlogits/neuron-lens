@@ -10,6 +10,7 @@ against controls, and its limits; the methods are in [design.md](../design.md) a
 | **[The lenses and the corpus](lenses.md)** | [§1](lenses.md#1-the-lenses-stability-and-corpus-dependence) | both lenses' halves agree within 0.06; a chat-fitted lens changes tokens, not concepts or causal scores |
 | | [§2](lenses.md#2-activations-over-15m-positions) | scale, near-silent L1, first-position L2-L3, language and code selectivity at the ends of the network |
 | | [§30](lenses.md#30-where-the-r-lens-ends) | the R-lens ends at the penultimate layer: through the last block, its averaged map leans reads to Chinese tokens and noise; ending before it reads cleaner and names drivers more often |
+| | [§33](lenses.md#33-document-length) | a lens moves with its documents' length beyond its sampling error, a softmax model's more than a DeltaNet hybrid's; in Qwen3.5-0.8B the change sits in its late softmax layers, and its reads at 128 tokens keep their meaning |
 | **[Reading a neuron from its weights](reading-neurons.md)** | [§3](reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does) | the R-lens read of a write predicts steering (r 0.42-0.48 at L4-L8, 0.9+ from L23), ahead of the J-lens |
 | | [§4](reading-neurons.md#4-one-firing-is-one-sample-of-a-write) | a write read is a pole's average push; before L21 a pole's firings don't predict each other |
 | | [§5](reading-neurons.md#5-prediction-and-suppression) | late poles fire before the word they promote; suppression from L32; two signs of one neuron |

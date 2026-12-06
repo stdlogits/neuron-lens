@@ -1,0 +1,159 @@
+R_out against r-qwen3.5-0.8b-L23-dclm-T512 (its split-half: 0.020 0.020 0.018 0.017 0.017 0.016 0.016 0.016 0.016 0.015 0.014 0.014 0.013 0.012 0.012 0.011 0.009 0.008 0.007 0.006 0.005 0.003)
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 rel   0.106 0.107 0.108 0.105 0.103 0.101 0.099 0.096 0.094 0.092 0.086 0.082 0.079 0.078 0.067 0.044 0.043 0.041 0.040 0.009 0.007 0.006
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 sine  0.100 0.100 0.101 0.098 0.096 0.093 0.092 0.088 0.085 0.084 0.080 0.076 0.075 0.074 0.064 0.043 0.042 0.040 0.039 0.009 0.007 0.006
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 half  0.021 0.021 0.020 0.018 0.018 0.017 0.017 0.017 0.016 0.016 0.015 0.014 0.013 0.013 0.012 0.011 0.009 0.008 0.007 0.006 0.005 0.003
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 rel   0.213 0.216 0.214 0.209 0.205 0.201 0.197 0.192 0.188 0.184 0.171 0.163 0.158 0.154 0.132 0.090 0.086 0.081 0.078 0.020 0.016 0.013
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 sine  0.205 0.207 0.206 0.200 0.195 0.190 0.187 0.180 0.175 0.171 0.162 0.154 0.150 0.148 0.128 0.088 0.084 0.080 0.077 0.020 0.016 0.012
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 half  0.023 0.022 0.021 0.020 0.019 0.019 0.017 0.017 0.017 0.017 0.016 0.015 0.014 0.013 0.012 0.011 0.010 0.008 0.007 0.006 0.005 0.003
+R_mid against r-qwen3.5-0.8b-L23-dclm-T512 (its split-half: 0.019 0.019 0.018 0.017 0.017 0.016 0.015 0.015 0.015 0.015 0.014 0.014 0.013 0.012 0.012 0.011 0.010 0.009 0.008 0.006 0.005 0.004 0.003)
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 rel   0.107 0.109 0.110 0.107 0.106 0.103 0.101 0.098 0.095 0.093 0.088 0.084 0.082 0.080 0.078 0.055 0.045 0.042 0.040 0.009 0.008 0.006 0.004
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 sine  0.101 0.102 0.104 0.100 0.098 0.096 0.094 0.090 0.087 0.085 0.082 0.079 0.077 0.076 0.074 0.053 0.044 0.041 0.040 0.009 0.008 0.006 0.004
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 half  0.021 0.021 0.019 0.018 0.018 0.017 0.016 0.016 0.016 0.016 0.015 0.014 0.014 0.013 0.012 0.011 0.010 0.009 0.008 0.006 0.005 0.004 0.003
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 rel   0.214 0.219 0.217 0.212 0.209 0.205 0.199 0.195 0.190 0.186 0.175 0.168 0.163 0.159 0.154 0.109 0.089 0.084 0.080 0.022 0.018 0.014 0.009
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 sine  0.207 0.210 0.210 0.203 0.200 0.195 0.190 0.183 0.177 0.174 0.166 0.159 0.155 0.152 0.149 0.107 0.088 0.083 0.079 0.022 0.018 0.014 0.009
+  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 half  0.022 0.022 0.020 0.019 0.019 0.018 0.017 0.017 0.017 0.017 0.016 0.015 0.014 0.014 0.013 0.012 0.010 0.009 0.008 0.007 0.006 0.004 0.003
+S_out against home (its split-half: 0.008 0.010 0.013 0.015 0.015 0.016 0.017 0.016 0.016 0.017 0.018 0.017 0.018 0.018 0.020 0.020 0.023 0.024 0.023 0.022 0.022 0.024 0.025 0.026)
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 rel   0.031 0.036 0.046 0.051 0.051 0.052 0.060 0.061 0.060 0.060 0.067 0.066 0.066 0.069 0.072 0.074 0.073 0.076 0.071 0.097 0.093 0.092 0.095 0.102
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 sine  0.030 0.036 0.045 0.050 0.050 0.051 0.060 0.061 0.059 0.060 0.067 0.065 0.065 0.067 0.071 0.072 0.071 0.072 0.070 0.090 0.085 0.084 0.090 0.091
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 half  0.008 0.010 0.013 0.015 0.016 0.017 0.018 0.017 0.017 0.018 0.018 0.018 0.019 0.020 0.021 0.021 0.024 0.025 0.024 0.023 0.024 0.025 0.027 0.027
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 rel   0.067 0.079 0.101 0.110 0.111 0.111 0.126 0.128 0.126 0.127 0.138 0.137 0.138 0.144 0.148 0.153 0.153 0.159 0.149 0.196 0.188 0.187 0.192 0.207
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 sine  0.065 0.078 0.099 0.108 0.108 0.109 0.125 0.127 0.124 0.125 0.138 0.136 0.136 0.141 0.147 0.149 0.147 0.151 0.145 0.185 0.175 0.173 0.184 0.187
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 half  0.008 0.011 0.014 0.015 0.017 0.018 0.019 0.018 0.019 0.019 0.020 0.020 0.020 0.021 0.022 0.023 0.026 0.027 0.026 0.025 0.025 0.027 0.028 0.029
+S_mid against home (its split-half: 0.007 0.009 0.012 0.014 0.015 0.016 0.018 0.017 0.017 0.017 0.018 0.017 0.018 0.018 0.020 0.020 0.022 0.022 0.023 0.020 0.021 0.023 0.024 0.025)
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 rel   0.030 0.036 0.043 0.051 0.051 0.052 0.059 0.062 0.062 0.061 0.067 0.068 0.067 0.069 0.075 0.080 0.074 0.075 0.076 0.096 0.091 0.090 0.092 0.094
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 sine  0.030 0.035 0.042 0.049 0.050 0.051 0.057 0.062 0.061 0.060 0.066 0.068 0.066 0.067 0.073 0.079 0.071 0.071 0.071 0.090 0.083 0.082 0.084 0.087
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 half  0.007 0.009 0.012 0.014 0.015 0.017 0.018 0.018 0.018 0.018 0.019 0.018 0.019 0.019 0.021 0.021 0.023 0.024 0.025 0.022 0.022 0.025 0.025 0.026
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 rel   0.066 0.078 0.094 0.111 0.111 0.113 0.125 0.131 0.130 0.129 0.140 0.142 0.140 0.144 0.155 0.165 0.154 0.157 0.158 0.194 0.185 0.184 0.188 0.190
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 sine  0.065 0.076 0.091 0.108 0.108 0.109 0.121 0.130 0.128 0.127 0.139 0.142 0.138 0.141 0.152 0.161 0.147 0.148 0.148 0.184 0.171 0.169 0.174 0.179
+  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 half  0.007 0.010 0.012 0.015 0.016 0.018 0.020 0.019 0.019 0.020 0.021 0.020 0.020 0.021 0.023 0.022 0.025 0.026 0.027 0.023 0.024 0.026 0.027 0.027
+L0 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.79 top-10 0.83  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.59 top-10 0.67  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.95/0.95  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.94/0.95  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.94/0.95
+L0 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.93 top-10 0.94  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.84 top-10 0.88  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.98/0.98  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.98/0.99
+L3 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.85 top-10 0.89  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.70 top-10 0.77  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.95/0.96  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.94/0.95  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.94/0.95
+L3 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.90 top-10 0.92  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.78 top-10 0.83  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.96/0.97  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.96/0.97
+L6 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.86 top-10 0.90  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.72 top-10 0.80  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.96/0.96  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.96/0.96  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.95/0.96
+L6 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.84 top-10 0.89  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.69 top-10 0.77  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.95/0.96  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.94/0.96
+L9 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.86 top-10 0.90  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.72 top-10 0.79  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.96/0.97  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.96/0.96  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.95/0.96
+L9 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.79 top-10 0.85  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.59 top-10 0.70  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.93/0.95  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.93/0.94
+L12 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.91 top-10 0.92  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.80 top-10 0.85  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.97/0.97  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.97/0.98  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.97/0.97
+L12 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.80 top-10 0.86  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.62 top-10 0.72  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.94/0.96  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.94/0.95
+  L12 n3458+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             增效 和解 互补 力气 化解 胆子  strengths umat
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 增效 和解 互补 力气 化解 umat 胆子  strengths
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 增效 和解 互补 力气 化解 umat 局 充沛
+    read_S home                                     (hw  leader  congr /sw  southeast  femin )) 和美
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256  leader  femin (hw /sw 美女  congr  quadrant 和美
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128  leader  femin 美女  quadrant /sw (hw  congr  Leader
+  L12 n3458−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             eline  deline  adherence 轨迹 规则 准则 那条 elines
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 eline  deline  adherence 轨迹 准则 规则 那条  guideline
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  deline eline  adherence 轨迹 准则 规则  guideline 那条
+    read_S home                                     这条 一条 是一条 几条 出一条 這條 了一条 那条
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 这条 一条 是一条 出一条 几条 這條 了一条 那条
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 这条 一条 是一条 出一条 几条 這條 那条 了一条
+  L12 n1577+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             \\"", 恰 预防和  intervening 跨 却是 visual  sexes
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 恰 \\"", 跨 预防和 visual  sexes  intervening 却是
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 恰 \\"", 跨  sexes visual 预防和 却是  intervening
+    read_S home                                     呈  preempt 送去  Drs (IL  LA _LA 的用
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 呈  preempt 送去 (IL  Drs _LA 的用 至少在
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 呈  preempt 送去  Drs (IL 至少在 _LA  '&
+  L12 n1577−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              tight  already 本来就  tightly  statement  statements  Already  tighter
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  tight  already  statement  statements  tightly 本来就  tighter  Already
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  tight  already  statements  statement  tightly 本来就 onna tight
+    read_S home                                     日复 Õ  lid  kop  Kass 十几 _tt \x03
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 日复 Õ  kop  lid  Kass  immobil  lids 十几
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 日复  kop Õ  lid  Sotto  immobil  Kass  inves
+  L12 n3104+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              nemlig _modifier  ineligible loser otland loat washer  worthless
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  nemlig _modifier  ineligible otland loser loat washer 个月前
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  nemlig otland  ineligible _modifier loat loser 个月前 而不能
+    read_S home                                     \x06 \x03 _pes \x19 (lbl \x13 \tel _Info
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 \x06 _pes \x03 (lbl \x13 才可 \x19 \tel
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 _pes \x06 摒 才可 \x03 (lbl \x13 \tel
+  L12 n3104−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              standard  presumed 所 上所  likely  hon  recall  call
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  standard  presumed 所  likely 上所  recall  hon  recalls
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  standard 所  presumed  likely 上所  recalls  recall 参考
+    read_S home                                     用以 与会 興 而不见 兴 很受  […  kob
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 用以 与会 興  [… 很受  Abram 兴 而不见
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 用以  [… 与会 很受  Abram 興 因涉嫌 如此一来
+  L12 n1722+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             他也 要求其 与其 使他 你得 根据其 它与 因为它
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 他也 你得 与其 要求其 使他 根据其 它与 因为它
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 他也 你得 与其 要求其 根据其 使他 它与 当其
+    read_S home                                      theirs  yours  too 和你 和他  they 和他们  them
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256  theirs  yours 和你  too 和他  ours 和他们  them
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128  theirs  yours 和你 和他  too  ours  him  them
+  L12 n1722−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              alone  focused 'm oles pective 的步伐  only 的决心
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  alone 'm  focused 的步伐  only pective oles 的决心
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  alone 'm  focused  only 的步伐 's 的决心 #endif
+    read_S home                                     ⏎⏎  XX  Dau cee  Lal 及各  .. 系
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 ⏎⏎  XX  Dau  Lal cee 瓣  tant 及各
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128  XX  Dau ⏎⏎ 瓣  Lal  tant cee \ufeff
+L15 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.92 top-10 0.94  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.85 top-10 0.88  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.98/0.98  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.98/0.98  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.97/0.98
+L15 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.82 top-10 0.88  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.67 top-10 0.76  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.96/0.97  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.95/0.96
+L18 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.96 top-10 0.97  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.92 top-10 0.94  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.99/0.99  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.99/0.99  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.99/0.99
+L18 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.83 top-10 0.87  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.67 top-10 0.75  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.96/0.96  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.95/0.96
+L21 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.99 top-10 0.99  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.98 top-10 0.98  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.99/1.00  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 1.00/1.00  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 1.00/1.00
+L21 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.81 top-10 0.85  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.63 top-10 0.71  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.95/0.96  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.95/0.96
+--- L3, the same comparison (--show 3 --layers 3)
+L3 write_R: r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 top-1 0.85 top-10 0.89  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 top-1 0.70 top-10 0.77  | halves: r-qwen3.5-0.8b-L23-dclm-T512 0.95/0.96  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 0.94/0.95  r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 0.94/0.95
+L3 read_S: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 top-1 0.90 top-10 0.92  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 top-1 0.78 top-10 0.83  | halves: s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 0.96/0.97  s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 0.96/0.97
+  L3 n3458+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             初衷  own  ours 为她  hers  final ...”  ones
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 初衷 为她  own  final ...” år  ones  hers
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 为她 初衷  final ...” år  ones  own placeholder
+    read_S home                                      yours  theirs  analyse 线与  own  ours '):  analys
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256  yours  theirs 线与  analyse  ours  own 系统和 '):
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128  yours  theirs 线与  ours  analyse 系统和  own  hers
+  L3 n3458−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             人士 相关问题  normally 这种现象 大量 社会团体 大量的 高等
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 人士 相关问题  normally 这种现象 大量 社会团体 高等 该地区
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 人士  normally 相关问题 大量 这种现象 这是由于 ycling ertain
+    read_S home                                     我还  Und 本办法 imet igos  und 他们还 plic
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 我还 本办法  Und 他们还 imet igos  und plic
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 我还 本办法  Und 他们还  und imet  again  unfit
+  L3 n1577+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              moderated oubted ± assador  +/- 衷 聆 点点头
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 ± oubted assador  +/- 回答了  moderated 衷  ±
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 回答了 ± oubted assador  +/- 解答 答复 衷
+    read_S home                                     扭曲 ungle  manipulated 帮派  producers 手段 原住民  oppress
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 扭曲 ungle  manipulated 帮派 手段  producers  oppress 原住民
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 扭曲 ungle 手段  manipulated  producers 帮派 等手段  oppress
+  L3 n1577−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             掠夺 抢劫 盗  stolen  plunder 损毁 侵占  unauthorized
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 掠夺 抢劫 盗 损毁  plunder  stolen 侵占  unauthorized
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 掠夺 抢劫 盗 损毁 侵占  plunder  unauthorized  stolen
+    read_S home                                      stripping  plunder  spree  raid  stealing  depr  strip 取了
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256  stripping  plunder  spree  raid 取了  strip  stealing  depr
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128  stripping  plunder  spree 取了  raid  strip  appropriation  deprivation
+  L3 n3104+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              closure icum 警 咽 oce 情理  why  closures
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  closure icum 警  why 咽  closures 情理  expectations
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  closure icum  why 警  expectations  closures chio 咽
+    read_S home                                     uche ustom  endeavour atism ansch  enquiry udence  Sundays
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 uche ustom  endeavour ogle ansch atism  Sundays udence
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 uche ustom  endeavour ogle 画中 ansch  abound  Sundays
+  L3 n3104−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              decorated  harassed 多样的 ordes 具有以下 乞  endowed 各具
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  harassed 多样的 ordes  decorated  endowed 各具 具有以下 者们
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  harassed 多样的 ordes 者们 各具  endowed inia  decorated
+    read_S home                                     nika rade .baidu 工作者的 的小朋友 的一定 有的人 建立健全
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 rade nika .baidu 工作者的 的一定 的小朋友  baza 建立健全
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 的一定 rade 工作者的  baza 的小朋友 建立健全 健全的 .baidu
+  L3 n1722+
+    write_R r-qwen3.5-0.8b-L23-dclm-T512              jaws  widest  sequences 译者 ondrous  parentheses 吁 史诗
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256  jaws  widest 译者  parentheses  sequences 篇幅 ondrous 史诗
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128  widest 译者  jaws  parentheses 篇幅  sequences ondrous istributions
+    read_S home                                     贪婪  greed 扫描  preceding  punctuation  whitespace 次的  preceded
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 贪婪  greed 扫描  preceding 次的  greedy  whitespace <=
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 贪婪  greed 次的  preceding 扫描  greedy <= 不超过
+  L3 n1722−
+    write_R r-qwen3.5-0.8b-L23-dclm-T512             每个月 定期 每月 bic **** 私立 bris 炎
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256 bic 每个月 定期 **** 每月 私立 bris  maintained
+    write_R r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T128 bic **** 每个月 bris 定期 私立 每月 ***
+    read_S home                                     ifel 过时 _interval 笑话 parseInt  <: idth Subset
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T256 ifel 过时 _interval parseInt 笑话  <: idth Subset
+    read_S s-qwen3.5-0.8b-L24-dclm-long-qwen3.5-0.8b-T128 ifel 过时 idth  <: parseInt _interval 笑话 Subset

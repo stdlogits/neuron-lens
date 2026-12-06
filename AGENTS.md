@@ -135,8 +135,8 @@ Stages never branch on the model: what differs comes from `anatomy.py`, `arch.py
 `anatomy.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in Qwen3 and the attention
 output's norm in OLMo). Supporting an architecture means composing its layers from `layers.py`'s components, adding a
 component (map, transpose, autograd rule) where one is missing, and a test file of tiny random models; `layers.check`
-refuses what the components don't cover. DeltaNet models fit their lenses on longer documents (`arch.seq_tag`), since
-128 tokens barely exercise the delta rule's forgetting. design.md has a section per family.
+refuses what the components don't cover. Every family's lenses take the same 128-token documents (findings §33).
+design.md has a section per family.
 
 ## Conventions
 

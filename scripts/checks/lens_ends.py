@@ -46,7 +46,7 @@ READS = ("write_R", "write_R_z", "read_R", "read_R_z")
 
 
 def fits(args) -> tuple[str, str]:
-    return (args.whole or f"r-{STEM}-L{N}-dclm{arch.seq_tag(MODEL)}",
+    return (args.whole or f"r-{STEM}-L{N}-dclm",
             args.pen or arch.fits(MODEL)[0])
 
 
