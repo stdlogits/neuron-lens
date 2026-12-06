@@ -172,13 +172,15 @@ def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
             "next_mode": torch.tensor(acts["next_mode"])}
 
 
-def score(stats: dict, row: dict, silent: torch.Tensor, unit_q: dict) -> None:
-    """Each test's share passing at the FDR, and past the null's 99% point net of the mismatched pairs, into ``row``."""
+def score(stats: dict, row: dict, silent: torch.Tensor, unit_q: dict, rows: torch.Tensor | None = None,
+          n_rows: int = 0) -> None:
+    """Each test's share passing at the FDR, and past the null's 99% point net of the mismatched pairs, into ``row``;
+    each pole's q-value into ``unit_q``, at its ``rows`` of ``n_rows`` (attention neurons: the grid's, 1 where none)."""
     for test, (m, n) in stats.items():
         ok = ~m.isnan() & ~silent
         q = torch.ones(len(m))
         q[ok] = bh(null_p(m[ok], n))
-        unit_q.setdefault(test, []).append(q)
+        unit_q.setdefault(test, []).append(q if rows is None else torch.ones(n_rows).index_copy_(0, rows, q))
         thr = n[~n.isnan()].quantile(NULL_Q).item()
         row[test] = (q <= FDR).float().mean().item()
         row[f"{test}_net"] = (((m > thr) & ~silent).float().mean() - ((n > thr) & ~silent).float().mean()).item()
@@ -264,9 +266,10 @@ def attn(dev) -> tuple[list[str], dict]:
     flat, start = flat_tokens()
     g = torch.Generator().manual_seed(0)
     layers = attn_neurons.layers(MODEL)
-    per, unit_q, f = [], {}, attn_neurons.width(MODEL)
+    per, unit_q, W = [], {}, attn_neurons.width(MODEL)
     for layer in layers:
         t0 = time.perf_counter()
+        f = attn_neurons.width(MODEL, layer)
         fr = firings(neuron_table, layer, flat, start, kidx, site="attn")
         drv = pq.read_table(neuron_table("drivers", layer, site="attn"), columns=["drivers_ids", "drivers_sum_ids"])
         k_drv, k_sum = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in
@@ -294,15 +297,16 @@ def attn(dev) -> tuple[list[str], dict]:
                       "gate_R": mean_z(both(rg), unembed, k_drv, k_drv >= 0, perm)}
         del u, wd, r, K, sw, sv, sg
         row = detectors(layer, fr)
-        score(stats, row, fr["silent"], unit_q)
+        score(stats, row, fr["silent"], unit_q, attn_neurons.grid_rows(MODEL, layer), 2 * W)
         per.append(row)
         print(f"{time.strftime('%H:%M:%S')} attention neurons L{layer}: " + " ".join(
             f"{k} {row[k]:.2f}" for k in ("silent", *ATTN_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
             flush=True)
     bands = band_rows(per, L)
-    lines = band_lines("attention neurons", 2 * f * len(layers), bands, tuple(t for t in ATTN_TESTS if any(t in r for r in per)))
-    q = {t: torch.stack(v) for t, v in unit_q.items() if len(v) == len(layers)}
-    q |= {t: torch.stack([torch.ones(2 * f)] + v) for t, v in unit_q.items() if len(v) == len(layers) - 1}  # no R at L0
+    poles = sum(2 * attn_neurons.width(MODEL, l) for l in layers)
+    lines = band_lines("attention neurons", poles, bands, tuple(t for t in ATTN_TESTS if any(t in r for r in per)))
+    q = {t: torch.stack(v) for t, v in unit_q.items() if len(v) == len(layers)}  # [layers, 2W]: rows on the grid
+    q |= {t: torch.stack([torch.ones(2 * W)] + v) for t, v in unit_q.items() if len(v) == len(layers) - 1}  # no R at L0
     return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
 
 

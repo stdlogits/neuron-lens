@@ -156,7 +156,10 @@ def cos_floor(p2: torch.Tensor | float, q2: torch.Tensor | float, d: int, sigmas
     """Tail-matched significance floor on ``cos = ‖B A‖_F / (‖B‖_F ‖A‖_F)`` under Haar rotations of ``ℝ^d``,
     matching ``P(|Z| ≥ sigmas)`` for the exact null mean ``1/d`` and variance
     ``2 (p2 − 1/d)(q2 − 1/d) / ((d − 1)(d + 2))`` via moment-matched scaled χ²_ν (exact ``sigmas/√d`` at ν = 1)."""
-    dev = p2.device if isinstance(p2, torch.Tensor) else (q2.device if isinstance(q2, torch.Tensor) else None)
+    at = next((x.device for x in (p2, q2) if isinstance(x, torch.Tensor)), None)
+    mps = lambda x: isinstance(x, torch.Tensor) and x.device.type == "mps"
+    p2, q2 = (x.cpu() if mps(x) else x for x in (p2, q2))  # in fp64, which MPS lacks
+    dev = next((x.device for x in (p2, q2) if isinstance(x, torch.Tensor)), None)
     p2 = torch.as_tensor(p2, dtype=torch.float64, device=dev)
     q2 = torch.as_tensor(q2, dtype=torch.float64, device=dev)
     p2, q2 = torch.broadcast_tensors(p2, q2)
@@ -175,7 +178,8 @@ def cos_floor(p2: torch.Tensor | float, q2: torch.Tensor | float, d: int, sigmas
         log_pdf = (a - 1.0) * x.clamp_min(1e-30).log() - x - lg
         step = (sf.log() - log_alpha) * sf / log_pdf.exp().clamp_min(1e-300)
         x = (x + step).clamp_min(1e-12)
-    return (2.0 * x / (nu * d)).sqrt().float()
+    floor = (2.0 * x / (nu * d)).sqrt().float()
+    return floor if at is None else floor.to(at)
 
 
 def poles(layer: int, dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -448,15 +452,18 @@ def attn_units(layer: int, dev) -> tuple:
 
 
 def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tuple, s2: torch.Tensor, gain: float,
-         lists_in: tuple, lists_out: tuple, src0: int, tgt0: int, k: int) -> tuple[tuple, tuple]:
+         lists_in: tuple, lists_out: tuple, src0: int, tgt0: int, k: int,
+         stride: int | None = None) -> tuple[tuple, tuple]:
     """One source layer's poles into one target layer's rows: ``read`` ``[T, d]`` the targets' unit covectors,
     ``write`` ``[d, n]`` the sources' writes, ``act`` ``[len(signs)·n]`` their poles' ``act_top``, ``s2`` the receiving
     metric, ``gain`` the scale between the write and the target's input over its RMS. Merges the edges above the floor
-    into the targets' in-lists (ids ``src0 + pole row``) and the sources' out-lists (ids ``tgt0 + row``)."""
+    into the targets' in-lists (ids ``src0 + pole · stride + unit``, ``stride`` ``n`` unless the ids sit on a wider
+    grid, as attention neurons' do) and the sources' out-lists (ids ``tgt0 + row``)."""
     floor = SIGMAS / write.shape[0] ** 0.5
     norm = metric.vec_norm(write.T, s2).squeeze(1)
     w = write / norm.clamp_min(1e-30)
     n, T = write.shape[1], len(read)
+    stride = n if stride is None else stride
     cb = max(1, min(n, TILE // max(1, 4 * T)))
     outs = list(lists_out)
     for c0 in range(0, n, cb):
@@ -469,7 +476,8 @@ def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tupl
             push = cos * (act[rows] * norm[c0:c1] * gain)
             score = torch.where(ok, push.abs(), -1.0)
             top = score.topk(min(k, c1 - c0), dim=1).indices
-            lists_in = merge(lists_in, (score.gather(1, top), src0 + rows[top], push.gather(1, top), cos.gather(1, top)), k)
+            ids = src0 + p_idx * stride + c0 + top
+            lists_in = merge(lists_in, (score.gather(1, top), ids, push.gather(1, top), cos.gather(1, top)), k)
             sT = score.T.contiguous()
             topo = sT.topk(min(k, T), dim=1).indices
             new = merge(tuple(t[rows.to(t.device)].to(c.device) for t in outs),
@@ -486,17 +494,18 @@ def compute_attn_edges(k: int, dev, stats: tuple) -> dict:
         torch.set_float32_matmul_precision("high")
     rms_mid, rms_in, mlp_scale, scalars = stats
     L, A = len(rms_mid), attn_neurons.layers(MODEL)
-    n = attn_neurons.width(MODEL)
+    n = attn_neurons.width(MODEL)  # the grid's: ids layer · 2n + row as targets' (+ poles, then −), layer · n + unit
+    w = {l: attn_neurons.width(MODEL, l) for l in A}  # each layer's own
     first = poles(0, dev)
     d, f = first[0].shape
     del first
     store = "cpu" if L * P * f * (k * 40 + d * 2) > STORE else dev
     to = lambda x, where: tuple(t.to(where) for t in x)  # noqa: E731
     na = 2 * n
-    a_in = {c: {m: _empty(n, k, dev) for m in A} for c in ("v", "g")}          # units', from MLP poles
-    a_in_attn = {c: {m: _empty(n, k, dev) for m in A} for c in ("v", "g")}     # units', from attention neurons
-    a_out = {l: _empty(na, k, dev) for l in A}                                  # into MLP poles
-    a_out_attn = {c: {l: _empty(na, k, dev) for l in A} for c in ("v", "g")}    # into attention neurons
+    a_in = {c: {m: _empty(w[m], k, dev) for m in A} for c in ("v", "g")}            # units', from MLP poles
+    a_in_attn = {c: {m: _empty(w[m], k, dev) for m in A} for c in ("v", "g")}       # units', from attention neurons
+    a_out = {l: _empty(2 * w[l], k, dev) for l in A}                                # into MLP poles
+    a_out_attn = {c: {l: _empty(2 * w[l], k, dev) for l in A} for c in ("v", "g")}  # into attention neurons
     n_in_attn = [_empty(P * f, k, store) for _ in range(L)]
     n_out_attn = {c: [_empty(P * f, k, store) for _ in range(L)] for c in ("v", "g")}
     units = {l: attn_units(l, dev) for l in A}
@@ -508,7 +517,7 @@ def compute_attn_edges(k: int, dev, stats: tuple) -> dict:
         for l in (l for l in A if l <= m):
             gain = (scalars[l:m].prod() / rms_mid[m]).item()  # a mixer's write passes its own layer's scalar
             lists, a_out[l] = pair(read_m, units[l][0], units[l][1], (1, -1), s2_mid, gain, lists, a_out[l],
-                                   l * na, m * P * f, k)
+                                   l * na, m * P * f, k, n)
         n_in_attn[m] = to(lists, store)
         # layer m's MLP poles into later attention neurons' channels
         for c in ("v", "g"):
@@ -526,10 +535,10 @@ def compute_attn_edges(k: int, dev, stats: tuple) -> dict:
                     gain = (scalars[m:t].prod() / rms_in[t]).item()
                     a_in_attn[c][t], a_out_attn[c][m] = pair(units[t][2][c], units[m][0], units[m][1], (1, -1),
                                                              units[t][3], gain, a_in_attn[c][t], a_out_attn[c][m],
-                                                             m * na, t * n, k)
+                                                             m * na, t * n, k, n)
         print(f"{time.strftime('%H:%M:%S')} attention edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
     cpu = lambda x: tuple(t.cpu() for t in x)  # noqa: E731
-    return {"n": n, "f": f, "a_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in.items()},
+    return {"n": n, "w": w, "f": f, "a_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in.items()},
             "a_in_attn": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in_attn.items()},
             "a_out": {l: cpu(v) for l, v in a_out.items()},
             "a_out_attn": {c: {l: cpu(v) for l, v in x.items()} for c, x in a_out_attn.items()},
@@ -541,7 +550,7 @@ def attn_tables(e: dict) -> None:
     n, f = e["n"], e["f"]
     by_pole = lambda x, c: tuple(torch.cat([t, -t if c == "v" and i >= 2 else t]) for i, t in enumerate(x))  # noqa: E731
     for m in attn_neurons.layers(MODEL):
-        cols = neuron_keys(m, n, site="attn")
+        cols = neuron_keys(m, e["w"][m], site="attn")
         for c in ("v", "g"):  # a unit's in-lists on both its poles' rows, the value's signed by the pole
             columns(cols, f"{c}_in", by_pole(e["a_in"][c][m], c), f)
             columns(cols, f"{c}_in_attn", by_pole(e["a_in_attn"][c][m], c), n, 2)

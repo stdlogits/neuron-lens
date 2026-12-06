@@ -40,18 +40,28 @@ def layers(model_id: str) -> list[int]:
 
 
 @functools.cache
-def width(model_id: str) -> int:
-    """The attention neurons a layer has (``q_heads · head_dim``), one width for every gated layer of a model."""
-    w = {g.q_heads * g.head_dim for g in arch.layout(model_id) if g.gated}
-    if len(w) > 1:
-        raise ValueError(f"{model_id}: gated layers of widths {sorted(w)}; the stages take one")
-    return w.pop() if w else 0
+def width(model_id: str, layer: int | None = None) -> int:
+    """The attention neurons layer ``layer`` has (``q_heads · head_dim``, 0 for an ungated layer), or with no layer the
+    grid's width ``W``, the widest gated layer's. Attention neuron poles sit on the grid, as heads sit on
+    ``arch.max_heads``: pole ``n`` of a layer is id ``layer · 2W + n``, ``+ W`` for its ``−`` pole, whatever the layer's
+    own width (Olmicro's DeltaNet layers have twice its attention layers'), and each layer's tables list the units it
+    has, ``+`` poles then ``−`` (``grid_rows``)."""
+    geo = arch.layout(model_id)
+    if layer is not None:
+        return geo[layer].q_heads * geo[layer].head_dim if geo[layer].gated else 0
+    return max((g.q_heads * g.head_dim for g in geo if g.gated), default=0)
+
+
+def grid_rows(model_id: str, layer: int) -> torch.Tensor:
+    """``[2w]``: the grid row (``pole · W + n``, the id less ``layer · 2W``) of each row of ``layer``'s tables."""
+    n, W = torch.arange(width(model_id, layer)), width(model_id)
+    return torch.cat([n, n + W])
 
 
 def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``(head, channel)`` ``[n]`` of each attention neuron of ``layer``."""
     hd = arch.layout(model_id)[layer].head_dim
-    n = torch.arange(width(model_id))
+    n = torch.arange(width(model_id, layer))
     return n // hd, n % hd
 
 

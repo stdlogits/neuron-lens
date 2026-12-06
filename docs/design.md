@@ -811,11 +811,13 @@ each with its two Hub repos), with no fits yet.
     Qwen3.5's rides in `q_proj`; `layers.py` interleaves its rows with the query's per head, as Qwen3.5's are, so
     `Attention` keeps one layout, and `arch.Layer.gate_own` tells the attention-neuron stages where the gate is read;
   - **q/k norms per head**, where Olmo Hybrid's run over the whole projection.
-- **Open: attention neurons of two widths.** Olmicro's DeltaNet layers have twice the attention neurons its
-  attention layers have (8 value heads of 256 against 8 heads of 128), and the attention-neuron stages assume one
-  width a model (`attn_neurons.width` refuses two). Its catalog needs attention-neuron ids on a grid of the widest
-  layer's width, as heads sit on `arch.max_heads`, with each layer's tables listing the units that exist. Its
-  neurons, heads, lens fits and weight reads run as they are.
+- **Attention neurons of two widths.** Olmicro's DeltaNet layers have twice the attention neurons its attention
+  layers have (8 value heads of 256 against 8 heads of 128), so attention neuron poles sit on a grid of the widest
+  layer's width `W`, as heads sit on `arch.max_heads`: pole `n` of layer `L` is id `L · 2W + n`, `+ W` for its `−`
+  pole, in the stages' lists of units (sources, edges), while each layer's tables list the units it has, `+` poles
+  then `−` (`attn_neurons.width`, `grid_rows`). `06_activations.py` pads a narrower layer's activations to the grid
+  and leaves the padding out of its tables. A model whose gated layers share one width (Qwen3.5) has the same ids
+  as before.
 
 ## Related work
 
