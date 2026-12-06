@@ -15,27 +15,32 @@ These are real poles of this model, not in your sample, each with part of its ca
    Two topics share the channel, integrals and fire, in every read and in the contexts; name both rather than pick one.
 
 2. **Layer 9, a Gated DeltaNet layer, + pole.**
-   - value·S: `-level×6 | 级别 (level) |  average×4 | 级别的 | 十几个 (a dozen or so) | 几十个 (dozens) ‖ 平均 (average) |  decent |  dozens | 平均水平 | 大概 (roughly) |  realistically |  enough`
-   - out·R: ` approx×3 |  (~×4 | 大约 (about) | 甚至 (even) |  barely | 至少 (at least) ‖  moderately | 勉强 (barely) | 大概 |  averages×2 |  comfortably | 约为 |  approximate |  roughly`
-   - shared by both sides: `averag | bare | decent | sufficient | typical | 估计 (estimate) | 大概 | 平均 | 至少要 | 起码 (at least)`
+   - gate·R (both poles): `至少 (at least) | 足以 (enough to) | 足够 (enough) |  sufficient×2 | 小到 | 至少要 | 至少有 ‖  barely |  manageable | 区区 (a mere) | 足够的 |  enough | 起码 |  comfortably`
+   - value·R: ` averages×2 |  sufficient |  enough |  fifteen | 约为 (about) | 大约 (about) |  sixteen ‖ 足以 |  moderately | 足够了 | 几十个 (dozens) |  significant |  dozen×2 | 十几 (ten-odd)`
+   - out·R: ` approx×3 |  (~×4 | 大约 | 甚至 (even) |  barely | 至少 ‖  moderately | 勉强 (barely) | 大概 (roughly) |  averages×2 |  comfortably | 约为 |  approximate |  roughly`
+   - shared by both sides: `approximat | averag | bare | comfortab | decent | moderat | reasonab | sufficient | ~ | 估计 (estimate) | 大约`
    - contexts: `Only the size of a⟦ basketball⟧, Sputnik caught`, `can grow to be larger than⟦ a⟧ foot in diameter`, `was the size of an entire⟦ room⟧`, `it's about the size of your⟦ fist⟧`
 
    → fires: "the thing a size is compared to: the size of a basketball, a fist", 0.85; writes: "rough amounts: about, roughly, at least (大约, 至少)", 0.8.
-   The marked tokens differ (basketball, room, fist); what they share is a size given by comparison, which the reads name as rough measure.
+   The marked tokens differ (basketball, room, fist); what they share is a size given by comparison, which the gate and the value read as rough amount and the write says.
 
 3. **Layer 11, a gated attention layer, − pole.**
-   - value·S: `但并不 (but not) | 未必 (not necessarily) | 但实际上 (but in fact) | 但最终 | 但其 | 并不代表 (does not mean) | 实则 | 但这种 ‖ 尽管如此 (even so) | 但其实 | 并不意味着 |  nevertheless | 只是 (only)`
-   - out·R: ` but×4 | 但这些 |  nevertheless×2 | 但其 | 但最终 |  nonetheless | 偶尔 ‖ 但实际上 |  despite | 但 (but) |  however |  though | 但仍然 (but still)`
+   - gate·R (both poles): `不僅 (not only) | 清晰地 (clearly) | 不仅仅 | 清晰 |  clear×2 ‖ 不只是 (not just) | 这不仅 | 清晰的 | 不仅在 | 不仅是`
+   - value·R: ` but×3 | 但其 (but its) |  nevertheless | 但这些 | 但 (but) | 但它 | 但这 ‖ 但由于 | 但他的 |  nonetheless | 但这种 | 但并不 (but not) | 但实际上 (but in fact)`
+   - out·R: ` but×4 | 但这些 |  nevertheless×2 | 但其 | 但最终 |  nonetheless ‖ 但实际上 |  despite | 但 | —but | 尽管如此 (even so) |  however |  though`
+   - shared by both sides: `but | however | nevertheles | nonetheles | still | though | 但 | 但仍然 (but still) | 但其实`
    - contexts: `for runners who are more interested in⟦ routes⟧ than races`, `nothing wrong with this for good habits.⟦ But⟧ for bad ones`, `features of Silesian as a⟦ distinct⟧ language`, `a website's commitment to offering⟦ quality⟧ content`
 
    → fires: "a turn of contrast or concession ('But for bad ones')", 0.45; writes: "but, nevertheless, however (但)", 0.9.
    One context is a 'But'; the others are mixed, so the fires label leans on the value read and keeps a low confidence.
 
 4. **Layer 19, a gated attention layer, − pole.**
-   - value·S: ` elimination | elim×3 |  eliminate×4 | 掉 |  Elimin×2 | 解散 (disband) ‖ 棄 (discard) |  remove×3 | 出局 (out) |  dismissal |  expulsion |  removal |  cancellation | 消除 (eliminate)`
-   - out·R: ` removal×2 |  removing×6 | 删除 (delete) | 剥离 (strip) | 切除 (cut out) ‖ 移除 (remove) |  delete |  elimination | 切断 |  cut | 拆除 (demolish) | 丢弃 (discard) |  deletion | 去除`
+   - gate·R (both poles): ` espe | 早熟 | alur | eria |  blush | 由来 | andia | isper ‖ 信赖 | uhr |  Mirror | elho`
+   - value·R: `掉 (off, away) | 掉的 | 掉了 | 不掉 | uton | 滓 | utos | 取而代之 (replace) ‖ 殆尽 (used up) |  leaving×2 | 棄 (discard) | _unset | 脫 (shed)`
+   - value·S: ` elimination | elim×3 |  eliminate×4 | 掉 |  Elimin×2 | 解散 (disband) ‖ 棄 |  remove×3 | 出局 (out) |  dismissal |  expulsion |  removal |  cancellation | 消除 (eliminate)`
+   - out·R: ` removal×2 |  removing×6 | 删除 (delete) | 剥离 (strip) | 切除 (cut out) ‖ 移除 (remove) |  delete |  elimination | 切断 |  cut | 拆除 (demolish) | 丢弃 (discard) |  deletion`
    - fires at 1.4e-03 of positions; chat 0.39×
-   - contexts: `if⟦($⟧remove_comments)`, `a Removal Order must be explained.⟦ A⟧ "Removal`, `⟦ if⟧ delete is not`, `We particularly⟦ like⟧ Disconnect for a`
+   - contexts: `if⟦($⟧remove_comments)`, `a Removal Order must be explained.⟦ A⟧ "Removal`, `('Ebs.DeleteOnTermination', None)⏎⟦ if⟧ delete is not`, `Why Disconnect?⏎⏎We particularly⟦ like⟧ Disconnect for a`
 
-   → fires: "just before a word for removing: if delete, if remove, a 'Removal'", 0.8; writes: "removing and deleting (删除, 移除)", 0.9.
-   The marked tokens are ordinary (if, A, like); the word after each is a removal, which both reads name.
+   → fires: "just before a word for removing that came earlier: if delete, a 'Removal'", 0.8; writes: "removing and deleting (删除, 移除)", 0.9.
+   The marked tokens are ordinary (if, A, like); the word after each is a removal, and in three contexts it appeared earlier too (Removal, Delete, Disconnect): the channel carries it forward to be said again. value·S names that word by its form; the gate read is noise, as it often is in a late gated layer.

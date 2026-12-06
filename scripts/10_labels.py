@@ -17,10 +17,10 @@ earlier card: up to eight reads of 64 tokens with strength percentiles): 44,244 
 prices with thinking on (effort low), checked blind on 100 poles (``checks/haiku_blind.py``, §13).
 
 **Attention neurons** (``--side attn``, a model with gated attention: Qwen3.5; findings §31): the card per channel
-shows, while its model's plan says the gate reads the token (``attn_gate_last``), the channel's gate read once (it is
-the same for both poles), then for each pole its value read (``value_S``, the one that names its drivers best at every
-depth, §31), its write read (as a neuron's), the other lens's agreement, the tokens both sides share, the firing line and
-its first 5 top contexts. A pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its
+shows the channel's gate read once (it is the same for both poles), then for each pole its value read, its write read
+(as a neuron's), the other lens's agreement, the tokens both sides share, the firing line and its first 5 top contexts.
+The value and the gate are read through the S-lens through the plan's input edge and the R-lens after, and from the
+motor band the card shows both value reads (``arch.attn_reads``: rated blind as the neurons' plans were, §31). A pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its
 value read, as a neuron's shadow loses its input read. Labels: ``fires`` and ``writes``, as a neuron pole's, into
 ``attn_neurons/labels``. The prompt is ``scripts/prompts/attn_neurons.md`` with the model's own file.
 
@@ -196,7 +196,7 @@ def reading_plan(model_id: str) -> dict | None:
                  (p.late - 1, "ov_R", H_MID + "; under the head's average query the QK reads say little about these heads"),
                  (p.heads_late - 1, "ov_R", H_MID + "; some heads already seek what they are about to say"),
                  (last, "ov_R", "late heads often attend to what they copy; " + H_LATE)]
-    return {"in": ins, "out": outs, "heads": heads, "late": p.late, "gate_last": p.attn_gate_last}
+    return {"in": ins, "out": outs, "heads": heads, "late": p.late, "plan": p}
 
 
 W_EARLY_OF = dict.fromkeys(("gemma-4-12b", "gemma-4-12b-it"), "what its push would make the model say; at these layers a "
@@ -231,9 +231,18 @@ X_S = "the tokens that make the router choose the expert, at its position or a f
 X_R = "the concept around where the router chooses it, and late often the word about to come next"
 X_OV_S = "OV·S, its write's footprint (as if the token it reads were there), is the better write read this early"
 X_OV_R = "OV·R, what reading a token makes the expert say, is the write read"
+# An attention neuron's value and gate reads switch lens at the input read's edge (``arch.attn_reads``; rated blind as the
+# neurons' were, findings §31), and from the motor band its card shows both value reads.
 V_IN = ("the tokens whose value drives the channel, at the positions the head reads in a gated attention layer and held "
         "over a few positions in a Gated DeltaNet layer (whose value reads name the drivers less often)")
+V_R = "what the model was getting ready to say at the positions whose value the channel carries: the concept it brings forward"
+V_LATE = ("a late value often carries a token to copy, which value·S names by its form (a letter, a "
+          "symbol, a number), while value·R names a concept brought forward; where one of the two is noise, go by the other")
 G_IN = "the tokens at the firing position that open the channel's gate"
+G_R = ("what the model is getting ready to say at the firing position when the channel's gate opens (a modal, a purpose, "
+       "a source); in a gated attention layer past mid-depth this read rarely names anything, since a head's gates there "
+       "open and shut together: lean on the contexts")
+ATTN_LINES = {("value_S",): V_IN, ("value_R",): V_R, ("value_R", "value_S"): V_LATE, ("gate_S",): G_IN, ("gate_R",): G_R}
 
 
 def depth_table(side: str) -> str:
@@ -260,12 +269,20 @@ def depth_table(side: str) -> str:
         return f"The router read on each card, by depth:\n{router}\n\nThe OV read on each card, by depth:\n{ov}"
     writes = "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"]))
     if side == "attn":
-        g = PLAN["gate_last"]
-        gate = (f"- layers 0-{g}, gate·S (once per card, shared by both poles): {G_IN}. From layer {g + 1} the card shows "
-                "no gate read: there a head's gates open and shut together, and what is left to each channel says little "
-                "about the token." if g >= 0 else "- the card shows no gate read: this model's gates read no token.")
-        return (f"The value read on each card is {READ['value_S']} at every depth: {V_IN}.\n\nThe gate read:\n{gate}"
-                f"\n\nThe write read on each card, by depth:\n{writes}")
+        p = PLAN["plan"]
+
+        def runs(part):  # consecutive layers whose cards show the same reads on this part
+            out = []
+            for L in range(p.layers):
+                key = tuple(arch.attn_reads(p, L)[part])
+                if out and out[-1][2] == key:
+                    out[-1][1] = L
+                else:
+                    out.append([L, L, key])
+            return "\n".join(f"- {f'layer {a}' if a == b else f'layers {a}-{b}'}, {' and '.join(READ[x] for x in k)}: "
+                             f"{ATTN_LINES[k]}." for a, b, k in out)
+        return (f"The value read on each card, by depth:\n{runs('value')}\n\nThe gate read (once per card, shared by both "
+                f"poles), by depth:\n{runs('gate')}\n\nThe write read on each card, by depth:\n{writes}")
     return ("The input read on each card, by depth:\n" + "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["in"]))
             + "\n\nThe write read on each card, by depth:\n"
             + "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"])))
@@ -388,10 +405,11 @@ KIND = {"full_attention": "a gated attention layer", "linear_attention": "a Gate
 
 
 def cards_attn_layer(layer: int) -> int:
-    """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles, and shown while
-    the plan's ``attn_gate_last`` says it reads the token), then per pole its value read, its write read, the other lens's
-    agreement, the firing line and the top contexts, as a neuron's card. A pole on the DeltaNet gate's negative lobe (its
-    ``silu``) that is a faint shadow of its partner loses its value read, as a neuron's shadow loses its input read."""
+    """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles), then per pole its
+    value read (two from the motor band), its write read, the other lens's agreement, the firing line and the top
+    contexts, as a neuron's card; the reads are the plan's at this depth (``arch.attn_reads``). A pole on the DeltaNet
+    gate's negative lobe (its ``silu``) that is a faint shadow of its partner loses its value read, as a neuron's shadow
+    loses its input read."""
     tok = tokenizer()
     cache = {}
 
@@ -402,11 +420,14 @@ def cards_attn_layer(layer: int) -> int:
         return cache[i]
 
     main_out, _ = at_depth("out", layer)
-    gate_on = layer <= PLAN["gate_last"]
-    main_in = ["value_S"] + (["gate_S"] if gate_on else [])
-    other = {"value_S": ["value_R", "value_R_z"], "gate_S": ["gate_R", "gate_R_z"],
-             main_out: [b for b in WRITES if lens(b) != lens(main_out)]}
-    used = [*main_in, main_out, *(c for b in [*main_in, main_out] for c in other[b])]
+    reads = arch.attn_reads(PLAN["plan"], layer)
+    values, gate = reads["value"], reads["gate"][0]
+    flip = {"S": "R", "R": "S"}
+    # the other lens's reads (raw, then z), less any the card shows itself
+    other = {b: [c for c in (f"{b[:-1]}{flip[b[-1]]}", f"{b[:-1]}{flip[b[-1]]}_z") if c not in values]
+             for b in [*values, gate]}
+    other[main_out] = [b for b in WRITES if lens(b) != lens(main_out)]
+    used = list(dict.fromkeys([*values, gate, main_out, *(c for b in [*values, gate, main_out] for c in other[b])]))
     t = load_layer(layer, site="attn")
     f = t.num_rows // 2
     hub = {}
@@ -430,25 +451,24 @@ def cards_attn_layer(layer: int) -> int:
             lines = [f"## layer {layer}, attention neuron {n} (head {r0['head']}, channel {r0['channel']})"]
             if kind:
                 lines.append(f"- {kind}")
-            if gate_on:
-                lines.append(f"{READ['gate_S']}: " + shown(r0, "gate_S"))
-                sh = stems(r0, "gate_S") & set().union(*(stems(r0, c) for c in other["gate_S"]))
-                if sh:
-                    lines.append(f"{READ['gate_R']} agrees on: " + " | ".join(sorted(sh)[:16]))
+            lines.append(f"{READ[gate]} (both poles): " + shown(r0, gate))
+            sh = stems(r0, gate) & set().union(*(stems(r0, c) for c in other[gate]))
+            if sh:
+                lines.append(f"{READ[other[gate][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
             for pole, r, partner in ((1, rows[n], rows[f + n]), (-1, rows[f + n], rows[n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
                 if shadow:
                     lines.append(f"This pole fires on the gate's negative lobe, a faint shadow of the {'−' if pole > 0 else '+'} "
                                  "pole: its value read would name what that pole fires on, so the card leaves it out.")
-                sides = [main_out] if shadow else ["value_S", main_out]
+                sides = [main_out] if shadow else [*values, main_out]
                 for b in sides:
                     lines.append(f"{READ[b]}: " + shown(r, b))
                 for b in sides:
                     sh = stems(r, b) & set().union(*(stems(r, c) for c in other[b]))
                     if sh:
                         lines.append(f"{READ[other[b][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
-                ins = set() if shadow else stems(r, "value_S") | (stems(r0, "gate_S") if gate_on else set())
+                ins = set() if shadow else stems(r0, gate).union(*(stems(r, b) for b in values))
                 sh = ins & stems(r, main_out)
                 if sh:
                     lines.append("shared by both sides: " + " | ".join(sorted(sh)[:16]))
