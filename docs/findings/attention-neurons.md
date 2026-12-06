@@ -97,6 +97,49 @@ for an attention neuron: L3 a165 + is channel 165 of layer 3's output projection
   firings, since σ(0) = 0.5 leaves it half open and a large value fires the channel anyway, so the gate's shares in
   `attn_neurons/sources` weigh each firing by its pre-activation's size.
 
+**Which read a card shows** (`checks/depth_reads.py --site attn`; Qwen3.5-0.8B and 2B, 12 layers each, 8 random firing
+poles a layer). As for neurons (§8, the reading plans), each pole's six weight reads were shuffled under neutral names,
+and Claude and Gemini rated each list's coherence (0-2) and whether an input read agrees with the pole's five contexts.
+They agreed as closely as on neurons: Pearson 0.86 and 0.87 over 576 lists a model, the same score for 81-82%. The value
+and the gate are read apart, not as a neuron's `â ± b̂`: a neuron's two rows read the same residual, so its pole's
+strongest input is an eigenvector of the quadratic form they make, while the gate reads the firing's own position and the
+value the positions the head attends to, so their joint maximum is the two rows read apart. Coherence, 0.8B / 2B (G gated attention, D Gated
+DeltaNet):
+
+| layer | `value_S` | `value_R` | `gate_S` | `gate_R` | `write_R` | `write_S` |
+|---|---|---|---|---|---|---|
+| L1 (D) | 0.75 / 0.69 | 0.50 / 0.56 | 0.38 / 1.25 | 0.25 / 1.00 | 0.50 / 0.31 | 0.19 / 0.19 |
+| L3 (G) | 1.19 / 1.31 | 1.31 / 0.62 | 0.81 / 0.69 | 0.56 / 0.88 | 0.69 / 0.62 | 0.38 / 0.38 |
+| L5 (D) | 0.81 / 0.81 | 0.75 / 1.06 | 0.75 / 0.62 | 0.69 / 0.88 | 0.69 / 0.81 | 0.50 / 0.44 |
+| L7 (G) | 1.50 / 0.62 | 1.12 / 0.81 | 0.88 / 0.31 | 0.75 / 1.00 | 1.00 / 1.12 | 0.50 / 0.44 |
+| L9 (D) | 0.88 / 0.44 | 1.31 / 0.88 | 0.75 / 0.06 | 1.25 / 1.00 | 1.19 / 0.94 | 0.62 / 0.38 |
+| L11 (G) | 0.94 / 0.88 | 1.06 / 1.19 | 0.44 / 0.31 | 0.50 / 0.50 | 1.06 / 1.31 | 0.56 / 0.62 |
+| L13 (D) | 1.00 / 0.31 | 1.06 / 0.69 | 0.25 / 0.19 | 1.00 / 1.06 | 0.94 / 0.69 | 0.56 / 0.12 |
+| L15 (G) | 0.94 / 0.81 | 1.12 / 0.25 | 0.31 / 0.31 | 0.38 / 0.19 | 0.81 / 0.81 | 0.44 / 0.38 |
+| L17 (D) | 0.38 / 0.62 | 1.12 / 1.06 | 0.69 / 0.00 | 1.06 / 1.19 | 1.00 / 1.25 | 0.81 / 0.81 |
+| L19 (G) | 0.88 / 0.56 | 0.31 / 0.25 | 0.12 / 0.06 | 0.44 / 0.06 | 1.31 / 1.31 | 0.94 / 0.75 |
+| L21 (D) | 0.94 / 0.88 | 0.62 / 0.62 | 0.25 / 0.88 | 0.69 / 1.00 | 1.12 / 0.56 | 0.88 / 0.62 |
+| L23 (G) | 0.56 / 0.69 | 0.88 / 0.50 | 0.62 / 0.12 | 0.69 / 0.50 | 1.12 / 0.88 | 0.56 / 0.31 |
+
+- **The inputs switch lenses where the neurons' do.** The value's and the gate's S reads lead through the neurons'
+  last S-lens layer (the 0.8B's L8, the 2B's L4), their R reads after, within a rated layer (the 0.8B's value is near
+  even at L3, the 2B's gate turns at L3): the plan (`arch.attn_reads`) takes the neurons' input edge for both. A DeltaNet
+  gate's R read is among the most coherent lists at L9-L17 (1.00-1.25 in both models).
+- **In the motor band the value is mixed.** `value_S` leads at the 0.8B's L19 and L21 and the 2B's L15, L19, L21 and
+  L23. Read by eye, a late `value_S` names a token the channel carries to be said again, by its form, while `value_R`
+  names a concept brought forward: the 0.8B's L19 a793 − fires just before a word for removing that came earlier in three
+  of its five contexts (*Removal*, *delete*, *Disconnect*), and its `value_S` reads `eliminate`, `remove`, `removal`.
+  From the motor band a card shows both value reads.
+- **A gated attention's gate reads weakly from L11** in both lenses (0.06-0.69), while a DeltaNet's stays legible: past
+  mid-depth a gated head's gates move along a shared direction (above), and what is left to each channel names little.
+  The card still shows the gate at every depth, since the channels that share a value (GQA puts four of the 0.8B's and
+  2B's gated channels on each value row) differ only by their gates and their heads' patterns.
+- **The write's R read leads everywhere but one layer** (the 2B's L21, 0.56 against `write_S`'s 0.62), as a neuron's
+  does (§8).
+- **Coherence and the census disagree mid-depth**, as for neurons: `value_S` passes the census more often than `value_R`
+  in every band (above) while `value_R` is the more coherent list from the neurons' input edge to the motor band. The
+  plan follows coherence.
+
 **Limits.** One family and two lineages: the 0.8B is pruned from the 2B and the 4B from the 9B (§20), so the
 four models are the 2B's three and the 4B. A kurtosis ratio says that activity concentrates on the channels, not that each
 channel means one thing. The catalog's reads are of one model so far, the 2B, and its census tests a population, so a

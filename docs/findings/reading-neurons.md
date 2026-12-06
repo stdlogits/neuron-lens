@@ -398,7 +398,7 @@ list's coherence (0-2) and, for input reads, whether it agrees with the pole's f
 Pearson 0.83-0.90 over 1,024 lists a model, the same score for 76-87%, and 0.76 and 69% on Gemma 4 12B IT, whose lists
 carry fewer clear themes (§32). A model's reading plan takes the most coherent read at each depth: the S-lens input read
 in the first layers, the R-lens input read after, and the R-lens write read everywhere, which also predicts steering
-(§3, §19). The label cards show the plan's reads (§13).
+(§3, §19). The label cards show the plan's reads (§13). Qwen3.5's attention neurons, rated the same way, switch lenses where its neurons do (§31).
 - **Coherent is not the same as matching the contexts.** Gemma 4's R-lens input read rates 1.0-1.9 at L0-L18 but agrees
   with the contexts for 0-38% of poles there. Its themes are each pole's own (another pole of the layer shares under 1% of
   its first 24 tokens): British spellings or Spanish names on poles that fire on punctuation and possessives. A read can

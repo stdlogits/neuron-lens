@@ -437,8 +437,9 @@ def cards_attn_layer(layer: int) -> int:
             c.update(set(ids))
         hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= HUB}
     kurt = sorted(t.column("vocab_kurt").to_pylist())
+    ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
     keep = ["head", "channel", "vocab_skew", "vocab_kurt", "act_top", "neg_lobe", "rate", *(f"rate_{s}" for s in SLICES),
-            "contexts"] + [b + "_ids" for b in used]
+            ctx] + [b + "_ids" for b in used]
     rows = t.select(keep).to_pylist()
     kind = KIND.get(arch.layout(MODEL)[layer].kind)
     with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
@@ -479,7 +480,7 @@ def cards_attn_layer(layer: int) -> int:
                 if r["act_top"] < SILENT:
                     lines.append("- near-silent: no top context recorded")
                 else:
-                    lines += [f"  - context: {c}" for c in str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+                    lines += [f"  - context: {c}" for c in str(r[ctx]).split(" ‖ ")[:N_CONTEXTS] if c]
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
 

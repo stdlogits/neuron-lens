@@ -58,16 +58,21 @@ Per layer in ``data/summary/head_sources_<model>.json``.
 (``neuron_lens.attn_neurons``), from the same means at its top firings (``attn_neurons/acts``): ``before_*``, the residual
 entering the layer's mixer at the firing (what its gate reads; through the previous layer's ``out``, from L1),
 ``attn_*``, the layer's whole attention output there (through the lens at the point the heads write, as ``heads/firings``'
-``attn_*``), ``pred``; ``n_firings``. An attention neuron reads its value at every position its head attends to, so there
-is no one source to read (a head's ``src``).
+``attn_*``), ``pred``; ``n_firings``. An attention neuron reads its value at every position its head attends to, so the
+means read no source position (a head's ``src_*``); each firing's looked-at position is in the sources table.
 
 ``attn_neurons/sources/L<layer>.parquet`` (``--parts attn``), at each attention neuron pole's first ``N_CONTEXTS`` top
 firings, what drives it through each input (``neuron_lens.sources.AttnSources``), per channel ``c`` of ``v`` (its value,
 along its own channel of what the head mixes) and ``g`` (its gate's pre-activation at the firing): the shares and lists
 the heads' table has, and ``with_*``, the poles firing at the firing's position. The gate's shares weigh each firing by its
 pre-activation's size (its parts summed over the firings, over the sizes summed): a gated attention fires with its gate
-near ``σ(0)`` at some percent of its top firings, where shares of the gate itself are ratios of near-zero numbers. Per
-layer in ``data/summary/attn_sources_<model>.json``, the gate's error in its pre-activation's units.
+near ``σ(0)`` at some percent of its top firings, where shares of the gate itself are ratios of near-zero numbers. And at
+every top firing, what it looked at: the position whose residual gives the largest share of the channel's mixed value,
+past the first (``src_pos``, ``[TOP]`` as the acts table's ``top_doc``, −1 where none), that share (``src_share``), the
+most common tokens there (``src_tokens``) and the first ``N_CONTEXTS`` contexts with the looked-at token in ``⟪ ⟫``
+(``src_contexts``, the acts table's ``contexts`` marked as a head's are). Per layer in
+``data/summary/attn_sources_<model>.json``, the gate's error in its pre-activation's units, and ``looked``: the share of
+top firings looking at their own position (``own``) or 1-3 back (``near``), and the looked-at share's mean.
 
 ``experts/firings.parquet`` and ``experts/sources.parquet`` (``--parts experts``, a sparse model's), a row per expert,
 as the heads' are, in one pass over the documents holding an expert's top firing (``06_activations.py``'s, by the norm of

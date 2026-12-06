@@ -346,12 +346,14 @@ def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push", mark: st
 
 
 def show(e: dict) -> None:
-    skip_prefix = ("top_", "src_pos", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_", "v_out_", "q_out_", "k_out_",
+    skip_prefix = ("top_", "src_pos", "src_share", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_", "v_out_", "q_out_", "k_out_",
                    "o_in_", "r_in_", "o_out_", "r_out_", "o_driven_", "r_driven_", "mean_c")
     for k, v in e.items():
         if k.endswith(("_ids", "_val")) or k.startswith(skip_prefix):
             continue
-        if k == "contexts":
+        if k == "contexts" and "src_contexts" in e:  # an attention neuron's: the same contexts, the looked-at token marked
+            continue
+        if k in ("contexts", "src_contexts"):
             for c in str(v).split(" ‖ "):
                 print(f"  {'context':14s} {c}")
         else:

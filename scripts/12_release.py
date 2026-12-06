@@ -1354,7 +1354,10 @@ reads, the gate's shared direction). Every neuron table but `labels` and `lineag
   the embedding, heads, neurons, attention neurons and constant terms, with the units driving each most
   (`*_driven_*`, `*_driven_attn_*`, `*_driven_head_*`), and the poles firing with it (`with_*`). The gate's shares weigh
   each firing by its pre-activation's size: a gated attention fires with its gate near σ(0) at a few percent of its top
-  firings, where a share of the gate itself means little.
+  firings, where a share of the gate itself means little. And what each top firing looked at, as a head's `src_pos`:
+  the position whose residual gives the largest share of the channel's mixed value, past the first (`src_pos`, as
+  `top_doc`; the firing's own position where the channel carries its own token), that share (`src_share`), the tokens
+  there (`src_tokens`) and the first 5 contexts with the looked-at token in ⟪ ⟫ (`src_contexts`).
 - **`edges`:** direct weight edges into the value (`v_in_*`) and the gate (`g_in_*`) from earlier poles and attention
   neurons (`*_in_attn_*`), and out of the write to later poles (`out_*`) and attention neurons' value and gate
   (`v_out_attn_*`, `g_out_attn_*`), scored as neurons' edges are.{census}
