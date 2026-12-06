@@ -41,9 +41,12 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   GPU boxes and queue runs. `scripts/prompts/` holds the labellers' prompts.
 - `scripts/checks/`: analyses, each behind a findings or design section. Most read the released tables, so they run
   from the Hub and the model's weights.
-- `tests/`: the estimators against brute-force Jacobians on tiny random models (a file per family) and the kernels
-  (skipped without CUDA). They cover what a run can't show; what fails loudly or reads wrong gets fixed when it
-  shows up.
+- `tests/`: the estimators against brute-force Jacobians on tiny random models (a file per family, a case per
+  architecture) and the kernels against their torch references (skipped without CUDA). They cover only what a run
+  can't show, silent errors in hand-written derivatives and kernels; what fails loudly or reads wrong gets fixed when
+  it shows up, and a test costs its upkeep, so one earns its place by catching what neither would. On a GPU box with
+  `fla` and `causal-conv1d`, transformers' DeltaNet modelling calls their CUDA kernels on the CPU tests' tensors: run
+  `tests/test_kernels.py` there, the rest where those packages are absent.
 - `data/` is ignored except `data/summary/` (compact results and logs, including `release_<model>.json`, what the cards
   say about each model) and the corpora's provenance files. `data/catalog/<model>/` is laid out as the release:
   `neurons/<table>/L<layer>.parquet` (a row per pole, + poles first), `heads/<table>.parquet`, key columns in front.

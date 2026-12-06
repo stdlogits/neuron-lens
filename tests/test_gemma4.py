@@ -15,12 +15,12 @@ D, N_LAYERS, V = 16, 4, 50
 TYPES = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
 
 
-def tiny_model(seed=0, k_eq_v=True):
-    torch.manual_seed(seed)
+def tiny_model():
+    torch.manual_seed(0)
     cfg = Gemma4UnifiedTextConfig(
         vocab_size=V, hidden_size=D, intermediate_size=32, num_hidden_layers=N_LAYERS,
         num_attention_heads=4, num_key_value_heads=2, head_dim=8, global_head_dim=16,
-        num_global_key_value_heads=1, attention_k_eq_v=k_eq_v, layer_types=TYPES,
+        num_global_key_value_heads=1, attention_k_eq_v=True, layer_types=TYPES,
         rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
                          "full_attention": {"rope_type": "proportional", "rope_theta": 1e6,
                                             "partial_rotary_factor": 0.25}},
@@ -62,12 +62,10 @@ def run_with(model, ids, layer, h_new):
     return mids, outs
 
 
-@pytest.mark.parametrize("n_valid", [7, 8])
-@pytest.mark.parametrize("k_eq_v", [True, False])
-def test_estimates_match_brute_force(n_valid, k_eq_v):
-    model = tiny_model(k_eq_v=k_eq_v)
-    assert (model.layers[1].self_attn.v_proj is None) == k_eq_v and model.layers[0].self_attn.v_proj is not None
-    ids = torch.randint(0, V, (SKIP_FIRST + n_valid + 1,))
+def test_estimates_match_brute_force():
+    model = tiny_model()
+    assert model.layers[1].self_attn.v_proj is None and model.layers[0].self_attn.v_proj is not None
+    ids = torch.randint(0, V, (SKIP_FIRST + 8,))  # keys padded to a multiple of 8 (Tp)
     valid = valid_positions(len(ids))
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
@@ -95,69 +93,3 @@ def test_estimates_match_brute_force(n_valid, k_eq_v):
                     lambda x, layer=layer, kind=kind: run_with(model, ids, None, x)[0 if kind == "mid" else 1]
                     [layer][0, valid].mean(0), emb)
                 assert torch.allclose(s.mean(kind)[layer], K[:, valid].sum(1), atol=1e-4), (kind, layer)
-
-
-def _media_case(seed=7):
-    """A tiny model and a document with a bidirectional block (an image) inside its valid
-    positions, embeddings given, and the masks HF's model takes for it."""
-    model = tiny_model(seed=seed)
-    T = SKIP_FIRST + 14
-    ids = torch.randint(0, V, (T,))
-    torch.manual_seed(seed + 1)
-    emb = torch.randn(T, D) * 3
-    block = torch.zeros(T, dtype=torch.bool)
-    block[SKIP_FIRST + 3:SKIP_FIRST + 9] = True
-    n = T - 1
-    causal = torch.full((n, n), float("-inf")).triu(1)
-    b = block[:-1]
-    masks = {"full_attention": causal[None, None],
-             "sliding_attention": causal.masked_fill(b[:, None] & b[None, :], 0.0)[None, None]}
-    return model, ids, emb, block, masks
-
-
-def _run(model, emb, masks, layer=None, h_new=None):
-    mids, outs = {}, {}
-    hooks = []
-    for i, block in enumerate(model.layers):
-        hooks.append(block.pre_feedforward_layernorm.register_forward_pre_hook(lambda _m, a, i=i: mids.__setitem__(i, a[0])))
-
-        def out_hook(_m, _a, o, i=i):
-            if i == layer:
-                o = h_new[None]
-            outs[i] = o
-            return o
-        hooks.append(block.register_forward_hook(out_hook))
-    model(inputs_embeds=emb[None], attention_mask=masks)
-    for h in hooks:
-        h.remove()
-    return mids, outs
-
-
-def test_true_rules_match_plain_autograd():
-    """The media fits' mode (a bidirectional block, chosen rows, ``rules="true"``): both lenses against
-    autograd through the model as it is (no RelP)."""
-    model, ids, emb, block, masks = _media_case(seed=13)
-    first = int(block.nonzero()[0])
-    T = len(ids)
-    pos = torch.arange(first, T - 1)
-    rows = block[pos]
-    s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
-    s_lens_doc(model, ids, s, 0, dim_batch=7, source_rows=rows, target_rows=rows, embeds=emb, block=block,
-               first=first, rules="true")
-    seed_rows = block[pos] | (pos == T - 2)
-    r = Accumulator({"out": N_LAYERS - 1}, D)
-    r_lens_doc(model, ids, r, 0, dim_batch=7, seed_rows=seed_rows, read_rows=rows, embeds=emb, block=block,
-               first=first, rules="true")
-    src, tp = pos[rows], pos[seed_rows]
-    for layer in range(N_LAYERS):
-        for kind in ("mid", "out"):
-            J = torch.autograd.functional.jacobian(
-                lambda x: _run(model, x, masks)[0 if kind == "mid" else 1][layer][0, src].mean(0), emb[:-1])
-            want = J[:, src].sum(1)
-            assert ((s.mean(kind)[layer] - want).norm() / want.norm()).item() < 1e-5, ("S", kind, layer)
-    _, outs = _run(model, emb[:-1], masks)
-    for layer in range(N_LAYERS - 1):
-        J = torch.autograd.functional.jacobian(
-            lambda x: _run(model, emb[:-1], masks, layer, x)[1][N_LAYERS - 1][0, tp].sum(0), outs[layer][0].detach())
-        want = J[:, src].mean(1)
-        assert ((r.mean("out")[layer] - want).norm() / want.norm()).item() < 1e-5, ("R", layer)

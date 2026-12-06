@@ -1,6 +1,8 @@
 """Triton kernels for the layer maps' hot spots on CUDA: Gated DeltaNet's derivative (its delta
-rule, and the convolution with the L2 norms around it), and the sparse MLP's experts (the first
-product, gathering its rows, and the sum over each row's experts).
+rule, and the convolution with the L2 norms around it), the parts of DeltaNet's mixing matrix the catalog
+builds (its convolution, ``L`` and ``W``, and the inverse of ``L``), the sparse MLP's experts (the first
+product, gathering its rows, and the sum over each row's experts), the dense MLP's contraction (bf16 and
+stochastic-rounded FP8), and fused bf16 activation histograms.
 
 DeltaNet: ``delta_jvp`` and ``delta_vjp`` run
 ``layers._delta_core_jvp`` and ``layers._delta_core_vjp`` (the reference, and the path off CUDA).
@@ -11,7 +13,10 @@ constants are shared by every tangent copy, so they mostly come from L2. Product
 ``02_fit.py`` sets for torch's.
 
 Tangents arrive in the layout the projections give, ``[b, N, H, ·]`` at valid rows, and leave the
-same way; a chunk's rows before the first valid one or past the last load as zeros."""
+same way; a chunk's rows before the first valid one or past the last load as zeros.
+
+Kernels called inside ``transport``'s compiled steps are registered with ``torch.library.custom_op``,
+so the steps compile without graph breaks."""
 import math
 
 import torch
@@ -27,6 +32,165 @@ VJPK_COPIES = 16  # tangent copies per program in the chunk-parallel ``_vjp_k``
 # the convolution kernels: rows per program, num_warps, tangent copies per program
 CONV = {"in": (16, 4, 8), "out": (16, 4, 16)}
 
+
+# ------------------------------------------------------------ fast unit lower-triangular inverse
+
+@triton.jit
+def _tril_inv_16(L_ptr, out_ptr, stride_m, stride_r, T, NB, C: tl.constexpr):
+    """Exact fp32 inverse of each ``C × C`` (``C=16``) diagonal block of a unit lower-triangular
+    matrix ``L`` ``[M, T, T]``, entirely in registers (one CTA per ``(m, blk)``)."""
+    pid = tl.program_id(0)
+    m = pid // NB
+    blk = pid % NB
+    oc = tl.arange(0, C)
+    r = blk * C + oc
+    in_b = (r[:, None] < T) & (r[None, :] < T)
+    base = m * stride_m + r[:, None] * stride_r + r[None, :]
+    L = tl.load(L_ptr + base, mask=in_b, other=0.0).to(tl.float32)
+    L = tl.where(oc[:, None] > oc[None, :], L, tl.where(oc[:, None] == oc[None, :], 1.0, 0.0))
+    inv = tl.where(oc[:, None] == oc[None, :], 1.0, 0.0)
+    for i in tl.static_range(1, C):
+        l_i = tl.sum(tl.where((oc[:, None] == i) & (oc[None, :] < i), L, 0.0), axis=0)
+        row_i = -tl.sum(l_i[:, None] * inv, axis=0)
+        row_i = tl.where(oc == i, 1.0, row_i)
+        inv = tl.where(oc[:, None] == i, row_i[None, :], inv)
+    tl.store(out_ptr + base, inv, mask=in_b)
+
+
+def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
+    """Invert batched unit lower-triangular matrices ``L`` ``[..., T, T]`` on CUDA: exact ``16 × 16``
+    diagonal inverses in registers, then block doubling (``L⁻¹ = [[A11, 0], [-A22 L21 A11, A22]]``)
+    with full fp32 products whatever the caller's matmul precision (the stages set TF32), as
+    ``torch.linalg.solve_triangular`` computes."""
+    shape = L.shape
+    T = shape[-1]
+    if T <= 1:
+        return torch.ones_like(L) if T == 1 else L.clone()
+    Lc = L.contiguous().view(-1, T, T)
+    M = Lc.shape[0]
+    C = 16
+    nb = (T + C - 1) // C
+    out = torch.zeros_like(Lc)
+    _tril_inv_16[(M * nb,)](Lc, out, T * T, T, T, nb, C=C, num_warps=2)
+    was = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        s = C
+        while s < T:
+            n_pairs = T // (2 * s)
+            if n_pairs > 0:
+                # Zero-copy 4D strided views of all full (2k, 2k+1) block pairs: [M, n_pairs, s, s]
+                st = (T * T, 2 * s * (T + 1), T, 1)
+                A11 = out.as_strided((M, n_pairs, s, s), st, 0)
+                A22 = out.as_strided((M, n_pairs, s, s), st, s * (T + 1))
+                L21 = Lc.as_strided((M, n_pairs, s, s), st, s * T)
+                out21 = out.as_strided((M, n_pairs, s, s), st, s * T)
+                out21.copy_(-(A22 @ (L21 @ A11)))
+            rem0 = n_pairs * 2 * s
+            rem1 = rem0 + s
+            if rem1 < T:
+                A11 = out[:, rem0:rem1, rem0:rem1]
+                A22 = out[:, rem1:T, rem1:T]
+                L21 = Lc[:, rem1:T, rem0:rem1]
+                out[:, rem1:T, rem0:rem1] = -(A22 @ (L21 @ A11))
+            s *= 2
+    finally:
+        torch.set_float32_matmul_precision(was)
+    return out.view(shape)
+
+
+@triton.jit
+def _causal_conv1d_ntc(x_ptr, tail_ptr, wc_ptr, out_ptr, B, T, C,
+                       K: tl.constexpr, HAS_TAIL: tl.constexpr,
+                       BT: tl.constexpr, BC: tl.constexpr):
+    """Causal depthwise 1D conv on ``[B, T, C]`` -> fp32 ``[B, T, C]``, with optional ``tail`` ``[B, K-1, C]``."""
+    i_t, i_c, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    t = i_t * BT + tl.arange(0, BT)
+    c = i_c * BC + tl.arange(0, BC)
+    tm, cm = t < T, c < C
+    acc = tl.zeros([BT, BC], dtype=tl.float32)
+    for j in tl.static_range(K):
+        w = tl.load(wc_ptr + c * K + j, mask=cm, other=0.0).to(tl.float32)
+        src = t - (K - 1) + j
+        in_x = (src >= 0) & (src < T) & tm
+        xv = tl.load(x_ptr + (i_b * T + src[:, None]) * C + c[None, :],
+                     mask=in_x[:, None] & cm[None, :], other=0.0).to(tl.float32)
+        if HAS_TAIL:
+            in_tail = (src < 0) & tm
+            tsrc = src + (K - 1)
+            tv = tl.load(tail_ptr + (i_b * (K - 1) + tsrc[:, None]) * C + c[None, :],
+                         mask=in_tail[:, None] & cm[None, :], other=0.0).to(tl.float32)
+            xv = tl.where(in_tail[:, None], tv, xv)
+        acc += xv * w[None, :]
+    tl.store(out_ptr + (i_b * T + t[:, None]) * C + c[None, :], acc, mask=tm[:, None] & cm[None, :])
+
+
+def causal_conv1d_ntc(x: torch.Tensor, wc: torch.Tensor, tail: torch.Tensor | None = None) -> torch.Tensor:
+    """Fast CUDA causal depthwise conv on ``x`` ``[B, T, C]`` with weights ``wc`` ``[C, K]``, returning fp32."""
+    xc = x.contiguous()
+    B, T, C = xc.shape
+    K = wc.shape[-1]
+    out = torch.empty(B, T, C, device=xc.device, dtype=torch.float32)
+    tc = xc if tail is None else tail.contiguous()
+    BT, BC = 32, 64
+    _causal_conv1d_ntc[(triton.cdiv(T, BT), triton.cdiv(C, BC), B)](
+        xc, tc, wc.contiguous(), out, B, T, C, K=K, HAS_TAIL=(tail is not None), BT=BT, BC=BC, num_warps=4)
+    return out
+
+
+@triton.jit
+def _delta_lw(qk_ptr, kk_ptr, gc_ptr, beta_ptr, L_ptr, W_ptr,
+              T, HK: tl.constexpr, HV: tl.constexpr, REP: tl.constexpr,
+              BT: tl.constexpr, BS: tl.constexpr):
+    """Build ``L`` (fp32) and ``W = qk * gam`` (``W_ptr`` dtype) ``[B, HV, T, T]`` in one pass
+    from ``HK``-head ``qk``, ``kk`` ``[B, HK, T, T]`` and ``HV``-head ``gc``, ``beta`` ``[B, HV, T]``."""
+    i_s, i_t, bhv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    t = i_t * BT + tl.arange(0, BT)
+    s = i_s * BS + tl.arange(0, BS)
+    tm, sm = t < T, s < T
+    in_b = tm[:, None] & sm[None, :]
+    out_off = bhv * T * T + t[:, None] * T + s[None, :]
+    if i_s * BS > (i_t + 1) * BT - 1:
+        z = tl.zeros([BT, BS], dtype=tl.float32)
+        tl.store(L_ptr + out_off, z, mask=in_b)
+        tl.store(W_ptr + out_off, z.to(W_ptr.dtype.element_ty), mask=in_b)
+        return
+    b = bhv // HV
+    hv = bhv % HV
+    bhk = b * HK + (hv // REP)
+    gc_t = tl.load(gc_ptr + bhv * T + t, mask=tm, other=0.0).to(tl.float32)
+    beta_t = tl.load(beta_ptr + bhv * T + t, mask=tm, other=0.0).to(tl.float32)
+    gc_s = tl.load(gc_ptr + bhv * T + s, mask=sm, other=0.0).to(tl.float32)
+    causal = (s[None, :] <= t[:, None]) & in_b
+    strict = (s[None, :] < t[:, None]) & in_b
+    diag = (s[None, :] == t[:, None]) & in_b
+    diff = tl.where(causal, gc_t[:, None] - gc_s[None, :], -1e9)
+    gam = tl.where(causal, tl.exp(diff), 0.0)
+    in_off = bhk * T * T + t[:, None] * T + s[None, :]
+    qk = tl.load(qk_ptr + in_off, mask=causal, other=0.0).to(tl.float32)
+    kk = tl.load(kk_ptr + in_off, mask=strict, other=0.0).to(tl.float32)
+    W_val = qk * gam
+    L_val = tl.where(diag, 1.0, tl.where(strict, beta_t[:, None] * kk * gam, 0.0))
+    tl.store(L_ptr + out_off, L_val, mask=in_b)
+    tl.store(W_ptr + out_off, W_val.to(W_ptr.dtype.element_ty), mask=in_b)
+
+
+def delta_lw(qk_k: torch.Tensor, kk_k: torch.Tensor, gc: torch.Tensor, beta: torch.Tensor,
+             w_dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused CUDA builder for DeltaNet's ``L`` (fp32) and ``W = (qk * gam)`` (``w_dtype`` or ``qk_k.dtype``),
+    reading ``Hk``-head ``qk_k, kk_k`` ``[B, Hk, T, T]`` without ``repeat_interleave``."""
+    B, hk, T, _ = qk_k.shape
+    hv = gc.shape[1]
+    L = torch.empty(B, hv, T, T, device=qk_k.device, dtype=torch.float32)
+    W = torch.empty(B, hv, T, T, device=qk_k.device, dtype=qk_k.dtype if w_dtype is None else w_dtype)
+    BT, BS = 32, 64
+    _delta_lw[(triton.cdiv(T, BS), triton.cdiv(T, BT), B * hv)](
+        qk_k.contiguous(), kk_k.contiguous(), gc.contiguous(), beta.contiguous(), L, W,
+        T, HK=hk, HV=hv, REP=hv // hk, BT=BT, BS=BS, num_warps=4)
+    return L, W
+
+
+# ------------------------------------------------- Gated DeltaNet: the derivative of the delta rule
 
 @triton.jit
 def _jvp(q, k, u, vmc, beta, gc, hku, tinv, qkd, kkd, qh, kh, dq, dk, dv, db, dg, out,
@@ -245,98 +409,6 @@ def _vjp_k(q, k, u, gc, hku, go, gdv, gks, gq, gk, gcp,
 
 
 @triton.jit
-def _combine(y, inv, w, out, N, B: tl.constexpr, D: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
-             BD: tl.constexpr):
-    """``out[j, n] = Σ_slot w[n, slot] · y[inv[n, slot], j]`` for one row ``n`` and copy ``j``."""
-    n, j = tl.program_id(0), tl.program_id(1)
-    os_ = tl.arange(0, KP)
-    on = os_ < K
-    pairs = tl.load(inv + n * K + os_, mask=on, other=0)
-    ws = tl.load(w + n * K + os_, mask=on, other=0.)
-    for d0 in tl.static_range(0, D, BD):
-        od = d0 + tl.arange(0, BD)
-        ys = tl.load(y + (pairs[:, None] * B + j) * D + od[None, :], mask=on[:, None], other=0.)
-        tl.store(out + (j * N + n) * D + od, tl.sum(ys.to(tl.float32) * ws[:, None], 0))
-
-
-def moe_combine(inv, w, y):
-    """``layers._combine`` on CUDA: pairs' outputs ``y`` (``[M, b, d]``, any dtype) summed into rows
-    with the routing weights, ``[b, N, d]`` fp32."""
-    N, K = inv.shape
-    _, b, D = y.shape
-    assert y.is_contiguous() and inv.is_contiguous() and w.is_contiguous()
-    out = torch.empty(b, N, D, device=y.device, dtype=torch.float32)
-    _combine[(N, b)](y, inv, w, out, N, B=b, D=D, K=K, KP=triton.next_power_of_2(K), BD=math.gcd(D, 1024), num_warps=4)
-    return out
-
-
-@triton.jit
-def _moe_up(x, w, tile_e, tile_r0, rend, pos, cg, cu, h, sxb, sxn, swe, swr, swc, B,
-            D: tl.constexpr, I: tl.constexpr, JVP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-            BK: tl.constexpr):
-    """The experts' first product on one tile of rows (``pair·B + copy``, in expert order, one
-    expert per tile), gathering each row from ``x`` (``[B, N, D]``). JVP: ``h = cg ⊙ (x W_gateᵀ) +
-    cu ⊙ (x W_upᵀ)`` (``[·, I]``). VJP (``w`` the down projection, ``[E, D, I]``):
-    ``h = (cg ⊙ x W, cu ⊙ x W)`` (``[·, 2I]``)."""
-    t, i_n = tl.program_id(0), tl.program_id(1)
-    e = tl.load(tile_e + t)
-    live = e >= 0
-    e = tl.maximum(e, 0)
-    r = tl.load(tile_r0 + t) + tl.arange(0, BM)
-    okm = live & (r < tl.load(rend + e))
-    p, j = r // B, r % B
-    a_row = x + j * sxb + tl.load(pos + p, mask=okm, other=0) * sxn
-    on = i_n * BN + tl.arange(0, BN)
-    acc = tl.zeros([BM, BN], dtype=tl.float32)
-    if JVP:
-        acc_u = tl.zeros([BM, BN], dtype=tl.float32)
-    for k0 in range(0, D, BK):
-        ok_ = k0 + tl.arange(0, BK)
-        a = tl.load(a_row[:, None] + ok_[None, :], mask=okm[:, None], other=0.)
-        if JVP:  # w: [E, 2I, D], gate rows then up rows
-            acc = tl.dot(a, tl.load(w + e * swe + on[None, :] * swr + ok_[:, None] * swc), acc)
-            acc_u = tl.dot(a, tl.load(w + e * swe + (I + on)[None, :] * swr + ok_[:, None] * swc), acc_u)
-        else:  # w: [E, D, I]
-            acc = tl.dot(a, tl.load(w + e * swe + ok_[:, None] * swr + on[None, :] * swc), acc)
-    f = p[:, None] * I + on[None, :]
-    g_ = tl.load(cg + f, mask=okm[:, None], other=0.).to(tl.float32)
-    u_ = tl.load(cu + f, mask=okm[:, None], other=0.).to(tl.float32)
-    if JVP:
-        tl.store(h + r[:, None] * I + on[None, :], (g_ * acc + u_ * acc_u).to(h.dtype.element_ty), mask=okm[:, None])
-    else:
-        tl.store(h + r[:, None] * (2 * I) + on[None, :], (g_ * acc).to(h.dtype.element_ty), mask=okm[:, None])
-        tl.store(h + r[:, None] * (2 * I) + I + on[None, :], (u_ * acc).to(h.dtype.element_ty), mask=okm[:, None])
-
-
-def moe_up(pos, offs, cg, cu, x, w, jvp: bool):
-    """``layers._experts_fwd``'s (``jvp``) or ``_experts_bwd``'s first product on CUDA: tangents
-    ``x`` (``[b, N, d]``) at each pair's row, through its expert's ``w`` (``w_gu``, or ``w_dn``)
-    and the SwiGLU rule's factors; ``[M·b, I]`` (or ``[M·b, 2I]``) in ``x``'s dtype, rows
-    ``pair·b + copy`` in expert order."""
-    b, N, D = x.shape
-    M, I = cg.shape
-    E = offs.shape[0]
-    BM, BN, BK, nw, ns = MOE["jvp" if jvp else "vjp"]
-    BN, BK = math.gcd(BN, I), math.gcd(BK, D)
-    assert x.stride(-1) == 1 and w.is_contiguous() and cg.is_contiguous() and cu.is_contiguous()
-    # tiles of BM rows, each inside one expert's rows
-    rend = offs.long() * b
-    rstart = torch.cat((rend.new_zeros(1), rend[:-1]))
-    nt = (rend - rstart + BM - 1) // BM
-    cum = nt.cumsum(0)
-    T = -(-M * b // BM) + E
-    t = torch.arange(T, device=x.device)
-    te = torch.searchsorted(cum, t, right=True)
-    ec = te.clamp(max=E - 1)
-    tile_r0 = (rstart[ec] + (t - cum[ec] + nt[ec]) * BM).to(torch.int32)
-    tile_e = torch.where(te < E, ec, -1).to(torch.int32)
-    h = torch.empty(M * b, I if jvp else 2 * I, device=x.device, dtype=x.dtype)
-    _moe_up[(T, I // BN)](x, w, tile_e, tile_r0, rend.to(torch.int32), pos, cg, cu, h, x.stride(0), x.stride(1),
-                          *w.stride(), b, D=D, I=I, JVP=jvp, BM=BM, BN=BN, BK=BK, num_warps=nw, num_stages=ns)
-    return h
-
-
-@triton.jit
 def _conv_rows(x, wc, sc, i_b, t, ch, N, CH: tl.constexpr, K: tl.constexpr):
     """The causal convolution of rows ``t`` on channels ``ch``, times σ: ``[len(t), len(ch)]`` fp32."""
     acc = tl.zeros([t.shape[0], ch.shape[0]], dtype=tl.float32)
@@ -497,6 +569,138 @@ def delta_jvp(m, dq, dk, dv, db, dg):
     return out
 
 
+def delta_vjp(m, go):
+    """``layers._delta_core_vjp`` on CUDA."""
+    go = _rows(go)
+    b, N, hv, DV = go.shape
+    _, NT, C, DK, _ = _shapes(m)
+    f32 = dict(device=go.device, dtype=torch.float32)
+    BK, BV, launch = _config("vjp_r", DK, DV)
+    assert DV // BV <= 2  # one value block stores to gks; two add onto zeros, either first: deterministic
+    gdv, gbp = torch.empty(b, N, hv, DV, **f32), torch.empty(DV // BV, b, N, hv, **f32)
+    gks = (torch.empty if DV == BV else torch.zeros)(b, N, hv, DK, **f32)
+    _vjp_r[(DV // BV, b * hv)](
+        m.q, m.k, m.u, m.vmc, m.beta, m.gc, m.tinv, m.qkd, go, gdv, gbp, gks,
+        *go.stride()[:3], *gdv.stride()[:3], *gbp.stride()[:3], *gks.stride()[:3],
+        m.s0, N, HV=hv, NT=NT, C=C, DK=DK, DV=DV, BK=BK, BV=BV, **launch)
+    BK, BV, launch = _config("vjp_k", DK, DV)
+    gq, gk, gcp = torch.empty(b, N, hv, DK, **f32), torch.empty(b, N, hv, DK, **f32), torch.empty(DK // BK, b, N, hv, **f32)
+    CB = VJPK_COPIES
+    _vjp_k[(DK // BK, NT, triton.cdiv(b, CB) * hv)](
+        m.q, m.k, m.u, m.gc, m.hku, go, gdv, gks, gq, gk, gcp,
+        *go.stride()[:3], *gdv.stride()[:3], *gks.stride()[:3], *gq.stride()[:3], *gcp.stride()[:3],
+        m.s0, N, HV=hv, NT=NT, C=C, DK=DK, DV=DV, BK=BK, BV=BV, B=b, CB=CB, **launch)
+    return gq, gk, gdv, gbp.sum(0), gcp.sum(0)
+
+
+# ------------------------------------------------------------------------ sparse MLP (MoE)
+
+@triton.jit
+def _combine(y, inv, w, out, N, B: tl.constexpr, D: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
+             BD: tl.constexpr):
+    """``out[j, n] = Σ_slot w[n, slot] · y[inv[n, slot], j]`` for one row ``n`` and copy ``j``."""
+    n, j = tl.program_id(0), tl.program_id(1)
+    os_ = tl.arange(0, KP)
+    on = os_ < K
+    pairs = tl.load(inv + n * K + os_, mask=on, other=0)
+    ws = tl.load(w + n * K + os_, mask=on, other=0.)
+    for d0 in tl.static_range(0, D, BD):
+        od = d0 + tl.arange(0, BD)
+        ys = tl.load(y + (pairs[:, None] * B + j) * D + od[None, :], mask=on[:, None], other=0.)
+        tl.store(out + (j * N + n) * D + od, tl.sum(ys.to(tl.float32) * ws[:, None], 0))
+
+
+@torch.library.custom_op("neuron_lens::moe_combine", mutates_args=())
+def moe_combine(inv: torch.Tensor, w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``layers._combine`` on CUDA: pairs' outputs ``y`` (``[M, b, d]``, any dtype) summed into rows
+    with the routing weights, ``[b, N, d]`` fp32."""
+    N, K = inv.shape
+    _, b, D = y.shape
+    y, inv, w = y.contiguous(), inv.contiguous(), w.contiguous()
+    out = torch.empty(b, N, D, device=y.device, dtype=torch.float32)
+    _combine[(N, b)](y, inv, w, out, N, B=b, D=D, K=K, KP=triton.next_power_of_2(K), BD=math.gcd(D, 1024), num_warps=4)
+    return out
+
+
+@moe_combine.register_fake
+def _(inv, w, y):
+    return y.new_empty(y.shape[1], inv.shape[0], y.shape[2], dtype=torch.float32)
+
+
+@triton.jit
+def _moe_up(x, w, tile_e, tile_r0, rend, pos, cg, cu, h, sxb, sxn, swe, swr, swc, B,
+            D: tl.constexpr, I: tl.constexpr, JVP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+            BK: tl.constexpr):
+    """The experts' first product on one tile of rows (``pair·B + copy``, in expert order, one
+    expert per tile), gathering each row from ``x`` (``[B, N, D]``). JVP: ``h = cg ⊙ (x W_gateᵀ) +
+    cu ⊙ (x W_upᵀ)`` (``[·, I]``). VJP (``w`` the down projection, ``[E, D, I]``):
+    ``h = (cg ⊙ x W, cu ⊙ x W)`` (``[·, 2I]``)."""
+    t, i_n = tl.program_id(0), tl.program_id(1)
+    e = tl.load(tile_e + t)
+    live = e >= 0
+    e = tl.maximum(e, 0)
+    r = tl.load(tile_r0 + t) + tl.arange(0, BM)
+    okm = live & (r < tl.load(rend + e))
+    p, j = r // B, r % B
+    a_row = x + j * sxb + tl.load(pos + p, mask=okm, other=0) * sxn
+    on = i_n * BN + tl.arange(0, BN)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    if JVP:
+        acc_u = tl.zeros([BM, BN], dtype=tl.float32)
+    for k0 in range(0, D, BK):
+        ok_ = k0 + tl.arange(0, BK)
+        a = tl.load(a_row[:, None] + ok_[None, :], mask=okm[:, None], other=0.)
+        if JVP:  # w: [E, 2I, D], gate rows then up rows
+            acc = tl.dot(a, tl.load(w + e * swe + on[None, :] * swr + ok_[:, None] * swc), acc)
+            acc_u = tl.dot(a, tl.load(w + e * swe + (I + on)[None, :] * swr + ok_[:, None] * swc), acc_u)
+        else:  # w: [E, D, I]
+            acc = tl.dot(a, tl.load(w + e * swe + ok_[:, None] * swr + on[None, :] * swc), acc)
+    f = p[:, None] * I + on[None, :]
+    g_ = tl.load(cg + f, mask=okm[:, None], other=0.).to(tl.float32)
+    u_ = tl.load(cu + f, mask=okm[:, None], other=0.).to(tl.float32)
+    if JVP:
+        tl.store(h + r[:, None] * I + on[None, :], (g_ * acc + u_ * acc_u).to(h.dtype.element_ty), mask=okm[:, None])
+    else:
+        tl.store(h + r[:, None] * (2 * I) + on[None, :], (g_ * acc).to(h.dtype.element_ty), mask=okm[:, None])
+        tl.store(h + r[:, None] * (2 * I) + I + on[None, :], (u_ * acc).to(h.dtype.element_ty), mask=okm[:, None])
+
+
+@torch.library.custom_op("neuron_lens::moe_up", mutates_args=())
+def moe_up(pos: torch.Tensor, offs: torch.Tensor, cg: torch.Tensor, cu: torch.Tensor,
+           x: torch.Tensor, w: torch.Tensor, jvp: bool) -> torch.Tensor:
+    """``layers._experts_fwd``'s (``jvp``) or ``_experts_bwd``'s first product on CUDA: tangents
+    ``x`` (``[b, N, d]``) at each pair's row, through its expert's ``w`` (``w_gu``, or ``w_dn``)
+    and the SwiGLU rule's factors; ``[M·b, I]`` (or ``[M·b, 2I]``) in ``x``'s dtype, rows
+    ``pair·b + copy`` in expert order."""
+    b, N, D = x.shape
+    M, I = cg.shape
+    E = offs.shape[0]
+    BM, BN, BK, nw, ns = MOE["jvp" if jvp else "vjp"]
+    BN, BK = math.gcd(BN, I), math.gcd(BK, D)
+    assert x.stride(-1) == 1 and w.is_contiguous() and cg.is_contiguous() and cu.is_contiguous()
+    rend = offs.long() * b
+    rstart = torch.cat((rend.new_zeros(1), rend[:-1]))
+    nt = (rend - rstart + BM - 1) // BM
+    cum = nt.cumsum(0)
+    T = -(-M * b // BM) + E
+    t = torch.arange(T, device=x.device)
+    te = torch.searchsorted(cum, t, right=True)
+    ec = te.clamp(max=E - 1)
+    tile_r0 = (rstart[ec] + (t - cum[ec] + nt[ec]) * BM).to(torch.int32)
+    tile_e = torch.where(te < E, ec, -1).to(torch.int32)
+    h = torch.empty(M * b, I if jvp else 2 * I, device=x.device, dtype=x.dtype)
+    _moe_up[(T, I // BN)](x, w, tile_e, tile_r0, rend.to(torch.int32), pos, cg, cu, h, x.stride(0), x.stride(1),
+                          *w.stride(), b, D=D, I=I, JVP=jvp, BM=BM, BN=BN, BK=BK, num_warps=nw, num_stages=ns)
+    return h
+
+
+@moe_up.register_fake
+def _(pos, offs, cg, cu, x, w, jvp):
+    return x.new_empty(cg.shape[0] * x.shape[0], cg.shape[1] if jvp else 2 * cg.shape[1])
+
+
+# ----------------------------------------------------------- dense MLP contraction & SR-FP8
+
 @triton.jit
 def _build_rows_bf16(wg_ptr, wu_ptr, cg_ptr, cu_ptr, n2_ptr, out_ptr,
                      F, N, D, HAS_U: tl.constexpr, HAS_N2: tl.constexpr,
@@ -521,6 +725,7 @@ def _build_rows_bf16(wg_ptr, wu_ptr, cg_ptr, cu_ptr, n2_ptr, out_ptr,
         tl.store(out_ptr + (of[:, None] * N + r) * D + od[None, :], val.to(tl.bfloat16), mask=mask)
 
 
+@torch.library.custom_op("neuron_lens::build_rows_bf16", mutates_args=())
 def build_rows_bf16(wg: torch.Tensor, wu: torch.Tensor | None, cg: torch.Tensor,
                     cu: torch.Tensor | None, n2_a: torch.Tensor | None) -> torch.Tensor:
     """Coalesced CUDA kernel building ``[F, n·D]`` bf16 for ``layers._contract_rows``."""
@@ -533,6 +738,11 @@ def build_rows_bf16(wg: torch.Tensor, wu: torch.Tensor | None, cg: torch.Tensor,
         n2_a.contiguous() if n2_a is not None else cg,
         out, F, n, D, HAS_U=(wu is not None), HAS_N2=(n2_a is not None), BF=BF, BD=BD, num_warps=4)
     return out
+
+
+@build_rows_bf16.register_fake
+def _(wg, wu, cg, cu, n2_a):
+    return wg.new_empty(wg.shape[0], cg.shape[0] * wg.shape[1], dtype=torch.bfloat16)
 
 
 @triton.jit
@@ -603,8 +813,33 @@ def sr_fp8(x: torch.Tensor, seed: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     xc = x.contiguous()
     s = xc.abs().amax().float().clamp_min(1e-12) / 448.0
     y = torch.empty(xc.shape, device=xc.device, dtype=torch.float8_e4m3fn)
-    _sr_fp8_1d[(triton.cdiv(xc.numel(), 1024),)](xc, y, 1.0 / s, xc.numel(), seed, BLOCK=1024)
+    _sr_fp8_1d[(triton.cdiv(xc.numel(), 4096),)](xc, y, 1.0 / s, xc.numel(), seed, BLOCK=4096, num_warps=8)
     return y, s
+
+
+@torch.library.custom_op("neuron_lens::sr_fp8_quant", mutates_args=("seed",))
+def sr_fp8_quant(x: torch.Tensor, seed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Custom-op wrapper for ``sr_fp8`` so ``torch.compile`` quantizes an input once across projections."""
+    return sr_fp8(x, seed)
+
+
+@sr_fp8_quant.register_fake
+def _(x, seed):
+    return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty((), dtype=torch.float32)
+
+
+@torch.library.custom_op("neuron_lens::scaled_linear_fp8", mutates_args=())
+def scaled_linear_fp8(x8: torch.Tensor, sx: torch.Tensor, w8: torch.Tensor, sw: torch.Tensor,
+                      out_dtype: torch.dtype) -> torch.Tensor:
+    """Pre-quantized FP8 ``F.linear`` (``x8`` ``[..., K]`` × ``w8.T`` ``[K, N]``, ``use_fast_accum=False``)."""
+    shape = x8.shape[:-1]
+    return torch._scaled_mm(x8.reshape(-1, x8.shape[-1]), w8.T, scale_a=sx, scale_b=sw,
+                            out_dtype=out_dtype, use_fast_accum=False).view(*shape, w8.shape[0])
+
+
+@scaled_linear_fp8.register_fake
+def _(x8, sx, w8, sw, out_dtype):
+    return x8.new_empty(*x8.shape[:-1], w8.shape[0], dtype=out_dtype)
 
 
 def contract_fp8_sr(wg: torch.Tensor, wu: torch.Tensor | None, wd: torch.Tensor,
@@ -636,14 +871,21 @@ def contract_fp8_sr(wg: torch.Tensor, wu: torch.Tensor | None, wd: torch.Tensor,
     return M
 
 
-def linear_fp8_sr(x: torch.Tensor, w8: torch.Tensor, sw: torch.Tensor, seed: torch.Tensor,
-                  out_dtype=torch.bfloat16) -> torch.Tensor:
+@torch.library.custom_op("neuron_lens::linear_fp8_sr", mutates_args=("seed",))
+def linear_fp8_sr(x: torch.Tensor, w8: torch.Tensor, sw: torch.Tensor, seed: torch.Tensor) -> torch.Tensor:
     """``F.linear(x, w)`` using pre-quantized ``(w8, sw)`` (``[N, K]`` row-major) and unbiased SR-FP8 on ``x``."""
     shape = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     x8, sx = sr_fp8(x2, seed)
-    return torch._scaled_mm(x8, w8.T, scale_a=sx, scale_b=sw, out_dtype=out_dtype, use_fast_accum=False).view(*shape, w8.shape[0])
+    return torch._scaled_mm(x8, w8.T, scale_a=sx, scale_b=sw, out_dtype=x.dtype, use_fast_accum=False).view(*shape, w8.shape[0])
 
+
+@linear_fp8_sr.register_fake
+def _(x, w8, sw, seed):
+    return x.new_empty(*x.shape[:-1], w8.shape[0])
+
+
+# ----------------------------------------------------------- fused bf16 activation histogram
 
 @triton.jit
 def _bf16_stats_hist(x_ptr, bins_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N,
@@ -680,27 +922,3 @@ def bf16_stats_and_hist(x: torch.Tensor, bins: torch.Tensor, sum_out: torch.Tens
     BN = 32
     _bf16_stats_hist[(triton.cdiv(N, BN),)](
         x, bins, sum_out, sumsq_out, cnt_out.view(-1), P, N, BP=64, BN=BN, num_warps=4)
-
-
-def delta_vjp(m, go):
-    """``layers._delta_core_vjp`` on CUDA."""
-    go = _rows(go)
-    b, N, hv, DV = go.shape
-    _, NT, C, DK, _ = _shapes(m)
-    f32 = dict(device=go.device, dtype=torch.float32)
-    BK, BV, launch = _config("vjp_r", DK, DV)
-    assert DV // BV <= 2  # one value block stores to gks; two add onto zeros, either first: deterministic
-    gdv, gbp = torch.empty(b, N, hv, DV, **f32), torch.empty(DV // BV, b, N, hv, **f32)
-    gks = (torch.empty if DV == BV else torch.zeros)(b, N, hv, DK, **f32)
-    _vjp_r[(DV // BV, b * hv)](
-        m.q, m.k, m.u, m.vmc, m.beta, m.gc, m.tinv, m.qkd, go, gdv, gbp, gks,
-        *go.stride()[:3], *gdv.stride()[:3], *gbp.stride()[:3], *gks.stride()[:3],
-        m.s0, N, HV=hv, NT=NT, C=C, DK=DK, DV=DV, BK=BK, BV=BV, **launch)
-    BK, BV, launch = _config("vjp_k", DK, DV)
-    gq, gk, gcp = torch.empty(b, N, hv, DK, **f32), torch.empty(b, N, hv, DK, **f32), torch.empty(DK // BK, b, N, hv, **f32)
-    CB = VJPK_COPIES
-    _vjp_k[(DK // BK, NT, triton.cdiv(b, CB) * hv)](
-        m.q, m.k, m.u, m.gc, m.hku, go, gdv, gks, gq, gk, gcp,
-        *go.stride()[:3], *gdv.stride()[:3], *gks.stride()[:3], *gq.stride()[:3], *gcp.stride()[:3],
-        m.s0, N, HV=hv, NT=NT, C=C, DK=DK, DV=DV, BK=BK, BV=BV, B=b, CB=CB, **launch)
-    return gq, gk, gdv, gbp.sum(0), gcp.sum(0)

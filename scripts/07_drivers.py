@@ -43,7 +43,7 @@ import time
 import torch
 
 from neuron_lens import anatomy, arch, attn_neurons, experts
-from neuron_lens.layers import delta_pattern
+from neuron_lens.layers import delta_pattern_prefix, delta_pattern_suffix_key
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -244,17 +244,16 @@ def main() -> None:
             head_stats(l, out[0], out[1][:, :, 1:, AT].float().mean(-1))  # attention from the positions after it
         return hook
 
-    prefix_x = {}  # a DeltaNet layer's input over the prefix, [D, AT, d]
+    prefix_dn = {}  # a DeltaNet layer's cached prefix state over the D documents
 
     def delta_hook(l: int):
         def hook(m, x, kw, out):
             x = x[0] if x else kw["hidden_states"]
             if cur.get("prefix"):
-                prefix_x[l] = x
+                prefix_dn[l] = delta_pattern_prefix(m, x)
                 return
-            full = torch.cat([prefix_x[l].repeat_interleave(len(cur["ids"]), 0), x], 1)  # document-major, as the batch
-            A = delta_pattern(m, full).A[:, :, AT + 1:].abs()  # [D·B, H, AFTER, T]: the rows after the token
-            head_stats(l, out[0] if isinstance(out, tuple) else out, (A[..., AT] / A.sum(-1).clamp_min(1e-30)).mean(-1))
+            key = delta_pattern_suffix_key(m, prefix_dn[l], x)
+            head_stats(l, out[0] if isinstance(out, tuple) else out, key)
         return hook
     order = token_order()
     t0 = time.time()

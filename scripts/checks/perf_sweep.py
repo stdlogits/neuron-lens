@@ -92,7 +92,7 @@ def parts(model, ids, dim_batch: int, repeat: int = 5) -> None:
     dt = layers._dtype(maps[0])
     blocks = -(-d // dim_batch)
     fns = {"Attention": (layers._attn_jvp, layers._attn_vjp), "DeltaNet": (layers._delta_jvp, layers._delta_vjp),
-           "MoE": (layers._moe_jvp, layers._moe_vjp), "GatedMLP": (layers._mlp_jvp, layers._mlp_vjp)}
+           "MoE": (layers._moe_jvp, layers._moe_vjp), "DenseMLP": (layers._mlp_jvp, layers._mlp_vjp)}
     X = torch.randn(dim_batch, N, d, device="cuda")
 
     def time_ms(f, *a):

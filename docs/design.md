@@ -110,11 +110,11 @@ outputs. A read anywhere else extrapolates, and the catalog ships none.
   is new.
 - **Tests** (`tests/test_transport.py`, on tiny Qwen3 models with grouped-query attention, dense and MoE): both
   lenses and both targets match brute-force Jacobians of the patched model (1e-4). `tests/test_gemma4.py` does the
-  same for small random Gemma 4 models, the media fits' mode included, `tests/test_qwen35.py` for small Qwen3.5
-  models, MoE and dense, through HF's own delta-rule kernel, `tests/test_pythia.py` for small GPT-NeoX models,
-  parallel and sequential, `tests/test_olmo.py` for small OLMo 2, OLMo 3 (sliding layers, YaRN), OLMoE and Olmo
-  Hybrid models, and `tests/test_olmicro.py` for small Olmicro models (peri-norm, a gate of its own, the embedding
-  norm). Estimator changes must pass them.
+  same for a small random Gemma 4, `tests/test_qwen35.py` for small Qwen3.5 models, MoE and dense, through HF's own
+  delta-rule kernel, `tests/test_pythia.py` for a small GPT-NeoX with parallel blocks, `tests/test_olmo.py` for small
+  OLMo 3 (OLMo 2's layers beside sliding ones, YaRN), OLMoE and Olmo Hybrid models, and `tests/test_olmicro.py` for a
+  small Olmicro (peri-norm, a gate of its own, the embedding norm): one case an architecture. Estimator changes must
+  pass them.
 - **Fit files** (`data/fits/<lens>-<model>[-<revision>]-L<layers>-<corpus>[-T<len>][-s<i>of<n>].pt`, a revision for a
   training checkpoint) hold even- and odd-half sums per target. Fits save every 10 minutes, resume when rerun (also onto a longer prefix of the
   corpus), and shard across GPUs (`--shard i/n`); `lenses.load_fits` adds shards and halves.
@@ -155,7 +155,10 @@ Fused projections and CUDA graphs gave nothing more.
   fp16's range holds.
 - **FP8 is not.** Row-scaled FP8 products are 1.5× faster but put the estimate 3.8% (R) and 4.5% (S)
   from fp32, mostly as a bias from the rounded weights that does not average over documents (the
-  mean of four keeps 3.6% of the 3.8%). At equal time it ends worse than bf16.
+  mean of four keeps 3.6% of the 3.8%). At equal time it ends worse than bf16. Stochastic rounding (`--dtype fp8`,
+  the MLPs' and the mixers' projections, each value rounded up or down in proportion so the bias averages out) stays
+  off: on Qwen3.5-2B at 512 tokens it gains nothing (5.8 s a document against bf16's 5.7, the DeltaNet derivative,
+  which it leaves in bf16, dominating) and sits 1.8% from bf16 over three documents.
 - **Multiplying out the gated MLP (`layers.contract`) saves 20-30%.** One `[d, d]` matrix per row, `W_d (diag(cg) W_g + diag(cu) W_u)`, built 16 rows at a time, makes each tangent one `d × d` product where the map costs three
   through `d_ff`. On one H100, s per document with and without: Qwen3-8B R 13.65 / 17.06, S 13.81 / 17.28; Gemma 4 R 18.79 / 25.13, S 17.89 / 25.53. Dense `GatedMLP`s only, at Gemma 4's S-lens peak of 52 GiB (the same as without).
 - **Offload.** A stack whose layers don't fit on the GPU beside a fit's working set keeps its first `--offload N`
@@ -777,8 +780,8 @@ the model.
 
 OLMo 2 and 3, OLMoE, Olmo Hybrid and Olmicro (AI2's open models, which publish their data and their training
 checkpoints) are composed from `layers.py`'s components and run through every stage but the labels, which need a
-reading plan (`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of the first four against brute-force
-Jacobians and `tests/test_olmicro.py` Olmicro's, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's
+reading plan (`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of OLMo 3 (OLMo 2's layers beside sliding
+ones), OLMoE and Olmo Hybrid against brute-force Jacobians and `tests/test_olmicro.py` Olmicro's, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's
 lenses are released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its
 checkpoints (`checks/mixed_units.py`). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
 each with its two Hub repos), with no fits yet.

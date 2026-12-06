@@ -1358,7 +1358,8 @@ class AttnSources(HeadSources):
         self.docs = None
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])  # [L + 1]: the scalars' products up to a layer
 
-    def neuron_reads(self, M: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
+    def neuron_reads(self, M: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor,
+                     pattern: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict:
         """Layer ``M``'s attention neuron poles ``j`` (rows of the grid) firing at positions ``t``, ``y`` ``[T, d]`` the
         residual entering the mixer and ``inv`` ``[T, 1]`` its norm's scale: per channel ``(r [F, d], w [F, T], own [F],
         wt [F])``, each firing's read row, its weight at each position, the read's own constant and what its parts over
@@ -1376,20 +1377,25 @@ class AttnSources(HeadSources):
             r = rows.float() * gamma
             return r - r.mean(-1, keepdim=True) if flow.centred else r
         mix = anatomy.module(lay, anatomy.parts(lay).mixer)
-        xn = layers._normed(ln, y)[0]
         zero = torch.zeros(F_, device=self.dev)
         if g.deltanet:
-            d, dv = layers.delta_pattern(mix, xn[None]), g.head_dim
+            dv = g.head_dim
+            if pattern is None:
+                d = layers.delta_pattern(mix, layers._normed(ln, y)[0][None], need_gate=False)
+                A_all, c_all = d.A[0], d.c[0]
+            else:
+                A_all, c_all = pattern
             h, col = n // dv, 2 * mix.key_dim + n  # the value's channel of the convolution
-            c = d.c[0][:, col].T  # [F, T]
+            c = c_all[:T, col].T  # [F, T]
             sv = torch.sigmoid(c)  # SiLU's ratio, held
-            A = d.A[0, h, t]  # [F, T]
+            A = A_all[h, t, :T]  # [F, T]
             o = (A * sv * c).sum(1)
             coef = layers._conv_t((A * sv).T[None], mix.conv1d.weight.squeeze(1)[col].float())[0].T
             parts = layers.delta_parts(mix)
             r_v, w_v, own_v = back(parts.qkv[col]), coef * inv[:, 0] / o[:, None], zero
             r_g, own_g = back(parts.z[n]), zero
         else:
+            xn = layers._normed(ln, y)[0]
             m, hd = layers.attention_map(self.stack, M, xn), g.head_dim
             at = attention(lay)
             h, ch = n // hd, n % hd
@@ -1495,10 +1501,17 @@ class AttnSources(HeadSources):
             for m in fM.unique().tolist():
                 at_m = (fM == m).nonzero().squeeze(1)
                 with fp32_layer(self.stack, m):  # each layer upcast once a batch
-                    for b in fb[at_m].unique().tolist():
+                    bs = fb[at_m].unique().tolist()
+                    d_batch = None
+                    if arch.layout(MODEL)[m].deltanet:
+                        lay = self.flow.layers[m]
+                        xn_b = layers._normed(_input_norm(lay), cap["y", m][bs])[0]
+                        d_batch = layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn_b, need_gate=False)
+                    for bi, b in enumerate(bs):
                         idx = at_m[fb[at_m] == b]
                         y = cap["y", m][b, :lens[b]]
-                        reads = self.neuron_reads(m, fr[idx] % W2, ft[idx], y, self.input_scale(y, m))
+                        pat = None if d_batch is None else (d_batch.A[bi], d_batch.c[bi])
+                        reads = self.neuron_reads(m, fr[idx] % W2, ft[idx], y, self.input_scale(y, m), pattern=pat)
                         r_v, w_v = reads["v"][:2]
                         part = w_v * (r_v @ y.T)  # [F, T]: each position's share of the channel's mixed value
                         part[:, 0] = torch.where(ft[idx] > 0, -torch.inf, part[:, 0])  # past the first, as a head's
