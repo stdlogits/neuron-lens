@@ -43,20 +43,20 @@ layers). Each attention neuron has the three directions of `neuron_lens.attn_neu
 positions its head attends to; its gate row less its head's shared direction, read at its own position; and its column
 of the output projection, its write. The census asks of each what it asks of a neuron's (§8): whether its read names the
 tokens it should, against mismatched pairs, at a 5% false discovery rate. The value's reads are tested against the
-tokens that drive the pole from the positions after them (`drivers_sum`), which need no attention pattern; the position
-each firing looked at (below) is a more direct target, which the census doesn't test yet. The gate's R read is tested
-against the exact drivers at the pole's own position, its S read against the peak tokens, and the write's R read against
-the tokens that follow the firings. Units are named as neurons are, `a` for an attention neuron: L3 a165 + is channel
-165 of layer 3's output projection's input, on its `+` pole.
+tokens that drive the pole from the positions after them (`drivers_sum`) and, as `value_R_looked` and `value_S_looked`,
+against the token each top firing looked at (below). The gate's R read is tested against the exact drivers at the pole's
+own position, its S read against the peak tokens, and the write's R read against the tokens that follow the firings and,
+as `write_R_looked`, against the looked-at token: whether the channel copies what it reads. Units are named as neurons
+are, `a` for an attention neuron: L3 a165 + is channel 165 of layer 3's output projection's input, on its `+` pole.
 
-| share of poles passing | `value_R` | `value_S` | `gate_R` | `gate_S` | `write_R` | `write_S` |
-|---|---|---|---|---|---|---|
-| L0-L5 | 0.34 | 0.49 | 0.28 | 0.36 | 0.00 | 0.05 |
-| L6-L11 | 0.28 | 0.34 | 0.11 | 0.01 | 0.00 | 0.00 |
-| L12-L17 | 0.27 | 0.42 | 0.09 | 0.00 | 0.12 | 0.00 |
-| L18-L23 | 0.16 | 0.41 | 0.09 | 0.00 | 0.30 | 0.00 |
-| gated attention (6 layers) | 0.36 | 0.73 | 0.12 | 0.06 | 0.17 | 0.00 |
-| Gated DeltaNet (18 layers) | 0.22 | 0.31 | 0.14 | 0.10 | 0.08 | 0.02 |
+| share of poles passing | `value_R` | `value_S` | `gate_R` | `gate_S` | `write_R` | `write_S` | `value_R_looked` | `value_S_looked` | `write_R_looked` |
+|---|---|---|---|---|---|---|---|---|---|
+| L0-L5 | 0.34 | 0.49 | 0.28 | 0.36 | 0.00 | 0.05 | 0.16 | 0.31 | 0.04 |
+| L6-L11 | 0.28 | 0.34 | 0.11 | 0.01 | 0.00 | 0.00 | 0.05 | 0.01 | 0.01 |
+| L12-L17 | 0.27 | 0.42 | 0.09 | 0.00 | 0.12 | 0.00 | 0.08 | 0.12 | 0.12 |
+| L18-L23 | 0.16 | 0.41 | 0.09 | 0.00 | 0.30 | 0.00 | 0.03 | 0.23 | 0.19 |
+| gated attention (6 layers) | 0.36 | 0.73 | 0.12 | 0.06 | 0.17 | 0.00 | 0.11 | 0.35 | 0.21 |
+| Gated DeltaNet (18 layers) | 0.22 | 0.31 | 0.14 | 0.10 | 0.08 | 0.02 | 0.07 | 0.11 | 0.06 |
 
 - **The value says what drives the channel.** `value_S` names the tokens that drive a pole from later positions for 41%
   of poles (37% past the mismatched pairs' 99% point, net of theirs), and for 56-94% at the gated layers (0.84 at L3,
@@ -70,6 +70,16 @@ the tokens that follow the firings. Units are named as neurons are, `a` for an a
 - **The write promotes what follows from L15:** `write_R` passes for 0-6% of poles before L15, 18-31% at L15-L18, 67% at
   L19 (a gated layer) and 12-26% after, as neurons' writes start to pass where the motor band starts (§8). `write_S`, the
   write against the footprints, passes only at L0 (0.30).
+- **The value names the looked-at token early and at the late gated layers.** `value_S_looked` passes for 31% of poles
+  at L0-L5, 1% at L6-L11 (none at the gated L7 and L11), and at the late gated layers for 46% (L15), 88% (L19) and 44%
+  (L23), where `value_S` against the drivers passes at every depth (34-49% by band). Mid-depth a value read names the
+  context that drives the channel more than the token where it reads. A plausible part of why: a channel that looks at
+  an earlier copy of the token it fires on (below) looks at whatever token repeats, which no one value row names, while
+  a late gated channel's looked-at tokens share a kind (L19 a1714 −, above, looks at *weight*, *color*, *speed*,
+  *power*). `value_R_looked` passes for 3-16% by band: an R read reads forward.
+- **Late gated channels copy what they look at.** `write_R_looked` passes for 32% of poles at L15, 65% at L19 and 18% at
+  L23 (0-9% at the earlier gated layers), about as often as `write_R` against the token after the firing (18%, 67%,
+  20%): there the looked-at token is often that very token (below).
 - **The heads' own weight reads say little** (`--parts heads`, as §11). With 8 or 16 heads a layer, a head's
   mismatched control has 56 or 240 pairs, and BH over 336 heads passes none; Qwen3-1.7B, at 240 pairs too, passes 21%
   of its motor band's OV·R, so the floor alone doesn't hold the 2B's at zero. The uncorrected rate (p ≤ 0.05, 5% by
@@ -166,12 +176,17 @@ its plan isn't rated yet):
   the 0.8B's 0.25-0.57 and the 2B's 0.19-0.41 from L16, the 4B's 0.35-0.58 from L21, against 0.02-0.14 before but for
   the 4B's L2, 0.26), as it does at the last gated layer (32-41%, against 8-12% at the others): there a channel acts on
   its own position more as a neuron does.
+- **The gated layers go from an earlier copy of the token at hand to an earlier copy of the next one.** In the 2B the
+  looked-at token is the token the firing is on for 25% of top firings at L7 (14% at L3, 10% at L11), and the token
+  after the firing for 15% at L11, 22% at L15, 36% at L19 and 31% at L23 (exact matches, past the firing's own position;
+  1-7% either way at every DeltaNet layer). These are a head's duplicate-token and induction patterns, per channel: a
+  late gated channel looks back at the word about to be said and writes it (`write_R_looked`, above).
 - **By eye** (the 2B, two random firing poles at each of L5, L7, L11, L19 and L21). The looked-at tokens name a pole's
   mechanism where its reads don't. L5 a1821 − looks one back in 94% of its firings, at the previous token (at *to* in
   *how easy it is to*, at `DOCUMENT` after `<`). L5 a512 − looks a median 28 back, at the colon of the `try:` whose
-  `except` clause it fires in. At L7 and L11 a pole looks at an earlier form of the token it fires on: L11 a923 − at
+  `except` clause it fires in. At L7 and L11 a pole looks at an earlier form of the token it fires on: L11 a923 + at
   *Builder* firing on *building*, at *checked* on *checking*, at 上 on 上; L7 a1629 − at `-x` firing on `+x`, at the 7 of
-  `-0.75` on the 7 of `0.75`. L19 a1155 − looks at a word the next token repeats or abbreviates: at *even* firing on
+  `-0.75` on the 7 of `0.75`. L19 a1155 + looks at a word the next token repeats or abbreviates: at *even* firing on
   *spread* (the text goes on *evenly*), at *Immutable* on `as` in `ImmutableMatrix as Matrix`, at *epith* on the `(`
   before `EAC`, the abbreviation of *epithelioma adenoides cysticum*: the carried token of a late `value_S` (above). L21
   a1689 − looks at its own position in every firing (*a*, *or*, *of*, mean share 0.88). One of the ten, L11 a1366 −,
