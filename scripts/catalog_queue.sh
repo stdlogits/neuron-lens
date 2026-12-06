@@ -146,7 +146,7 @@ for i in "${!specs[@]}"; do
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
     gpu_free
     if [ -n "$FIT" ]; then
-        LENSES="$FIT" DROP_GB=100000 bash scripts/fit_queue.sh "$spec" >> logs/fit_queue.log 2>&1 ||
+        UPLOAD=0 LENSES="$FIT" DROP_GB=100000 bash scripts/fit_queue.sh "$spec" >> logs/fit_queue.log 2>&1 ||
             { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue.log"; continue; }
         up "lenses_$s" "$m" --lenses r,s,scale
     fi
