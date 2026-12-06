@@ -67,7 +67,7 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
     keep = kept()
     V = len(keep)
     nm = arch.names(MODEL)
-    E = tensors(MODEL, [nm["embed"]])[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    E = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
     E = (E - E.mean(0)).to(dev)
     Wu = unembed(dev, keep).to(dev)
     R_FIT, S_FIT = arch.fits(MODEL)

@@ -198,7 +198,7 @@ def readout(dev) -> tuple:
         gram.addmm_(uc.T, uc)
     null = torch.linalg.eigh(gram)[1][:, :max(1, int(NULL_SHARE * u_full.shape[1]))]  # ascending
     del gram, u_full
-    emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)  # the residual's input (Gemma: × √d)
+    emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])  # the residual's input (Gemma: × √d; Olmicro: normed)
     emb = (emb - emb.mean(0)).to(dev, torch.float16)
     return keep, unembed, gamma, null, emb
 
@@ -370,7 +370,7 @@ def heads(dev) -> None:
     V = len(keep)
     nm = arch.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
-    E = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    E = arch.embed_rows(MODEL, head[nm["embed"]][keep])
     E = (E - E.mean(0)).to(dev)
     Wu = arch.centre(head[nm["unembed"]][keep].float() * arch.final_scale(MODEL), MODEL).to(dev)  # the readout, W_U diag(γ) (P)
     del head
@@ -554,7 +554,7 @@ def experts_reads(layers: list[int], dev) -> None:
     unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
     gamma = arch.final_scale(MODEL, dev)
     Wu = arch.centre(head[nm["unembed"]][keep].float() * arch.final_scale(MODEL), MODEL).to(dev)  # the readout, W_U diag(γ)
-    E0 = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    E0 = arch.embed_rows(MODEL, head[nm["embed"]][keep])
     E0 = (E0 - E0.mean(0)).to(dev)
     del head
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)

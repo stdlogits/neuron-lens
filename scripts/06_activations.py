@@ -503,13 +503,13 @@ class Collector:
         if side == "q":
             self.seg["q"][l, :nh, :hd] += (out.float() * valid[..., None, None]).sum((0, 1))
 
-    def out_gate(self, l: int, q: torch.Tensor) -> None:
-        """Gated attention's output gate (Qwen3.5: ``q_proj`` gives per head the query, then the gate): ``σ(gate)`` per
-        channel, summed over the queries, the factor the OV reads take on a head's output."""
+    def out_gate(self, l: int, gate: torch.Tensor) -> None:
+        """Gated attention's output gate (``attn_neurons.gate_of``: Qwen3.5's from ``q_proj``'s rows, Olmicro's from its own
+        projection): ``σ(gate)`` per channel, summed over the queries, the factor the OV reads take on a head's output."""
         if self.mode != "main":
             return
         g = self.geo[l]
-        gate = q.view(*q.shape[:2], g.q_heads, 2 * g.head_dim)[..., g.head_dim:].float()
+        gate = gate.view(*gate.shape[:2], g.q_heads, g.head_dim).float()
         self.seg["og"][l, :g.q_heads, :g.head_dim] += (torch.sigmoid(gate) * self.ctx["qv"][..., None, None]).sum((0, 1))
 
     def delta(self, l: int, la, x: torch.Tensor) -> None:
@@ -637,7 +637,9 @@ class Collector:
             return hs
         at = attention(layer)
         if self.geo[l].gated:
-            hs.append(at.q_proj.register_forward_hook(lambda m, x, out, l=l: self.out_gate(l, out)))
+            g = self.geo[l]
+            hs.append(attn_neurons.gate_module(layer, g).register_forward_hook(
+                lambda m, x, out, l=l, g=g: self.out_gate(l, attn_neurons.gate_of(out, g))))
         if hasattr(at, "query_key_value"):  # no q/k norms
             hs.append(at.query_key_value.register_forward_hook(lambda m, x, out, l=l: self.query(l, out)))
         else:

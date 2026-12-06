@@ -108,7 +108,7 @@ def vocab_gram() -> torch.Tensor:
 @functools.cache
 def embeddings() -> torch.Tensor:
     nm = arch.names(MODEL)
-    emb = tensors(MODEL, [nm["embed"]])[nm["embed"]][kept()].float() * arch.embed_scale(MODEL)
+    emb = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][kept()])
     return emb - emb.mean(0)
 
 

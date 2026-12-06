@@ -1,7 +1,7 @@
 """Decoder layers as linear maps for the lens estimators (``neuron_lens.transport``), one
 implementation per component, composed per layer from what the model's layer holds: a new
 architecture built from these parts needs no new map. Qwen3 (dense and MoE), Gemma 4, Qwen3.5 (dense and
-MoE), GPT-NeoX (Pythia), OLMo 2 and 3, OLMoE and Olmo Hybrid are covered; ``check`` refuses what is not.
+MoE), GPT-NeoX (Pythia), OLMo 2 and 3, OLMoE, Olmo Hybrid and Olmicro are covered; ``check`` refuses what is not.
 
 A layer is read as
 
@@ -9,7 +9,7 @@ A layer is read as
     z = mlp(n2(h_mid));  h_out = (h_mid + post2(z)) · s
 
 with ``post1``, ``post2`` (norms on the sublayers' outputs) and the layer scalar ``s`` optional
-(Gemma 4 has them), and ``n1``, ``n2`` optional too (OLMo 2 and 3 norm only the sublayers' outputs, so each sublayer
+(Gemma 4 has them, Olmicro the norms), and ``n1``, ``n2`` optional too (OLMo 2 and 3 norm only the sublayers' outputs, so each sublayer
 reads the residual itself; Olmo Hybrid's attention layers are built so, its DeltaNet layers pre-norm), or as a
 parallel block (GPT-NeoX's ``use_parallel_residual``), where both
 sublayers read the layer's input and write its output:
@@ -45,7 +45,8 @@ Mixers:
 - **Softmax attention:** grouped query heads, q/k norms per head or over the whole projection (OLMo: one rsqrt
   a position across its heads), a weightless value norm (Gemma 4), keys as values (Gemma 4's full layers), RoPE on
   all or the first part of each head (the model's own tables, one per layer type where it has several: Gemma 4,
-  OLMo 3), or none (Olmo Hybrid), an output gate (Qwen3.5: ``q_proj`` gives per head the query, then the gate), or one
+  OLMo 3), or none (Olmo Hybrid, Olmicro), an output gate (Qwen3.5: ``q_proj`` gives per head the query, then the gate;
+  Olmicro: its own projection, ``attn_gate``), or one
   fused projection (GPT-NeoX's ``query_key_value``: per head the query, key and value rows). Masks are
   causal, within a sliding window where the layer has one (key ``s`` seen from ``t`` if
   ``s > t − window``, as HF's), and both ways inside a ``block`` of positions in sliding layers
@@ -105,6 +106,8 @@ from neuron_lens.rules import (
     attention,
     check_layer,
     delta_parts,
+    gate_in_q,
+    gate_proj,
     is_centred,
     is_gated,
     mlp_act,
@@ -133,7 +136,8 @@ class Norm(NamedTuple):
 
 class Attention(NamedTuple):
     """A softmax-attention mixer's map. Optional parts are ``None`` where the layer lacks them."""
-    wq: torch.Tensor | None  # [Hq·hd, d]; [Hq·2hd, d] with an output gate (per head the query rows, then the gate's)
+    wq: torch.Tensor | None  # [Hq·hd, d]; [Hq·2hd, d] with an output gate (per head the query rows, then the gate's,
+    # Qwen3.5's q_proj as it is, Olmicro's q_proj and attn_gate interleaved so)
     wk: torch.Tensor | None
     wv: torch.Tensor | None  # None: the value is the raw key
     wqkv: torch.Tensor | None  # [H·3hd, d]: one fused projection (per head the query, key, value rows); then wq, wk, wv are None
@@ -345,6 +349,7 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
     dt = wo.weight.dtype
     fused = getattr(at, "query_key_value", None)
     gated, wv = is_gated(at), None
+    wq = None if fused is not None else at.q_proj.weight
     if fused is not None:  # GPT-NeoX: per head the query, key and value rows, no grouping
         hd, g = at.head_size, 1
         hk = fused.weight.shape[0] // (3 * hd)
@@ -355,11 +360,14 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
         if gated and exact:
             raise ValueError("true derivatives are not written out for gated attention")
         qp = _f32(x, at.q_proj)
-        if gated:
+        if gate_in_q(at):
             qp = qp.view(T, hk * g, 2 * hd)
             q, gate = qp[..., :hd], qp[..., hd:].reshape(T, -1)
         else:
             q = qp.view(T, hk * g, hd)
+            if gated:  # its own projection (Olmicro): the map takes it as Qwen3.5's, its rows after each head's query's
+                gate = _f32(x, gate_proj(at))
+                wq = torch.cat((at.q_proj.weight.view(hk * g, hd, -1), gate_proj(at).weight.view(hk * g, hd, -1)), 1)
         k = _f32(x, at.k_proj).view(T, hk, hd)
         wv = getattr(at, "v_proj", None)
         v = k if wv is None else _f32(x, wv).view(T, hk, hd)
@@ -377,7 +385,7 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
     sg = torch.sigmoid(gate) if gated else None
     out = _f32(o if sg is None else o * sg, wo)
     part = lambda t: None if t is None else t[S:]
-    m = Attention(wq=None if fused is not None else at.q_proj.weight, wk=None if fused is not None else at.k_proj.weight,
+    m = Attention(wq=None if wq is None else wq.reshape(-1, wq.shape[-1]), wk=None if fused is not None else at.k_proj.weight,
                   wv=None if wv is None else wv.weight, wqkv=None if fused is None else fused.weight,
                   wo=wo.weight,
                   q=None if rq is None else q[S:].float(), rq=part(rq),
@@ -689,8 +697,8 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
         raise ValueError(f"first valid position {S} outside [{SKIP_FIRST}, {T})")
     tp = -(-T // 8) * 8
     # Gemma scales text embeddings by √d in its embedding module; image and audio embeddings come
-    # in unscaled, as the model scatters them.
-    h = (embed(ids) if embeds is None else embeds[:-1].to(dev)).float()  # the residual, in fp32
+    # in unscaled, as the model scatters them. Olmicro's pass an RMSNorm (anatomy.embed).
+    h = (anatomy.embed(model, ids) if embeds is None else embeds[:-1].to(dev)).float()  # the residual, in fp32
     pos = torch.arange(T, device=dev)[None]
     types = getattr(model.config, "layer_types", None) or ["full_attention"] * len(model.layers)
     rot = getattr(model, "rotary_emb", None)  # None: no RoPE anywhere (Olmo Hybrid's attention layers)

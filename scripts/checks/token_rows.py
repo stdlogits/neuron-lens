@@ -69,7 +69,7 @@ def main() -> None:
     nm = arch.names(MODEL)
     w = tensors(MODEL, sorted(set(nm.values())))
     tied = w[nm["embed"]].shape == w[nm["unembed"]].shape and torch.equal(w[nm["embed"]], w[nm["unembed"]])
-    E = w[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    E = arch.embed_rows(MODEL, w[nm["embed"]][keep])
     X = (E - E.mean(0)).to(dev)  # [Vk, d]: centred embeddings
     U = w[nm["unembed"]][keep].float().to(dev)
     g = arch.final_scale(MODEL, dev).float()

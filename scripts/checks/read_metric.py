@@ -168,7 +168,7 @@ def write_arms(layers: list[int]) -> tuple[list[str], dict]:
     ``w · (K Kᵀ)^-½ K ē``, the footprints' rotation (the catalog's)."""
     keep, kidx = kept(), kept_index()
     nm = arch.names(MODEL)
-    emb = tensors(MODEL, [nm["embed"]])[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    emb = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
     emb = (emb - emb.mean(0)).to(DEV, torch.float16)
     K_out = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])
     flat, start = flat_tokens()

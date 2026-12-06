@@ -42,7 +42,7 @@ def main() -> None:
     n = arch.text_config(MODEL).num_hidden_layers
     nm = arch.names(MODEL)
     w = tensors(MODEL, sorted(set(nm.values())))
-    E = w[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    E = arch.embed_rows(MODEL, w[nm["embed"]][keep])
     X = (E - E.mean(0)).to(dev)  # [V, d] the centred rows
     U = w[nm["unembed"]][keep].to(dev, torch.float16)
     del w, E

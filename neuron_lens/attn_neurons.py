@@ -15,8 +15,8 @@ sets (``σ`` is positive; ``silu(z)``'s negative lobe is shallow). Each has thre
   ``W_V[kv(h) · d_head + c]``; DeltaNet: its own, the convolution's taps summed, ``arch._delta_rows``), a covector at
   the attention's input, times the input norm's scale (a channel whose taps sum to zero reads nothing from a held
   token: its row is zero, and its value reads are empty);
-- ``gate``: the row its gate reads at its own position (gated attention: ``q_proj``'s gate half; DeltaNet: ``z``'s
-  row), a covector there;
+- ``gate``: the row its gate reads at its own position (gated attention: ``q_proj``'s gate half, Olmicro's
+  ``attn_gate``; DeltaNet: ``z``'s row), a covector there;
 - ``write``: its column of the output projection, a vector at the MLP's input (times a post-attention norm's scale
   where there is one, as ``arch.ov``).
 
@@ -57,16 +57,16 @@ def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]
 
 def gate_module(layer, lay: arch.Layer):
     """The projection whose output holds the gate's pre-activation: gated attention's ``q_proj`` (per head the query,
-    then the gate), DeltaNet's ``in_proj_z`` (Olmo Hybrid: ``g_proj``)."""
+    then the gate; Olmicro: ``attn_gate``), DeltaNet's ``in_proj_z`` (Olmo Hybrid, Olmicro: ``g_proj``)."""
     mix = anatomy.module(layer, anatomy.parts(layer).mixer)
     if lay.deltanet:
         return getattr(mix, "in_proj_z", None) or mix.g_proj
-    return mix.q_proj
+    return mix.attn_gate if lay.gate_own else mix.q_proj
 
 
 def gate_of(out: torch.Tensor, lay: arch.Layer) -> torch.Tensor:
     """``[..., n]``: the gate's pre-activation per attention neuron from ``gate_module``'s output."""
-    if lay.deltanet:
+    if lay.deltanet or lay.gate_own:
         return out
     return out.view(*out.shape[:-1], lay.q_heads, 2 * lay.head_dim)[..., lay.head_dim:].flatten(-2)
 
@@ -77,6 +77,8 @@ def _gate_rows(model_id: str, lay: arch.Layer, dev) -> torch.Tensor:
         la = anatomy.module(anatomy.skeleton(model_id)[1].layers[lay.index], p.mixer)
         path = f"{p.mixer}.{'in_proj_z' if hasattr(la, 'in_proj_z') else 'g_proj'}"
         return arch._weights(model_id, lay, {"z": (path, "weight")}, dev)["z"]
+    if lay.gate_own:
+        return arch._weights(model_id, lay, {"g": (f"{p.mixer}.attn_gate", "weight")}, dev)["g"]
     w = arch._weights(model_id, lay, {"q": (f"{p.mixer}.q_proj", "weight")}, dev)["q"]
     return w.view(lay.q_heads, 2 * lay.head_dim, -1)[:, lay.head_dim:].reshape(-1, w.shape[-1])
 

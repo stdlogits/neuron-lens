@@ -32,7 +32,7 @@ def main() -> None:
     dev = args.device
     keep = kept()
     nm = arch.names(MODEL)
-    emb = tensors(MODEL, [nm["embed"]])[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    emb = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
     emb = (emb - emb.mean(0)).to(dev, torch.float16)
     K_mid = arch.lens(MODEL, "S_mid", arch.fits(MODEL)[1])
     tok = tokenizer()

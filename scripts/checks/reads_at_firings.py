@@ -153,7 +153,7 @@ def vocab(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     keep, nm = kept(), arch.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
     unembed = half(head[nm["unembed"]][keep].to(dev))
-    emb = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])
     return unembed, arch.final_scale(MODEL, dev), half((emb - emb.mean(0)).to(dev))
 
 
@@ -325,7 +325,7 @@ def heads(saved: dict, dev) -> tuple[list[str], dict]:
     cur_mode, src_mode = (gridded(acts[k]) for k in ("cur_mode", "src_mode"))
     nm = arch.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
-    E = head[nm["embed"]][keep].float() * arch.embed_scale(MODEL)
+    E = arch.embed_rows(MODEL, head[nm["embed"]][keep])
     E = (E - E.mean(0)).to(dev)
     Wu = arch.centre(head[nm["unembed"]][keep].float() * arch.final_scale(MODEL), MODEL).to(dev)
     del head

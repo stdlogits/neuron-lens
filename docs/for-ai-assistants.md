@@ -80,7 +80,8 @@ Measured on Qwen3-8B (README, Findings):
 ## Running it on another model
 
 The pipeline reads models built like the ones catalogued: Qwen3 (dense or mixture-of-experts), Qwen3.5, Gemma 4,
-OLMo 3 and GPT-NeoX (Pythia), training checkpoints included (`--revision`). Another architecture needs its geometry
+OLMo 3 and GPT-NeoX (Pythia), training checkpoints included (`--revision`), and Olmo Hybrid and Olmicro, which have no
+fits yet. Another architecture needs its geometry
 described in `neuron_lens/arch.py`.
 
 ```bash
