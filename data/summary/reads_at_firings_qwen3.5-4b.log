@@ -1,0 +1,26 @@
+neurons, Qwen/Qwen3.5-4B: 589,824 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector          read_R          read_S         write_R         write_S    write_orth_R    write_orth_S
+L0-7               0.00            0.27            0.06     0.53 [0.47]     0.52 [0.41]     0.01 [0.04]     0.22 [0.21]     0.00 [0.02]     0.07 [0.09]
+L8-15              0.00            0.08            0.03     0.19 [0.18]     0.03 [0.08]     0.00 [0.02]     0.04 [0.06]     0.00 [0.00]     0.00 [0.00]
+L16-23             0.00            0.22            0.07     0.28 [0.26]     0.06 [0.09]     0.15 [0.15]     0.07 [0.08]     0.10 [0.10]     0.00 [0.01]
+L24-31             0.00            0.17            0.10     0.38 [0.33]     0.02 [0.07]     0.29 [0.26]     0.02 [0.04]     0.26 [0.24]     0.01 [0.02]
+L0-31              0.00            0.19            0.07     0.35 [0.31]     0.16 [0.16]     0.11 [0.12]     0.09 [0.10]     0.09 [0.09]     0.02 [0.03]
+
+attention neurons, Qwen/Qwen3.5-4B: 262,144 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector         value_R         value_S          gate_R          gate_S         write_R         write_S
+L0-7               0.02            0.22            0.06     0.33 [0.29]     0.46 [0.41]     0.29 [0.25]     0.34 [0.30]     0.00 [0.01]     0.01 [0.02]
+L8-15              0.00            0.05            0.02     0.19 [0.19]     0.16 [0.15]     0.12 [0.13]     0.00 [0.02]     0.00 [0.01]     0.00 [0.00]
+L16-23             0.00            0.18            0.06     0.22 [0.21]     0.30 [0.27]     0.09 [0.10]     0.00 [0.02]     0.11 [0.11]     0.00 [0.01]
+L24-31             0.01            0.17            0.11     0.17 [0.17]     0.25 [0.23]     0.12 [0.13]     0.01 [0.03]     0.23 [0.21]     0.00 [0.01]
+L0-31              0.01            0.16            0.06     0.23 [0.21]     0.29 [0.26]     0.15 [0.15]     0.09 [0.09]     0.08 [0.09]     0.00 [0.01]
+
+heads, Qwen/Qwen3.5-4B: 896 heads in 32 layers; share of each band's heads passing each test at a 5% false discovery rate (BH over all heads); detectors: a third of firings share a query or attended token; pattern: prev > 0.5, self > 0.5, induction > 0.3, duplicate > 0.3
+
+band          ov_R    ov_copy       ov_S       qk_S    cur_det    src_det       mode    pattern   ov_R_p05  ov_copy_p05   ov_S_p05   qk_S_p05
+L0-7          0.00       0.00       0.00       0.00       0.18       0.15       0.20       0.28       0.05       0.06       0.05       0.04
+L8-15         0.00       0.00       0.00       0.00       0.08       0.07       0.11       0.08       0.04       0.04       0.02       0.06
+L16-23        0.00       0.00       0.00       0.00       0.27       0.18       0.30       0.17       0.08       0.08       0.04       0.06
+L24-31        0.00       0.00       0.00       0.00       0.31       0.24       0.32       0.41       0.14       0.12       0.06       0.06
+L0-31         0.00       0.00       0.00       0.00       0.21       0.16       0.23       0.23       0.08       0.07       0.04       0.06
