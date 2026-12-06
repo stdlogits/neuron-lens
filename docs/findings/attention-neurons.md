@@ -42,11 +42,12 @@ control.
 layers). Each attention neuron has the three directions of `neuron_lens.attn_neurons`: its value row, read at the
 positions its head attends to; its gate row less its head's shared direction, read at its own position; and its column
 of the output projection, its write. The census asks of each what it asks of a neuron's (§8): whether its read names the
-tokens it should, against mismatched pairs, at a 5% false discovery rate. A firing doesn't record which positions the
-head attended to, so the value's reads are tested against the tokens that drive the pole from the positions after them
-(`drivers_sum`). The gate's R read is tested against the exact drivers at the pole's own position, its S read against
-the peak tokens, and the write's R read against the tokens that follow the firings. Units are named as neurons are, `a`
-for an attention neuron: L3 a165 + is channel 165 of layer 3's output projection's input, on its `+` pole.
+tokens it should, against mismatched pairs, at a 5% false discovery rate. The value's reads are tested against the
+tokens that drive the pole from the positions after them (`drivers_sum`), which need no attention pattern; the position
+each firing looked at (below) is a more direct target, which the census doesn't test yet. The gate's R read is tested
+against the exact drivers at the pole's own position, its S read against the peak tokens, and the write's R read against
+the tokens that follow the firings. Units are named as neurons are, `a` for an attention neuron: L3 a165 + is channel
+165 of layer 3's output projection's input, on its `+` pole.
 
 | share of poles passing | `value_R` | `value_S` | `gate_R` | `gate_S` | `write_R` | `write_S` |
 |---|---|---|---|---|---|---|
@@ -140,9 +141,48 @@ DeltaNet):
   in every band (above) while `value_R` is the more coherent list from the neurons' input edge to the motor band. The
   plan follows coherence.
 
+**What a firing looked at** (`17_firings.py --parts attn`, `neuron_lens.sources.AttnSources`; Qwen3.5-0.8B, 2B and 4B,
+every top firing of every pole). A channel's mixed value at a firing is a sum over earlier positions: each position's
+weight (a gated attention's attention weight; in a DeltaNet, the position's weight through the convolution and the delta
+rule's state) times the value row's read of the residual there. The catalog keeps, at each top firing, the position with
+the largest share of that sum, past the first (`src_pos`, `src_share` in `attn_neurons/sources`), with its most common
+tokens and the contexts with it marked `⟪ ⟫` beside the firing's `⟦ ⟧`, as a head's looked-at tokens are. The cards show
+these contexts. Shares of top firings by how far back they looked, with the looked-at position's mean share of the
+value, 0.8B / 2B / 4B (the motor band from L14 in the 0.8B and 2B, from L19 in the 4B, the same relative depth, since
+its plan isn't rated yet):
+
+| | own position | 1-3 back | 4 or more back | mean share |
+|---|---|---|---|---|
+| gated attention, all but the last | 0.12 / 0.09 / 0.08 | 0.12 / 0.11 / 0.15 | 0.76 / 0.80 / 0.77 | 0.67 / 0.68 / 0.69 |
+| the last gated layer | 0.34 / 0.32 / 0.41 | 0.07 / 0.07 / 0.11 | 0.59 / 0.61 / 0.48 | 0.72 / 0.73 / 0.75 |
+| Gated DeltaNet, L1 to the motor band | 0.07 / 0.05 / 0.09 | 0.46 / 0.46 / 0.47 | 0.47 / 0.48 / 0.45 | 0.53 / 0.53 / 0.55 |
+| Gated DeltaNet, the motor band | 0.38 / 0.29 / 0.43 | 0.33 / 0.37 / 0.36 | 0.29 / 0.34 / 0.21 | 0.65 / 0.60 / 0.63 |
+
+- **The gated layers read far back, the DeltaNet layers near.** At a gated layer but the last, 54-91% of a layer's top
+  firings look four or more positions back, and one position carries two thirds of the value on average. Before the
+  motor band a DeltaNet's firings split between the convolution's window (1-3 back, 46-47%) and its state (4 or more
+  back, 45-48%), and rarely look at their own position (5-9%).
+- **Late DeltaNet channels read the token at hand.** In the motor band the own-position share rises to 29-43% (by layer,
+  the 0.8B's 0.25-0.57 and the 2B's 0.19-0.41 from L16, the 4B's 0.35-0.58 from L21, against 0.02-0.14 before but for
+  the 4B's L2, 0.26), as it does at the last gated layer (32-41%, against 8-12% at the others): there a channel acts on
+  its own position more as a neuron does.
+- **By eye** (the 2B, two random firing poles at each of L5, L7, L11, L19 and L21). The looked-at tokens name a pole's
+  mechanism where its reads don't. L5 a1821 − looks one back in 94% of its firings, at the previous token (at *to* in
+  *how easy it is to*, at `DOCUMENT` after `<`). L5 a512 − looks a median 28 back, at the colon of the `try:` whose
+  `except` clause it fires in. At L7 and L11 a pole looks at an earlier form of the token it fires on: L11 a923 − at
+  *Builder* firing on *building*, at *checked* on *checking*, at 上 on 上; L7 a1629 − at `-x` firing on `+x`, at the 7 of
+  `-0.75` on the 7 of `0.75`. L19 a1155 − looks at a word the next token repeats or abbreviates: at *even* firing on
+  *spread* (the text goes on *evenly*), at *Immutable* on `as` in `ImmutableMatrix as Matrix`, at *epith* on the `(`
+  before `EAC`, the abbreviation of *epithelioma adenoides cysticum*: the carried token of a late `value_S` (above). L21
+  a1689 − looks at its own position in every firing (*a*, *or*, *of*, mean share 0.88). One of the ten, L11 a1366 −,
+  reads as noise.
+
 **Limits.** One family and two lineages: the 0.8B is pruned from the 2B and the 4B from the 9B (§20), so the
 four models are the 2B's three and the 4B. A kurtosis ratio says that activity concentrates on the channels, not that each
 channel means one thing. The catalog's reads are of one model so far, the 2B, and its census tests a population, so a
 passing pole's top eight can read as noise and a failing pole's can read well. A DeltaNet's value row is a stand-in for a
 token held over the convolution's window, and what its value reads miss may be what the delta rule does to a value
-between writing and reading. Compact outputs are `data/summary/attn_privilege_<model>.*` and `reads_at_firings_<model>.*` (its `attn` part).
+between writing and reading. The looked-at position is the largest single share, which a firing that gathers from many
+positions has only weakly (a DeltaNet's mean share is 0.53-0.65). Compact outputs are
+`data/summary/attn_privilege_<model>.*`, `reads_at_firings_<model>.*` (its `attn` part) and `attn_sources_<model>.json`
+(its `looked`).
