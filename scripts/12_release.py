@@ -261,7 +261,7 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
         info = {}
         d = None
         for side in sides:  # a lens not fitted here goes out as its home or the 2.x release holds it (``carry``)
-            if not fit[side].exists() and carry(model, [sub + f for f in LENS_FILES[side]], out):
+            if not fit[side].exists() and carry(model, [sub + f for f in LENS_FILES[side]], out, from_2x=side != "r"):
                 info |= side_facts(LocalFileSystem(), str(out / sub), side) or {f"{side.upper()}_carried": True}
         if "r" in sides and fit["r"].exists():
             r = torch.load(fit["r"], weights_only=False, map_location="cpu", mmap=True)
@@ -309,14 +309,15 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     return facts
 
 
-def carry(model: str, files: list[str], out: Path) -> bool:
+def carry(model: str, files: list[str], out: Path, from_2x: bool = True) -> bool:
     """Stage ``files`` (paths in the model's lens folder) under ``out``, for a lens not fitted here: as the model's home
-    holds them (a lens fitted and sent from another machine), else as the 2.x release does (the S-lens and the scale,
-    which 3.0 carries unchanged); False where neither has them all."""
+    holds them (a lens fitted and sent from another machine), else, with ``from_2x``, as the 2.x release does (the
+    S-lens and the scale, which 3.0 carries unchanged; never an R-lens, whose 2.x fits are whole-model); False where
+    none has them all."""
     from huggingface_hub import hf_hub_download
     stem = arch.stem(model)
     lens_repo, _, branch = homes(model)
-    for repo, rev in dict.fromkeys([(lens_repo, branch), (REPO, None)]):
+    for repo, rev in dict.fromkeys([(lens_repo, branch)] + ([(REPO, None)] if from_2x else [])):
         try:
             srcs = [Path(hf_hub_download(repo, f"{stem}/{f}", revision=rev)) for f in files]
         except (EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError):
