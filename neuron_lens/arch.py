@@ -421,8 +421,8 @@ def logits(lm, hidden: torch.Tensor) -> torch.Tensor:
 
 @dataclass(frozen=True)
 class Plan:
-    """A model's reading plan (findings §8): which read a label card shows at each depth, and where its prompt's lines
-    change. The input edges were set by reading: two raters of different lineages rated each weight read's coherence,
+    """A model's reading plan (findings §8): which read a label card shows at each depth, and the depth edges the bands
+    are cut from. The input edges were set by reading: two raters of different lineages rated each weight read's coherence,
     blind to the lens, at 15-16 layers of each model (``checks/depth_reads.py``), and the plan takes the most coherent.
     The write read is the R-lens's at every depth (it also predicts steering, §3, §19). The head lines follow each
     model's census of head reads (§10, §11, §19); the next-word edge is Qwen3-8B's L21 at the same relative depth in the
@@ -435,15 +435,15 @@ class Plan:
     (``checks/depth_reads.py --site attn``): the value's and the gate's S read through ``attn_s_last``, the neurons'
     ``s_last`` unless their rating puts it elsewhere (Qwen3.5-0.8B's and 2B's agree with their neurons', the 4B's comes
     three layers earlier), their R read after, the gate at every depth (``attn_reads``); from ``late`` a card shows the value's S read beside its R read, since a late
-    value often carries a token to copy, whose form the S-lens names. ``10_labels.py`` writes the lines; the depth bands
-    (``bands``) and the site's are cut from the same edges."""
+    value often carries a token to copy, whose form the S-lens names. The depth bands
+    (``bands``) and the site's are cut from these edges."""
     layers: int
     s_last: int  # the input read is the S-lens's through this layer (-1: at no depth)
-    assoc_last: int  # then the R-lens's, with the line that it often names an associated concept, through this layer
-    write_edge: int  # writes before this layer get the line that steering follows them less closely (0: none)
-    late: int  # writes from this layer often name the next word, and a peaked write gets its note (§5)
-    heads_early: int  # the early heads' line through this layer, their OV read ``heads_early_read``'s
-    heads_late: int  # the late heads' line from this layer
+    assoc_last: int  # then the R-lens's, which here often names a concept associated with the firings, through this layer
+    write_edge: int  # before this layer steering follows the write read less closely (0: no such layers)
+    late: int  # writes from this layer often name the next word (§5)
+    heads_early: int  # the early heads' OV read is ``heads_early_read``'s through this layer
+    heads_late: int  # the late heads' band from this layer
     s_read: str = "read_S"  # the S-lens input read: plain, or its z read (Qwen3-4B)
     heads_early_read: str = "ov_S"
     attn_s_last: int | None = None  # attention neurons' value and gate S reads through this layer (None: ``s_last``)

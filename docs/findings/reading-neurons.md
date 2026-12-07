@@ -307,7 +307,7 @@ up row at 0.80, 0.77 and 0.80 (0.86-0.91 from L4).
   0.24 of the other pole's in Qwen3-8B (0.70 in Gemma 4; 1.05 and 1.03 for ordinary poles), though about a quarter are the
   larger pole. L0 n3228 is one: its − pole is a clean 十 neuron (`act_top` 7.9; pushed at that size it raises what follows
   a number, `-year`, `-month`, 月份), and its + pole (0.31) fires on byte fragments sharing 十's bytes, its up row reading
-  十. Label cards mark such shadows.
+  十. A shadow's label card leaves out its input read.
 
 **Why the S-lens read fades: a token's effect is mostly nonlinear past L0** (`checks/s_linearity.py`; 96 tokens swapped
 in at position 16 of 4 documents, MPS, fp32). R² of each predictor against the token's exact footprint on the MLP input,
