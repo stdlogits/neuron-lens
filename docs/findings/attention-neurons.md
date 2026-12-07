@@ -108,10 +108,10 @@ are, `a` for an attention neuron: L3 a165 + is channel 165 of layer 3's output p
   firings, since σ(0) = 0.5 leaves it half open and a large value fires the channel anyway, so the gate's shares in
   `attn_neurons/sources` weigh each firing by its pre-activation's size.
 
-**Which read a card shows** (`checks/depth_reads.py --site attn`; Qwen3.5-0.8B and 2B, 12 layers each, 8 random firing
+**Which read a card shows** (`checks/depth_reads.py --site attn`; Qwen3.5-0.8B, 2B and 4B, 12 layers each, 8 random firing
 poles a layer). As for neurons (§8, the reading plans), each pole's six weight reads were shuffled under neutral names,
 and Claude and Gemini rated each list's coherence (0-2) and whether an input read agrees with the pole's five contexts.
-They agreed as closely as on neurons: Pearson 0.86 and 0.87 over 576 lists a model, the same score for 81-82%. The value
+They agreed as closely as on neurons: Pearson 0.85-0.87 over 576 lists a model, the same score for 81-83%. The value
 and the gate are read apart, not as a neuron's `â ± b̂`: a neuron's two rows read the same residual, so its pole's
 strongest input is an eigenvector of the quadratic form they make, while the gate reads the firing's own position and the
 value the positions the head attends to, so their joint maximum is the two rows read apart. Coherence, 0.8B / 2B (G gated attention, D Gated
@@ -132,9 +132,13 @@ DeltaNet):
 | L21 (D) | 0.94 / 0.88 | 0.62 / 0.62 | 0.25 / 0.88 | 0.69 / 1.00 | 1.12 / 0.56 | 0.88 / 0.62 |
 | L23 (G) | 0.56 / 0.69 | 0.88 / 0.50 | 0.62 / 0.12 | 0.69 / 0.50 | 1.12 / 0.88 | 0.56 / 0.31 |
 
-- **The inputs switch lenses where the neurons' do.** The value's and the gate's S reads lead through the neurons'
-  last S-lens layer (the 0.8B's L8, the 2B's L4), their R reads after, within a rated layer (the 0.8B's value is near
-  even at L3, the 2B's gate turns at L3): the plan (`arch.attn_reads`) takes the neurons' input edge for both. A DeltaNet
+- **In the 0.8B and 2B the inputs switch lenses where the neurons' do, in the 4B earlier.** The 0.8B's and 2B's value
+  and gate S reads lead through the neurons' last S-lens layer (the 0.8B's L8, the 2B's L4), their R reads after,
+  within a rated layer (the 0.8B's value is near even at L3, the 2B's gate turns at L3). The 4B's lead only at L1
+  (`value_S` 0.69 against 0.38, `gate_S` 1.31 against 0.56), are level or behind at L3, and from L5 its `value_R` leads
+  (0.62-1.06 against 0.06-0.50 at L5-L7), three layers before its neurons' R read does (at L8; their S read is level
+  with it at L6-L7). The plan (`arch.attn_reads`) takes an attention-neuron edge of its own, `attn_s_last`: the
+  neurons' in the 0.8B and 2B, L4 in the 4B. A DeltaNet
   gate's R read is among the most coherent lists at L9-L17 (1.00-1.25 in both models).
 - **In the motor band the value is mixed.** `value_S` leads at the 0.8B's L19 and L21 and the 2B's L15, L19, L21 and
   L23. Read by eye, a late `value_S` names a token the channel carries to be said again, by its form, while `value_R`
@@ -158,8 +162,7 @@ rule's state) times the value row's read of the residual there. The catalog keep
 the largest share of that sum, past the first (`src_pos`, `src_share` in `attn_neurons/sources`), with its most common
 tokens and the contexts with it marked `⟪ ⟫` beside the firing's `⟦ ⟧`, as a head's looked-at tokens are. The cards show
 these contexts. Shares of top firings by how far back they looked, with the looked-at position's mean share of the
-value, 0.8B / 2B / 4B (the motor band from L14 in the 0.8B and 2B, from L19 in the 4B, the same relative depth, since
-its plan isn't rated yet):
+value, 0.8B / 2B / 4B (the motor band from L14 in the 0.8B and 2B, from L20 in the 4B):
 
 | | own position | 1-3 back | 4 or more back | mean share |
 |---|---|---|---|---|

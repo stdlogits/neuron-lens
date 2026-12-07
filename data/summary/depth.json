@@ -9,7 +9,8 @@
    "heads_early": 3,
    "heads_late": 20,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -44,7 +45,8 @@
    "heads_early": 3,
    "heads_late": 20,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -74,7 +76,8 @@
    "heads_early": 4,
    "heads_late": 26,
    "s_read": "read_S_z",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -109,7 +112,8 @@
    "heads_early": 8,
    "heads_late": 28,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -144,7 +148,8 @@
    "heads_early": 4,
    "heads_late": 28,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -179,7 +184,8 @@
    "heads_early": 13,
    "heads_late": 33,
    "s_read": "read_S",
-   "heads_early_read": "ov_R"
+   "heads_early_read": "ov_R",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -209,7 +215,8 @@
    "heads_early": 3,
    "heads_late": 17,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -244,7 +251,8 @@
    "heads_early": 3,
    "heads_late": 17,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -264,6 +272,37 @@
    }
   ]
  },
+ "qwen3.5-4b": {
+  "plan": {
+   "layers": 32,
+   "s_last": 7,
+   "assoc_last": 22,
+   "write_edge": 0,
+   "late": 20,
+   "heads_early": 3,
+   "heads_late": 23,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_s_last": 4
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 7
+   },
+   {
+    "role": "association",
+    "first": 8,
+    "last": 19
+   },
+   {
+    "role": "motor",
+    "first": 20,
+    "last": 31
+   }
+  ]
+ },
  "gemma-4-12b-it": {
   "plan": {
    "layers": 48,
@@ -274,7 +313,8 @@
    "heads_early": 13,
    "heads_late": 33,
    "s_read": "read_S",
-   "heads_early_read": "ov_R"
+   "heads_early_read": "ov_R",
+   "attn_s_last": null
   },
   "bands": [
    {
@@ -309,7 +349,8 @@
    "heads_early": 5,
    "heads_late": 24,
    "s_read": "read_S",
-   "heads_early_read": "ov_S"
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
   },
   "bands": [
    {
