@@ -135,7 +135,8 @@ TABLES = {"neurons": {"acts": "every pole's activation statistics and top firing
                            "reads": "every attention neuron pole's value, gate and write read through both lenses",
                            "firings": "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
                            "sources": "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
-                           "edges": "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write"},
+                           "edges": "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
+                           "labels": "every attention neuron pole's labels, by Claude Haiku 5.5"},
           "heads": {"acts": "every head's output statistics, top firings and attention patterns",
                     "drivers": "every head's 64 token drivers, as query and as key",
                     "reads": "every head's OV and QK circuits read per token",
@@ -574,9 +575,10 @@ def pick(fam: str, kind: str, f: dict) -> tuple[str | None, dict | None]:
 
 
 def labelled(x: dict) -> list[str]:
-    """The sides (neurons, heads, experts) the model's catalog has labels for, from its record's configs."""
+    """The sides (neurons, attention neurons, heads, experts) the model's catalog has labels for, from its record's
+    configs."""
     names = {c for c, *_ in x.get("configs", [])}
-    return [s for s in ("neurons", "heads", "experts") if f"{x['dir']}-{s}-labels" in names]
+    return [s for s in ("neurons", "attn_neurons", "heads", "experts") if f"{x['dir']}-{s.replace('_', '-')}-labels" in names]
 
 
 def config_rows(x: dict, config: str) -> int | None:
@@ -1287,6 +1289,15 @@ def labels_text(fam: str, f: dict) -> str:
     """The labels tables the family's records show, by Claude Haiku 5.5, and the blind checks of those the checks ran on."""
     poles = [m for m, x in f.items() if "neurons" in labelled(x)]
     out = []
+    taken = {"gemma-4": "the model itself (each Gemma is labelled on its own: the IT's neurons don't track the base's, "
+                        "findings §32)",
+             "olmo-3": "the Instruct, for itself and for every other checkpoint, which takes its labels row for row "
+                       "(training keeps every unit, and a checkpoint's neuron activations track the Instruct's at a median Pearson r of "
+                       "0.56-0.93 by layer in the base, 0.75-0.98 in the Think line and 0.96-1.00 in the Instruct line, "
+                       "findings §32)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
+                                                 "takes row for row (post-training keeps every unit, and a base neuron's "
+                                                 "activations track its sibling's at Pearson r 0.8-0.98 by layer in "
+                                                 "Qwen3-1.7B, findings §32)")
     if poles:
         blind = "\n\n![Random poles read blind](figures/15_lens_blind.png)" if fam == "qwen3" else ""
         out.append(f"""
@@ -1294,12 +1305,12 @@ def labels_text(fam: str, f: dict) -> str:
 
 The labels tables of {listing(map(name, poles))}, by Claude Haiku 5.5 (§13): `fires` (where the pole fires, 12 words or
 fewer) and `writes` (what its write pushes the model toward when amplified), each with a confidence 0-1, and
-`labelled_on`, the model whose cards were labelled: the model itself, or for a base its post-trained sibling, whose labels
-it takes row for row (post-training keeps every unit, and a base neuron's activations track its sibling's at Pearson r
-0.8-0.98 by layer in Qwen3-1.7B). A handful of poles have empty labels.
+`labelled_on`, the model whose cards were labelled: {taken}. A handful of poles have empty labels.
 {label_check_text(poles)}{blind}
 """)
     for side, unit, fields in (
+            ("attn_neurons", "attention neuron pole", ("`fires` (where the pole fires) and `writes` (what its write "
+                                                       "pushes the model toward)")),
             ("heads", "head", ("`fires` (where the head's output is large), `attends` (what it attends to there) and "
                                "`writes` (what its output promotes)")),
             ("experts", "expert", ("`fires` (where the expert's output is large), `routed` (what the router chooses it "
@@ -1314,7 +1325,7 @@ it takes row for row (post-training keeps every unit, and a base neuron's activa
             if "**Checked blind**" in text:
                 checks.append(f"**{name(m)}'s {unit} labels, checked blind**" + text.split("**Checked blind**", 1)[1].rstrip())
         out.append(f"""
-### `<model>-{side}-labels`: a label for every {unit}
+### `<model>-{side.replace('_', '-')}-labels`: a label for every {unit}
 
 The labels tables of {listing(map(name, ms))}, by Claude Haiku 5.5: {fields}, each with a confidence 0-1, and
 `labelled_on`, as for the poles.
@@ -1340,7 +1351,7 @@ def attn_neurons_text(fam: str, f: dict) -> str:
 Where a head's output is gated elementwise (Qwen3.5's gated attention and Gated DeltaNet), each output channel is a unit
 with a neuron's symmetry: its activation is the output projection's input, the gate applied, with a + and a − pole (§31).
 Heads are to attention neurons as experts are to neurons: the head holds what its channels share (its pattern, its QK
-reads, the gate's shared direction). Every neuron table but `labels` and `lineage` has an attention-neuron twin,
+reads, the gate's shared direction). Every neuron table but `lineage` has an attention-neuron twin,
 `<model>-attn-neurons-<table>`, keyed `layer`, `neuron`, `pole`, with `head` and `channel` beside them.
 
 - **`reads`:** `write_R`, `write_S`, the channel's column of the output projection on the pole's sign, read as a

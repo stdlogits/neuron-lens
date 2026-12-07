@@ -1,0 +1,103 @@
+base_pair: allenai/Olmo-3-7B-Instruct-DPO against allenai/Olmo-3-7B-Instruct, neuron n against neuron n (findings §32)
+
+acts
+L 0 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.12, same index best 1.00
+L 1 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L 2 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L 3 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L 4 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L 5 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L 6 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L 7 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L 8 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L 9 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L10 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L11 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L12 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.07, same index best 1.00
+L13 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L14 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L15 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L16 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.08, same index best 1.00
+L17 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L18 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L19 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L20 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L21 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.09, same index best 1.00
+L22 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L23 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L24 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L25 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.11, same index best 1.00
+L26 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L27 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L28 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L29 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.10, same index best 1.00
+L30 same-index r median 1.00 (IQR 1.00-1.00; >0.8 1.00); sample best 1.00, 2nd 0.11, same index best 1.00
+L31 same-index r median 1.00 (IQR 0.99-1.00; >0.8 1.00); sample best 1.00, 2nd 0.14, same index best 1.00
+
+weights
+L 0 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 0.999 (p10 0.999) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 1 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.999) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 2 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.998) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 3 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 4 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 5 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 6 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 7 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 8 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.997) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L 9 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.996) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L10 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L11 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L12 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.721) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L13 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.791) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L14 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L15 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.559) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L16 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L17 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L18 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.920) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L19 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L20 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.999) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L21 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L22 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.998) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L23 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L24 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L25 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L26 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.996) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L27 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.998) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L28 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.997) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L29 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L30 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 0.966) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+L31 down cos 1.000 (p10 1.000) Δ 0.00 ×1.00  gate cos 1.000 (p10 1.000) Δ 0.00 ×1.00  up cos 1.000 (p10 1.000) Δ 0.00 ×1.00  q cos 1.000 (p10 1.000) Δ 0.00 ×1.00  o cos 1.000 (p10 1.000) Δ 0.00 ×1.00
+
+docs
+L 0 top-document share median 0.98 (IQR 0.98-1.00; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 1 top-document share median 0.98 (IQR 0.98-1.00; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 2 top-document share median 0.98 (IQR 0.97-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 3 top-document share median 0.98 (IQR 0.97-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 4 top-document share median 0.98 (IQR 0.97-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 5 top-document share median 0.98 (IQR 0.97-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 6 top-document share median 0.97 (IQR 0.97-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 7 top-document share median 0.97 (IQR 0.97-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 8 top-document share median 0.97 (IQR 0.95-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 9 top-document share median 0.97 (IQR 0.95-0.98; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L10 top-document share median 0.97 (IQR 0.95-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L11 top-document share median 0.95 (IQR 0.94-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L12 top-document share median 0.95 (IQR 0.94-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L13 top-document share median 0.95 (IQR 0.94-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L14 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L15 top-document share median 0.94 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L16 top-document share median 0.94 (IQR 0.92-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L17 top-document share median 0.94 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L18 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L19 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L20 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L21 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L22 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L23 top-document share median 0.95 (IQR 0.92-0.97; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L24 top-document share median 0.94 (IQR 0.92-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L25 top-document share median 0.94 (IQR 0.92-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L26 top-document share median 0.94 (IQR 0.92-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L27 top-document share median 0.94 (IQR 0.91-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L28 top-document share median 0.94 (IQR 0.91-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L29 top-document share median 0.92 (IQR 0.91-0.95; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L30 top-document share median 0.92 (IQR 0.91-0.94; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L31 top-document share median 0.92 (IQR 0.89-0.94; >=0.25 1.00) over 22016 poles; shuffled mean 0.001

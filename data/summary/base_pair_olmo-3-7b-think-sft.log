@@ -1,0 +1,103 @@
+base_pair: allenai/Olmo-3-7B-Think-SFT against allenai/Olmo-3-7B-Instruct, neuron n against neuron n (findings §32)
+
+acts
+L 0 same-index r median 0.98 (IQR 0.98-0.98; >0.8 1.00); sample best 0.98, 2nd 0.12, same index best 1.00
+L 1 same-index r median 0.98 (IQR 0.97-0.98; >0.8 1.00); sample best 0.98, 2nd 0.10, same index best 1.00
+L 2 same-index r median 0.97 (IQR 0.97-0.97; >0.8 1.00); sample best 0.97, 2nd 0.09, same index best 1.00
+L 3 same-index r median 0.96 (IQR 0.95-0.96; >0.8 1.00); sample best 0.96, 2nd 0.09, same index best 1.00
+L 4 same-index r median 0.95 (IQR 0.94-0.95; >0.8 1.00); sample best 0.95, 2nd 0.09, same index best 1.00
+L 5 same-index r median 0.93 (IQR 0.93-0.94; >0.8 1.00); sample best 0.93, 2nd 0.09, same index best 1.00
+L 6 same-index r median 0.92 (IQR 0.91-0.93; >0.8 1.00); sample best 0.92, 2nd 0.08, same index best 1.00
+L 7 same-index r median 0.91 (IQR 0.90-0.92; >0.8 1.00); sample best 0.90, 2nd 0.08, same index best 1.00
+L 8 same-index r median 0.89 (IQR 0.88-0.90; >0.8 1.00); sample best 0.89, 2nd 0.08, same index best 1.00
+L 9 same-index r median 0.87 (IQR 0.87-0.89; >0.8 1.00); sample best 0.87, 2nd 0.08, same index best 1.00
+L10 same-index r median 0.86 (IQR 0.85-0.87; >0.8 1.00); sample best 0.86, 2nd 0.08, same index best 1.00
+L11 same-index r median 0.85 (IQR 0.83-0.86; >0.8 0.99); sample best 0.84, 2nd 0.08, same index best 1.00
+L12 same-index r median 0.83 (IQR 0.81-0.84; >0.8 0.91); sample best 0.83, 2nd 0.07, same index best 1.00
+L13 same-index r median 0.82 (IQR 0.80-0.84; >0.8 0.72); sample best 0.81, 2nd 0.08, same index best 1.00
+L14 same-index r median 0.81 (IQR 0.79-0.84; >0.8 0.64); sample best 0.81, 2nd 0.08, same index best 1.00
+L15 same-index r median 0.81 (IQR 0.78-0.84; >0.8 0.59); sample best 0.80, 2nd 0.09, same index best 1.00
+L16 same-index r median 0.80 (IQR 0.78-0.84; >0.8 0.54); sample best 0.80, 2nd 0.08, same index best 1.00
+L17 same-index r median 0.81 (IQR 0.79-0.84; >0.8 0.65); sample best 0.81, 2nd 0.09, same index best 1.00
+L18 same-index r median 0.82 (IQR 0.80-0.85; >0.8 0.77); sample best 0.83, 2nd 0.09, same index best 1.00
+L19 same-index r median 0.83 (IQR 0.81-0.85; >0.8 0.83); sample best 0.83, 2nd 0.09, same index best 1.00
+L20 same-index r median 0.83 (IQR 0.81-0.85; >0.8 0.88); sample best 0.83, 2nd 0.10, same index best 1.00
+L21 same-index r median 0.83 (IQR 0.81-0.85; >0.8 0.89); sample best 0.83, 2nd 0.09, same index best 1.00
+L22 same-index r median 0.83 (IQR 0.81-0.85; >0.8 0.89); sample best 0.83, 2nd 0.10, same index best 1.00
+L23 same-index r median 0.82 (IQR 0.81-0.84; >0.8 0.86); sample best 0.82, 2nd 0.10, same index best 1.00
+L24 same-index r median 0.82 (IQR 0.80-0.83; >0.8 0.76); sample best 0.82, 2nd 0.10, same index best 1.00
+L25 same-index r median 0.81 (IQR 0.79-0.83; >0.8 0.64); sample best 0.81, 2nd 0.11, same index best 1.00
+L26 same-index r median 0.80 (IQR 0.78-0.82; >0.8 0.53); sample best 0.80, 2nd 0.10, same index best 1.00
+L27 same-index r median 0.79 (IQR 0.78-0.81; >0.8 0.40); sample best 0.79, 2nd 0.10, same index best 1.00
+L28 same-index r median 0.79 (IQR 0.77-0.81; >0.8 0.32); sample best 0.79, 2nd 0.11, same index best 1.00
+L29 same-index r median 0.78 (IQR 0.76-0.80; >0.8 0.26); sample best 0.77, 2nd 0.11, same index best 1.00
+L30 same-index r median 0.77 (IQR 0.74-0.80; >0.8 0.22); sample best 0.77, 2nd 0.12, same index best 1.00
+L31 same-index r median 0.75 (IQR 0.72-0.79; >0.8 0.19); sample best 0.75, 2nd 0.15, same index best 1.00
+
+weights
+L 0 down cos 0.994 (p10 0.994) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.993) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.264 (p10 0.167) Δ 0.11 ×1.01  o cos 0.992 (p10 0.981) Δ 0.11 ×1.01
+L 1 down cos 0.994 (p10 0.994) Δ 0.11 ×1.01  gate cos 0.995 (p10 0.994) Δ 0.10 ×1.01  up cos 0.994 (p10 0.994) Δ 0.11 ×1.01  q cos 0.989 (p10 0.796) Δ 0.12 ×1.01  o cos 0.995 (p10 0.987) Δ 0.10 ×1.01
+L 2 down cos 0.994 (p10 0.994) Δ 0.11 ×1.01  gate cos 0.995 (p10 0.994) Δ 0.10 ×1.01  up cos 0.995 (p10 0.994) Δ 0.10 ×1.01  q cos 0.991 (p10 0.943) Δ 0.12 ×1.01  o cos 0.995 (p10 0.992) Δ 0.10 ×1.01
+L 3 down cos 0.994 (p10 0.994) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.994) Δ 0.10 ×1.01  up cos 0.994 (p10 0.994) Δ 0.11 ×1.01  q cos 0.991 (p10 0.950) Δ 0.12 ×1.01  o cos 0.995 (p10 0.992) Δ 0.10 ×1.01
+L 4 down cos 0.994 (p10 0.994) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.994) Δ 0.10 ×1.01  up cos 0.994 (p10 0.994) Δ 0.11 ×1.01  q cos 0.991 (p10 0.000) Δ 0.12 ×1.01  o cos 0.995 (p10 0.988) Δ 0.10 ×1.01
+L 5 down cos 0.994 (p10 0.994) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.994) Δ 0.10 ×1.01  up cos 0.994 (p10 0.994) Δ 0.11 ×1.01  q cos 0.992 (p10 0.000) Δ 0.12 ×1.01  o cos 0.995 (p10 0.985) Δ 0.10 ×1.01
+L 6 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.994) Δ 0.11 ×1.01  up cos 0.994 (p10 0.994) Δ 0.11 ×1.01  q cos 0.992 (p10 0.000) Δ 0.12 ×1.01  o cos 0.995 (p10 0.983) Δ 0.10 ×1.01
+L 7 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.993) Δ 0.10 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.990 (p10 0.947) Δ 0.13 ×1.01  o cos 0.995 (p10 0.980) Δ 0.11 ×1.01
+L 8 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.993) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.606) Δ 0.12 ×1.01  o cos 0.995 (p10 0.982) Δ 0.10 ×1.01
+L 9 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.993) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.988 (p10 0.829) Δ 0.12 ×1.01  o cos 0.995 (p10 0.980) Δ 0.11 ×1.01
+L10 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.992) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.992 (p10 0.000) Δ 0.12 ×1.01  o cos 0.995 (p10 0.993) Δ 0.10 ×1.01
+L11 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.992) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.961) Δ 0.13 ×1.01  o cos 0.995 (p10 0.992) Δ 0.10 ×1.01
+L12 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.992) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.992 (p10 0.308) Δ 0.12 ×1.01  o cos 0.995 (p10 0.993) Δ 0.10 ×1.01
+L13 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.994 (p10 0.992) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.990 (p10 0.462) Δ 0.12 ×1.01  o cos 0.995 (p10 0.993) Δ 0.10 ×1.01
+L14 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.991) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.992 (p10 0.925) Δ 0.12 ×1.01  o cos 0.995 (p10 0.994) Δ 0.10 ×1.01
+L15 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.11 ×1.01  up cos 0.994 (p10 0.992) Δ 0.11 ×1.01  q cos 0.991 (p10 0.360) Δ 0.13 ×1.01  o cos 0.995 (p10 0.993) Δ 0.10 ×1.01
+L16 down cos 0.994 (p10 0.992) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.11 ×1.01  up cos 0.994 (p10 0.992) Δ 0.11 ×1.01  q cos 0.992 (p10 0.930) Δ 0.13 ×1.01  o cos 0.995 (p10 0.994) Δ 0.10 ×1.01
+L17 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.991) Δ 0.12 ×1.01  up cos 0.994 (p10 0.992) Δ 0.11 ×1.01  q cos 0.992 (p10 0.934) Δ 0.12 ×1.01  o cos 0.995 (p10 0.994) Δ 0.10 ×1.01
+L18 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.991) Δ 0.12 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.704) Δ 0.13 ×1.01  o cos 0.995 (p10 0.993) Δ 0.10 ×1.01
+L19 down cos 0.993 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.000) Δ 0.13 ×1.01  o cos 0.994 (p10 0.993) Δ 0.11 ×1.01
+L20 down cos 0.993 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.849) Δ 0.13 ×1.01  o cos 0.994 (p10 0.993) Δ 0.11 ×1.01
+L21 down cos 0.993 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.992 (p10 0.000) Δ 0.13 ×1.01  o cos 0.994 (p10 0.993) Δ 0.11 ×1.01
+L22 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.776) Δ 0.13 ×1.01  o cos 0.994 (p10 0.993) Δ 0.11 ×1.01
+L23 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.946) Δ 0.13 ×1.01  o cos 0.994 (p10 0.992) Δ 0.11 ×1.01
+L24 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.12 ×1.01  q cos 0.992 (p10 0.950) Δ 0.13 ×1.01  o cos 0.993 (p10 0.992) Δ 0.11 ×1.01
+L25 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.993 (p10 0.992) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.12 ×1.01  q cos 0.991 (p10 0.890) Δ 0.13 ×1.01  o cos 0.994 (p10 0.993) Δ 0.11 ×1.01
+L26 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.992 (p10 0.992) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.12 ×1.01  q cos 0.991 (p10 0.848) Δ 0.13 ×1.01  o cos 0.994 (p10 0.992) Δ 0.11 ×1.01
+L27 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.992 (p10 0.992) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.12 ×1.01  q cos 0.991 (p10 0.938) Δ 0.13 ×1.01  o cos 0.994 (p10 0.993) Δ 0.11 ×1.01
+L28 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.992 (p10 0.991) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.12 ×1.01  q cos 0.990 (p10 0.877) Δ 0.14 ×1.01  o cos 0.993 (p10 0.992) Δ 0.11 ×1.01
+L29 down cos 0.993 (p10 0.993) Δ 0.12 ×1.01  gate cos 0.992 (p10 0.991) Δ 0.12 ×1.01  up cos 0.993 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.926) Δ 0.13 ×1.01  o cos 0.994 (p10 0.992) Δ 0.11 ×1.01
+L30 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.992 (p10 0.991) Δ 0.12 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.992 (p10 0.104) Δ 0.13 ×1.01  o cos 0.993 (p10 0.992) Δ 0.11 ×1.01
+L31 down cos 0.994 (p10 0.993) Δ 0.11 ×1.01  gate cos 0.993 (p10 0.991) Δ 0.11 ×1.01  up cos 0.994 (p10 0.993) Δ 0.11 ×1.01  q cos 0.991 (p10 0.954) Δ 0.13 ×1.01  o cos 0.994 (p10 0.992) Δ 0.11 ×1.01
+
+docs
+L 0 top-document share median 0.80 (IQR 0.75-0.84; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 1 top-document share median 0.80 (IQR 0.75-0.84; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 2 top-document share median 0.77 (IQR 0.70-0.81; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 3 top-document share median 0.75 (IQR 0.69-0.81; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 4 top-document share median 0.72 (IQR 0.66-0.78; >=0.25 1.00) over 22016 poles; shuffled mean 0.002
+L 5 top-document share median 0.69 (IQR 0.61-0.77; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 6 top-document share median 0.66 (IQR 0.58-0.73; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 7 top-document share median 0.62 (IQR 0.55-0.70; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 8 top-document share median 0.59 (IQR 0.52-0.67; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L 9 top-document share median 0.56 (IQR 0.48-0.64; >=0.25 1.00) over 22016 poles; shuffled mean 0.001
+L10 top-document share median 0.52 (IQR 0.44-0.61; >=0.25 0.99) over 22016 poles; shuffled mean 0.001
+L11 top-document share median 0.48 (IQR 0.41-0.58; >=0.25 0.99) over 22016 poles; shuffled mean 0.001
+L12 top-document share median 0.45 (IQR 0.38-0.53; >=0.25 0.97) over 22016 poles; shuffled mean 0.001
+L13 top-document share median 0.44 (IQR 0.36-0.53; >=0.25 0.95) over 22016 poles; shuffled mean 0.001
+L14 top-document share median 0.42 (IQR 0.33-0.53; >=0.25 0.93) over 22016 poles; shuffled mean 0.001
+L15 top-document share median 0.42 (IQR 0.33-0.55; >=0.25 0.91) over 22016 poles; shuffled mean 0.001
+L16 top-document share median 0.42 (IQR 0.33-0.55; >=0.25 0.92) over 22016 poles; shuffled mean 0.001
+L17 top-document share median 0.44 (IQR 0.33-0.56; >=0.25 0.92) over 22016 poles; shuffled mean 0.001
+L18 top-document share median 0.47 (IQR 0.36-0.58; >=0.25 0.94) over 22016 poles; shuffled mean 0.001
+L19 top-document share median 0.48 (IQR 0.39-0.61; >=0.25 0.96) over 22016 poles; shuffled mean 0.001
+L20 top-document share median 0.52 (IQR 0.41-0.61; >=0.25 0.97) over 22016 poles; shuffled mean 0.001
+L21 top-document share median 0.52 (IQR 0.42-0.62; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L22 top-document share median 0.52 (IQR 0.42-0.62; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L23 top-document share median 0.52 (IQR 0.42-0.61; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L24 top-document share median 0.50 (IQR 0.42-0.59; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L25 top-document share median 0.48 (IQR 0.41-0.58; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L26 top-document share median 0.47 (IQR 0.41-0.55; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L27 top-document share median 0.47 (IQR 0.39-0.55; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L28 top-document share median 0.45 (IQR 0.38-0.53; >=0.25 0.98) over 22016 poles; shuffled mean 0.001
+L29 top-document share median 0.44 (IQR 0.38-0.52; >=0.25 0.97) over 22016 poles; shuffled mean 0.001
+L30 top-document share median 0.42 (IQR 0.34-0.50; >=0.25 0.95) over 22016 poles; shuffled mean 0.001
+L31 top-document share median 0.39 (IQR 0.31-0.48; >=0.25 0.90) over 22016 poles; shuffled mean 0.001

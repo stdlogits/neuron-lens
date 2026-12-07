@@ -67,9 +67,10 @@ nothing is sent to the API without an explicit stage):
   ``experts/labels.parquet``; a unit
   left without a label gets empty labels and NaN confidences; ``labelled_on`` names the model whose
   cards were labelled, the model itself;
-- ``inherit`` (a base model, no API): its post-trained sibling's labels tables row for row, ``labelled_on`` the
-  sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's neurons track the 1.7B's at r 0.81-0.98
-  by layer, where a pruned model's track its parent's at 0.2-0.4, so the pruned models are labelled on their own cards);
+- ``inherit`` (a base model, or one of OLMo 3's checkpoints; no API): its labelled sibling's labels tables row for row,
+  ``labelled_on`` the sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's neurons track the
+  1.7B's at r 0.81-0.98 by layer, where a pruned model's track its parent's at 0.2-0.4, so the pruned models are
+  labelled on their own cards);
 - ``check`` (``--side heads`` or ``experts``): the blind check, into
   ``data/summary/labels_<side>_<model>.{json,md}`` (the card's section).
 
@@ -707,17 +708,25 @@ def shards(args) -> None:
     print(f"{time.strftime('%H:%M:%S')} {side}/labels written" + (f", {len(missing)} without a label" if missing else ""))
 
 
+OLMO_3 = tuple(f"allenai/Olmo-3-{s}" for s in ("1025-7B", "7B-Instruct-SFT", "7B-Instruct-DPO", "7B-Think-SFT", "7B-Think-DPO",
+                                                "7B-Think"))
+
+
 def sibling(model_id: str) -> str | None:
-    """A base model's post-trained sibling, whose labels it takes (``inherit``). Gemma 4 12B's base has none: its IT's
-    neurons don't track it (findings §32), so each is labelled on its own."""
+    """The labelled model whose labels this one takes (``inherit``): a base model's post-trained sibling, and for OLMo
+    3's base and the other checkpoints of its two post-training lines, the Instruct. Gemma 4 12B's base has none: its
+    IT's neurons don't track it (findings §32), so each is labelled on its own."""
+    if model_id in OLMO_3:
+        return "allenai/Olmo-3-7B-Instruct"
     return model_id.removesuffix("-Base") if model_id.endswith("-Base") else None
 
 
 def inherit(args) -> None:
-    """A base model's labels tables, its post-trained sibling's row for row: post-training keeps every neuron's and
-    head's index, and in Qwen3 and Qwen3.5 a base neuron's activations track its sibling's closely (Pearson r 0.81-0.98
-    by layer, median over neurons, for Qwen3's 1.7B and 8B, 0.90-0.98 for Qwen3.5's 2B: findings §32), so the sibling's
-    labels describe it. ``labelled_on`` names the sibling.
+    """A model's labels tables, its labelled sibling's row for row: post-training keeps every neuron's and head's index,
+    and a neuron's activations track its sibling's (Pearson r by layer, median over neurons: 0.81-0.98 for Qwen3's 1.7B
+    and 8B bases, 0.90-0.98 for Qwen3.5's 2B base, 0.56-0.93 for OLMo 3's base against its Instruct, 0.75-0.98 for the
+    Think line's checkpoints and 0.96-1.00 for the Instruct line's: findings §32), so the sibling's labels describe it.
+    ``labelled_on`` names the sibling.
     The sibling's tables must be in its local catalog (its ``shards``)."""
     sib = sibling(MODEL)
     if sib is None:
