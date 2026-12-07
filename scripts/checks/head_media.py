@@ -45,7 +45,7 @@ from transformers import AutoProcessor
 
 from neuron_lens import arch
 from neuron_lens.stats import bh, spearman
-from neuron_lens.catalog import catalog_dir, head_table
+from neuron_lens.catalog import catalog_dir, head_keys, head_table, write_heads
 from neuron_lens.media import labelled_images, processed, slot_token, sounds
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.readout import rms_norm_columns, transport
@@ -123,7 +123,7 @@ def main() -> None:
     del w
     J_mid = arch.lens_means(MODEL, parts=("J_mid",))["J_mid"]
     wo = [(b.post_attention_layernorm.weight.float()[:, None] * b.self_attn.o_proj.weight.float()) for b in stack.layers]
-    cols = {"layer": torch.arange(L).repeat_interleave(H), "head": torch.arange(H).repeat(L)}
+    cols = {}  # <modality>_<column>: [L · H], layer-major
     report = {}
     for modality in args.modality.split(","):
         t0 = time.perf_counter()
@@ -274,10 +274,9 @@ def main() -> None:
 
     out_dir = catalog_dir(MODEL) / "heads"
     out_dir.mkdir(parents=True, exist_ok=True)
-    keys = ("layer", "head", "kv_head")
-    for m in sorted({k.split("_")[0] for k in cols if k not in keys}):
-        pq.write_table(pa.table({k: pa.array(cols[k].numpy()) for k in keys} | {k[len(m) + 1:]: pa.array(v.numpy()) for k, v in cols.items() if k.startswith(f"{m}_")}),
-                       out_dir / f"{m}.parquet")
+    for m in sorted({k.split("_")[0] for k in cols}):
+        write_heads(head_keys(MODEL) | {k[len(m) + 1:]: pa.array(v.numpy()) for k, v in cols.items() if k.startswith(f"{m}_")},
+                    out_dir / f"{m}.parquet")
 
     pat_path, abl_path = head_table("acts", MODEL), DATA / "heads" / f"{arch.stem(MODEL)}-ablate-copy.pt"
     pat = pq.read_table(pat_path, columns=["sink", "prev", "induction", "duplicate"]).to_pydict() if pat_path.exists() else None
