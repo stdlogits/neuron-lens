@@ -11,21 +11,29 @@ against neuron n; BASE is the model that would inherit, POST the labelled one.
   the cosine of each unit's vector between the models (a neuron's read rows and write column, a channel's query row
   and output column), the relative change ``|ΔW| / |W_base|`` and the norm ratio ``|W_post| / |W_base|`` (Frobenius);
   and a layer's scalar parameters (Gemma 4's ``layer_scalar``) side by side. Weights only.
+- ``docs``: per layer, the share of each post-trained pole's top documents (``acts``'s ``top_doc``, which index the
+  activation corpora both models share) among the same base pole's, over the poles with 12 or more distinct top
+  documents in both, against a shuffled pairing of the layer's poles. Reads both models' catalogs; also writes a page to
+  read by eye, ``data/pages/base_pair_<base>.md``: six random poles (firing in both) at five depths, each one's peak
+  tokens and top contexts in both models side by side.
 
-    python scripts/checks/base_pair.py BASE POST [--parts acts,weights] [--docs 96] [--device cpu] [--threads 16]
+    python scripts/checks/base_pair.py BASE POST [--parts acts,weights,docs] [--docs 96] [--device cpu] [--threads 16]
 
 Writes ``data/summary/base_pair_<base>.{json,log}``; each part replaces its own key and log section.
 """
 import argparse
 import json
+import random
 import time
+
+import pyarrow.parquet as pq
 
 import torch
 
 from neuron_lens import anatomy, arch, weights
-from neuron_lens.catalog import tokenizer
+from neuron_lens.catalog import neuron_table, tokenizer
 from neuron_lens.corpus import _rows, act_file
-from neuron_lens.paths import SUMMARY
+from neuron_lens.paths import DATA, SUMMARY
 
 SEQ, SAMPLE = 256, 256
 MATRICES = (("down", "mlp.down_proj", 0), ("gate", "mlp.gate_proj", 1), ("up", "mlp.up_proj", 1),
@@ -127,6 +135,55 @@ def weights_part(base: str, post: str) -> tuple[dict, list[str]]:
     return {"layers": rows}, lines
 
 
+def docs_part(base: str, post: str, least: int = 12) -> tuple[dict, list[str]]:
+    rng = random.Random(0)
+    rows, lines = [], []
+    L = arch.text_config(post).num_hidden_layers
+    page = [f"# {base} against {post}: the same pole in both", "",
+            "Six random poles a depth among those firing at a rate over 1e-4 in both; `docs` is the share of the second "
+            "model's top documents among the first's.", ""]
+    for layer in range(L):
+        p, b = (pq.read_table(neuron_table("acts", layer, m), columns=["neuron", "pole", "top_doc"]) for m in (post, base))
+        if any(p.column(k).to_pylist() != b.column(k).to_pylist() for k in ("neuron", "pole")):
+            raise SystemExit(f"L{layer}: the two catalogs list different poles")
+        dp, db = ([{d for d in r if d >= 0} for r in t.column("top_doc").to_pylist()] for t in (p, b))
+        perm = list(range(len(dp)))
+        rng.shuffle(perm)
+        same, shuf = [], []
+        for i, j in enumerate(perm):
+            if len(dp[i]) >= least and len(db[i]) >= least:
+                same.append(len(dp[i] & db[i]) / len(dp[i]))
+                shuf.append(len(dp[i] & db[j]) / len(dp[i]))
+        x = torch.tensor(same)
+        row = {"layer": layer, "poles": len(same), "median": float(x.median()), "q25": float(x.quantile(0.25)),
+               "q75": float(x.quantile(0.75)), "over_0.25": float((x >= 0.25).float().mean()),
+               "shuffled": sum(shuf) / len(shuf)}
+        rows.append(row)
+        lines.append(f"L{layer:2d} top-document share median {row['median']:.2f} (IQR {row['q25']:.2f}-{row['q75']:.2f}; "
+                     f">=0.25 {row['over_0.25']:.2f}) over {row['poles']} poles; shuffled mean {row['shuffled']:.3f}")
+        print(lines[-1], flush=True)
+        if layer in {round(L * f) for f in (0.125, 0.375, 0.625, 0.8125, 0.9375)}:
+            page += [f"## Layer {layer}", ""] + pole_pages(layer, base, post, dp, db, rng)
+    out = DATA / "pages" / f"base_pair_{arch.stem(base)}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(page))
+    return {"layers": rows}, lines
+
+
+def pole_pages(layer: int, base: str, post: str, dp: list[set], db: list[set], rng: random.Random) -> list[str]:
+    cols = ["neuron", "pole", "rate", "peak_tokens", "contexts"]
+    p, b = (pq.read_table(neuron_table("acts", layer, m), columns=cols).to_pylist() for m in (post, base))
+    out = []
+    for i in rng.sample([i for i in range(len(p)) if p[i]["rate"] > 1e-4 and b[i]["rate"] > 1e-4], 6):
+        out += [f"### n{p[i]['neuron']} {'+' if p[i]['pole'] > 0 else '−'} (rate {b[i]['rate']:.1e} and {p[i]['rate']:.1e}; "
+                f"docs {len(dp[i] & db[i]) / max(len(dp[i]), 1):.2f})", ""]
+        for m, r in ((base, b[i]), (post, p[i])):
+            out.append(f"- **{arch.stem(m)}** peak: `{r['peak_tokens']}`")
+            out += [f"  - {c}" for c in str(r["contexts"]).split(" ‖ ")[:5] if c]
+        out.append("")
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("base")
@@ -144,7 +201,7 @@ def main() -> None:
     logs = res.pop("_log", {})
     for part in args.parts.split(","):
         res[part], logs[part] = (acts(args.base, args.post, args.docs, args.device, args.batch) if part == "acts"
-                                 else weights_part(args.base, args.post))
+                                 else docs_part(args.base, args.post) if part == "docs" else weights_part(args.base, args.post))
     out.write_text(json.dumps(res | {"_log": logs}, indent=1))
     head = f"base_pair: {args.base} against {args.post}, neuron n against neuron n (findings §32)\n"
     out.with_suffix(".log").write_text(head + "".join(f"\n{part}\n" + "\n".join(logs[part]) + "\n" for part in logs))

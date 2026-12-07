@@ -244,13 +244,19 @@ without it, not all it does. With the model near chance on sound, the audio resu
 
 ### §32. Gemma 4 12B IT's neurons are not its base's
 
-**Setup** (`checks/base_pair.py`). A base model against its post-trained sibling, neuron n against neuron n
-(post-training keeps the indices). Activations: the Pearson r of each neuron's activation (`down_proj`'s input) between
+**Setup** (`checks/base_pair.py`). A model against the sibling whose labels it would take, neuron n against neuron n
+(training keeps the indices): a base against its post-trained sibling, or one of OLMo 3 7B's checkpoints against its
+Instruct. Activations: the Pearson r of each neuron's activation (`down_proj`'s input) between
 the two models over the same 96 documents (the first full 256-token rows of the dclm, zh and code activation slices, a
 third each; from position 1), and for 256 random base neurons a layer, their r against every post-trained neuron of the
 layer. Weights: the cosine of each unit's vector between the models (a neuron's gate and up rows and its `down_proj`
 column, an attention channel's query row and output column) and each matrix's change `|ΔW| / |W_base|`. Gemma 4 12B
-and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, weights for the 0.6B, 1.7B and 8B).
+and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, weights for the 0.6B, 1.7B and 8B),
+Qwen3.5-2B's, and OLMo 3 7B's Instruct against its base and its five other post-training checkpoints. For OLMo's
+pairs, top documents too (`docs`): the share of the Instruct pole's top documents among the same pole's in the other
+model (the activation corpora are shared), over poles with 12 or more distinct top documents in both, against a
+shuffled pairing; and a page per pair read by eye, six random poles at five depths with their top contexts side by
+side.
 
 - **Qwen3's bases have their siblings' neurons.** The same-index r has a median of 0.81-0.98 by layer (1.7B) and
   0.83-0.98 (8B), over 0.8 for 61-100% of a layer's neurons. The same index is a sampled base neuron's best match for
@@ -261,6 +267,19 @@ and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, wei
   neurons, and the same index is a sampled base neuron's best match for all of them (runner-up r 0.10-0.27). Unit
   vectors keep a median cosine of 0.993 or more (tenth percentile 0.989 or more), each matrix changes by 4-11% of its
   norm, and norms don't change.
+- **OLMo 3's checkpoints have its Instruct's.** Its Instruct line's earlier checkpoints are nearly the Instruct: a
+  same-index r of 0.96-1.00 by layer (Instruct-SFT) and 1.00 (Instruct-DPO), every matrix within 0.3% of its norm, and
+  72-98% of a pole's top documents shared (median by layer). The Think line's three checkpoints sit at one distance from
+  it: r 0.75-0.98, falling with depth, over 0.8 for 19-100% of a layer's neurons; unit cosines 0.99 or more (tenth
+  percentile 0.98 or more), changes of 10-14%; 39-80% of top documents shared, a quarter or more for 90-100% of poles.
+  The base is farthest: r 0.56-0.93, falling to 0.67 at L12-L16 and 0.56 at L31, over 0.8 for 2-100%; unit cosines
+  0.95-0.98 (tenth percentile 0.88 or more), changes of 23-31%, norms ×1.03-1.05; 27-62% of top documents shared, a
+  quarter or more for 55-99% of poles. A shuffled pairing shares 0.1-0.2%, and the same index is a sampled neuron's best
+  match for 97-100% of them in every pair (runner-up r 0.07-0.15). By eye, a sharp pole keeps its peak tokens and its
+  contexts in every checkpoint (citation numerals, paragraph breaks, a game's name), and a diffuse one drifts, most in
+  the base. The weights also say which stage moved them: SFT, while DPO and the last RL stage barely did (the
+  Instruct-SFT is within 0.3% of the Instruct, and the Think line's three checkpoints are equally far from it to three
+  decimals).
 - **Gemma 4's are not.** The same-index r has a median of 0.49-0.66 at L0-L1 and L6-L7, 0.19-0.48 at L2-L5 and L8-L9,
   and 0.06-0.30 from L10 on, over 0.8 for at most 18% of a layer's neurons (at most 6% past L9). The same index is
   still the best match far more often than chance (14-95% of sampled neurons by layer, 93-95% at L18-L19), at r around
@@ -282,11 +301,13 @@ and its IT, with Qwen3's pairs beside them (activations for the 1.7B and 8B, wei
   read through the whole-model lens, which on the base names drivers and next tokens as the penultimate one does).
 
 So Gemma 4 12B's base gets labels of its own, while Qwen3's and Qwen3.5's bases take their siblings'
-(`10_labels.py inherit`), and each Gemma has its own reading plan (§8); the IT's tells its labeller that a late write
-seldom names the next word.
+and OLMo 3's base and checkpoints take its Instruct's (`10_labels.py inherit`), and each Gemma has its own reading plan
+(§8).
 
-**Limits.** One Gemma pair, two Qwen3 pairs and one Qwen3.5 pair (the other sizes are taken to follow their family's;
-OLMo's pairs are unmeasured); in Qwen3.5 the weights compare the MLPs and the full-attention layers' query and output
+**Limits.** One Gemma pair, two Qwen3 pairs and one Qwen3.5 pair (the other sizes are taken to follow their family's);
+OLMo's checkpoints are measured against its Instruct, the model labelled, and their query rows, unlike their MLPs,
+turned in part: most of layer 0's (median cosine 0.20-0.26) and a tenth or more of the rows in 9-14 other layers (tenth
+percentile near 0), unexplained; in Qwen3.5 the weights compare the MLPs and the full-attention layers' query and output
 channels, not the DeltaNet layers' projections; 96 documents. The base's census under the penultimate lens covers six
 late layers (L20-L46). A same-index r says whether a neuron fires at the same
 positions, not whether its reads or its label match. The weights don't say why the change follows the attention layout.
