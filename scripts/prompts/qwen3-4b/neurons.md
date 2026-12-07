@@ -19,7 +19,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - contexts: `a culture that⟦ bases⟧ its decisions`, `it's not the medal that⟦ la⟧uds his mark`, `can live healthy, normal lives and⟦ expect⟧ to have`, `hate crime statistics⟦ note⟧ a troubling trend`, `celebrations⟦ accepted⟧ by Donald Trump`
 
    → fires: "a clause's main verb right after its subject (bases, notes, expect)", 0.7; writes: "closing a quote or sentence before a paragraph break (.”, ?”)", 0.6.
-   The input read names line breaks, runs of spaces and word fragments, not the words it fires on: take where it fires from the contexts, and say so in the note.
+   The input read names line breaks, runs of spaces and word fragments, not the words it fires on: take where it fires from the contexts.
 
 3. **Layer 20, + pole.**
    - in·R: ` outright |  downright |  altogether |  entirely×3 | 完全 |  completely×3 | 干脆 ‖  fully×2 |  full×3 | 终极 | 整个 |  wholly`

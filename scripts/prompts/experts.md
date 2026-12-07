@@ -30,8 +30,9 @@ A list shows up to 24 tokens in two rank tiers, 1-8 ‖ 9-24; variants of one wo
 
 ## Output
 
-Exactly one JSON object per expert, one per line (JSON Lines), nothing else:
-{"id": "<L and e with the ## line's layer and expert: layer 12, expert 37 is L12e37>", "fires": {"label": "<≤12 words>", "confidence": <0-1>}, "routed": {"label": "<≤12 words>", "confidence": <0-1>}, "writes": {"label": "<≤12 words>", "confidence": <0-1>}, "note": "<≤25 words: what each label rests on>"}
+One line per expert, nothing else: seven fields separated by tabs: the expert's id, L and the layer, e and the expert (layer 12, expert 37 is L12e37); where it fires (≤12 words); that label's confidence (0-1); what it is routed for (≤12 words); its confidence; what it writes (≤12 words); its confidence. Each label names its theme directly: no "fires on", "routed for" or "writes" before it, and no hedge such as "weak", which the confidence carries. For example:
+
+L12e37	Python keywords after indentation	0.6	code, mostly Python	0.8	passes on the current token	0.5
 
 Rules:
 - The labels may be tested blind, against other firings of the expert next to another expert's, and against what its output promotes in real text next to other experts' labels. Be specific enough to tell this expert from the others of its layer: name concrete tokens, words, topics or structures where the evidence supports them.

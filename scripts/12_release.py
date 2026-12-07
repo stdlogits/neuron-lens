@@ -1287,7 +1287,7 @@ def labels_text(fam: str, f: dict) -> str:
 ### `<model>-neurons-labels`: a label for every pole
 
 The labels tables of {listing(map(name, poles))}, by Claude Haiku 5.5 (§13): `fires` (where the pole fires, 12 words or
-fewer) and `writes` (what its write pushes the model toward when amplified), each with a confidence 0-1, `note`, and
+fewer) and `writes` (what its write pushes the model toward when amplified), each with a confidence 0-1, and
 `labelled_on`, the model whose cards were labelled: the model itself, or for a base its post-trained sibling, whose labels
 it takes row for row (post-training keeps every unit, and a base neuron's activations track its sibling's at Pearson r
 0.8-0.98 by layer in Qwen3-1.7B). A handful of poles have empty labels.
@@ -1310,7 +1310,7 @@ it takes row for row (post-training keeps every unit, and a base neuron's activa
         out.append(f"""
 ### `<model>-{side}-labels`: a label for every {unit}
 
-The labels tables of {listing(map(name, ms))}, by Claude Haiku 5.5: {fields}, each with a confidence 0-1, `note` and
+The labels tables of {listing(map(name, ms))}, by Claude Haiku 5.5: {fields}, each with a confidence 0-1, and
 `labelled_on`, as for the poles.
 """ + "".join(f"\n{c}\n" for c in checks))
     return "".join(out)
@@ -1388,7 +1388,7 @@ where the router chooses it (`ρ` the routing weight) and 0 elsewhere, from posi
   for); and its mean map, its neurons' maps added at their mean factors, read as a head's OV map (`ov_R`, `ov_S`, each
   token's z in its own column, `_neg` the bottom, and the copying scores `ov_R_copy`, `ov_S_copy`): what the expert does
   on average where it is chosen.
-- **`labels`:** `fires`, `routed` and `writes`, each with a confidence, and a note.
+- **`labels`:** `fires`, `routed` and `writes`, each with a confidence.
 - **`firings`:** at the top firings, `before_R`, `before_S` (the residual entering the MLP), `mlp_R`, `mlp_S` (the whole
   MLP's write there), `out_R`, `out_S` (the expert's own) and `pred` (the model's next-token logit), each with `_z`.
 - **`sources`:** the exact split of the output's (`o_`) and the router margin's (`r_`) drive at the first 5 top

@@ -22,7 +22,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - contexts: `a worksheet titled "⟦adding⟧ and subtracting fractions`, `<|turn>user⏎4. Add⟦ ⟧2-3`, `perform matrix operations such as⟦ addition⟧, subtraction`, `use the same techniques to⟦ add⟧ other fractions together`
 
    → fires: "adding as an arithmetic operation (adding fractions, matrix addition, Add 2-3)", 0.85; writes: "mathematics and computation (Theorem, computes, mathematicians)", 0.5.
-   The input read names the field, mathematics; the contexts name one operation in it. Take the firing label from the contexts, and say in the note what the read adds.
+   The input read names the field, mathematics; the contexts name one operation in it. Take the firing label from the contexts.
 
 3. **Layer 20, + pole.**
    - in·R: ` very | 得很 | 的很 |  quickly | s |  mildly |  somewhat |  aggressively×2 ‖ 品 |  organically |  slowly |  excellent×2 | tolerant`

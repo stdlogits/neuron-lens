@@ -33,8 +33,9 @@ A list shows up to 24 tokens in two rank tiers, 1-8 ‖ 9-24; variants of one wo
 
 ## Output
 
-Exactly one JSON object per head, one per line (JSON Lines), nothing else:
-{"id": "<L and h with the ## line's layer and head: layer 20, attention head 17 is L20h17>", "fires": {"label": "<≤12 words>", "confidence": <0-1>}, "attends": {"label": "<≤12 words>", "confidence": <0-1>}, "writes": {"label": "<≤12 words>", "confidence": <0-1>}, "note": "<≤25 words: what each label rests on>"}
+One line per head, nothing else: seven fields separated by tabs: the head's id, L and the layer, h and the head (layer 20, attention head 17 is L20h17); where it fires (≤12 words); that label's confidence (0-1); what it attends to (≤12 words); its confidence; what it writes (≤12 words); its confidence. Each label names its theme directly: no "fires on", "attends to" or "writes" before it, and no hedge such as "weak", which the confidence carries. For example:
+
+L20h17	closing quotes and brackets in code	0.6	the matching opening bracket	0.7	copies the attended bracket	0.5
 
 Rules:
 - The labels will be tested blind. "Fires" and "attends" are tested on other firings of the head, next to another head's firings. "Writes" is tested against what the head's output promotes in real text, next to other heads' labels. Be specific enough to tell this head from others: name concrete tokens, words, topics or structures where the evidence supports them.

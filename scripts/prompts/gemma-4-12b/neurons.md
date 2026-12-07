@@ -11,7 +11,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - contexts: `sleep-apnea-treatment⟦Eight⟧een million`, `Welfare Programs: 606th⟦Largest⟧ Populations`, `trudge thru Carson⟦'⟧s drivel`, `the name of Mr. Spock⟦'⟧s immediate`
 
    → fires: "a word or 's attached to what comes before without a space (Spock's, 606thLargest)", 0.6; writes: "escape characters and markup (\$, {\, ####)", 0.6.
-   The input read names British spellings, which the contexts don't show: take where it fires from them, and say in the note what the read adds.
+   The input read names British spellings, which the contexts don't show: take where it fires from them.
 
 2. **Layer 16, + pole.**
    - in·R: ` transcendental | 具有 |  physicochemical |  metaphys |  epistem |  Universität |  archetype ‖  transcendent |  promulgated |  perpetuity |  edifice |  constitutive`

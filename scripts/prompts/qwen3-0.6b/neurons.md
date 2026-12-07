@@ -18,7 +18,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - contexts: `A shudder rippled⟦ through⟧ her`, `the coolness that seeps⟦ into⟧ the soles`, `doubts keep creeping⟦ into⟧ your mind`, `a virus had swept⟦ through⟧ her hometown`
 
    → fires: "'through' and 'into' after verbs of spreading (rippled, seeps, swept)", 0.8; writes: "dash-led asides and continuations (—even, —including, —but)", 0.6.
-   The input read names line breaks, not the words it fires on: take where it fires from the contexts, and say so in the note.
+   The input read names line breaks, not the words it fires on: take where it fires from the contexts.
 
 3. **Layer 21, − pole.**
    - in·R: `较为 | 不堪 | 相近 |  consistent |  considerably | 较少 | 有所不同 | 更容易 ‖ 容易 | 易于 | 更加 | 很有 | 更具 | 清晰 |  significantly | 可靠的`

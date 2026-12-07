@@ -12,7 +12,7 @@ pole's firing rate with the corpus slices where it fires at least twice or under
 first 5 top contexts. No strengths or activation scale: a label's confidence is how clearly the card shows one theme.
 The prompt is shared by every model (``scripts/prompts/neurons.md``); a model's own file says what the model is and gives
 its worked examples, and its plan fills the guide to the reads by depth. Labels: ``fires`` and ``writes``, each with a
-confidence, and a note. Thinking is off by default. The first full run (2026-10-29, on the first release's tables and an
+confidence, one tab-separated line a pole. Thinking is off by default. The first full run (2026-10-29, on the first release's tables and an
 earlier card: up to eight reads of 64 tokens with strength percentiles): 44,244 requests of 10 neurons, $105.41 at batch
 prices with thinking on (effort low), checked blind on 100 poles (``checks/haiku_blind.py``, §13).
 
@@ -65,7 +65,7 @@ nothing is sent to the API without an explicit stage):
   costs only its own labels);
 - ``shards``: the ``labels`` table, ``neurons/labels/L<layer>.parquet``, ``heads/labels.parquet`` or
   ``experts/labels.parquet``; a unit
-  left without a label gets empty labels, NaN confidences and a note saying why; ``labelled_on`` names the model whose
+  left without a label gets empty labels and NaN confidences; ``labelled_on`` names the model whose
   cards were labelled, the model itself;
 - ``inherit`` (a base model, no API): its post-trained sibling's labels tables row for row, ``labelled_on`` the
   sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's neurons track the 1.7B's at r 0.81-0.98
@@ -142,8 +142,14 @@ READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z":
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
            for x in ("S", "S_z", "R", "R_z")}}
-ID = {"neurons": re.compile(r"^L(\d+) n(\d+) ([+−-])(?:\s.*)?$"), "heads": re.compile(r"^L(\d+)[hH](\d+)(?:\s.*)?$"),
-      "attn": re.compile(r"^L(\d+) a(\d+) ([+−-])(?:\s.*)?$"), "experts": re.compile(r"^L(\d+)[eE](\d+)(?:\s.*)?$")}
+ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's words (layer 12, neuron 345 −)
+    "neurons": re.compile(r"^(?:L|layer )(\d+),? ?(?:n|neuron )(\d+) ([+−-])(?:\s.*)?$"),
+    "heads": re.compile(r"^(?:L|layer )(\d+),? ?(?:[hH]|(?:attention )?head )(\d+)(?:\s.*)?$"),
+    "attn": re.compile(r"^(?:L|layer )(\d+),? ?(?:a|attention neuron )(\d+) ([+−-])(?:\s.*)?$"),
+    "experts": re.compile(r"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+)(?:\s.*)?$")}
+# the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
+LEAD = re.compile(r"^(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|(?:is )?routed (?:for|to|on)) ",
+                  re.IGNORECASE)
 # The reading plan, per model: by depth, (last layer, the read a card shows, the prompt's line on it), for the input
 # and the write side of a neuron, and of a head (its OV read); the layer from which a
 # peaked write gets its note (§5); its depths are `arch.PLANS`. A card shows one read a side: the one raters found
@@ -155,8 +161,7 @@ S_IN = "the literal tokens that drive the pole, at its position or a few before"
 S_Z_IN = ("the tokens that drive the pole, at its position or a few before, scored against the layer's other neurons: what "
           "is specific to it, often a concept more than a token")
 R_ASSOC = ("what the model is getting ready to say when the pole is driven; here that often differs from the tokens it fires on "
-           "(an associated concept, a style or a script): take where it fires from the contexts, and say in the note what the "
-           "read adds")
+           "(an associated concept, a style or a script): take where it fires from the contexts")
 R_IN = "the concept around where the pole fires, and late often the word about to come next"
 W_EARLY = "what its push makes the model say; this early, steering follows the read less closely than later"
 W_MID = "what its push makes the model say"
@@ -211,12 +216,6 @@ PLAN = reading_plan(MODEL)  # None for a model without a reading plan: its cards
 BANDS = tuple(arch.bands(MODEL)) if PLAN else ()  # the head check's bands (arch.depth_bands)
 CHECK_PER_BAND = 20
 CHECK_SHOWN = 4  # held-out firings per head in a firing check
-
-
-def lenient(side: str) -> re.Pattern:
-    """Recovers a label line whose JSON is malformed (an unescaped quote inside a label, say)."""
-    return re.compile(r'"id"\s*:\s*"([^"]+)"' + "".join(
-        rf'.*?"{k}"\s*:\s*\{{\s*"label"\s*:\s*"(.*?)"\s*,\s*"confidence"\s*:\s*([0-9.]+)' for k in FIELDS[side]))
 
 
 def at_depth(side: str, layer: int):
@@ -511,7 +510,6 @@ def head_cards() -> None:
 
     t = load_heads()
     rows = t.to_pylist()
-    L = max(r["layer"] for r in rows) + 1
 
     def tokens(r: dict, name: str) -> str:
         return grouped([dec(i) for i in r[f"{name}_ids"] if i >= 0][:SHOW])[0]
@@ -671,30 +669,19 @@ def parse(side: str, text: str, part: list):
     want = ({(layer, n, s) for layer, n, _ in part for s in (1, -1)} if side in SITE
             else {(layer, h) for layer, h, _ in part})
     fields, got = FIELDS[side], {}
-    for line in text.splitlines():
-        line = line.strip().strip("`")
-        if not line.startswith("{"):
-            continue
-        try:
-            o = json.loads(line)
-        except json.JSONDecodeError:  # recover the fields
-            m = lenient(side).search(line)
-            if not m:
-                continue
-            o = {"id": m[1], "note": "(recovered from malformed JSON)",
-                 **{k: {"label": m[2 + 2 * i], "confidence": m[3 + 2 * i]} for i, k in enumerate(fields)}}
-        m = ID[side].match(str(o.get("id", "")).strip())
-        if not m or not all(isinstance(o.get(k), dict) and "label" in o[k] for k in fields):
+    for line in text.splitlines():  # the id, then each field's label and confidence, tab-separated
+        cells = [c.strip() for c in line.strip().strip("`").split("\t")]
+        m = ID[side].match(cells[0])
+        if not m or len(cells) != 1 + 2 * len(fields):
             continue
         key = (int(m[1]), int(m[2]), 1 if m[3] == "+" else -1) if side in SITE else (int(m[1]), int(m[2]))
         rec = dict(zip(("layer", "neuron", "pole") if side in SITE else KEYS[side], key))
-        for k in fields:
-            rec[k] = str(o[k]["label"])
+        for i, k in enumerate(fields):
+            rec[k] = LEAD.sub("", cells[1 + 2 * i])
             try:
-                rec[f"{k}_conf"] = float(o[k]["confidence"])
-            except (KeyError, TypeError, ValueError):
+                rec[f"{k}_conf"] = float(cells[2 + 2 * i])
+            except ValueError:
                 rec[f"{k}_conf"] = float("nan")
-        rec["note"] = str(o.get("note", ""))
         got[key] = rec
     return [got[k] for k in sorted(want)] if want <= set(got) else None
 
@@ -849,19 +836,13 @@ def retry(args) -> None:
 def shards(args) -> None:
     """The labels table in catalog row order. A layer whose every unit has a card takes its labels from this run alone;
     one carded in part (``cards --flipped``) lands its new labels on the table already there. A carded pole or head the
-    run left without a label gets empty labels, NaN confidences and a note saying why; one neither carded nor in the
-    table is a KeyError."""
+    run left without a label gets empty labels and NaN confidences (``state.json`` lists the requests that failed or
+    were refused); one neither carded nor in the table is a KeyError."""
     side, fields = args.side, FIELDS[args.side]
-    s, allc = load_state(side), chunks(side)
+    allc = chunks(side)
     unit = (lambda layer, u, p: (layer, u, p)) if side in SITE else (lambda layer, u, p: (layer, u))
     signs = (1, -1) if side in SITE else (None,)
     carded = {unit(layer, u, p) for part in allc.values() for layer, u, _ in part for p in signs}
-    why = {}
-    for cid in s.get("failed", []):
-        for layer, u, _ in part_of(allc, cid):
-            for p in signs:
-                why[unit(layer, u, p)] = ("no label: the API refused this card" if cid in s.get("refused", [])
-                                          else "no label: the labeller's replies to this card didn't parse")
     got = {}
     for path in sorted((OUT[side] / "labels").glob("L*.jsonl")):
         with open(path, encoding="utf-8") as fh:
@@ -871,8 +852,7 @@ def shards(args) -> None:
 
     def blank(key) -> dict:
         names = ("layer", "neuron", "pole") if side in SITE else KEYS[side]
-        return dict(zip(names, key)) | {k: "" for k in fields} | {f"{k}_conf": float("nan") for k in fields} | {
-            "note": why.get(key, "no label: not collected")}
+        return dict(zip(names, key)) | {k: "" for k in fields} | {f"{k}_conf": float("nan") for k in fields}
     missing = sorted(carded - set(got))
     got |= {k: blank(k) for k in missing}
 
@@ -881,7 +861,6 @@ def shards(args) -> None:
         for k in fields:
             cols[k] = pa.array([r[k] for r in rows])
             cols[f"{k}_conf"] = pa.array([r[f"{k}_conf"] for r in rows], pa.float32())
-        cols["note"] = pa.array([r["note"] for r in rows])
         cols["labelled_on"] = pa.array([NAME] * len(rows))
         return cols
     if side in SITE:
@@ -1077,11 +1056,11 @@ def auroc(p: list[float], truth: list[int]) -> float:
 
 CARD = {  # what the summary says each side's labels and cards hold
     "heads": ("`fires` (where its output is large), `attends` (what it attends to there) and `writes` (what its output "
-              "promotes), each with a confidence 0-1, and `note`. The cards show the head's pattern scores, how often it "
+              "promotes), each with a confidence 0-1. The cards show the head's pattern scores, how often it "
               "fires, one OV read for its depth, its QK reads and its drivers as query and key (24 tokens each), and its "
               "first 5 top contexts; nothing about its other top firings."),
     "experts": ("`fires` (where its output is large), `routed` (what the router chooses it for) and `writes` (what its "
-                "output promotes), each with a confidence 0-1, and `note`. The cards show how often the router chooses "
+                "output promotes), each with a confidence 0-1. The cards show how often the router chooses "
                 "it and how often it fires, its router read, its mean map's OV read, its drivers of output and of "
                 "routing (24 tokens each), and its first 5 top contexts; nothing about its other top firings."),
 }
