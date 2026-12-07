@@ -42,7 +42,7 @@ neuron, the halves' write reads share the top token for 89-99% of neurons:
 
 **The corpus changes tokens, not concepts.** An R-lens fitted the same way on 500 UltraChat conversations in the chat
 template (split-half 0.05-0.07 early, 0.01 late) was compared with the DCLM lens's 500-document halves, so both sides
-carry the same noise:
+carry the same noise; both are whole-model R-lenses (§30):
 
 | layer | top-1 agree: chat vs DCLM (DCLM halves) | top-10 overlap |
 |---|---|---|

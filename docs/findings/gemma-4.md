@@ -99,7 +99,7 @@ sounds, and a neuron's read direction can be carried back to pixels or samples.
 
 **Setup.** *Media lenses* (`02_fit.py --modality image|audio`): both lenses fitted on media documents
 (a short prompt around one image or sound), seeded and read at its 64 slots: COCO 2014 validation
-images (1,000 for the S-lens, 512 for the R-lens) and ESC-50 clips (1,615 and 512). The S-lenses are
+images (1,000 for the S-lens, 512 for the R-lens, a whole-model one: §30) and ESC-50 clips (1,615 and 512). The S-lenses are
 seeded only in the subspace the embedder reaches (2,048 directions for images, the patch embedder's
 rank being 2,041; 640 for audio), which is exact and cuts their cost to 0.1-0.3 of a text document's.
 Their maps match autograd to 1e-6. *Exemplars* (`13_media_activations.py`): every pole's mean
@@ -172,8 +172,8 @@ S-lens's fitting clips (all of ESC-50), though not the optimisation's.
 **Setup** (`checks/crossmodal.py`). For every pole with a reliable image or audio label (§16; labels
 that name a whole collection or a synthetic probe are left out), the label's rank among the
 modality's labels on the text side, three ways: how hard the pole fires on `Here is an example:
-{label}.`, its text S-lens read (`read_S`) and its text R-lens write (`write_R`), each scoring the
-label's tokens. A rank of 0.95 or more passes; a shuffled pairing passes 5%.
+{label}.`, its text S-lens read (`read_S`) and its write through the whole-model text R-lens (§30), each scoring
+the label's tokens. A rank of 0.95 or more passes; a shuffled pairing passes 5%.
 
 | | image labels: share passing | audio labels: share passing |
 |---|---|---|
@@ -219,8 +219,8 @@ ESC-50 clips (49 classes), each in the media prompt and followed by ` a <label>`
 class's. Per head: attention from the text after the image or sound to its slots, against an even
 spread over the keys; within the media, attention to the same slot, the other slots and grid
 neighbours; each head zeroed in turn, the rise in the right label's loss minus a wrong one's, as a z
-over documents (*content carriers*); and the head's output at the article read through the R-lens
-`mid`, as the right class's mean percentile among the classes, against 200 label shuffles with BH
+over documents (*content carriers*); and the head's output at the article read through the whole-model
+R-lens's `mid` (§30), as the right class's mean percentile among the classes, against 200 label shuffles with BH
 over heads (*label writers*). Per-head values are in `heads/image` and `heads/audio`.
 
 - **The model knows what it sees, but barely what it hears.** The right label's loss is below a wrong
