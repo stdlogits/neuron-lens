@@ -59,7 +59,7 @@ nothing is sent to the API without an explicit stage):
   rate and projects the full run's cost into ``state.json``;
 - ``submit``: every request, in batches under the API's limits; refuses unless a pilot at the same thinking setting
   (this model's, else the newest of another's, scaled to this model's cards) projects under ``--cap`` dollars and
-  parsed 90%;
+  parsed 90% of the requests the API answered (a refusal, the API's own, is ``retry``'s to split card by card);
 - ``status``, ``collect`` (labels to ``labels/L<layer>.jsonl``), ``retry`` (failed or unparsed
   requests: as they were the first time, card by card once a request has failed twice, so a card the API refuses
   costs only its own labels);
@@ -139,11 +139,12 @@ READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z":
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
            for x in ("S", "S_z", "R", "R_z")}}
-ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's words (layer 12, neuron 345 −)
-    "neurons": re.compile(r"^(?:L|layer )(\d+),? ?(?:n|neuron )(\d+) ([+−-])(?:\s.*)?$"),
-    "heads": re.compile(r"^(?:L|layer )(\d+),? ?(?:[hH]|(?:attention )?head )(\d+)(?:\s.*)?$"),
-    "attn": re.compile(r"^(?:L|layer )(\d+),? ?(?:a|attention neuron )(\d+) ([+−-])(?:\s.*)?$"),
-    "experts": re.compile(r"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+)(?:\s.*)?$")}
+KIND_ = r"(?: \([^)]*\))?"  # the layer's kind, which a card's heading names where a model mixes kinds
+ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's words (layer 12, neuron 345 (kind) −)
+    "neurons": re.compile(rf"^(?:L|layer )(\d+),? ?(?:n|neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+    "heads": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[hH]|(?:attention )?head )(\d+){KIND_}(?:\s.*)?$"),
+    "attn": re.compile(rf"^(?:L|layer )(\d+),? ?(?:a|attention neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+    "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
 LEAD = re.compile(r"^(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|(?:is )?routed (?:for|to|on)) ",
                   re.IGNORECASE)
@@ -498,6 +499,8 @@ def parse(side: str, text: str, part: list):
     fields, got = FIELDS[side], {}
     for line in text.splitlines():  # the id, then each field's label and confidence, tab-separated
         cells = [c.strip() for c in line.strip().strip("`").split("\t")]
+        if len(cells) == 2 + 2 * len(fields):  # the id split over two fields (L3, h8)
+            cells = [" ".join(cells[:2])] + cells[2:]
         m = ID[side].match(cells[0])
         if not m or len(cells) != 1 + 2 * len(fields):
             continue
@@ -562,14 +565,16 @@ def pilot(args) -> None:
     b = c.messages.batches.create(requests=[request(side, cid, allc[cid], system, args.thinking) for cid in pick])
     print("pilot batch", b.id, flush=True)
     wait(c, b.id)
-    use, ok, n = collections.Counter(), 0, 0
+    use, ok, refused, n = collections.Counter(), 0, 0, 0
     for r in c.messages.batches.results(b.id):
         n += 1
         if r.result.type == "succeeded":
             use.update(usage_of(r.result.message))
             ok += parse(side, text_of(r.result.message), allc[r.custom_id]) is not None
+            refused += r.result.message.stop_reason == "refusal"
     s = load_state(side)  # another pilot may have saved meanwhile
-    p = {"batch": b.id, "requests": n, "parsed": ok, "usage": dict(use), "spent": cost(use), "size": extent(allc, pick)}
+    p = {"batch": b.id, "requests": n, "parsed": ok, "refused": refused, "usage": dict(use), "spent": cost(use),
+         "size": extent(allc, pick)}
     s[f"pilot_{args.thinking}"] = p | {"projected_total": projected(p, extent(allc, allc)), "requests_total": len(allc)}
     save_state(side, s)
     print(json.dumps(s[f"pilot_{args.thinking}"], indent=1))
@@ -584,9 +589,11 @@ def submit(args) -> None:
         raise SystemExit(f"refusing: no pilot at --thinking {args.thinking} for {side}, of this model or another")
     source, p = found
     cost_here = projected(p, extent(allc, allc))
-    print(f"pilot of {source}: parsed {p['parsed']}/{p['requests']}; this model's run projects ${cost_here:.2f}", flush=True)
-    if cost_here > args.cap or p["parsed"] < 0.9 * p["requests"]:
-        raise SystemExit(f"refusing: the projection is over ${args.cap} or the pilot parsed under 90%")
+    answered = p["requests"] - p.get("refused", 0)  # a refusal is the API's, not the format's: retry splits it card by card
+    print(f"pilot of {source}: parsed {p['parsed']}/{answered} answered ({p.get('refused', 0)} refused); this model's run "
+          f"projects ${cost_here:.2f}", flush=True)
+    if cost_here > args.cap or p["parsed"] < 0.9 * answered:
+        raise SystemExit(f"refusing: the projection is over ${args.cap} or the pilot parsed under 90% of its answers")
     sent = {x for b in s["batches"].values() for x in b["ids"]}
     batch, size = [], 0
     for cid in [x for x in allc if x not in sent] + [None]:
