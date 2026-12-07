@@ -20,7 +20,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - contexts: `The application⟦ (⟧the prover`, `This⟦ (⟧mostly) means`, `Expat⟦ (⟧IIRC)`, `though the measure⟦ —⟧ called Amendment One`
 
    → fires: "an opening bracket or dash before an aside: (mostly), (IIRC), —called", 0.7; writes: "ellipses and trailing dots (..., …)", 0.7.
-   The input read mixes reflexives, "the aforementioned" (前述, 前面) and closing brackets in code, none of them the tokens it fires on: the firing label rests on the contexts, and the note says what the read shows.
+   The input read mixes reflexives, "the aforementioned" (前述, 前面) and closing brackets in code, none of them the tokens it fires on: the firing label rests on the contexts.
 
 3. **Layer 25, + pole.**
    - in·R: `辛勤 | 勤奋 | 努力 | 刻苦 | 勤劳 | 忙碌 | 辛苦 | 的努力 ‖  work×3 | 不懈 | 汗水 | 拼搏 |  diligently×2 |  tirelessly | 奋斗`

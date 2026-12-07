@@ -671,13 +671,13 @@ def graph(args) -> None:
             lab = tr.labels[l]
             add({"id": f"n{l}.{n}.{p}", "kind": "neuron", "layer": l, "neuron": n, "pole": pole, "pos": p, "R": R[l, p, n].item(),
                  "act": a, "act_top": tr.act_top[l][row].item(), "fires": lab["fires"][row], "writes": lab["writes"][row],
-                 "fires_conf": lab["fires_conf"][row], "writes_conf": lab["writes_conf"][row], "note": lab["note"][row],
+                 "fires_conf": lab["fires_conf"][row], "writes_conf": lab["writes_conf"][row],
                  "direct": rel["direct_neurons"][l, n].item() if p == P - 1 else 0.0})
         for l, p, h in hc.tolist():
             A = cap["A"][l][h, p, :p + 1]
             top = A.topk(min(3, p + 1))
             k = hl.get((l, h))
-            lab = {c: tr.head_labels[c][k] for c in ("fires", "attends", "writes", "note")} if k is not None else {}
+            lab = {c: tr.head_labels[c][k] for c in ("fires", "attends", "writes")} if k is not None else {}
             add({"id": f"h{l}.{h}.{p}", "kind": "head", "layer": l, "head": h, "pos": p, "R": rel["heads"][l, p, h].item(),
                  "attn": [(int(q), float(v)) for q, v in zip(top.indices.tolist(), top.values.tolist())], **lab,
                  "direct": rel["direct_heads"][l, h].item() if p == P - 1 else 0.0})

@@ -28,7 +28,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - contexts: `I shall proceed to explain those opinions⟦ that⟧ have been derived`, `distinguishing them from those portions⟦ that⟧ have`, `his account of an attempt⟦ that⟧ he once made`, `The same principle⟦ that⟧ determines the flow`
 
    → fires: "relative 'that' after a noun in formal prose (opinions that, portions that)", 0.85; writes: "casual speech: contractions and colloquial Chinese (’ll, 哪儿, 没人)", 0.5.
-   The input read is noise here; the contexts agree with each other, so take where it fires from them, and say so in the note.
+   The input read is noise here; the contexts agree with each other, so take where it fires from them.
 
 4. **Layer 33, + pole.**
    - in·R: `演讲 (speech) | 讲课 (lecture) |  speeches×2 |  lectures×3 | 讲座 | 讲话 | 讲师 (lecturer) |  speaker×6 ‖  lect×3 |  keynote | 宣讲 |  lecturer | 发言 | peaker`

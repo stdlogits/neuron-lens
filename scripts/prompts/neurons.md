@@ -29,9 +29,9 @@ A read is a ranked list of up to 24 tokens in two tiers, 1-8 ‖ 9-24. Variants 
 
 - **Look for the theme, not the exact tokens.** It can be a word family, a grammatical form (gerunds, adverbs, past tense), a topic, a script or language, or a format (code, numbers, punctuation). English and Chinese words for one concept are one concept. A theme that runs through many tokens and both tiers counts for more than one token at the top.
 - **Agreement is the strongest evidence.** The other lens naming the same tokens means the concept is real; tokens shared by both sides mean the neuron reads and writes the same thing.
-- **Use each side for what it is good at.** The contexts are the best guide to where a pole fires; the write read to what it promotes when amplified. Where they agree, be confident; where they disagree, say in the note which side each label rests on.
+- **Use each side for what it is good at.** The contexts are the best guide to where a pole fires; the write read to what it promotes when amplified. Where they agree, be confident; where they disagree, take each label from its own side.
 - **The firing line** says how often the pole fires and whether one corpus dominates: `zh 6×` points to Chinese text, `code 4×` to Python, even when the five contexts look mixed.
-- **A faint shadow** is a pole much weaker than its neuron's other pole, sharing its up row, so its card has no input read. Take where it fires from its contexts, and say in the note that it is a shadow.
+- **A faint shadow** is a pole much weaker than its neuron's other pole, sharing its up row, so its card has no input read. Take where it fires from its contexts.
 - **The two poles of a neuron write opposite directions,** and they often read different things. Compare them: what one pole has and the other lacks is usually its meaning.
 - **A near-silent pole** has no contexts: still give your best guess.
 
@@ -39,9 +39,9 @@ A read is a ranked list of up to 24 tokens in two tiers, 1-8 ‖ 9-24. Variants 
 
 ## Output
 
-Exactly one JSON object per pole (two per card), one per line (JSON Lines), nothing else:
+One line per pole (two per card), nothing else: five fields separated by tabs: the pole's id, L and the layer, n and the neuron, then + or − (the − pole of layer 12, neuron 345 is L12 n345 −); where it fires (≤12 words); that label's confidence (0-1); what it writes (≤12 words); that label's confidence. Each label names its theme directly: no "fires on" or "writes" before it, and no hedge such as "weak", which the confidence carries. For example:
 
-{"id": "<L, n and the pole: the ## line's layer and neuron, then + or −, e.g. L12 n345 −>", "fires": {"label": "<≤12 words>", "confidence": <0-1>}, "writes": {"label": "<≤12 words>", "confidence": <0-1>}, "note": "<≤25 words: what each label rests on>"}
+L12 n345 −	numbers and digits in code	0.6	numbers and lists of numbers	0.7
 
 Rules:
 - Be specific enough to tell this pole from others: name concrete tokens, words, topics or languages where the evidence supports them.
