@@ -6,31 +6,30 @@ write read of ``neurons/reads``, the ones its model's reading plan (``arch.PLANS
 raters found most coherent there, blind to the lens (``checks/depth_reads.py``; the write read is the R-lens's at every
 depth, which also predicts steering, §3). Each shows its first 24 tokens in rank tiers (1-8 ‖ 9-24), variants merged
 (``release×9``, runs of line breaks as ``⏎``), the layer's hub tokens (in 3%+ of its raw top 64s) dropped from raw reads;
-then the tokens the other lens's reads agree on, those both sides share, from the plan's late layer a note on peaked
-(high-kurtosis) writes (§5), a line marking a faint shadow of the other pole (§7, which then drops its input read), the
-pole's firing rate with the corpus slices where it fires at least twice or under half as often, and ``neurons/acts``'
-first 5 top contexts. No strengths or activation scale: a label's confidence is how clearly the card shows one theme.
-The prompt is shared by every model (``scripts/prompts/neurons.md``); a model's own file says what the model is and gives
-its worked examples, and its plan fills the guide to the reads by depth. Labels: ``fires`` and ``writes``, each with a
-confidence, one tab-separated line a pole. Thinking is off by default. The first full run (2026-10-29, on the first release's tables and an
-earlier card: up to eight reads of 64 tokens with strength percentiles): 44,244 requests of 10 neurons, $105.41 at batch
-prices with thinking on (effort low), checked blind on 100 poles (``checks/haiku_blind.py``, §13).
+then the tokens both sides share and ``neurons/acts``' first 5 top contexts. A pole that is a faint shadow of the other
+(§7) loses its input read. Nothing else: no strengths, rates or notes on the reads, which the labeller weighs itself; a
+label's confidence is how clearly the card shows one theme. The prompt is shared by every model
+(``scripts/prompts/neurons.md``), with the model's name and its worked examples (``scripts/prompts/<model>/neurons.md``).
+Labels: ``fires`` and ``writes``, each with a confidence, one tab-separated line a pole. Thinking is off by default.
+The first full run (2026-10-29, on the first release's tables and an earlier card: up to eight reads of 64 tokens with
+strength percentiles): 44,244 requests of 10 neurons, $105.41 at batch prices with thinking on (effort low), checked
+blind on 100 poles (``checks/haiku_blind.py``, §13).
 
 **Attention neurons** (``--side attn``, a model with gated attention: Qwen3.5; findings §31): the card per channel
-shows the channel's gate read once (it is the same for both poles), then for each pole its value read, its write read
-(as a neuron's), the other lens's agreement, the tokens both sides share, the firing line and its first 5 top contexts.
-The value and the gate are read through the S-lens through the plan's attention-neuron edge and the R-lens after, and from the
-motor band the card shows both value reads (``arch.attn_reads``: rated blind as the neurons' plans were, §31). A pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its
-value read, as a neuron's shadow loses its input read. Labels: ``fires`` and ``writes``, as a neuron pole's, into
-``attn_neurons/labels``. The prompt is ``scripts/prompts/attn_neurons.md`` with the model's own file.
+shows the channel's gate read once (it is the same for both poles), then for each pole its value read (both value reads
+from the motor band: ``arch.attn_reads``, rated blind as the neurons' plans were, §31), its write read (as a neuron's),
+the tokens both sides share and its first 5 top contexts, with the token the channel read most marked. A pole on a
+Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its value read, as a neuron's shadow
+loses its input read. Labels: ``fires`` and ``writes``, as a neuron pole's, into ``attn_neurons/labels``. The prompt is
+``scripts/prompts/attn_neurons.md`` with the model's worked examples.
 
-**Heads** (``--side heads``): the card per head shows its attention pattern scores, how often it fires, one OV read
-(what it copies and suppresses: through the S-lens early, the R-lens after, as its model's plan says; §10), its QK reads
-(what it attends to, the tokens that seek themselves, and from L1 those a query about to say them seeks), its exact
-drivers as the query and as the key, each list to 24 tokens, without layer percentiles, and its first 5 top contexts with the query in ``⟦ ⟧`` and the attended token
-in ``⟪ ⟫``. Labels: ``fires``, ``attends`` and ``writes``. Like the neuron cards, nothing on a card
-summarizes the held-out top firings (ranks 6-24): no token counts or tests over them, and no
-in-context output read. ``check`` tests the labels blind on ``CHECK_PER_BAND`` random heads a band:
+**Heads** (``--side heads``): the card per head shows its attention pattern scores, one OV read (what it copies and
+suppresses, with its copying score: through the S-lens early, the R-lens after, as its model's plan says; §10), its QK·S
+read, its exact drivers as the query and as the key, each list to 24 tokens, and its first 5 top contexts with the query
+in ``⟦ ⟧`` and the attended token in ``⟪ ⟫``; in a model with two kinds of attention layer, the heading names the
+layer's. Labels: ``fires``, ``attends`` and ``writes``. Like the neuron cards, nothing on a card summarizes the held-out
+top firings (ranks 6-24): no token counts or tests over them, and no in-context output read. ``check`` tests the labels
+blind on ``CHECK_PER_BAND`` random heads a band:
 - **firing:** a scorer (Claude Sonnet) sees a head's ``fires`` and ``attends`` labels and 8
   contexts, 4 of its held-out firings and 4 of another head of its band, shuffled, and gives each
   the probability that it is the described head's: the AUROC per head, against the same contexts
@@ -39,17 +38,18 @@ in-context output read. ``check`` tests the labels blind on ``CHECK_PER_BAND`` r
   in-context output read, not on the card) and picks the head's ``writes`` label out of four from
   its band (chance 25%).
 
-**Experts** (``--side experts``, a sparse model's): the card per expert shows how often the router chooses it (its
-routed share and mean routing weight) and how often it fires, its router read (``experts/reads``' ``router_*``, the
-router's margin over the experts' mean, by the plan's input side as a neuron's input read), its mean map's OV read
-(``ov_*``, by the plan's head side, with its copying score and what it suppresses), its drivers of output and of
-routing (``experts/drivers``), each list to 24 tokens, and its first 5 top contexts. The plan's choices were rated on
-neurons and heads; an expert's card borrows them until experts' reads are rated. Labels: ``fires``, ``routed`` and
-``writes``, into ``experts/labels``. ``check --side experts`` tests them as the heads' are, among experts with 4
-held-out firings: the firing test with ``fires`` and ``routed``, the writes judge with ``experts/firings``' ``out_R_z``
-(what the expert's own output promotes there).
+**Experts** (``--side experts``, a sparse model's): the card per expert shows its router read (``experts/reads``'
+``router_*``, the router's margin over the experts' mean, by the plan's input side as a neuron's input read), its mean
+map's OV read (``ov_*``, by the plan's head side, with its copying score and what it suppresses), its drivers of output
+and of routing (``experts/drivers``), each list to 24 tokens, and its first 5 top contexts; an expert the router never
+chooses says so and shows its weight reads alone. The plan's choices were rated on neurons and heads; an expert's card
+borrows them until experts' reads are rated. Labels: ``fires``, ``routed`` and ``writes``, into ``experts/labels``.
+``check --side experts`` tests them as the heads' are, among experts with 4 held-out firings: the firing test with
+``fires`` and ``routed``, the writes judge with ``experts/firings``' ``out_R_z`` (what the expert's own output promotes
+there).
 
-The prompts are ``scripts/prompts/<side>.md`` with ``scripts/prompts/<model>/<side>.md`` filled in. Stages (under ``data/labels/<model>/<side>/``;
+The prompts are ``scripts/prompts/<side>.md``, with the model's name and its worked examples
+(``scripts/prompts/<model>/<side>.md``, where it has them) filled in. Stages (under ``data/labels/<model>/<side>/``;
 nothing is sent to the API without an explicit stage):
 
 - ``cards``: ``cards/L<layer>.jsonl``, one card per neuron or head; ``--flipped``, only the neurons with a pole on SiLU's
@@ -81,7 +81,6 @@ nothing is sent to the API without an explicit stage):
 The API key comes from ``ANTHROPIC_API_KEY`` or ``~/.config/anthropic/api_key``.
 """
 import argparse
-import bisect
 import collections
 import json
 import os
@@ -134,10 +133,7 @@ MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,00
 SILENT = 0.05  # act_top under this: near-silent (§8, §13)
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
 HUB = 0.03  # a raw read's token in this share of the layer's top 64s is a hub (§7)
-INPUTS, WRITES = ("read_S", "read_S_z", "read_R", "read_R_z"), ("write_R", "write_R_z", "write_S", "write_S_z")
-VALUES, GATES = ("value_S", "value_S_z", "value_R", "value_R_z"), ("gate_S", "gate_S_z", "gate_R", "gate_R_z")
 SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
-SLICES = ("dclm", "zh", "code", "chat")
 READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z": "in·R z",
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
@@ -150,151 +146,49 @@ ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
 LEAD = re.compile(r"^(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|(?:is )?routed (?:for|to|on)) ",
                   re.IGNORECASE)
-# The reading plan, per model: by depth, (last layer, the read a card shows, the prompt's line on it), for the input
-# and the write side of a neuron, and of a head (its OV read); the layer from which a
-# peaked write gets its note (§5); its depths are `arch.PLANS`. A card shows one read a side: the one raters found
-# most coherent at that depth, blind to the lens (``checks/depth_reads.py``, two raters a model, 8-16 layers, findings
-# §8); the write read is the R-lens's everywhere, which also predicts steering (§3, §19). Where the input read is the
-# R-lens's but rarely names the contexts' tokens, the line says so: it can name a concept associated with what drives
-# the pole rather than the tokens it fires on. The head plans follow each model's census of head reads (§10, §11, §19).
-S_IN = "the literal tokens that drive the pole, at its position or a few before"
-S_Z_IN = ("the tokens that drive the pole, at its position or a few before, scored against the layer's other neurons: what "
-          "is specific to it, often a concept more than a token")
-R_ASSOC = ("what the model is getting ready to say when the pole is driven; here that often differs from the tokens it fires on "
-           "(an associated concept, a style or a script): take where it fires from the contexts")
-R_IN = "the concept around where the pole fires, and late often the word about to come next"
-W_EARLY = "what its push makes the model say; this early, steering follows the read less closely than later"
-W_MID = "what its push makes the model say"
-W_LATE = "often the next word it predicts"
-H_EARLY = "OV·S, the write's footprint (as if the attended token were there), is the better write read this early"
-H_MID = "OV·R, what reading a token makes the head say, is the write read"
-H_LATE = ("OV·R most often names what late heads copy, and 'seeks what it is about to say' tracks where they look: with a "
-          "negative copying score, copy suppression")
-# A gated head's (Qwen3.5) weight reads average its gate out, and the census finds its OV and QK reads naming what it
-# does at its firings barely above chance at every depth (findings §31), so one line holds everywhere
-H_GATED = ("OV·R, what reading a token makes the head say, is the write read, but it averages over the head's gate, "
-           "which sets what each channel passes at each position: in this model a head's OV and QK reads name what it "
-           "does at its firings barely more often than chance. Take the labels from the contexts, the drivers and the "
-           "attention scores, and lean on the OV read only where it agrees with them")
+# The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for a neuron's input and
+# write sides and a head's OV read. A card shows one read a side: the one raters found most coherent at that depth,
+# blind to the lens (``checks/depth_reads.py``, two raters a model, 8-16 layers, findings §8); the write read is the
+# R-lens's everywhere, which also predicts steering (§3, §19). A gated head's (Qwen3.5) weight reads average its gate
+# out and name what it does at its firings barely above chance at every depth (§31): its card shows OV·R throughout.
 
 
 def reading_plan(model_id: str) -> dict | None:
-    """The model's reading plan as the prompts use it, from its depths (``arch.PLANS``): by depth, (last layer, the
-    read a card shows, the prompt's line on it) for the input side, the write side and the heads (their OV read), and the
-    layer from which a peaked write gets its note. None for a model without a plan."""
+    """The model's reading plan as the cards use it: by depth, (last layer, the read a card shows) for the input side,
+    the write side and the heads (their OV read). None for a model without a plan."""
     p = arch.plan(model_id)
     if p is None:
         return None
     last = p.layers - 1
-    s_line = S_Z_IN if p.s_read.endswith("_z") else S_IN
-    ins = (([(p.s_last, p.s_read, s_line)] if p.s_last >= 0 else [])
-           + ([(p.assoc_last, "read_R", R_ASSOC)] if p.assoc_last > p.s_last else []) + [(last, "read_R", R_IN)])
-    outs = (([(p.write_edge - 1, "write_R", W_EARLY_OF.get(NAME, W_EARLY))] if p.write_edge > 0 else [])
-            + [(p.late - 1, "write_R", W_MID), (last, "write_R", W_LATE_OF.get(NAME, W_LATE))])
-    heads = [(p.heads_early, p.heads_early_read, H_EARLY_OF.get(NAME, H_EARLY)), (p.heads_late - 1, "ov_R", H_MID),
-             (last, "ov_R", H_LATE)]
-    if any(lay.gated for lay in arch.layout(model_id)):
-        heads = [(last, "ov_R", H_GATED)]
-    elif NAME == "qwen3-8b":  # finer head lines, at its S-lens input edge and its next-word edge
-        heads = [(p.s_last, "ov_S", H_EARLY + ", and the QK reads track real attention best at layer 0"),
-                 (p.heads_early, "ov_S", "OV·S is still the better write read, though OV·R carries signal from about layer 4"),
-                 (p.late - 1, "ov_R", H_MID + "; under the head's average query the QK reads say little about these heads"),
-                 (p.heads_late - 1, "ov_R", H_MID + "; some heads already seek what they are about to say"),
-                 (last, "ov_R", "late heads often attend to what they copy; " + H_LATE)]
-    return {"in": ins, "out": outs, "heads": heads, "late": p.late, "plan": p}
+    heads = ([(last, "ov_R")] if any(lay.gated for lay in arch.layout(model_id))
+             else [(p.heads_early, p.heads_early_read), (last, "ov_R")])
+    return {"in": ([(p.s_last, p.s_read)] if p.s_last >= 0 else []) + [(last, "read_R")], "out": [(last, "write_R")],
+            "heads": heads, "plan": p}
 
 
-W_EARLY_OF = dict.fromkeys(("gemma-4-12b", "gemma-4-12b-it"), "what its push would make the model say; at these layers a "
-                           "push at its natural size barely moves the output, and steering doesn't follow the read")
-# Gemma 4 12B IT's late writes name the token after their firings for a tenth of poles at most, its base's for a quarter
-# or more under the same lens (findings §32)
-W_LATE_OF = {"gemma-4-12b-it": "what its push makes the model say; in this model that is seldom the word right after its "
-                               "firings, so a writes label names the read's theme rather than a next word"}
-H_EARLY_OF = dict.fromkeys(("gemma-4-12b", "gemma-4-12b-it"), "early heads often attend by token identity or position: the "
-                           "pattern scores and the contexts show it best")
 PLAN = reading_plan(MODEL)  # None for a model without a reading plan: its cards are refused
 BANDS = tuple(arch.bands(MODEL)) if PLAN else ()  # the head check's bands (arch.depth_bands)
 CHECK_PER_BAND = 20
 CHECK_SHOWN = 4  # held-out firings per head in a firing check
 
 
-def at_depth(side: str, layer: int):
-    """The read (for heads, the OV reads) a card shows at this depth, and the prompt's line on it."""
-    return next((reads, line) for last, reads, line in PLAN[side] if layer <= last)
+def at_depth(side: str, layer: int) -> str:
+    """The read (for heads, the OV read) a card shows at this depth."""
+    return next(read for last, read in PLAN[side] if layer <= last)
 
 
 # An expert's card reads its router as a neuron's input is read and its mean map as a head's OV map, by the same depths
 # (``arch.PLANS``), until experts' reads get a rating of their own.
 ROUTER = {"read_S": "router_S", "read_S_z": "router_S_z", "read_R": "router_R", "read_R_z": "router_R_z"}
-X_S = "the tokens that make the router choose the expert, at its position or a few before"
-X_R = "the concept around where the router chooses it, and late often the word about to come next"
-X_OV_S = "OV·S, its write's footprint (as if the token it reads were there), is the better write read this early"
-X_OV_R = "OV·R, what reading a token makes the expert say, is the write read"
-# An attention neuron's value and gate reads switch lens at the plan's attention-neuron edge (``arch.attn_reads``; rated
-# blind as the neurons' were, findings §31), and from the motor band its card shows both value reads.
-V_IN = ("the tokens whose value drives the channel, at the positions the head reads in a gated attention layer and held "
-        "over a few positions in a Gated DeltaNet layer (whose value reads name the drivers less often)")
-V_R = "what the model was getting ready to say at the positions whose value the channel carries: the concept it brings forward"
-V_LATE = ("a late value often carries a token to copy, which value·S names by its form (a letter, a "
-          "symbol, a number), while value·R names a concept brought forward; where one of the two is noise, go by the other")
-G_IN = "the tokens at the firing position that open the channel's gate"
-G_R = ("what the model is getting ready to say at the firing position when the channel's gate opens (a modal, a purpose, "
-       "a source); in a gated attention layer past mid-depth this read rarely names anything, since a head's gates there "
-       "open and shut together: lean on the contexts")
-ATTN_LINES = {("value_S",): V_IN, ("value_R",): V_R, ("value_R", "value_S"): V_LATE, ("gate_S",): G_IN, ("gate_R",): G_R}
-
-
-def depth_table(side: str) -> str:
-    """The prompt's guide to the reads by depth, from the plan: what the card shows at each depth and how far it goes."""
-    def spans(plan):
-        first = 0
-        for last, reads, line in plan:
-            yield (f"layer {first}" if first == last else f"layers {first}-{last}"), reads, line
-            first = last + 1
-    if side == "heads":
-        return "\n".join(f"- {span}: {line}." for span, _, line in spans(PLAN["heads"]))
-    if side == "experts":
-        def merged(plan, name):  # adjacent depths that show the same read say the same thing
-            out = []
-            for last, read, _ in plan:
-                if out and name(out[-1][1]) == name(read):
-                    out[-1] = (last, read, None)
-                else:
-                    out.append((last, read, None))
-            return out
-        router = "\n".join(f"- {span}, {READ[ROUTER[r]]}: {X_S if lens(r) == 'S' else X_R}."
-                           for span, r, _ in spans(merged(PLAN["in"], lambda r: ROUTER[r])))
-        ov = "\n".join(f"- {span}: {X_OV_S if r == 'ov_S' else X_OV_R}." for span, r, _ in spans(merged(PLAN["heads"], str)))
-        return f"The router read on each card, by depth:\n{router}\n\nThe OV read on each card, by depth:\n{ov}"
-    writes = "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"]))
-    if side == "attn":
-        p = PLAN["plan"]
-
-        def runs(part):  # consecutive layers whose cards show the same reads on this part
-            out = []
-            for L in range(p.layers):
-                key = tuple(arch.attn_reads(p, L)[part])
-                if out and out[-1][2] == key:
-                    out[-1][1] = L
-                else:
-                    out.append([L, L, key])
-            return "\n".join(f"- {f'layer {a}' if a == b else f'layers {a}-{b}'}, {' and '.join(READ[x] for x in k)}: "
-                             f"{ATTN_LINES[k]}." for a, b, k in out)
-        return (f"The value read on each card, by depth:\n{runs('value')}\n\nThe gate read (once per card, shared by both "
-                f"poles), by depth:\n{runs('gate')}\n\nThe write read on each card, by depth:\n{writes}")
-    return ("The input read on each card, by depth:\n" + "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["in"]))
-            + "\n\nThe write read on each card, by depth:\n"
-            + "\n".join(f"- {span}, {READ[r]}: {line}." for span, r, line in spans(PLAN["out"])))
 
 
 def system_prompt(side: str) -> str:
-    """The shared prompt with the model's parts filled in: its own file (``PROMPT``) up to ``## Worked examples`` says
-    what the model is, the rest is its worked examples; the depth guide comes from its plan."""
+    """The side's prompt (``TEMPLATE``) with the model's name and its worked examples (``PROMPT``, where it has them)."""
     if PLAN is None:
         raise SystemExit(f"no reading plan for {NAME} in arch.PLANS")
-    about, mark, examples = PROMPT[side].read_text().partition("## Worked examples")
-    return (TEMPLATE[side].read_text().replace("{about}", about.strip()).replace("{depths}", depth_table(side))
-            .replace("{examples}", (mark + examples).strip()))
+    examples = PROMPT[side].read_text().strip() if PROMPT[side].exists() else ""
+    text = TEMPLATE[side].read_text().replace("{model}", MODEL.split("/")[-1]).replace("{examples}", examples)
+    return re.sub(r"\n{3,}", "\n\n", text)
 
 
 def stem(t: str) -> str:
@@ -327,16 +221,37 @@ def grouped(tokens: list[str], skip=()) -> tuple[str, set]:
     return " ‖ ".join(" | ".join(x) for x in tiers if x), set(count)
 
 
-def lens(read: str) -> str:
-    return "S" if "_S" in read else "R"
+def hubs(t: pa.Table, reads: list[str]) -> dict:
+    """Each raw read's hub tokens, in ``HUB`` of the layer's top lists or more (§7); a z read has none."""
+    hub = {}
+    for b in reads:
+        c = collections.Counter()
+        for ids in t.column(b + "_ids").to_pylist():
+            c.update(set(ids))
+        hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= HUB}
+    return hub
 
 
-def firing_line(r: dict) -> str:
-    """How often the pole fires, and the corpus slices where it fires at least twice as often or under half as often."""
-    rate = r["rate"]
-    odd = [f"{s} {r[f'rate_{s}'] / rate:.2g}×" for s in SLICES
-           if rate > 0 and (r[f"rate_{s}"] >= 2 * rate or r[f"rate_{s}"] <= rate / 2)]
-    return f"- fires at {rate:.1e} of positions" + (f"; {', '.join(odd)}" if odd else "")
+def context_lines(contexts: str, silent: bool = False) -> list[str]:
+    if silent:
+        return ["- no contexts: it barely fires"]
+    return [f"- context: {c}" for c in str(contexts).split(" ‖ ")[:N_CONTEXTS] if c]
+
+
+def shared(a: set, b: set) -> list[str]:
+    sh = a & b
+    return ["shared by both sides: " + " | ".join(sorted(sh)[:16])] if sh else []
+
+
+# A layer's kind of attention, in a card's heading where the model has more than one: Gemma 4's layers alternate
+# sliding-window and global attention (design.md); Qwen3.5's are Gated DeltaNet with a gated global layer every fourth.
+KIND = {"sliding_attention": "sliding-window attention", "full_attention": "global attention",
+        "linear_attention": "Gated DeltaNet"}
+
+
+def kinds() -> list[str]:
+    lay = arch.layout(MODEL)
+    return [f" ({KIND.get(x.kind, x.kind)})" if len({y.kind for y in lay}) > 1 else "" for x in lay]
 
 
 def cards_layer(layer: int, flipped: bool = False) -> int:
@@ -351,20 +266,11 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
             cache[i] = t if t.strip() else repr(t)
         return cache[i]
 
-    (main_in, _), (main_out, _) = at_depth("in", layer), at_depth("out", layer)
-    other = {main_in: [b for b in INPUTS if lens(b) != lens(main_in)], main_out: [b for b in WRITES if lens(b) != lens(main_out)]}
-    used = [main_in, main_out, *other[main_in], *other[main_out]]
+    reads = [at_depth("in", layer), at_depth("out", layer)]
     t = load_layer(layer)
     f = t.num_rows // 2  # rows: the + poles of neurons 0..f-1, then the − poles
-    hub = {}
-    for b in used:
-        c = collections.Counter()
-        for ids in t.column(b + "_ids").to_pylist():
-            c.update(set(ids))
-        hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= HUB}
-    kurt = sorted(t.column("vocab_kurt").to_pylist())
-    keep = ["vocab_skew", "vocab_kurt", "act_top", "rate", *(f"rate_{s}" for s in SLICES), "contexts"] + [b + "_ids" for b in used]
-    rows = t.select(keep).to_pylist()
+    hub = hubs(t, reads)
+    rows = t.select(["act_top", "contexts"] + [b + "_ids" for b in reads]).to_pylist()
     lobe = t.column("neg_lobe").to_pylist()
     with open(OUT["neurons"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
@@ -373,42 +279,24 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
             lines = [f"## layer {layer}, neuron {n}"]
             for pole, r, partner, on_lobe in ((1, rows[n], rows[f + n], lobe[n]), (-1, rows[f + n], rows[n], lobe[f + n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
+                # a faint shadow of the other pole (§7): its input read would name what that pole fires on
                 shadow = on_lobe > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
-                toks = {b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]] for b in used}
-                stems = {b: {stem(x) for x in toks[b]} - {""} for b in used}
-                if shadow:
-                    lines.append(f"This pole fires on the activation's negative lobe, a faint shadow of the {'−' if pole > 0 else '+'} pole: "
-                                 "its input reads would name what that pole fires on, so the card leaves them out.")
-                for b in ([main_out] if shadow else [main_in, main_out]):
+                toks = {b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]] for b in reads}
+                stems = {b: {stem(x) for x in toks[b]} - {""} for b in reads}
+                for b in reads[shadow:]:
                     lines.append(f"{READ[b]}: " + (grouped(toks[b][:SHOW])[0] or "(only the layer's hub tokens)"))
-                for b in ([main_out] if shadow else [main_in, main_out]):
-                    sh = stems[b] & set().union(*(stems[c] for c in other[b]))
-                    if sh:
-                        lines.append(f"{READ[other[b][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
-                sh = set() if shadow else stems[main_in] & stems[main_out]
-                if sh:
-                    lines.append("shared by both sides: " + " | ".join(sorted(sh)[:16]))
-                if layer >= PLAN["late"] and bisect.bisect_left(kurt, r["vocab_kurt"]) >= 0.9 * len(kurt):
-                    lines.append("write shape: peaked, " + ("a next-word predictor" if r["vocab_skew"] > 0
-                                                           else "its bottom tokens may be the next word it suppresses"))
-                lines.append(firing_line(r))
-                if r["act_top"] < SILENT:
-                    lines.append("- near-silent: no top context recorded")
-                else:
-                    lines += [f"  - context: {c}" for c in str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+                lines += [] if shadow else shared(stems[reads[0]], stems[reads[1]])
+                lines += context_lines(r["contexts"], r["act_top"] < SILENT)
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
 
 
-KIND = {"full_attention": "a gated attention layer", "linear_attention": "a Gated DeltaNet layer"}
-
-
 def cards_attn_layer(layer: int) -> int:
     """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles), then per pole its
-    value read (two from the motor band), its write read, the other lens's agreement, the firing line and the top
-    contexts, as a neuron's card; the reads are the plan's at this depth (``arch.attn_reads``). A pole on the DeltaNet
-    gate's negative lobe (its ``silu``) that is a faint shadow of its partner loses its value read, as a neuron's shadow
-    loses its input read."""
+    value read (two from the motor band), its write read, the tokens both sides share and the top contexts, as a
+    neuron's card; the reads are the plan's at this depth (``arch.attn_reads``). A pole on the DeltaNet gate's negative
+    lobe (its ``silu``) that is a faint shadow of its partner loses its value read, as a neuron's shadow loses its input
+    read."""
     tok = tokenizer()
     cache = {}
 
@@ -418,84 +306,33 @@ def cards_attn_layer(layer: int) -> int:
             cache[i] = t if t.strip() else repr(t)
         return cache[i]
 
-    main_out, _ = at_depth("out", layer)
+    out = at_depth("out", layer)
     reads = arch.attn_reads(PLAN["plan"], layer)
     values, gate = reads["value"], reads["gate"][0]
-    flip = {"S": "R", "R": "S"}
-    # the other lens's reads (raw, then z), less any the card shows itself
-    other = {b: [c for c in (f"{b[:-1]}{flip[b[-1]]}", f"{b[:-1]}{flip[b[-1]]}_z") if c not in values]
-             for b in [*values, gate]}
-    other[main_out] = [b for b in WRITES if lens(b) != lens(main_out)]
-    used = list(dict.fromkeys([*values, gate, main_out, *(c for b in [*values, gate, main_out] for c in other[b])]))
+    used = [*values, gate, out]
     t = load_layer(layer, site="attn")
     f = t.num_rows // 2
-    hub = {}
-    for b in used:
-        c = collections.Counter()
-        for ids in t.column(b + "_ids").to_pylist():
-            c.update(set(ids))
-        hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= HUB}
-    kurt = sorted(t.column("vocab_kurt").to_pylist())
+    hub = hubs(t, used)
     ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
-    keep = ["head", "channel", "vocab_skew", "vocab_kurt", "act_top", "neg_lobe", "rate", *(f"rate_{s}" for s in SLICES),
-            ctx] + [b + "_ids" for b in used]
-    rows = t.select(keep).to_pylist()
-    kind = KIND.get(arch.layout(MODEL)[layer].kind)
+    rows = t.select(["act_top", "neg_lobe", ctx] + [b + "_ids" for b in used]).to_pylist()
+    kind = kinds()[layer]
     with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0 = rows[n]
             toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
             stems = lambda r, b: {stem(x) for x in toks(r, b)} - {""}
             shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
-                else "(empty: the channel's value row is zero, so this read names nothing; take where it fires from the contexts)"
-            lines = [f"## layer {layer}, attention neuron {n} (head {r0['head']}, channel {r0['channel']})"]
-            if kind:
-                lines.append(f"- {kind}")
-            lines.append(f"{READ[gate]} (both poles): " + shown(r0, gate))
-            sh = stems(r0, gate) & set().union(*(stems(r0, c) for c in other[gate]))
-            if sh:
-                lines.append(f"{READ[other[gate][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
+                else "(empty: the channel's value row is zero)"
+            lines = [f"## layer {layer}, attention neuron {n}{kind}", f"{READ[gate]} (both poles): " + shown(r0, gate)]
             for pole, r, partner in ((1, rows[n], rows[f + n]), (-1, rows[f + n], rows[n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
-                if shadow:
-                    lines.append(f"This pole fires on the gate's negative lobe, a faint shadow of the {'−' if pole > 0 else '+'} "
-                                 "pole: its value read would name what that pole fires on, so the card leaves it out.")
-                sides = [main_out] if shadow else [*values, main_out]
-                for b in sides:
+                for b in ([out] if shadow else [*values, out]):
                     lines.append(f"{READ[b]}: " + shown(r, b))
-                for b in sides:
-                    sh = stems(r, b) & set().union(*(stems(r, c) for c in other[b]))
-                    if sh:
-                        lines.append(f"{READ[other[b][0]]} agrees on: " + " | ".join(sorted(sh)[:16]))
-                ins = set() if shadow else stems(r0, gate).union(*(stems(r, b) for b in values))
-                sh = ins & stems(r, main_out)
-                if sh:
-                    lines.append("shared by both sides: " + " | ".join(sorted(sh)[:16]))
-                if layer >= PLAN["late"] and bisect.bisect_left(kurt, r["vocab_kurt"]) >= 0.9 * len(kurt):
-                    lines.append("write shape: peaked, " + ("a next-word predictor" if r["vocab_skew"] > 0
-                                                           else "its bottom tokens may be the next word it suppresses"))
-                lines.append(firing_line(r))
-                if r["act_top"] < SILENT:
-                    lines.append("- near-silent: no top context recorded")
-                else:
-                    lines += [f"  - context: {c}" for c in str(r[ctx]).split(" ‖ ")[:N_CONTEXTS] if c]
+                lines += [] if shadow else shared(stems(r0, gate).union(*(stems(r, b) for b in values)), stems(r, out))
+                lines += context_lines(r[ctx], r["act_top"] < SILENT)
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
-
-
-def head_plan(layer: int) -> tuple[list[str], str]:
-    """The OV reads shown at this depth, primary first, with a line on what to trust."""
-    return at_depth("heads", layer)
-
-
-# Gemma 4's layers alternate sliding-window and global attention (design.md); Qwen3.5's are Gated DeltaNet with a gated
-# global layer every fourth, and a DeltaNet head's figures read its mixing matrix (06_activations.py); Qwen3-8B's are
-# all global.
-SPAN = {"sliding_attention": "a sliding-window layer (1,024 tokens)", "full_attention": "a global layer",
-        "linear_attention": ("a Gated DeltaNet layer: a running memory written a token at a time; its attention figures "
-                             "read how much each earlier position's value makes up the output, and the value also takes "
-                             "in up to three positions before it")}
 
 
 def head_cards() -> None:
@@ -514,30 +351,23 @@ def head_cards() -> None:
     def tokens(r: dict, name: str) -> str:
         return grouped([dec(i) for i in r[f"{name}_ids"] if i >= 0][:SHOW])[0]
 
-    layout = arch.layout(MODEL)
-    mixed = len({x.kind for x in layout}) > 1
+    kind = kinds()
 
     (OUT["heads"] / "cards").mkdir(parents=True, exist_ok=True)
     by_layer = collections.defaultdict(list)
     for r in rows:
         layer, h = r["layer"], r["head"]
-        ov, _ = head_plan(layer)
-        span = SPAN.get(layout[layer].kind) if mixed else None  # said only where a model has both kinds of layer
-        lines = [f"## layer {layer}, attention head {h}"] + ([f"- {span}"] if span else []) + [
+        ov = at_depth("heads", layer)
+        lines = [f"## layer {layer}, attention head {h}{kind[layer]}",
                  (f"- attention: sink {r['sink']:.2f}, previous token {r['prev']:.2f}, self {r['self']:.2f}, "
                   f"induction {r['induction']:.2f}, duplicate {r['duplicate']:.2f}"),
-                 f"- fires at {100 * r['rate']:.2g}% of positions",
                  f"- {'OV·R' if ov == 'ov_R' else 'OV·S'}, copying score {r[f'{ov}_copy']:+.2f}",
                  f"  - copies most: {tokens(r, ov)}",
                  f"  - suppresses most: {tokens(r, f'{ov}_neg')}",
                  f"- QK·S: {tokens(r, 'qk_S')}",
-                 f"- self-seeking, median z {r['qk_self_S']:+.2f}: {tokens(r, 'qk_self_S')}"]
-        if layer:  # no R-lens input at L0
-            lines.append(f"- seeks what it is about to say, median z {r['qk_self_R']:+.2f}: {tokens(r, 'qk_self_R')}")
-        lines.append(f"- attends to what it copies: {r['qk_ov_rho']:+.2f}")
-        lines.append(f"- drivers as the query: {tokens(r, 'drivers')}")
-        lines.append(f"- drivers as the key: {tokens(r, 'keys')}")
-        lines += [f"  - context: {c}" for c in str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+                 f"- drivers as the query: {tokens(r, 'drivers')}",
+                 f"- drivers as the key: {tokens(r, 'keys')}",
+                 *context_lines(r["contexts"])]
         by_layer[layer].append({"layer": layer, "unit": h, "card": "\n".join(lines)})
     for layer, cs in by_layer.items():
         with open(OUT["heads"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
@@ -566,21 +396,17 @@ def expert_cards() -> None:
     by_layer = collections.defaultdict(list)
     for r in rows:
         layer, e = r["layer"], r["expert"]
-        router, ov = ROUTER[at_depth("in", layer)[0]], head_plan(layer)[0]
-        lines = [f"## layer {layer}, expert {e}",
-                 f"- routed to at {r['routed']:.1e} of positions, mean routing weight {r['weight']:.2f}"]
+        router, ov = ROUTER[at_depth("in", layer)], at_depth("heads", layer)
+        lines = [f"## layer {layer}, expert {e}"]
         if r["routed"] == 0:
             lines.append("- never routed to in the corpus: only its weights are read")
-        else:
-            lines.append(firing_line(r))
         lines += [f"- {READ[router]}: {tokens(r, router)}",
                   f"- {'OV·R' if ov == 'ov_R' else 'OV·S'}, copying score {r[f'{ov}_copy']:+.2f}",
                   f"  - copies most: {tokens(r, ov)}",
                   f"  - suppresses most: {tokens(r, f'{ov}_neg')}"]
         if r["routed"] > 0:
             lines += [f"- drivers of its output: {tokens(r, 'drivers')}",
-                      f"- drivers of its routing: {tokens(r, 'routes')}"]
-            lines += [f"  - context: {c}" for c in str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+                      f"- drivers of its routing: {tokens(r, 'routes')}", *context_lines(r["contexts"])]
         by_layer[layer].append({"layer": layer, "unit": e, "card": "\n".join(lines)})
     for layer, cs in by_layer.items():
         with open(OUT["experts"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:

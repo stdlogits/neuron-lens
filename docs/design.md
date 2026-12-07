@@ -253,7 +253,7 @@ its vector for the R-lens (below), and `norm` the final RMSNorm with its weight 
   `neg_lobe` past a half) reads the up row alone, `∓b̂` (`neurons.read_rows`): SiLU is nearly flat there, so the activation
   follows `up`, and which way of the gate raises it varies from pole to pole. Its `read_*` and in-edges follow; `cos_write_gate` and
   `cos_write_up` take each row on the side its firings sit (§7). A pole on the negative lobe under a quarter of its partner's `act_top` is
-  a faint shadow of it, and its label card says so (`10_labels.py`).
+  a faint shadow of it, and its label card leaves out its input read (`10_labels.py`).
 - **Layer-contrastive reads** (`_z`) z-score each token's score across the layer's poles (S-lens rows
   as unit vectors), which removes hub tokens. Raw `read_S` keeps literal tokens early; `read_S_z`
   gives concepts later but loses the literal peak token.
@@ -426,11 +426,12 @@ the unit: a value edge names the pole it pushes, and a gate edge has pole 0 (it 
 
 `10_labels.py` writes an evidence card per neuron (both poles) or per head and has Claude Haiku 5.5 label each through
 the Message Batches API: where the unit fires, what it writes when amplified (and for heads, what it attends to), each
-with a confidence. A pole's card shows how often it fires and which slices it favours, the one input read and one write
-read its model's reading plan names for its depth (24 tokens each, without strengths), and its first 5 top contexts; a
-head's card its attention patterns, the plan's OV read, its QK reads, its drivers and contexts. Each model has its own
-prompt with worked examples (`scripts/prompts/<model>/`). Labels are soft: weighted, with a confidence, naming the
-evidence they rest on.
+with a confidence. A pole's card shows the one input read and one write read its model's reading plan names for its
+depth (24 tokens each, without strengths), the tokens the two share, and its first 5 top contexts; a head's card its
+attention patterns, the plan's OV read, its QK read, its drivers and contexts. Nothing else goes on a card, and the prompt
+says what each part is without saying how to weigh it: the labeller is left to read the evidence itself. One prompt
+serves every model, with the model's worked examples (`scripts/prompts/<model>/`). Labels are soft: weighted, with a
+confidence.
 
 **Cards stay leak-free.** Scoring uses a unit's top documents past the first 5 (`N_CONTEXTS`), so nothing on a card may
 summarize them: no peak-token counts or agreement shares over all top documents, no ablation in top contexts. Scoring
