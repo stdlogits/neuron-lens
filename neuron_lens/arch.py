@@ -431,9 +431,10 @@ class Plan:
     for over 10% of poles (the same rule puts Qwen3-8B's at L23, two layers after the edge above). OLMo 3's head edges
     follow its census of head reads; Qwen3.5's are the Qwen3 ladder's at the same relative depth, and its census of
     heads finds their weight reads weak at every depth (§31), so its cards take one head line throughout.
-    Attention neurons (§31) take the input read's edge for both their reads, rated the same way (``checks/depth_reads.py
-    --site attn``, Qwen3.5-0.8B and 2B): the value's and the gate's S read through ``s_last``, their R read after, the
-    gate at every depth (``attn_reads``); from ``late`` a card shows the value's S read beside its R read, since a late
+    Attention neurons (§31) take an input edge of their own for both their reads, rated the same way
+    (``checks/depth_reads.py --site attn``): the value's and the gate's S read through ``attn_s_last``, the neurons'
+    ``s_last`` unless their rating puts it elsewhere (Qwen3.5-0.8B's and 2B's agree with their neurons', the 4B's comes
+    three layers earlier), their R read after, the gate at every depth (``attn_reads``); from ``late`` a card shows the value's S read beside its R read, since a late
     value often carries a token to copy, whose form the S-lens names. ``10_labels.py`` writes the lines; the depth bands
     (``bands``) and the site's are cut from the same edges."""
     layers: int
@@ -445,6 +446,7 @@ class Plan:
     heads_late: int  # the late heads' line from this layer
     s_read: str = "read_S"  # the S-lens input read: plain, or its z read (Qwen3-4B)
     heads_early_read: str = "ov_S"
+    attn_s_last: int | None = None  # attention neurons' value and gate S reads through this layer (None: ``s_last``)
 
 
 PLANS = {
@@ -469,6 +471,14 @@ PLANS = {
     # level with or ahead of their R read through L7 (value 1.50 against 1.12 there), the R read ahead from L9 (value
     # 1.31 against 0.88, gate 1.25 against 0.75)
     "qwen3.5-0.8b": Plan(24, s_last=8, assoc_last=15, write_edge=0, late=14, heads_early=3, heads_late=17),
+    # rated (Claude and Gemini, 16 layers, Pearson 0.89): read_S the more coherent through L4 (0.69-0.94 against
+    # 0.44-0.69) and level with read_R at L6-L7, where the census names peak tokens with read_S for 31% of poles against
+    # 5%; read_R from L8 (0.50-1.44 against 0.06-0.81). read_R agrees with the contexts for 19-50% of poles through L22
+    # and 69% at L24, so its association line runs to L22 and motor (from L20) holds. write_R over 10% from L20 (0.04,
+    # 0.06, 0.17 at L18-L20). Head edges at the Qwen3 ladder's relative depth. Attention neurons (Claude and Gemini, 12
+    # layers, Pearson 0.85) switch earlier than its neurons: value_S and gate_S ahead at L1 (0.69 and 1.31 against 0.38
+    # and 0.56), level or behind at L3, value_R ahead from L5 (0.62-1.06 against 0.06-0.50 at L5-L7), gate_R from L3
+    "qwen3.5-4b": Plan(32, s_last=7, assoc_last=22, write_edge=0, late=20, heads_early=3, heads_late=23, attn_s_last=4),
     # rated (Claude and Gemini, 16 layers): read_S the more coherent at L0, L7 and L9 (0.44-0.56 against 0.12-0.31), read_R
     # at L3 and from L11, and the census names peak tokens with read_S at L0-L2 and L10 (0.49 against 0.04); read_R agrees
     # with the contexts for 0-50% of poles through L27 and 69-75% at L31-L36. Its write and next-word edges are its base's,
@@ -497,9 +507,9 @@ def plan(model_id: str) -> Plan | None:
 
 def attn_reads(p: Plan, layer: int) -> dict[str, list[str]]:
     """An attention neuron card's input reads at ``layer`` under plan ``p`` (§31): ``value``, the S-lens's through
-    ``s_last`` and the R-lens's after, from ``late`` with the S read beside it; ``gate``, the value's first lens (L0 has
-    no R read)."""
-    s = layer <= p.s_last or layer == 0
+    ``attn_s_last`` and the R-lens's after, from ``late`` with the S read beside it; ``gate``, the value's first lens (L0
+    has no R read)."""
+    s = layer <= (p.s_last if p.attn_s_last is None else p.attn_s_last) or layer == 0
     return {"value": ["value_S"] if s else ["value_R", "value_S"] if layer >= p.late else ["value_R"],
             "gate": ["gate_S" if s else "gate_R"]}
 

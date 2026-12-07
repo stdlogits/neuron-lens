@@ -670,9 +670,14 @@ def plan_text(m: str) -> str:
     inp += f", which often names an associated concept through L{p.assoc_last}"
     write = ("the write read is `write_R` at every depth" + (f", which steering follows less closely before L{p.write_edge}"
                                                              if p.write_edge else "") + f"; from L{p.late} writes often name the next word")
+    gated = any(lay.gated for lay in arch.layout(m))
+    if gated:
+        a = p.s_last if p.attn_s_last is None else p.attn_s_last
+        write += (f"; an attention neuron's value and gate are read through the S-lens through L{a} and the R-lens after, "
+                  f"the value's S read beside its R read from L{p.late}")
     heads = ("a head's weight reads average its gate out and name what it does at its firings barely above chance "
              "(findings §31), so its labels rest on its contexts, drivers and attention scores"
-             if any(lay.gated for lay in arch.layout(m)) else
+             if gated else
              f"a head's output reads with `{p.heads_early_read}` through L{p.heads_early} and `ov_R` after, and from "
              f"L{p.heads_late} its query reads what its position is about to say (`qk_self_R`)")
     return f"{inp}; {write}; {heads}"

@@ -19,7 +19,7 @@ prices with thinking on (effort low), checked blind on 100 poles (``checks/haiku
 **Attention neurons** (``--side attn``, a model with gated attention: Qwen3.5; findings §31): the card per channel
 shows the channel's gate read once (it is the same for both poles), then for each pole its value read, its write read
 (as a neuron's), the other lens's agreement, the tokens both sides share, the firing line and its first 5 top contexts.
-The value and the gate are read through the S-lens through the plan's input edge and the R-lens after, and from the
+The value and the gate are read through the S-lens through the plan's attention-neuron edge and the R-lens after, and from the
 motor band the card shows both value reads (``arch.attn_reads``: rated blind as the neurons' plans were, §31). A pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its
 value read, as a neuron's shadow loses its input read. Labels: ``fires`` and ``writes``, as a neuron pole's, into
 ``attn_neurons/labels``. The prompt is ``scripts/prompts/attn_neurons.md`` with the model's own file.
@@ -230,8 +230,8 @@ X_S = "the tokens that make the router choose the expert, at its position or a f
 X_R = "the concept around where the router chooses it, and late often the word about to come next"
 X_OV_S = "OV·S, its write's footprint (as if the token it reads were there), is the better write read this early"
 X_OV_R = "OV·R, what reading a token makes the expert say, is the write read"
-# An attention neuron's value and gate reads switch lens at the input read's edge (``arch.attn_reads``; rated blind as the
-# neurons' were, findings §31), and from the motor band its card shows both value reads.
+# An attention neuron's value and gate reads switch lens at the plan's attention-neuron edge (``arch.attn_reads``; rated
+# blind as the neurons' were, findings §31), and from the motor band its card shows both value reads.
 V_IN = ("the tokens whose value drives the channel, at the positions the head reads in a gated attention layer and held "
         "over a few positions in a Gated DeltaNet layer (whose value reads name the drivers less often)")
 V_R = "what the model was getting ready to say at the positions whose value the channel carries: the concept it brings forward"
