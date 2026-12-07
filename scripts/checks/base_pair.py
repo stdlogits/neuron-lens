@@ -1,6 +1,7 @@
-"""A base model against its post-trained sibling, unit by unit (findings §32): whether post-training keeps what each
-neuron is, which decides whether the base can take its sibling's labels (``10_labels.py inherit``). Post-training keeps
-the indices, so the pair is neuron n against neuron n.
+"""A model against the sibling whose labels it would take, unit by unit (findings §32): a base against its post-trained
+sibling, or one of OLMo 3's checkpoints against its Instruct. Whether training keeps what each neuron is decides whether
+the model can take its sibling's labels (``10_labels.py inherit``). Training keeps the indices, so the pair is neuron n
+against neuron n; BASE is the model that would inherit, POST the labelled one.
 
 - ``acts``: the Pearson r of MLP activations (``down_proj``'s input, from position 1) between the two models, neuron n
   against neuron n, over the first full 256-token rows of the dclm, zh and code activation slices (a third each); and
@@ -13,7 +14,7 @@ the indices, so the pair is neuron n against neuron n.
 
     python scripts/checks/base_pair.py BASE POST [--parts acts,weights] [--docs 96] [--device cpu] [--threads 16]
 
-Writes ``data/summary/base_pair_<post>.{json,log}``; each part replaces its own key and log section.
+Writes ``data/summary/base_pair_<base>.{json,log}``; each part replaces its own key and log section.
 """
 import argparse
 import json
@@ -137,7 +138,7 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=8)
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
-    out = SUMMARY / f"base_pair_{arch.stem(args.post)}.json"
+    out = SUMMARY / f"base_pair_{arch.stem(args.base)}.json"
     res = json.loads(out.read_text()) if out.exists() else {}
     res |= {"base": args.base, "post": args.post}
     logs = res.pop("_log", {})
