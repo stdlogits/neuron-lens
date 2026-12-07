@@ -305,17 +305,17 @@ every third layer, against the agreement of one fit's even and odd halves (two l
   to 0.185). This is consistent with a DeltaNet head's decaying state, which forgets within a short window, against
   softmax attention, which can reach any earlier token, so its averaged pattern keeps spreading as documents lengthen.
 - **Steering barely separates the two lengths, and where it does it favours the longer documents early**
-  (`data/summary/causal_lens_qwen3.5-{0.8b,2b}.log`). The 0.8B's and the 2B's catalogs, read again through their
+  (`data/summary/causal_lens_qwen3.5-{0.8b,2b,4b}.log`). The 0.8B's, 2B's and 4B's catalogs, read again through their
   128-token lenses, score steering (§3) on the same poles and contexts as the 512-token catalogs: the logit lens's
   scores match to the digit. From L4 on, the lens of record's median correlation with the steered change moves by less
-  than 0.02 in both. At L0-L3 it is lower at 128 tokens in both, by up to 0.02 at 1× and 0.04 at 4× in the 0.8B (L0,
-  0.40 to 0.36), and 0.04 and 0.06 in the 2B (L0 at 4×, 0.36 to 0.30). The share of poles whose write read predicts the
-  steering moves by at most 0.01 (0.8B: 0.14 at 1×, 0.13 at 4×; 2B: 0.13 to 0.12 at 1×, 0.12 at 4×). The census of reads
-  at firings (§8) moves by at most 0.03 over all layers, for both neurons and attention neurons.
+  than 0.02 in all three. At L0-L3 it is lower at 128 tokens in all three, by up to 0.02 at 1× and 0.04 at 4× in the
+  0.8B (L0, 0.40 to 0.36), 0.04 and 0.06 in the 2B (L0 at 4×, 0.36 to 0.30), and 0.02 at both in the 4B. The share of poles whose write read predicts the
+  steering moves by at most 0.01 (0.8B: 0.14 at 1×, 0.13 at 4×; 2B: 0.13 to 0.12 at 1×, 0.12 at 4×; 4B: 0.11 at both). The census of
+  reads at firings (§8) moves by at most 0.03 over all layers, for both neurons and attention neurons.
 
 **Limits.** Two models, from families that differ in vocabulary, width and training as well as in the mixer; one corpus,
 1,000 documents; the neurons' raw write and read reads at every third layer. The causal test ran at both lengths only
-for the hybrids (the 0.8B and the 2B), whose lenses move least, so for the softmax model this measures how far a lens
+for the hybrids (the 0.8B, 2B and 4B), whose lenses move least, so for the softmax model this measures how far a lens
 moves, not which length reads better. A lens averages the model's derivatives over the documents it is given, and the
 length is part of that choice.
 
