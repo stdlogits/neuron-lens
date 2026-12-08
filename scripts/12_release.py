@@ -1993,13 +1993,17 @@ def release_stubs(dry_run: bool) -> None:
         if dry_run:
             print(f"dry run: {repo}'s stub card in {root / kind}")
             continue
-        try:
-            held = [p for p in api.list_repo_files(repo, repo_type=kind) if p not in ("README.md", ".gitattributes")]
+        try:  # a renamed repo's old name redirects to it: the stub is a new repo under that name
+            real = api.repo_info(repo, repo_type=kind).id == repo
         except RepositoryNotFoundError:
-            held = []
+            real = False
+        held = [p for p in api.list_repo_files(repo, repo_type=kind) if p not in ("README.md", ".gitattributes")] if real else []
         if held:
             raise SystemExit(f"{repo} still holds {len(held):,} files ({held[0]}, ...): rename it to its family's name first")
-        api.create_repo(repo, repo_type=kind, private=False, exist_ok=True)  # public: it says where the 2.x files went
+        if not real:
+            api.create_repo(repo, repo_type=kind, private=False)  # public: it says where the 2.x files went
+        if api.repo_info(repo, repo_type=kind).id != repo:
+            raise SystemExit(f"{repo} still resolves to another repo: no stub")
         api.upload_file(path_or_fileobj=root / kind / "README.md", path_in_repo="README.md", repo_id=repo, repo_type=kind,
                         commit_message="Moved: a card pointing to each family's repo")
         print(f"{time.strftime('%H:%M:%S')} {repo}: stub card", flush=True)
