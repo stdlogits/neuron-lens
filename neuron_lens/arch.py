@@ -73,7 +73,7 @@ REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the release's 
 # these two, the 2.x release's names, are cards pointing to them (12_release.py --stubs)
 # The 2.x release, every family's, in the history of Qwen3's repos (``homes``), which were REPO and DATASET until 3.0
 # renamed them: the lens repo's and the dataset's last revisions before 3.0 replaced them (the whole-model R-lens, ``hub``
-# in ``lens_means``; the 2.x labels, ``checks/relabel_check.py``).
+# in ``lens_means``; the 2.x labels, ``checks/relabel_check.py``), tagged ``v2`` in both.
 RELEASE_2X, CATALOG_2X = "02b456f384469d61b35de4ec7cb987295f41b0c1", "0eba64fbe5a2b6948ccca662aca284cfeee04627"
 
 
