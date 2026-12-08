@@ -119,8 +119,8 @@ def main():
             J_of = lambda l: (r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.n_docs)
         else:  # the released lenses (12_release.py): fp32 means
             from huggingface_hub import hf_hub_download
-            Ks = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{STEM}/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]
-            Js = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{STEM}/r-lens/lens.pt"), weights_only=True, mmap=True)["J"]
+            Ks = torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{STEM}/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]
+            Js = torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{STEM}/r-lens/lens.pt"), weights_only=True, mmap=True)["J"]
             K_of, J_of = (lambda l: Ks[l].float()), (lambda l: Js[l].float())
         Uf = model.embed_tokens.weight.float()[first] * model.norm.weight.float()  # tied W_U rows of the label tokens, final γ
         for p in (1, -1):

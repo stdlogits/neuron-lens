@@ -568,7 +568,7 @@ def fig_lens_reliability() -> None:
     finish(fig, "04_lens_reliability", "The lenses are stable: fits on two halves of the corpus differ by under 6%",
            "Relative difference between the lens fitted on the even and the odd half of the corpus (500 DCLM documents "
            "each), by layer, for each of the four lens targets. Lower is more reliable.",
-           "findings §1, §7; the split-half provenance of the released lenses (stdlogits/rs-lenses)",
+           "findings §1, §7; the split-half provenance of the released lenses (stdlogits/rs-lenses-<family>)",
            "Split-half difference of each lens target by layer: the R-lens from each layer's output (reads MLP writes) "
            "and from each MLP input (reads read directions), and the S-lens to each MLP input and to each layer's "
            "output. All stay under 6%; the R-lens is least stable around L7, the S-lens from L16-L17.")
