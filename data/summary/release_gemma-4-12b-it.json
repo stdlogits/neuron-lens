@@ -58,6 +58,12 @@
    1474560
   ],
   [
+   "gemma-4-12b-it-neurons-labels",
+   "gemma-4-12b-it/neurons/labels/*.parquet",
+   "every pole's labels, by Claude Haiku 5.5",
+   1474560
+  ],
+  [
    "gemma-4-12b-it-neurons-edges",
    "gemma-4-12b-it/neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
@@ -91,6 +97,12 @@
    "gemma-4-12b-it-heads-reads",
    "gemma-4-12b-it/heads/reads.parquet",
    "every head's OV and QK circuits read per token",
+   768
+  ],
+  [
+   "gemma-4-12b-it-heads-labels",
+   "gemma-4-12b-it/heads/labels.parquet",
+   "every head's labels, by Claude Haiku 5.5",
    768
   ],
   [

@@ -75,39 +75,67 @@ scores 0.66-0.78 (one written from the lenses, 0.52). Writes chance is 0.5.
   fragments and digits, and positions just before a predictable word, whose held-out firings vary in surface form.
 
 **The catalog's labels** (`10_labels.py`). Claude Haiku 5.5 (Batch API, effort low, no thinking, 10 neurons a request)
-labels every pole and head of Qwen3-0.6B, 1.7B, 4B, 8B and 14B and Gemma 4 12B: 4,968,448 poles and 5,568 heads for $303
-(Qwen3-8B $52.78, Gemma 4 $90.26). A pole's card shows how often it fires and which text slices it favours, the one input
-read and one write read its model's reading plan names for its depth (§8), 24 tokens each without strengths, and its first
-5 top contexts; confidence is how clearly the card shows one theme. A pole that is a faint shadow of its neuron's other
-pole (§7) keeps only its write read and is marked. A head's card shows its attention patterns, how often it fires, the
-plan's OV read, its QK reads with both self-match diagonals (§10), its drivers as query and key, and its first 5 contexts.
-Each model has its own prompt with worked examples (`scripts/prompts/`).
+labels every pole and head of Qwen3-0.6B, 1.7B, 4B, 8B and 14B, Qwen3.5-0.8B, 2B, 4B and 9B with their attention
+neurons (§31), Gemma 4 12B and its IT, and OLMo 3 7B Instruct: 8,990,720 poles, 720,896 attention-neuron poles and 9,824
+heads for $427 (Qwen3-8B $34, Gemma 4 12B $70). A pole's card shows the one input read and one write read its model's
+reading plan names for its depth (§8), 24 tokens each in two rank tiers without strengths, the tokens both share, and its
+first 5 top contexts: no rates, strengths or notes on the reads. A pole that is a faint shadow of its neuron's other pole
+(§7) loses its input read. An attention neuron's card shows its gate read, then for each pole its value read, its write
+read and its first 5 contexts with the token it read most marked. A head's card shows its attention pattern scores, the
+plan's OV read with its copying score, its QK·S read, its drivers as query and key, and its first 5 contexts. One prompt
+a side says what each part of a card is and leaves the weighing to the labeller, with the model's worked examples
+(`scripts/prompts/`); confidence is how clearly the card shows one theme. The labeller refuses some requests outright,
+more often for some models' cards than others'; resent card by card, all but 0.02% of poles get a label. Bases and OLMo 3's other checkpoints take their sibling's labels (§32).
 
 **Checked blind** (`checks/relabel_check.py --poles all`, `10_labels.py check`). Claude Sonnet 5.5 sees a firing label and
 8 contexts, 4 of the pole's held-out top firings (ranks 6-24, off every card) and 4 of another firing pole of its layer,
-a harder contrast than quiet text; AUROC per pole, on 150 random firing poles a model:
+a harder contrast than quiet text; AUROC per pole, on 150 random firing poles a model. Where the same model was labelled
+before from a richer card (the firing rate, the other lens's agreement and a note on peaked writes) and prompt (a depth
+guide and a description of the model), those labels are scored on the same contexts:
 
-| | label | another pole's label | by band: sensory / association / workspace / motor |
-|---|---|---|---|
-| Qwen3-0.6B | 0.86 [0.82, 0.90] | 0.51 | 0.87 / 0.83 / 0.87 / 0.86 |
-| Qwen3-1.7B | 0.88 [0.84, 0.91] | 0.54 | 0.83 / 0.86 / – / 0.93 |
-| Qwen3-4B | 0.86 [0.82, 0.89] | 0.51 | 0.96 / 0.92 / 0.81 / 0.84 |
-| Qwen3-8B | 0.84 [0.80, 0.87] | 0.44 | 0.89 / 0.75 / 0.83 / 0.86 |
-| Qwen3-14B | 0.82 [0.78, 0.87] | 0.50 | 0.86 / 0.83 / 0.78 / 0.83 |
-| Gemma 4 12B | 0.82 [0.77, 0.86] | 0.50 | – / 0.81 / 0.82 / 0.82 |
+| | label | earlier labels | another pole's label | by band: sensory / association / workspace / motor |
+|---|---|---|---|---|
+| Qwen3-0.6B | 0.84 [0.80, 0.88] | 0.87 | 0.52 | 0.90 / 0.89 / 0.76 / 0.84 |
+| Qwen3-1.7B | 0.83 [0.79, 0.88] | 0.88 | 0.53 | 0.86 / 0.71 / – / 0.87 |
+| Qwen3-4B | 0.83 [0.79, 0.88] | 0.85 | 0.49 | 0.86 / 0.87 / 0.81 / 0.83 |
+| Qwen3-8B | 0.82 [0.77, 0.86] | 0.83 | 0.48 | 0.91 / 0.83 / 0.77 / 0.83 |
+| Qwen3-14B | 0.79 [0.75, 0.84] | 0.82 | 0.49 | 0.85 / 0.73 / 0.76 / 0.79 |
+| Qwen3.5-0.8B | 0.89 [0.85, 0.92] | – | 0.52 | 0.84 / 0.86 / – / 0.96 |
+| Qwen3.5-2B | 0.88 [0.85, 0.92] | – | 0.47 | 0.94 / 0.91 / 0.73 / 0.87 |
+| Qwen3.5-4B | 0.85 [0.81, 0.88] | – | 0.49 | 0.84 / 0.81 / – / 0.90 |
+| Qwen3.5-9B | 0.82 [0.78, 0.87] | – | 0.51 | 0.86 / 0.81 / – / 0.83 |
+| Gemma 4 12B | 0.82 [0.78, 0.86] | 0.82 | 0.50 | – / 0.80 / 0.79 / 0.87 |
+| Gemma 4 12B IT | 0.76 [0.72, 0.81] | – | 0.53 | 0.75 / 0.76 / 0.52 / 0.81 |
+| OLMo 3 7B Instruct | 0.77 [0.72, 0.82] | – | 0.49 | 0.80 / 0.73 / – / 0.77 |
 
-- **Firing labels hold at every depth and size.** No band of any model falls below 0.75 (Qwen3-8B's association band, 23
-  poles); the smaller models score a little higher (0.86-0.88, against 0.82-0.84 at 8B, 12B and 14B). A longer card with every tier of reads and their
-  strengths scored the same within noise on the same poles (Qwen3-8B 0.81, Gemma 4 0.81) at twice the cost, and with
-  lower confidence (mean firing confidence 0.34 against 0.44 on Qwen3-8B, 0.30 against 0.40 on Gemma 4).
-- **Heads** (20 random heads a band, the same test against another head's firings): Qwen3-8B's firing labels score 0.72
-  [0.66, 0.78], and its write labels 0.67 [0.60, 0.74] when a judge picks one of four from what the head's firings promote
-  in context (AUROC against the other three: 1 when it picks the head's own, 1/3 otherwise; chance 0.5); Gemma 4's 0.78
-  [0.72, 0.84] and 0.55 [0.48, 0.62]. Gemma 4's OV reads rarely pass a test (§15), and what a
-  head's OV map promotes is not what it writes in context; its write labels follow its cards. Tables by band:
+- **Firing labels hold at every size:** 0.76-0.89 a model, against 0.47-0.53 for another pole's label. The smallest models
+  score highest (Qwen3.5-0.8B and 2B, 0.88-0.89), and Gemma 4 12B IT, OLMo 3 7B Instruct and Qwen3-14B lowest
+  (0.76-0.79). The weak bands are in the middle: Qwen3-1.7B's association band (0.71), Qwen3.5-2B's workspace
+  (0.73), and Gemma 4 IT's two workspace layers (0.52, on 5 poles).
+- **Against the earlier labels the catalog's are a little lower on Qwen3 and level on Gemma 4:** 2.7 points over Qwen3's
+  722 paired poles [−4.5, −0.9], most in the association and workspace bands (−4 and −5 points; sensory −1), with higher
+  stated confidence (0.51 against 0.43); Gemma 4 12B +0.1. The gap is about one draw of the labeller: Haiku relabelling
+  Qwen3-8B's 150 poles from the same cards and prompt scored 0.85 (the earlier labels 0.84 and the catalog's 0.82, on the
+  same contexts in one batch), and two draws for one pole differ by 0.23 AUROC (SD; one label scored twice, 0.07). Labels
+  part most where a pole's reads and contexts name different things and a label follows one or the other: Qwen3-8B's L13
+  n5053 + fires on code identifiers (`framework⟦_test⟧`, `TEST_DATA⟦_CONTENT⟧`, `Catalog⟦ Course⟧`) while its input read
+  runs 这三个 ("these three"), 我已经 ("I already"), 我不知道 ("I don't know"); both draws from the catalog's prompt describe
+  the read ("quoted dialogue endings and punctuation after a first-person clause"), the earlier label the contexts
+  ("Python test and module names"). A line in the prompt saying that firing shows in the contexts and the reads can name
+  something else scored 0.83 on the same poles (that pole: "Python and code identifiers").
+- **Attention neurons** (the same test against another attention neuron of the layer): 0.75 [0.70, 0.80] in
+  Qwen3.5-0.8B, 0.76 in the 2B, 0.74 in the 4B and 0.71 in the 9B (another's label 0.48-0.52), lowest in the association
+  band (0.65-0.70).
+- **Heads** (20 random heads a band, the same test against another head's firings): firing labels 0.61-0.77 a model
+  (another head's labels 0.47-0.57), write labels 0.49-0.71 when a judge picks one of four from what the head's firings
+  promote in context (AUROC against the other three: 1 when it picks the head's own, 1/3 otherwise; chance 0.5). The card
+  shows the head's OV read, a weight read that holds at its firings for some heads only (§11, §15), and its write labels
+  follow the card. Tables by band:
   `data/summary/labels_heads_<model>.md`.
-- Write labels of the catalog's neurons were not checked by steering. 150 poles is about ±4 points a model; a band holds 9-65 of them, so its value is good to ±5-15.
-  `data/summary/label_check_<model>.json`.
+- A card with every tier of reads and their strengths scored the same as the earlier labels within noise on the same
+  poles (Qwen3-8B 0.81, Gemma 4 0.81) at twice the cost. Write labels of the catalog's neurons were not checked by
+  steering. 150 poles is about ±4 points a model; a band holds 5-73 of them, so its value is good to ±5-20.
+  `data/summary/label_check_<model>.json`, `label_check_attn_<model>.json`.
 
 **Simulation** (`checks/simulate_labels.py`). Bills et al. (2023)'s test on the same 150 Qwen3-8B poles: Claude Sonnet 5.5
 sees only a firing label and predicts the pole's activation, 0 to 10, at every token of 15 excerpts of 64 tokens,
@@ -115,35 +143,45 @@ shuffled: 5 around held-out top firings (ranks 6-24), 5 around weak firings (a p
 and 5 at random, the last two from 2,000 random activation documents outside the pole's top 64. True activations come
 from a bf16 forward pass over each excerpt's document, the pole's sign applied and clipped at zero. The score is the
 correlation of simulated and true activations over all 960 tokens (Bills's top-and-random score). Three labels run on the
-same excerpts: the catalog's label, the longer card's, and another firing pole's of the layer.
+same excerpts: the catalog's label, the earlier label and another firing pole's of the layer.
 
-| | label | longer card's label | another pole's label |
+| | label | earlier label | another pole's label |
 |---|---|---|---|
-| correlation, all tokens | 0.21 [0.18, 0.25] | 0.20 [0.16, 0.24] | −0.00 |
-| within top / weak excerpts | 0.23 / 0.09 | 0.21 / 0.10 | 0.00 / 0.00 |
-| correlation of excerpt peaks | 0.44 [0.38, 0.49] | 0.39 [0.33, 0.45] | −0.04 |
-| top / weak excerpts found among random ones (AUROC) | 0.75 / 0.61 | 0.73 / 0.61 | 0.49 / 0.50 |
-| top excerpts' predicted peak within a token of the true one | 25% | 24% | 0.5% |
+| correlation, all tokens | 0.16 [0.12, 0.19] | 0.21 [0.18, 0.25] | 0.01 |
+| within top / weak excerpts | 0.16 / 0.08 | 0.23 / 0.09 | 0.01 / 0.00 |
+| correlation of excerpt peaks | 0.38 [0.32, 0.44] | 0.43 [0.37, 0.49] | −0.01 |
+| top / weak excerpts found among random ones (AUROC) | 0.73 / 0.62 | 0.75 / 0.61 | 0.49 / 0.48 |
+| top excerpts' predicted peak within a token of the true one | 19% | 26% | 2% |
 
 - **The labels name the context a pole fires in more often than the token.** Scored by each excerpt's peak (which excerpts
-  fire, and how strongly) a label reaches 0.44; token by token 0.21. Of the 750 held-out top excerpts, the predicted peak
-  lands on the true token in 16%, one or two tokens after it in 9% and before it in 4%, 3-5 tokens off in 5%, further off
-  in the excerpt in 31%, and 35% are predicted silent: the label doesn't cover that firing at all. Detection sees none of
-  this, since its contexts end at the firing token. Misses read by hand include a label naming the word about to come (L31
-  n9635 −, "academic disciplines and fields of study", fires on " degree" and " career" before a field is named) and one
-  naming the construction around the token (L4 n8221 −, "Python import statements", fires on the module name after
-  `from`). Where a label names the token, the simulation is close to exact: L0 n6001 − ("no need", 0.92), L31 n94 + ("al"
-  starting chemical names, 0.89).
+  fire, and how strongly) a label reaches 0.38; token by token 0.16. Of the 750 held-out top excerpts, the predicted peak
+  lands on the true token in 11%, one or two tokens after it in 9% and before it in 3%, 3-5 tokens off in 6%, further off
+  in the excerpt in 34%, and 37% are predicted silent: the label doesn't cover that firing at all. Detection sees none of
+  this, since its contexts end at the firing token. A label that names the token is simulated closely: L0 n6001 −
+  ("modal 'need/have/want' verbs before an object", 0.80). One that names the topic around it is not: L31 n9635 −
+  ("academic careers, study fields and degrees", 0.32) fires on " degree" and " career" before a field is named.
+- **The simulation finds a gap the detection test misses, late and early.** The catalog's labels trail the earlier ones by
+  0.06 [0.02, 0.09] over all tokens: by band 0.24 against 0.38 in the sensory band (9 poles), 0.24 against 0.27 in
+  association (25), 0.16 against 0.16 in workspace (51) and 0.12 against 0.21 in motor (65), where the two score the same
+  on detection (0.83 and 0.84). Where they part most, the catalog's firing label describes the card's input read and its
+  write label the contexts: L31 n94 + fires on "al" opening alcohol and aldehyde, and its input read, the R-lens read
+  late in the model (what the model is about to say where the pole is driven), runs 极限 ("limit"),
+  desperate, earnest, 坚持不懈 ("perseverance"); the catalog's label "ambition, perseverance and striving" scores 0.03 and writes "'al' in alcohols,
+  aldehydes and chemistry", the earlier label "'al' starting chemical names" 0.90. The prompt's line for the input read
+  describes it as tokens that drive the pole, which is the S-lens read only. Relabelling the same poles from the same cards in one
+  batch: a fresh draw from the catalog's prompt scores 0.19 [0.15, 0.23] (0.03 [0.00, 0.06] above the catalog's own draw);
+  the same prompt with `fires` defined as where in text the pole fires (a token, a word family, a concept, a format, or the
+  context just before some word) and a line saying the contexts are the best guide to where a pole fires and the write
+  read to what it promotes, 0.22 [0.18, 0.25], level with the earlier labels (0.00 [−0.04, 0.04]; motor 0.18, peak within
+  a token 27%; L31 n94 +, "'al' as the start of alcohol, aldehyde, alpha tokens", 0.77); with only the input-read line describing
+  `in·R` as what the model is about to say, 0.19. All three detect at 0.85-0.86 on the same contexts.
 - **Weak firings are mostly outside the labels.** Excerpts that peak at a quarter to a half of `act_top` are found among
-  random ones at AUROC 0.61 and correlate at 0.09: a label written from top contexts describes the top regime (§4).
-- **Spread:** median 0.17, 30% of poles at 0.3 or more, 9% at 0.5 or more; highest early (band means: 0.39 in the
-  sensory band, over 9 poles, and 0.26 in association, against 0.15 in workspace and 0.21 in motor), though detection is
-  lowest in the association band (0.75). Confidence ranks weakly (0.25 for the 9 labels at 0.7 or more, 0.17 for the 57 under
-  0.4).
+  random ones at AUROC 0.62 and correlate at 0.08: a label written from top contexts describes the top regime (§4).
+- **Spread:** median 0.07 (the earlier labels 0.17), 24% of poles at 0.3 or more, 9% at 0.5 or more. Confidence ranks
+  weakly (0.24 for the 33 labels at 0.7 or more, 0.14 for the 46 under 0.4).
 - **The two tests agree on whether a label recognises a pole's firings, less on the token.** Per pole, the detection AUROC
-  ranks with the simulation's excerpt-level scores at Spearman 0.42-0.44, with the token-level score at 0.20. A label that
-  names the token a pole fires on beside its concept would likely close part of the token-level gap (untested).
-  `data/summary/label_simulation_qwen3-8b.json`.
+  ranks with the simulation's excerpt-level scores at Spearman 0.51-0.53, with the token-level score at 0.46 and the peak's
+  place at 0.35. `data/summary/label_simulation_qwen3-8b.json`.
 
 **Limits.** Positives come from the high-activation regime (top documents only; the simulation adds weak firings).
 40 poles a band is about ±13 points (100 poles for the Haiku test, ±20). Steering is amplified past natural firing (a median 10-19×

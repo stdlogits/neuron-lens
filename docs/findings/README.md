@@ -21,7 +21,7 @@ against controls, and its limits; the methods are in [design.md](../design.md) a
 | | [§10](units-in-context.md#10-attention-heads-circuits-read-token-by-token) | a head's input reads with the S-lens; what each head copies and attends to, from the weights |
 | | [§11](units-in-context.md#11-attention-heads-what-their-reads-name) | late heads write the next token; S-side reads are shared across a layer's heads |
 | | [§12](units-in-context.md#12-what-feeds-a-unit-edges-and-sources) | weight edges rank every source's effect (ρ 0.88) but name a tenth of what drives a pole: co-firing does |
-| **[Describing units in words](labels.md)** | [§13](labels.md#13-labels-from-the-evidence) | labels from the lenses alone: AUROC 0.75 for firing, 0.76 for writes; the catalog's labels, 0.82-0.88 on six models |
+| **[Describing units in words](labels.md)** | [§13](labels.md#13-labels-from-the-evidence) | labels from the lenses alone: AUROC 0.75 for firing, 0.76 for writes; the catalog's labels, 0.76-0.89 on twelve models |
 | | [§14](labels.md#14-outside-labels) | steering-labelled personas against the catalog's reads, from both sides |
 | **[A second model, three modalities](gemma-4.md)** | [§15](gemma-4.md#15-gemma-4-12b-the-text-catalog-in-a-second-model) | Gemma 4 12B reads like Qwen3-8B |
 | | [§16](gemma-4.md#16-images-and-sound-what-drives-a-neuron) | labelled images and sounds name what Gemma's neurons respond to; lens reads are projections, optimised ones drive the neuron |
