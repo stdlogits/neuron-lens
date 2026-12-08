@@ -37,14 +37,14 @@ automatically, read a direction from the weights without running the model, or r
 
 | family | models in this release | labels |
 |---|---|---|
-| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B; the 0.6B, 1.7B, 4B and 8B bases | every pole and head of the post-trained models; each base takes its sibling's |
-| Qwen3.5 | 0.8B, 2B, 4B, 9B; the 0.8B, 2B and 4B bases | every pole, head and attention neuron of the post-trained models; each base takes its sibling's |
+| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | every pole and head of the post-trained models; each base takes its sibling's |
+| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases | every pole, head and attention neuron of the post-trained models; each base takes its sibling's |
 | Gemma 4 | 12B IT and base, in text; the image and sound S-lenses | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
-The labels are Claude Haiku 5.5's. Still to come: Qwen3-14B-Base and Qwen3.5-9B-Base, the mixtures of experts
-Qwen3-30B-A3B and Qwen3.5-35B-A3B, and Gemma 4's image and sound tables and media R-lenses.
+The labels are Claude Haiku 5.5's. Still to come: the mixtures of experts Qwen3-30B-A3B and Qwen3.5-35B-A3B, and
+Gemma 4's image and sound tables and media R-lenses.
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
