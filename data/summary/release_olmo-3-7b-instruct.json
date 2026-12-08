@@ -48,6 +48,12 @@
    704512
   ],
   [
+   "olmo-3-7b-instruct-neurons-labels",
+   "olmo-3-7b-instruct/neurons/labels/*.parquet",
+   "every pole's labels, by Claude Haiku 5.5",
+   704512
+  ],
+  [
    "olmo-3-7b-instruct-neurons-edges",
    "olmo-3-7b-instruct/neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
@@ -81,6 +87,12 @@
    "olmo-3-7b-instruct-heads-reads",
    "olmo-3-7b-instruct/heads/reads.parquet",
    "every head's OV and QK circuits read per token",
+   1024
+  ],
+  [
+   "olmo-3-7b-instruct-heads-labels",
+   "olmo-3-7b-instruct/heads/labels.parquet",
+   "every head's labels, by Claude Haiku 5.5",
    1024
   ],
   [

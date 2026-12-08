@@ -108,10 +108,10 @@
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "t_max": 128,
+   "rows_sha": "50e3a19d5581585c",
    "R_docs": 1000,
    "R": "0.03-0.11",
    "R_mid": "0.02-0.11",
-   "rows_sha": "50e3a19d5581585c",
    "R_target": 46
   },
   "image": {
