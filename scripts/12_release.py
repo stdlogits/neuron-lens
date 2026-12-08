@@ -1,9 +1,9 @@
 """Release the lenses and the catalog on the Hugging Face Hub (pipeline stage 12), one pair of repos per model family
 (``arch.FAMILIES``: Qwen3, Qwen3.5, Gemma 4, OLMo 3, Pythia): the lenses to ``stdlogits/rs-lenses-<family>``, the catalog
 to the dataset ``stdlogits/neuron-lens-<family>``, each with one card covering the family's models, rebuilt on every run.
-``arch.homes`` says where a model's files go: its family's repos, created private, and for Qwen3 the 2.x repos
-(``stdlogits/rs-lenses``, ``stdlogits/neuron-lens``) at branch ``v3``, which become Qwen3's repos by renaming at the
-release. The 2.x names then carry stub cards pointing to each family's repos (``--stubs``).
+``arch.homes`` says where a model's files go: its family's repos (a new family's created private). The 2.x release's
+names, ``stdlogits/rs-lenses`` and ``stdlogits/neuron-lens``, carry stub cards pointing to each family's repos
+(``--stubs``); Qwen3's repos were renamed from them, so their history holds the 2.x release (``arch.RELEASE_2X``).
 
 **Lenses.** Per model, ``<model>/r-lens/lens.pt`` is the stacked-Jacobian dictionary of
 ``camilablank/workspace-lenses`` (``J``, ``n_prompts``, ``source_layers``, ``d_model``, ``provenance``): the R-lens of
@@ -14,8 +14,8 @@ per-coordinate scale (``neuron_lens.metric``, ``02_fit.py --lens scale``), which
 vector. Gemma 4 adds the same under ``image/`` and ``audio/``, fitted on image and audio documents; their S-lenses are
 seeded in the subspace the embedder reaches, so ``K[L]`` is ``[d, k]`` with ``basis`` ``[k, d]`` (``K_full = K @
 basis``). All are fp32 means over both halves of the documents; ``provenance`` (where the corpus has a record) holds the
-split-half difference by layer. A lens not fitted on this machine goes out as its home holds it, else as the 2.x
-release does (``carry``: the S-lens and the scale, which 3.0 carries unchanged), with its facts read from its provenance.
+split-half difference by layer. A lens not fitted on this machine goes out as its home holds it (``carry``), with its
+facts read from its provenance.
 
 **Catalog.** Per model, the catalog as ``neuron_lens.catalog`` lays it out, one viewer config per table:
 ``neurons/<table>/L<layer>.parquet``, ``attn_neurons/<table>/L<layer>.parquet`` (a gated attention's channels,
@@ -44,16 +44,15 @@ repo, and numbers from ``data/summary/``.
   uploading. ``--parts ""`` builds and uploads the cards alone.
 - ``--from-branch`` releases the model's folders as a branch of its family's repos holds them (the lens folder for
   ``lenses``, the catalog's for ``catalog``), copied on the Hub, the card's numbers read from the parquet files' footers;
-  what the target has in those folders and the branch lacks is deleted. Qwen3's ``v3`` reaches ``main`` this way.
+  what the target has in those folders and the branch lacks is deleted.
 - ``--hub-facts`` refreshes every family model's lens, scale and catalog facts from its home before the cards are
   built (minutes for a family the size of Qwen3's).
-- Until the 3.0 release a full run goes to a ``--branch`` (or ``--dry-run``).
 
     NEURON_LENS_MODEL=... python scripts/12_release.py --tables firings,sources
     NEURON_LENS_MODEL=... python scripts/12_release.py --lenses r,s,scale
     NEURON_LENS_MODEL=... python scripts/12_release.py [--parts lenses,catalog] [--branch b] [--dry-run]
     NEURON_LENS_MODEL=Qwen/Qwen3.5-2B python scripts/12_release.py --parts "" --hub-facts --dry-run
-    NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/12_release.py --parts lenses,catalog --from-branch v3 --branch main
+    NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/12_release.py --parts lenses,catalog --from-branch next
     python scripts/12_release.py --stubs [--dry-run]
 """
 import argparse
@@ -82,7 +81,7 @@ from neuron_lens.rules import HALF_RULE_BETA
 from neuron_lens.lenses import means
 from neuron_lens.transport import SKIP_FIRST, Accumulator
 
-REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x repos (stubs after the release); each model's home
+REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x release's names (stubs); each model's home
 FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "pythia")  # arch.FAMILIES in the stub cards' order
 QWEN3 = ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-4B",
          "Qwen/Qwen3-4B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B-Base", "Qwen/Qwen3-14B", "Qwen/Qwen3-14B-Base", "Qwen/Qwen3-32B",
@@ -261,8 +260,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
         key = sub.strip("/") or "text"
         info = {}
         d = None
-        for side in sides:  # a lens not fitted here goes out as its home or the 2.x release holds it (``carry``)
-            if not fit[side].exists() and carry(model, [sub + f for f in LENS_FILES[side]], out, from_2x=side != "r"):
+        for side in sides:  # a lens not fitted here goes out as its home holds it (``carry``)
+            if not fit[side].exists() and carry(model, [sub + f for f in LENS_FILES[side]], out):
                 info |= side_facts(LocalFileSystem(), str(out / sub), side) or {f"{side.upper()}_carried": True}
         if "r" in sides and fit["r"].exists():
             r = torch.load(fit["r"], weights_only=False, map_location="cpu", mmap=True)
@@ -310,29 +309,25 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     return facts
 
 
-def carry(model: str, files: list[str], out: Path, from_2x: bool = True) -> bool:
-    """Stage ``files`` (paths in the model's lens folder) under ``out``, for a lens not fitted here: as the model's home
-    holds them (a lens fitted and sent from another machine), else, with ``from_2x``, as the 2.x release does (the
-    S-lens and the scale, which 3.0 carries unchanged; never an R-lens, whose 2.x fits are whole-model); False where
-    none has them all."""
+def carry(model: str, files: list[str], out: Path) -> bool:
+    """Stage ``files`` (paths in the model's lens folder) under ``out``, for a lens not fitted here, as the model's home
+    holds them (a lens fitted and sent from another machine); False where it lacks any."""
     from huggingface_hub import hf_hub_download
     stem = arch.stem(model)
     lens_repo, _, branch = homes(model)
-    for repo, rev in dict.fromkeys([(lens_repo, branch)] + ([(REPO, None)] if from_2x else [])):
+    try:
+        srcs = [Path(hf_hub_download(lens_repo, f"{stem}/{f}", revision=branch)) for f in files]
+    except (EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError):
+        return False
+    for f, src in zip(files, srcs):
+        dst = out / f
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.unlink(missing_ok=True)
         try:
-            srcs = [Path(hf_hub_download(repo, f"{stem}/{f}", revision=rev)) for f in files]
-        except (EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError):
-            continue
-        for f, src in zip(files, srcs):
-            dst = out / f
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.unlink(missing_ok=True)
-            try:
-                os.link(src.resolve(), dst)
-            except OSError:
-                shutil.copy(src, dst)
-        return True
-    return False
+            os.link(src.resolve(), dst)
+        except OSError:
+            shutil.copy(src, dst)
+    return True
 
 
 def write_scale(model: str, out: Path) -> dict:
@@ -529,8 +524,7 @@ def listing(xs) -> str:
 
 
 def public(fam: str) -> tuple[str, str]:
-    """The family's two repos as the release names them (``homes``' for every family but Qwen3, whose 2.x repos are
-    renamed to them at the release)."""
+    """The family's two repos as the release names them (``homes``')."""
     return f"{REPO}-{fam}", f"{DATASET}-{fam}"
 
 
@@ -1930,6 +1924,8 @@ a card covering its models:
 
 A model's folder keeps its name and layout: {example} The R-lens of
 these releases ends at the penultimate layer, where the one this repo held ran through the whole model (findings §30).
+The 2.x release, every family's, stays in the history of {repo_link(public('qwen3')[dataset], dataset)} (revision
+`{(arch.CATALOG_2X if dataset else arch.RELEASE_2X)[:12]}`).
 
 Code, methods and findings are on [GitHub](https://github.com/stdlogits/neuron-lens). {CREDIT}, {date}.
 """
@@ -2003,7 +1999,7 @@ def release_stubs(dry_run: bool) -> None:
             held = []
         if held:
             raise SystemExit(f"{repo} still holds {len(held):,} files ({held[0]}, ...): rename it to its family's name first")
-        api.create_repo(repo, repo_type=kind, private=True, exist_ok=True)
+        api.create_repo(repo, repo_type=kind, private=False, exist_ok=True)  # public: it says where the 2.x files went
         api.upload_file(path_or_fileobj=root / kind / "README.md", path_in_repo="README.md", repo_id=repo, repo_type=kind,
                         commit_message="Moved: a card pointing to each family's repo")
         print(f"{time.strftime('%H:%M:%S')} {repo}: stub card", flush=True)
@@ -2031,9 +2027,6 @@ def main() -> None:
     if args.stubs:
         release_stubs(args.dry_run)
         return
-    if not (args.branch or args.dry_run):  # 3.0: the 2.x repos' main is what Drowse, the site and others read until the release
-        raise SystemExit("until the 3.0 release, a full release goes to a --branch (or --dry-run); --tables and --lenses "
-                         "send a model's files to its home")
     parts = set(filter(None, args.parts.split(",")))
     if parts - set(PARTS):
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")

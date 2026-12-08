@@ -70,7 +70,7 @@ def load_lens(spec: str, model_id: str) -> dict | None:
     ``R:<fit1>+<fit2>`` (their prompt-weighted merge) or ``fit:<stem>[@mid][#even|#odd]`` (an R-lens fit file
     ``data/fits/<stem>.pt`` itself, both halves or with ``#even`` / ``#odd`` one half of its documents, for a
     split-half comparison: its ``out`` target, from each layer's output, or with ``@mid`` from each layer's MLP
-    input, keyed by that layer) or ``hub[@mid]`` (the 2.x release's R-lens in ``stdlogits/rs-lenses``, the whole model:
+    input, keyed by that layer) or ``hub[@mid]`` (the 2.x release's R-lens, ``arch.RELEASE_2X``, the whole model:
     from each layer's output, the last layer the identity, or from each MLP input) or ``home[@mid]`` (the R-lens of record
     in the model's 3.0 home, ``arch.homes``: to the penultimate layer's output) or ``record[@mid][#even|#odd]`` (the
     R-lens of record, ``arch.fits``: the local fit when it is here, else ``home``, which holds no halves). ``logit``,
@@ -85,8 +85,8 @@ def load_lens(spec: str, model_id: str) -> dict | None:
     if base in ("hub", "home"):
         if "#" in spec:
             raise ValueError("a released R-lens holds no halves: fit it (02_fit.py) for a split-half comparison")
-        from neuron_lens.arch import REPO, homes, stem
-        repo, _, rev = (REPO, None, None) if base == "hub" else homes(model_id)
+        from neuron_lens.arch import RELEASE_2X, homes, stem
+        repo, _, rev = (homes("Qwen/Qwen3-8B")[0], None, RELEASE_2X) if base == "hub" else homes(model_id)
         f = "r-lens/mid.pt" if spec.endswith("@mid") else "r-lens/lens.pt"
         return torch.load(hf_hub_download(repo, f"{stem(model_id)}/{f}", revision=rev), map_location="cpu",
                           weights_only=True, mmap=True)["J"]

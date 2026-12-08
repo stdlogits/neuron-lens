@@ -119,12 +119,12 @@ def scale_doc(stack, ids: torch.Tensor, acc: Sums, half: int, first: int) -> Non
 @functools.cache
 def scales(model_id: str) -> dict:
     """``{"in": [L + 1, d], "mid": [L, d]}``, the residual's per-coordinate σ (fp32, CPU): from the scale fit in
-    ``data/fits/`` when it is there, else the release (``stdlogits/rs-lenses``, ``<model>/scale.pt``)."""
+    ``data/fits/`` when it is there, else the release (the model's lens repo, ``arch.homes``, ``<model>/scale.pt``)."""
     path = FITS / f"{fit_name(model_id)}.pt"
     if path.exists():
         return Sums.from_state(torch.load(path, weights_only=False, map_location="cpu")["state"]).sigma()
     from huggingface_hub import hf_hub_download
-    x = torch.load(hf_hub_download("stdlogits/rs-lenses", f"{arch.stem(model_id)}/scale.pt"), weights_only=True,
+    x = torch.load(hf_hub_download(arch.homes(model_id)[0], f"{arch.stem(model_id)}/scale.pt"), weights_only=True,
                    map_location="cpu")
     return {"in": x["in"].float(), "mid": x["mid"].float()}
 

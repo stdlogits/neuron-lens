@@ -5,7 +5,7 @@
 # ("Qwen/Qwen3.5-35B-A3B:--dim-batch 128"). The next model's weights and released tables download while this
 # one runs.
 #
-# A model whose catalog is released (its 3.0 home, 12_release.py's homes, else the 2.x stdlogits/neuron-lens) keeps the
+# A model whose catalog is released (its home, 12_release.py's homes) keeps the
 # tables no lens touches (acts, drivers, edges, labels, lineage; the causal sample) and fetches them; its stages are the
 # ones that read the lenses: 06's heads pass (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17,
 # 08, the reads-at-firings check, 18 (tokens) and the steering check's score. A new model runs every stage: 06, 17, 07,
@@ -33,7 +33,6 @@ cd "$(dirname "$0")/.."
 source .venv/bin/activate
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
-REPO=stdlogits/neuron-lens
 mkdir -p logs
 run() {
     local name="$1" model="$2"; shift 2
@@ -65,17 +64,17 @@ stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 fetch() {  # fetch <model>; prints "released" when the Hub holds the model's catalog (its 3.0 home's, else 2.x's)
     local m="$1" s
     s="$(stem "$1")"
-    python - "$m" "$s" "$REPO" <<'EOF'
+    python - "$m" "$s" <<'EOF'
 import shutil, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
 from neuron_lens import arch
-model, s, repo = sys.argv[1:]
+model, s = sys.argv[1:]
 keep = ("neurons/acts/", "neurons/drivers/", "neurons/edges/", "neurons/labels/", "neurons/lineage/", "heads/drivers.",
         "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt")
-for repo, rev in (arch.homes(model)[1:], (repo, None)):
+for repo, rev in (arch.homes(model)[1:],):
     try:
         files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev) if f.startswith(f"{s}/")]
     except (RepositoryNotFoundError, RevisionNotFoundError):

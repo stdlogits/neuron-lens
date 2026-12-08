@@ -20,8 +20,8 @@ its per-token z unchanged; the eigenvalue scores leave it out, as they leave the
 scale out.
 
 ``lens_means(model_id, ...)`` loads the lens means the checks read: from fit files (``02_fit.py``)
-when present, else from the Hub: the R-lens of record from the model's 3.0 home (``homes``), the S-lens and the scale,
-which 3.0 carries unchanged, from ``stdlogits/rs-lenses`` (``12_release.py``).
+when present, else from the Hub: the R-lens of record and the S-lens from the model's home, its family's lens repo
+(``homes``, ``12_release.py``).
 """
 import dataclasses
 import functools
@@ -69,16 +69,19 @@ def stem(model_id: str) -> str:
 
 
 FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia")  # the release's repos, one per family
-REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the 2.x release, every model
-V3 = "v3"  # the branch of REPO and DATASET that holds the Qwen3 family's 3.0 files until those repos become its own
+REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the release's names: a family's repos add "-<family>";
+# these two, the 2.x release's names, are cards pointing to them (12_release.py --stubs)
+# The 2.x release, every family's, in the history of Qwen3's repos (``homes``), which were REPO and DATASET until 3.0
+# renamed them: the lens repo's and the dataset's last revisions before 3.0 replaced them (the whole-model R-lens, ``hub``
+# in ``lens_means``; the 2.x labels, ``checks/relabel_check.py``).
+RELEASE_2X, CATALOG_2X = "02b456f384469d61b35de4ec7cb987295f41b0c1", "0eba64fbe5a2b6948ccca662aca284cfeee04627"
 
 
 def homes(model_id: str) -> tuple[str, str, str | None]:
-    """``(lens repo, dataset, branch)`` the model's 3.0 files go to (``12_release.py``): its family's repos, new and
-    private until the release; the Qwen3 family's are ``REPO`` and ``DATASET`` themselves at ``V3`` (they become its
-    repos at the release, so its unchanged files never move)."""
+    """``(lens repo, dataset, branch)`` the model's files go to and are read from (``12_release.py``): its family's repos,
+    at main (``None``)."""
     fam = family(model_id)
-    return (REPO, DATASET, V3) if fam == "qwen3" else (f"{REPO}-{fam}", f"{DATASET}-{fam}", None)
+    return f"{REPO}-{fam}", f"{DATASET}-{fam}", None
 
 
 def family(model_id: str) -> str:
@@ -333,10 +336,9 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
     """``K_out``, ``K_mid`` (``[L, d, d_in]``: embeddings, or for the image and audio S-lenses
     ``basis`` directions, to each layer's output and MLP input), ``J_out`` (``[L − 1, d, d]``, each
     layer's output below the last) and ``J_mid`` (``[L, d, d]``). From the fit files when given and present, else from
-    the Hub: a fit ``hub`` from the 2.x release (``REPO``, the whole-model R-lens), any other R-lens from the model's 3.0
-    home (``homes``: the penultimate R-lens of record; an error until its lenses are there) and the S-lens from ``REPO``
-    (3.0 carries it unchanged, and a box's stages read it while the model's lenses upload); ``sub``: "" (text),
-    "image/" or "audio/" (released media lenses)."""
+    the Hub: a fit ``hub`` from the 2.x release (``RELEASE_2X``, the whole-model R-lens), any other R-lens and the S-lens
+    from the model's home (``homes``: the penultimate R-lens of record; an error until its lenses are there); ``sub``: ""
+    (text), "image/" or "audio/" (released media lenses)."""
     fit = {"K": s_fit, "J": r_fit}
     out = {}
     for lens in ("K", "J"):  # each lens from its fit when given and present
@@ -350,7 +352,7 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
     files = {"K_out": "s-lens/out.pt", "K_mid": "s-lens/mid.pt", "J_out": "r-lens/lens.pt", "J_mid": "r-lens/mid.pt"}
     n = text_config(model_id).num_hidden_layers
     for k in (k for k in parts if k not in out):
-        repo, _, rev = homes(model_id) if k[0] == "J" and r_fit != "hub" else (REPO, None, None)
+        repo, _, rev = (homes("Qwen/Qwen3-8B")[0], None, RELEASE_2X) if k[0] == "J" and r_fit == "hub" else homes(model_id)
         x = torch.load(hf_hub_download(repo, f"{stem(model_id)}/{sub}{files[k]}", revision=rev),
                        weights_only=True, map_location="cpu", mmap=True)
         m = x["K" if k.startswith("K") else "J"]

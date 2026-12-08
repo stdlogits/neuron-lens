@@ -59,7 +59,7 @@ SHOW_SD = 3.0  # a read patch's grey scale: ± this many standard deviations
 
 
 def released(sub: str, file: str) -> dict:
-    return torch.load(hf_hub_download("stdlogits/rs-lenses", f"{arch.stem(MODEL)}/{sub}/{file}"),
+    return torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{arch.stem(MODEL)}/{sub}/{file}"),
                       weights_only=True, map_location="cpu", mmap=True)
 
 

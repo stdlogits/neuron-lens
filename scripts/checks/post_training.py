@@ -157,7 +157,7 @@ def drivers_table(model: str, layer: int):
     if local.exists():
         return local
     from huggingface_hub import hf_hub_download
-    return hf_hub_download("stdlogits/neuron-lens", f"{arch.stem(model)}/neurons/drivers/L{layer:02d}.parquet", repo_type="dataset")
+    return hf_hub_download(arch.homes(model)[1], f"{arch.stem(model)}/neurons/drivers/L{layer:02d}.parquet", repo_type="dataset")
 
 
 def score(rr: torch.Tensor, un: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor, partners: torch.Tensor):
