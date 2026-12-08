@@ -7,8 +7,8 @@ tokens, shuffled: around held-out top firings (ranks 6-24, off every card), arou
 ``act_top``, under the top regime the detection test draws from) and at random, the last two from random documents
 outside the pole's top 64. True activations come from a forward pass over each excerpt's whole document, the pole's sign
 applied and clipped at zero. The score is the correlation of simulated with true activations, over all excerpts (Bills's
-top-and-random score) and within each kind. Three labels are simulated on the same excerpts: the pole's own, its label
-before the lean card (the release at ``OLD``), and another firing pole of the layer's (the control). Beside the
+top-and-random score) and within each kind. Three labels are simulated on the same excerpts: the pole's own, its 2.x
+label (the release at ``OLD``), and another firing pole of the layer's (the control). Beside the
 correlation, coarser reads of the same predictions: the correlation of each excerpt's predicted and true peaks (which
 excerpts fire, and how strongly, wherever in them), whether an excerpt's predicted peak ranks top or weak excerpts above
 random ones without a firing (AUROC), and how often a top excerpt's predicted peak falls within a token of the true one.
@@ -55,7 +55,7 @@ WEAK = (0.25, 0.5)  # a weak excerpt's peak, as a share of act_top (a quarter is
 FIRES = 0.25  # an excerpt holds a firing when its true peak passes this share of act_top
 PRICE = {"input": 1.0, "output": 5.0}  # $/MTok, Claude Sonnet 5.5's batch prices
 ARMS = ("own", "earlier", "control")
-RELEASE, OLD = "stdlogits/neuron-lens", "37da15370817"  # the release before the lean card's run (findings §13)
+RELEASE, OLD = arch.homes("Qwen/Qwen3-8B")[1], "0eba64fbe5a2"  # Qwen3's dataset at the 2.x release (findings §13)
 SYSTEM = """You simulate one neuron of a language model. Given a description of where the neuron fires, predict its \
 activation at every token of some text excerpts, from 0 to 10: 0 where it is silent, 10 for its strongest typical firing. \
 A neuron is silent on most tokens, and only some excerpts hold a firing. Its activation at a token depends only on that \
@@ -177,7 +177,7 @@ def controls(poles: list[str], rng) -> dict:
 
 
 def earlier(layer: int) -> dict:
-    """The release's labels of this layer at ``OLD``, the labels the lean card replaced (as ``relabel_check.py --old``)."""
+    """The 2.x release's labels of this layer at ``OLD`` (as ``relabel_check.py --old``)."""
     path = hf_hub_download(RELEASE, f"{NAME}/neurons/labels/L{layer:02d}.parquet", repo_type="dataset", revision=OLD)
     return {(r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()}
 
