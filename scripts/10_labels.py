@@ -551,7 +551,7 @@ def latest_pilot(side: str, thinking: str) -> tuple[str, dict] | None:
     if own and "size" in own:
         return NAME, own
     found = []
-    for path in (DATA / "labels").glob(f"*/{side}/state.json"):
+    for path in (DATA / "labels").glob(f"*/{FOLDER[side]}/state.json"):
         p = json.loads(path.read_text()).get(f"pilot_{thinking}")
         if p and "size" in p:
             found.append((path.stat().st_mtime, path.parent.parent.name, p))
