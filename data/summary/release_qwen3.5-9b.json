@@ -1,0 +1,28 @@
+{
+ "model": "Qwen/Qwen3.5-9B",
+ "dir": "qwen3.5-9b",
+ "layers": 32,
+ "d_model": 4096,
+ "neurons": 12288,
+ "heads": 32,
+ "total_heads": 896,
+ "lenses": {
+  "text": {
+   "R_docs": 1000,
+   "R": "0.00-0.05",
+   "R_mid": "0.00-0.05",
+   "R_target": 30,
+   "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
+   "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
+   "rows_sha": "0ba544c79b1e2633",
+   "t_max": 128,
+   "S_docs": 1000,
+   "S_mid": "0.01-0.05",
+   "S_out": "0.01-0.05"
+  }
+ },
+ "scale": {
+  "docs": 1000,
+  "split": "0.01-0.02"
+ }
+}
