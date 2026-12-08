@@ -44,6 +44,12 @@
    1392640
   ],
   [
+   "qwen3-14b-base-neurons-labels",
+   "qwen3-14b-base/neurons/labels/*.parquet",
+   "every pole's labels, by Claude Haiku 5.5",
+   1392640
+  ],
+  [
    "qwen3-14b-base-neurons-edges",
    "qwen3-14b-base/neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
@@ -96,6 +102,12 @@
    "qwen3-14b-base/heads/sources.parquet",
    "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
    1600
+  ],
+  [
+   "qwen3-14b-base-tokens-reads",
+   "qwen3-14b-base/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   103830
   ]
  ],
  "docs": 63990,
