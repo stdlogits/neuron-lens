@@ -132,13 +132,15 @@ DeltaNet):
 | L21 (D) | 0.94 / 0.88 | 0.62 / 0.62 | 0.25 / 0.88 | 0.69 / 1.00 | 1.12 / 0.56 | 0.88 / 0.62 |
 | L23 (G) | 0.56 / 0.69 | 0.88 / 0.50 | 0.62 / 0.12 | 0.69 / 0.50 | 1.12 / 0.88 | 0.56 / 0.31 |
 
-- **In the 0.8B and 2B the inputs switch lenses where the neurons' do, in the 4B earlier.** The 0.8B's and 2B's value
+- **In the 0.8B, 2B and 9B the inputs switch lenses where the neurons' do, in the 4B earlier.** The 0.8B's and 2B's value
   and gate S reads lead through the neurons' last S-lens layer (the 0.8B's L8, the 2B's L4), their R reads after,
   within a rated layer (the 0.8B's value is near even at L3, the 2B's gate turns at L3). The 4B's lead only at L1
   (`value_S` 0.69 against 0.38, `gate_S` 1.31 against 0.56), are level or behind at L3, and from L5 its `value_R` leads
   (0.62-1.06 against 0.06-0.50 at L5-L7), three layers before its neurons' R read does (at L8; their S read is level
   with it at L6-L7). The plan (`arch.attn_reads`) takes an attention-neuron edge of its own, `attn_s_last`: the
-  neurons' in the 0.8B and 2B, L4 in the 4B. A DeltaNet
+  neurons' in the 0.8B and 2B, L4 in the 4B. The 9B's (Pearson 0.88 between raters) lead at L1 (`value_S` 1.12 against
+  0.44, `gate_S` 0.94 against 0.62) and its `value_R` from L3 (0.75 against 0.44; 1.12 against 0.12 at L7), where its
+  neurons switch too (their S read leads through L2), so it takes the neurons' edge. A DeltaNet
   gate's R read is among the most coherent lists at L9-L17 (1.00-1.25 in both models).
 - **In the motor band the value is mixed.** `value_S` leads at the 0.8B's L19 and L21 and the 2B's L15, L19, L21 and
   L23. Read by eye, a late `value_S` names a token the channel carries to be said again, by its form, while `value_R`

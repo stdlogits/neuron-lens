@@ -479,6 +479,14 @@ PLANS = {
     # layers, Pearson 0.85) switch earlier than its neurons: value_S and gate_S ahead at L1 (0.69 and 1.31 against 0.38
     # and 0.56), level or behind at L3, value_R ahead from L5 (0.62-1.06 against 0.06-0.50 at L5-L7), gate_R from L3
     "qwen3.5-4b": Plan(32, s_last=7, assoc_last=22, write_edge=0, late=20, heads_early=3, heads_late=23, attn_s_last=4),
+    # rated (Claude and Gemini, 16 layers, Pearson 0.89): read_S the more coherent at L0 (0.94 against 0.50) and level
+    # with read_R at L2 (0.69), where the census of reads at firings still favours it (0.49 of firing poles against
+    # 0.34); read_R from L4 (0.50-2.00 against 0.00-0.50), five layers earlier than in the 4B. read_R agrees with the
+    # contexts for 12-75% of poles through L18 and 75-100% at L20-L22, so its association line runs to L18, and motor
+    # from L19. write_R over 10% from L19 (0.04, 0.08, 0.12 at L17-L19). Head edges as the 4B's. Attention neurons
+    # (Claude and Gemini, 12 layers, Pearson 0.88): value_S and gate_S ahead at L1 (1.12 and 0.94 against 0.44 and
+    # 0.62), value_R ahead from L3 (0.75 against 0.44; 1.12 against 0.12 at L7), so they take the neurons' edge
+    "qwen3.5-9b": Plan(32, s_last=2, assoc_last=18, write_edge=0, late=19, heads_early=3, heads_late=23),
     # rated (Claude and Gemini, 16 layers): read_S the more coherent at L0, L7 and L9 (0.44-0.56 against 0.12-0.31), read_R
     # at L3 and from L11, and the census names peak tokens with read_S at L0-L2 and L10 (0.49 against 0.04); read_R agrees
     # with the contexts for 0-50% of poles through L27 and 69-75% at L31-L36. Its write and next-word edges are its base's,

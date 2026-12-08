@@ -303,6 +303,37 @@
    }
   ]
  },
+ "qwen3.5-9b": {
+  "plan": {
+   "layers": 32,
+   "s_last": 2,
+   "assoc_last": 18,
+   "write_edge": 0,
+   "late": 19,
+   "heads_early": 3,
+   "heads_late": 23,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 2
+   },
+   {
+    "role": "association",
+    "first": 3,
+    "last": 18
+   },
+   {
+    "role": "motor",
+    "first": 19,
+    "last": 31
+   }
+  ]
+ },
  "gemma-4-12b-it": {
   "plan": {
    "layers": 48,
