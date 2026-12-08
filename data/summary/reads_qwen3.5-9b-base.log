@@ -1,0 +1,9 @@
+head reads, Qwen/Qwen3.5-9B-Base: 896 heads in 32 layers, 131734 tokens; QK statistics over 63991 documents, 70945 tokens seen 10+ times as keys
+
+qk_self_S against duplicate-token heads (duplicate > 0.3, 10 heads): AUROC 0.96, Spearman with the duplicate score +0.31; qk_self_R 0.50 (from L1)
+
+by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
+  L0-2: ctx +0.02/-0.00 (0.05/0.01)  align +0.009/+0.009 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.20 S +0.75  self S +0.78 R +0.04
+  L3-18: ctx +0.07/+0.05 (0.11/0.09)  align +0.012/+0.012 (+ 0.00/0.01, − 0.00/0.00)  copy R +0.09 S +0.67  self S +1.16 R +0.02
+  L19-31: ctx +0.05/+0.03 (0.14/0.10)  align +0.028/+0.017 (+ 0.06/0.03, − 0.02/0.02)  copy R +0.25 S +0.65  self S +1.18 R +0.05
+  L0-31: ctx +0.06/+0.04 (0.12/0.09)  align +0.018/+0.014 (+ 0.03/0.02, − 0.01/0.01)  copy R +0.16 S +0.67  self S +1.17 R +0.04

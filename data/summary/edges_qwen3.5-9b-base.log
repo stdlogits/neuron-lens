@@ -1,0 +1,17 @@
+direct weight edges, Qwen/Qwen3.5-9B-Base: top 64 in and out per pole by |push| among |cos| >= 5.0/sqrt(d) = 0.078; residual RMS at the MLP input L0 0.1, L4 0.3, L8 0.4, L12 0.5, L16 0.6, L20 1.0, L24 1.8, L28 2.7, L31 3.7
+
+band     prev  rotated  edged  top|cos|  top push  in-edges  gap1  gap  pos   hubs | out-edged  out-edges  out gap
+  (prev, rotated: median of each pole's largest |cos| with the layer before's writes, and with them rotated at random; edged: share of poles with an in-edge; top |cos|, top push: medians of the strongest in-edge's; in-edges: median count above the floor, of k; gap1: share of strongest in-edges from the layer before; gap: median layer gap; pos: share of strongest in-edges that drive the pole; hubs: share of the band's in-list entries held by the 1% most-listed sources; out-: the same for out-lists)
+L0-2     0.110    0.063   0.56     0.104     1.732         2  0.83    1  0.76  0.14 |      0.98         12        1
+L3-18    0.125    0.063   0.94     0.105     1.684        40  0.54    1  0.67  0.08 |      0.99         62        1
+L19-31   0.113    0.063   0.93     0.112     1.980        38  0.44    2  0.78  0.14 |      0.85         23        1
+L0-31    0.120    0.063   0.90     0.108     1.795        32  0.51    1  0.72  0.09 |      0.94         38        1
+
+head weight edges (tail-matched floor): edged  median-edges  top-cos  top-push
+  attn_to_mlp          1.00            64   0.0947     3.512
+  mlp_to_attn_v        0.96            64   0.0455     1.516
+  mlp_to_attn_q        0.96            64   0.0406     1.124
+  mlp_to_attn_k        0.96            64   0.0399     1.139
+  attn_to_attn_v       0.95            57   0.0279     1.370
+  attn_to_attn_q       0.96            64   0.0306     1.571
+  attn_to_attn_k       0.96            64   0.0281     1.371

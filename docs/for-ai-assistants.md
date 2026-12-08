@@ -7,15 +7,15 @@ release covers five families:
 
 | family | models | lenses | catalog |
 |---|---|---|---|
-| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B; the 0.6B, 1.7B, 4B and 8B bases | [`stdlogits/rs-lenses-qwen3`](https://huggingface.co/stdlogits/rs-lenses-qwen3) | [`stdlogits/neuron-lens-qwen3`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3) |
-| Qwen3.5 | 0.8B, 2B, 4B, 9B; the 0.8B, 2B and 4B bases | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
+| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | [`stdlogits/rs-lenses-qwen3`](https://huggingface.co/stdlogits/rs-lenses-qwen3) | [`stdlogits/neuron-lens-qwen3`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3) |
+| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
 | Gemma 4 | 12B IT and base, in text; image and sound S-lenses | [`stdlogits/rs-lenses-gemma-4`](https://huggingface.co/stdlogits/rs-lenses-gemma-4) | [`stdlogits/neuron-lens-gemma-4`](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4) |
 | OLMo 3 | 7B: the base, Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | [`stdlogits/rs-lenses-olmo-3`](https://huggingface.co/stdlogits/rs-lenses-olmo-3) | [`stdlogits/neuron-lens-olmo-3`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3) |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | [`stdlogits/rs-lenses-pythia`](https://huggingface.co/stdlogits/rs-lenses-pythia) | [`stdlogits/neuron-lens-pythia`](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia) |
 
 Qwen3's repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the old
-names point to every family's. Still to come: Qwen3-14B-Base, Qwen3.5-9B-Base, the mixtures of experts Qwen3-30B-A3B
-and Qwen3.5-35B-A3B, and Gemma 4's image and sound tables and media R-lenses. The lenses and the catalog are CC BY 4.0,
+names point to every family's. Still to come: the mixtures of experts Qwen3-30B-A3B and
+Qwen3.5-35B-A3B, and Gemma 4's image and sound tables and media R-lenses. The lenses and the catalog are CC BY 4.0,
 this repository's pipeline MIT, and an explorer at [neuron-lens.com](https://neuron-lens.com) is also an MCP server. The
 overview and the pipeline's costs are in the [README](../README.md), the methods in [design.md](design.md), and the
 results in [findings/](findings/README.md) ("§N" refers to their sections; its index maps each to a document); the
