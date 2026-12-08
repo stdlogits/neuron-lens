@@ -290,7 +290,7 @@ def source_tables(src: Sources, smoke: bool) -> None:
         print(f"L{M}: {summary[M]}", flush=True)
         if not smoke:
             write(src.table(M), neuron_table("sources", M))
-            src.sparse.pop(M, None)
+            src.held.pop(M, None)
             src.dense.pop(M, None)
             gc.collect()
     if smoke:
@@ -650,7 +650,7 @@ def main() -> None:
     ap.add_argument("--batch-docs", type=int, default=32)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--save-minutes", type=float, default=30,
-                    help="0: never, the state kept in memory only (a crash reruns the pass): Qwen3-14B's is 91 GB on disk, twice that while it replaces the last")
+                    help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
     ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
     ap.add_argument("--offload", type=int, default=None,

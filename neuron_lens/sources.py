@@ -554,6 +554,131 @@ def fires_with(r: torch.Tensor, ids: torch.Tensor, n: torch.Tensor, rate: torch.
     return wi, wl, top_by_row(rows, uids, co, n_rows, TOP, score=lift)[1]
 
 
+def by_id(ids: torch.Tensor, vals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per row of ``ids`` ``[m, K]`` (−1 none): its distinct ids, ascending, and ``vals`` summed over each in the order they
+    come (as ``merged`` sums them), packed to the front (−1 and 0 after them)."""
+    order = ids.argsort(dim=1, stable=True)
+    ids, vals = ids.gather(1, order), vals.gather(1, order)
+    new = torch.ones_like(ids, dtype=torch.bool)
+    new[:, 1:] = ids[:, 1:] != ids[:, :-1]
+    seg = new.long().cumsum(1) - 1
+    return torch.full_like(ids, -1).scatter_(1, seg, ids), torch.zeros_like(vals).scatter_add_(1, seg, vals)
+
+
+def ranked(ids: torch.Tensor, score: torch.Tensor, *vals: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Each row's ``TOP`` ids by largest ``score`` (−inf none), ties by position (as ``top_by_row``), with ``vals`` in
+    their order: −1 and NaN where a row has fewer."""
+    order = score.argsort(dim=1, descending=True, stable=True)[:, :TOP]
+    none = score.gather(1, order) == -torch.inf
+    out = [ids.gather(1, order).masked_fill(none, -1)] + [v.gather(1, order).masked_fill(none, float("nan")) for v in vals]
+    pad = TOP - order.shape[1]
+    return tuple(torch.nn.functional.pad(x, (0, pad), value=-1 if i == 0 else float("nan")) for i, x in enumerate(out))
+
+
+class Held:
+    """A layer's candidate lists at each planned firing, held until the row's last planned firing is in, then reduced to
+    the row's ``TOP`` (``finish``) and their slots reused: a pass holds the rows in flight, not every firing's lists, which
+    for ten of Qwen3.5-35B-A3B's layers outgrew 195 GB. Kinds: ``driven`` (pole ids and parts, summed per pole and
+    ranked by the mean), ``attn`` (attention neuron poles, the same) and ``with`` (the poles firing there, counted, ranked
+    by lift). ``rows``: each planned firing's row, in the plan's order, the order firings arrive in."""
+
+    def __init__(self, rows: torch.Tensor, n_rows: int, attn: bool):
+        rows = rows.long().cpu()
+        self.row, F = rows, len(rows)
+        count = torch.bincount(rows, minlength=n_rows)
+        order = rows.argsort(stable=True)
+        rank = torch.arange(F) - (count.cumsum(0) - count)[rows[order]]
+        self.firings = torch.full((n_rows, int(count.max()) if F else 1), -1)  # each row's, in the order they arrive
+        self.firings[rows[order], rank] = order
+        self.last = torch.full((n_rows,), -1).scatter_reduce_(0, rows, torch.arange(F), "amax")
+        self.slot = torch.full((F,), -1)
+        self.widths = {"driven": RANK, "with": RANK_WITH} | ({"attn": RANK} if attn else {})
+        self.chunk = min(max(F // 16, 256), 2**14)
+        self.pool, self.free = [], torch.zeros(0, dtype=torch.long)
+        self.out = {k: (torch.full((n_rows, TOP), -1, dtype=torch.int32), torch.full((n_rows, TOP), float("nan")))
+                    for k in self.widths if k != "with"}
+        self.out["with"] = (torch.full((n_rows, TOP), -1, dtype=torch.int32), torch.full((n_rows, TOP), float("nan")),
+                            torch.full((n_rows, TOP), float("nan")))
+        self.done = torch.zeros(n_rows, dtype=torch.bool)
+
+    @torch.inference_mode()  # the pool is made in a pass's, and reduced in and after it
+    def put(self, idx: torch.Tensor, kind: str, ids: torch.Tensor, vals: torch.Tensor | None = None) -> None:
+        """Firings ``idx`` (plan indices) hold ``ids`` ``[n, ≤ width]`` (−1 none) and, but for ``with``, their ``vals``."""
+        idx, ids = idx.cpu(), ids.int().cpu()
+        new = idx[self.slot[idx] < 0]
+        while len(self.free) < len(new):
+            c, C = len(self.pool), self.chunk
+            self.pool.append({k: (torch.full((C, w), -1, dtype=torch.int32), None if k == "with" else torch.zeros(C, w))
+                              for k, w in self.widths.items()})
+            self.free = torch.cat([self.free, torch.arange(c * C, (c + 1) * C)])
+        if len(new):
+            self.slot[new], self.free = self.free[len(self.free) - len(new):], self.free[:len(self.free) - len(new)]
+        s, w = self.slot[idx], ids.shape[1]
+        vals = None if vals is None else vals.float().cpu()
+        for c in (s // self.chunk).unique().tolist():
+            m = s // self.chunk == c
+            o = s[m] % self.chunk
+            pi, pv = self.pool[c][kind]
+            pi[o, :w] = ids[m]
+            if vals is not None:
+                pv[o, :w] = vals[m]
+
+    def _gather(self, s: torch.Tensor, kind: str) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """``[m, k · width]``: the ids (and values) held at slots ``s`` ``[m, k]`` (−1 none), a firing after another."""
+        (m, k), w = s.shape, self.widths[kind]
+        ids, vals = torch.full((m * k, w), -1, dtype=torch.int32), None if kind == "with" else torch.zeros(m * k, w)
+        flat = s.flatten()
+        for c in (flat[flat >= 0] // self.chunk).unique().tolist():
+            at = ((flat >= 0) & (flat // self.chunk == c)).nonzero().squeeze(1)
+            pi, pv = self.pool[c][kind]
+            ids[at] = pi[flat[at] % self.chunk]
+            if vals is not None:
+                vals[at] = pv[flat[at] % self.chunk]
+        return ids.view(m, k * w), None if vals is None else vals.view(m, k * w)
+
+    @torch.inference_mode()  # the pool is made in a pass's, and reduced in and after it
+    def _reduce(self, rows: torch.Tensor, n: torch.Tensor, rate: torch.Tensor, floor: float) -> None:
+        """Rows ``rows``' lists from their firings so far (``n`` ``[rows]`` of them), their slots freed."""
+        if not len(rows):
+            return
+        fi = self.firings[rows]
+        s = torch.where(fi >= 0, self.slot[fi.clamp_min(0)], -1)
+        n = n[:, None].float()
+        for kind in self.widths:
+            ids, vals = self._gather(s, kind)
+            u, tot = by_id(ids, torch.ones(ids.shape) if vals is None else vals)
+            if kind == "with":  # a pole must fire at two of a row's firings, or at its one (``fires_with``)
+                co = tot / n
+                lift = co / rate[u.clamp_min(0).long()].clamp_min(floor)
+                out = ranked(u, torch.where((u >= 0) & (tot >= n.clamp_max(2)), lift, -torch.inf), lift, co)
+            else:
+                mean = tot / n
+                out = ranked(u, torch.where(u >= 0, mean.abs(), -torch.inf), mean)
+            for t, x in zip(self.out[kind], out):
+                t[rows] = x.to(t.dtype)
+        held = s[s >= 0]
+        for c in (held // self.chunk).unique().tolist():
+            o = held[held // self.chunk == c] % self.chunk
+            for pi, _ in self.pool[c].values():
+                pi[o] = -1
+        self.free = torch.cat([self.free, held])
+        self.slot[fi[fi >= 0]] = -1
+        self.done[rows] = True
+
+    def finish(self, lo: int, hi: int, n: torch.Tensor, rate: torch.Tensor, floor: float) -> None:
+        """After firings ``lo..hi`` of the plan are in: the rows whose last they held. ``n``: every row's firings so far,
+        ``rate`` every pole's (flat, by pole id), ``floor`` the least."""
+        r = self.row[lo:hi]
+        rows = r[self.last[r] == torch.arange(lo, hi)]
+        self._reduce(rows, n[rows.to(n.device)].cpu(), rate, floor)
+
+    def flush(self, n: torch.Tensor, rate: torch.Tensor, floor: float) -> None:
+        """The rows left in flight (a pass short of their last firing's document): their lists from the firings they had."""
+        arrived = (torch.where(self.firings >= 0, self.slot[self.firings.clamp_min(0)], -1) >= 0).any(1)
+        rows = (arrived & ~self.done).nonzero().squeeze(1)
+        self._reduce(rows, n[rows.to(n.device)].cpu(), rate, floor)
+
+
 def head_list(cols: dict, name: str, mean: torch.Tensor, H: int, silent: torch.Tensor) -> None:
     """``<name>_head_layer``, ``<name>_head``, ``<name>_head_share``: the ``TOP`` largest |mean share| of ``mean`` ``[rows, heads]``."""
     v, i = mean.abs().topk(min(TOP, mean.shape[1]), dim=1)
@@ -612,8 +737,8 @@ class Sources:
             doc, pos, row = firing_plan(column(t, "top_doc", N_CONTEXTS).long(), column(t, "top_pos", N_CONTEXTS).long(), column(t, "top_val", N_CONTEXTS))
             self.plan[l] = (doc.to(dev), pos.to(dev), row.to(dev))
         self.cap = {}
-        self.sparse = {l: {"driven": [], "attn": [], "with": []} for l in layers}  # per batch, on the CPU: (row, ids, vals),
-        # driven by neurons and attention neurons; fires-with (row, id), flat
+        self.rate_cpu = self.rate.cpu()
+        self.held = {l: Held(self.plan[l][2], self.P * self.f, bool(self.attn_width)) for l in layers}  # the lists, on the CPU
         rows, nh = self.P * self.f, lambda l: l + (not self.flow.parallel)  # a layer's poles; the layers whose heads reach its MLP
         # Keep small dense accumulators on device; keep `heads` on device when total footprint fits comfortably.
         heads_bytes = sum(rows * nh(l) * self.H * 4 for l in layers)
@@ -634,25 +759,27 @@ class Sources:
         for l in self.layers:
             doc, pos, row = self.plan[l]
             lo, hi = torch.searchsorted(doc, a), torch.searchsorted(doc, b)
-            slices[l] = (doc[lo:hi] - a, pos[lo:hi], row[lo:hi])
+            slices[l] = (doc[lo:hi] - a, pos[lo:hi], row[lo:hi], int(lo))
         keys = torch.cat([s[0].long() * T + s[1].long() for s in slices.values()]) if slices else torch.zeros(0, dtype=torch.long, device=self.dev)
         uniq, inv = keys.unique(return_inverse=True)
         self.at = (uniq // T, uniq % T)
         self.pending, start = {}, 0
         for l, s in slices.items():
-            self.pending[l] = (s[2], inv[start:start + len(s[0])])
+            self.pending[l] = (s[2], inv[start:start + len(s[0])], s[3])  # rows, positions, the first's plan index
             start += len(s[0])
 
     @torch.inference_mode()
     def split(self) -> None:
         if self.flow.sparse:
             self._split_sparse()
-            return
-        for M, (row, u) in self.pending.items():
-            step = max(1, PIECE // max(1, M * self.f))  # firings at a time (each one's split is its own)
-            for i in range(0, len(row), step):
-                self.layer(M, row[i:i + step], u[i:i + step])
+        else:
+            for M, (row, u, lo) in self.pending.items():
+                step = max(1, PIECE // max(1, M * self.f))  # firings at a time (each one's split is its own)
+                for i in range(0, len(row), step):
+                    self.layer(M, row[i:i + step], u[i:i + step], torch.arange(lo + i, lo + min(i + step, len(row))))
         self.cap.clear()
+        for M, (row, _, lo) in self.pending.items():
+            self.held[M].finish(lo, lo + len(row), self.dense[M]["n"], self.rate_cpu, self.rate_floor)
 
     def base(self, M: int, row: torch.Tensor, u: torch.Tensor) -> dict:
         """``Stream.neuron_base`` for the rows ``row`` of layer ``M``'s table firing at ``u``: a pole's read."""
@@ -665,7 +792,7 @@ class Sources:
         cap, dev, f, P = self.cap, self.dev, self.f, self.P
         entries = []  # (M, r_gpu, u, r_eff, non_neuron_sum)
         for M in sorted(self.pending):
-            row, u = self.pending[M]
+            row, u, lo = self.pending[M]
             if not len(row):
                 continue
             r_gpu = row.long()
@@ -677,14 +804,13 @@ class Sources:
             d["const"].index_add_(0, r_gpu, base["const"])
             d["n"].index_add_(0, r_gpu, torch.ones(len(r_gpu), device=dev))
             if base["attn"] is not None:
-                self.sparse[M]["attn"].append((r_gpu.cpu(), base["attn"][0].int().cpu(), base["attn"][1].cpu()))
+                self.held[M].put(torch.arange(lo, lo + len(row)), "attn", *base["attn"])
             non_n = base["emb"] + base["const"] + base["heads"].sum(1)
             if M == 0:
                 d["err"] = torch.maximum(d["err"], (non_n - 1).abs().amax())
             else:
                 entries.append((M, r_gpu, u, base["r_eff"], non_n))
         if not entries:
-            self.cap.clear()
             return
         all_r = torch.cat([e[3] for e in entries])
         all_u = torch.cat([e[2] for e in entries])
@@ -795,18 +921,17 @@ class Sources:
             d["err"] = torch.maximum(d["err"], (non_n + nm - 1).abs().amax())
             dp, dv = drv_pid[a_m:b_m], drv_val[a_m:b_m]
             K_m = int((dp[0] >= 0).sum())
-            self.sparse[M]["driven"].append((r_gpu.cpu(), dp[:, :K_m].cpu(), dv[:, :K_m].cpu()))
-            wl, wp = wit_lift[a_m:b_m], wit_pid[a_m:b_m]
-            n_w, k_w = (wl > 0).nonzero(as_tuple=True)
-            self.sparse[M]["with"].append((r_gpu[n_w].int().cpu(), wp[n_w, k_w].cpu()))
-        self.cap.clear()
+            idx = torch.arange(self.pending[M][2], self.pending[M][2] + len(r_gpu))
+            self.held[M].put(idx, "driven", dp[:, :K_m], dv[:, :K_m])
+            self.held[M].put(idx, "with", torch.where(wit_lift[a_m:b_m] > 0, wit_pid[a_m:b_m], -1))
 
     def _col_to_pid(self, col: torch.Tensor, neg: torch.Tensor | None) -> torch.Tensor:
         f = self.f
         pid = (col // f) * (self.P * f) + (col % f)
         return pid + f * neg.long() if neg is not None else pid
 
-    def layer(self, M: int, row: torch.Tensor, u: torch.Tensor) -> None:
+    def layer(self, M: int, row: torch.Tensor, u: torch.Tensor, idx: torch.Tensor) -> None:
+        """Layer ``M``'s firings at rows ``row``, positions ``u``: the plan's firings ``idx``."""
         cap, f = self.cap, self.f
         acts = torch.cat([cap["a", l][u] for l in range(M)], 1) if M else None  # [N, M·f], reused by flow.sources
         s = self.flow.sources(cap, M, row.long() % f, u, acts_raw=acts)
@@ -821,7 +946,7 @@ class Sources:
         d["n"].index_add_(0, r_gpu, torch.ones(len(r_gpu), device=self.dev))
         d["err"] = torch.maximum(d["err"], (s["emb"] + s["const"] + s["heads"].sum(1) + nsum - 1).abs().amax())
         if s["attn"] is not None:
-            self.sparse[M]["attn"].append((r_gpu.cpu(), s["attn"][0].int().cpu(), s["attn"][1].cpu()))
+            self.held[M].put(idx, "attn", *s["attn"])
         if M == 0:
             return
         Mf = M * f
@@ -838,19 +963,19 @@ class Sources:
             thresh = self.thresh_pos[:Mf]
             fires = (acts >= thresh) & (thresh > 0)
             inv_rate = self.inv_rate_pos[:Mf]
-        r_cpu = r_gpu.cpu()
-        self.sparse[M]["driven"].append((r_cpu, top_pid.int().cpu(), s["neurons"].gather(1, top).cpu()))
+        self.held[M].put(idx, "driven", top_pid, s["neurons"].gather(1, top))
         # Sparse fires-with: when few columns fire per row (typical), filter via nonzero instead of dense topk over M·f.
         lift = torch.where(fires, inv_rate, 0.0)
         top_w = lift.topk(min(RANK_WITH, Mf), dim=1).indices
         n, k = fires.gather(1, top_w).nonzero(as_tuple=True)
         col_w = top_w[n, k]
-        pid_w = self._col_to_pid(col_w, neg[n, col_w] if neg is not None else None)
-        self.sparse[M]["with"].append((r_gpu[n].int().cpu(), pid_w.int().cpu()))
+        pid_w = torch.full(top_w.shape, -1, dtype=torch.int32, device=top_w.device)
+        pid_w[n, k] = self._col_to_pid(col_w, neg[n, col_w] if neg is not None else None).int()
+        self.held[M].put(idx, "with", pid_w)
 
     def state(self) -> dict:
         dense = {l: {k: v.cpu() for k, v in d.items()} for l, d in self.dense.items()}
-        return {"dense": dense, "sparse": self.sparse}
+        return {"dense": dense, "held": self.held}
 
     def load(self, state: dict) -> None:
         self.dense = {}
@@ -862,11 +987,10 @@ class Sources:
                 "emb": d["emb"].to(self.dev), "neurons": d["neurons"].to(self.dev),
                 "const": d["const"].to(self.dev), "n": d["n"].to(self.dev), "err": err,
             }
-        self.sparse = state["sparse"]
+        self.held = state["held"]
 
     def table(self, M: int) -> dict:
-        f, L, H = self.f, self.L, self.H
-        Pf = self.P * f
+        f, H = self.f, self.H
         d = {k: v.cpu() for k, v in self.dense[M].items()}
         n = d["n"].clamp_min(1)
         cols = neuron_keys(M, f) | {"n_contexts": pa.array(d["n"].numpy(), pa.int16())}
@@ -875,24 +999,12 @@ class Sources:
         mean_heads = d["heads"] / n[:, None]
         cols["heads_share"] = pa.array(mean_heads.sum(1).numpy())
         head_list(cols, "driven", mean_heads, H, d["n"] == 0)  # no firing: no sources
-        driven = self.sparse[M]["driven"]
-        if driven:
-            r = torch.cat([x[0][:, None].expand_as(x[1]) for x in driven]).flatten()
-            ids, vals = torch.cat([x[1] for x in driven]).flatten(), torch.cat([x[2] for x in driven]).flatten()
-            rows, uids, total = merged(r, ids, vals, M * Pf)
-            mean = total / n[rows]
-            di, dv = top_by_row(rows, uids, mean, Pf, TOP)
-            wit = self.sparse[M]["with"]
-            r, ids = torch.cat([x[0] for x in wit]), torch.cat([x[1] for x in wit])
-            wi, wl, wc = fires_with(r, ids, n, self.rate.cpu(), self.rate_floor, M * Pf, Pf)
-        else:
-            di, dv, wi, wl, wc = (torch.full((Pf, TOP), -1), torch.full((Pf, TOP), float("nan")), torch.full((Pf, TOP), -1),
-                                  torch.full((Pf, TOP), float("nan")), torch.full((Pf, TOP), float("nan")))
-        pole_list(cols, "driven", di, dv, "share", f)
+        held = self.held[M]
+        held.flush(d["n"], self.rate_cpu, self.rate_floor)
+        pole_list(cols, "driven", *held.out["driven"], "share", f)
         if self.attn_width:
-            W = self.attn_width
-            ai, av = mean_top(self.sparse[M].get("attn", []), n, L * 2 * W)
-            pole_list(cols, "driven_attn", ai, av, "share", W, P=2)
+            pole_list(cols, "driven_attn", *held.out["attn"], "share", self.attn_width, P=2)
+        wi, wl, wc = held.out["with"]
         pole_list(cols, "with", wi, wl, "lift", f)
         cols["with_co"] = fixed(wc.float())
         return cols
@@ -923,7 +1035,7 @@ class ExpertSources(Sources):
         for l, (doc, pos, row) in plan.items():
             order = torch.cat([doc, doc]).argsort(stable=True)
             self.plan[l] = tuple(torch.cat(x)[order].to(dev) for x in ((doc, doc), (pos, pos), (row, row + E)))
-        self.sparse = {l: {"driven": [], "attn": [], "with": []} for l in self.layers}
+        self.held = {l: Held(self.plan[l][2], 2 * E, bool(self.attn_width)) for l in self.layers}
         self.heads_dev = "cpu"
         nh = lambda l: l + (not self.flow.parallel)
         self.dense = {l: {"heads": torch.zeros(2 * E, nh(l) * self.H), "emb": torch.zeros(2 * E, device=dev),
@@ -962,12 +1074,12 @@ class ExpertSources(Sources):
     def table(self, M: int) -> dict:
         """Layer ``M``'s rows of ``experts/sources``: per channel the shares and lists of a head's (``HeadSources``), and
         ``with_*``, the poles firing at the firings."""
-        E, f, L, H, Pf = self.E, self.f, self.L, self.H, self.P * self.f
+        E, f, H = self.E, self.f, self.H
         d = {k: v.cpu() for k, v in self.dense[M].items()}
         n = d["n"].clamp_min(1)
         cols = expert_keys([M], E) | {"n_contexts": pa.array(d["n"][:E].numpy(), pa.int16())}
-        merge = lambda lists, n_ids: (torch.cat([x[0][:, None].expand_as(x[1]) for x in lists]).flatten(),
-                                      torch.cat([x[1] for x in lists]).flatten(), torch.cat([x[2] for x in lists]).flatten())
+        held = self.held[M]
+        held.flush(d["n"], self.rate_cpu, self.rate_floor)
         for c, name in enumerate(self.channels):
             rows = slice(c * E, (c + 1) * E)
             nc = n[rows]
@@ -976,27 +1088,10 @@ class ExpertSources(Sources):
             mean_heads = d["heads"][rows] / nc[:, None]
             cols[f"{name}_heads_share"] = pa.array(mean_heads.sum(1).numpy())
             head_list(cols, f"{name}_driven", mean_heads, H, d["n"][rows] == 0)
-            driven = self.sparse[M]["driven"]
-            if driven:
-                r, ids, vals = merge(driven, M * Pf)
-                keep = (r >= c * E) & (r < (c + 1) * E) & (ids >= 0)
-                rr, uids, total = merged(r[keep] - c * E, ids[keep], vals[keep], M * Pf)
-                di, dv = top_by_row(rr, uids, total / nc[rr], E, TOP)
-            else:
-                di, dv = torch.full((E, TOP), -1), torch.full((E, TOP), float("nan"))
-            pole_list(cols, f"{name}_driven", di, dv, "share", f)
+            pole_list(cols, f"{name}_driven", *(x[rows] for x in held.out["driven"]), "share", f)
             if self.attn_width:
-                W = self.attn_width
-                att = [(x[0].long() - c * E, x[1], x[2]) for x in self.sparse[M]["attn"]]
-                att = [(x[0][ok], x[1][ok], x[2][ok]) for x in att for ok in [(x[0] >= 0) & (x[0] < E)]]
-                ai, av = mean_top(att, nc, L * 2 * W)
-                pole_list(cols, f"{name}_driven_attn", ai, av, "share", W, P=2)
-        wit = [(x[0][x[0] < E], x[1][x[0] < E]) for x in self.sparse[M]["with"]]  # the output's rows: one per firing
-        if wit and sum(len(x[0]) for x in wit):
-            wi, wl, wc = fires_with(torch.cat([x[0] for x in wit]).long(), torch.cat([x[1] for x in wit]), n[:E],
-                                    self.rate.cpu(), self.rate_floor, M * Pf, E)
-        else:
-            wi, wl, wc = torch.full((E, TOP), -1), torch.full((E, TOP), float("nan")), torch.full((E, TOP), float("nan"))
+                pole_list(cols, f"{name}_driven_attn", *(x[rows] for x in held.out["attn"]), "share", self.attn_width, P=2)
+        wi, wl, wc = (x[:E] for x in held.out["with"])  # the output's rows: one per firing
         pole_list(cols, "with", wi, wl, "lift", f)
         cols["with_co"] = fixed(wc.float())
         return cols
