@@ -139,6 +139,8 @@ READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z":
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
            for x in ("S", "S_z", "R", "R_z")}}
+# a confidence and the separators around it, for a line whose fields aren't all tab-separated ("label, 0.4", "label | 0.5")
+CONF = re.compile(r"\s*(?:\t|\||,)\s*((?:0|1)?\.\d+|[01])\s*(?:\t|\||$)\s*")
 KIND_ = r"(?: \([^)]*\))?"  # the layer's kind, which a card's heading names where a model mixes kinds
 ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's words (layer 12, neuron 345 (kind) −)
     "neurons": re.compile(rf"^(?:L|layer )(\d+),? ?(?:n|neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
@@ -146,8 +148,8 @@ ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's
     "attn": re.compile(rf"^(?:L|layer )(\d+),? ?(?:a|attention neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
-LEAD = re.compile(r"^(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|(?:is )?routed (?:for|to|on)) ",
-                  re.IGNORECASE)
+LEAD = re.compile(r"^(?:(?:fires|writes|attends|routed):\s*)?(?:(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|"
+                  r"(?:is )?routed (?:for|to|on)) )?", re.IGNORECASE)
 # The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for a neuron's input and
 # write sides and a head's OV read. A card shows one read a side: the one raters found most coherent at that depth,
 # blind to the lens (``checks/depth_reads.py``, two raters a model, 8-16 layers, findings §8); the write read is the
@@ -501,6 +503,10 @@ def parse(side: str, text: str, part: list):
         cells = [c.strip() for c in line.strip().strip("`").split("\t")]
         if len(cells) == 2 + 2 * len(fields):  # the id split over two fields (L3, h8)
             cells = [" ".join(cells[:2])] + cells[2:]
+        elif len(cells) != 1 + 2 * len(fields) and len(cells) > 1:  # other separators beside the labels' confidences
+            parts = CONF.split("\t".join(cells[1:]))
+            if len(parts) == 1 + 2 * len(fields) and not parts[-1].strip():
+                cells = cells[:1] + [x.strip() for x in parts[:-1]]
         m = ID[side].match(cells[0])
         if not m or len(cells) != 1 + 2 * len(fields):
             continue
