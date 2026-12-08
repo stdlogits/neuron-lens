@@ -13,8 +13,10 @@
 # steering check (checks/causal_lens.py measure, score). A gated attention's model adds its attention neurons (06 --site
 # attn, 17 --parts attn, 07's heads group, 16 --site attn), a sparse model its experts (06's and 07's heads groups, 17
 # --parts experts, 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is made here.
-# A sparse model runs 06, 07 and 17's neurons in layer groups of a quarter of its layers, 17 and the edges check keeping
-# OFFLOAD (default 24) layers on the GPU. A model's chat slice and token counts are built where this machine lacks them.
+# A sparse model runs 06 and 07 in layer groups of a quarter of its layers and 17's neurons in groups of FIRINGS_LAYERS
+# (default 5): 17's sources hold every firing's candidate sources in host memory until the group ends, and a quarter of
+# Qwen3.5-35B-A3B's 40 layers outgrew a 195 GB container. 17 and the edges check keep OFFLOAD (default 24) layers on the
+# GPU. A model's chat slice and token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
@@ -114,8 +116,8 @@ n = arch.text_config(m).num_hidden_layers
 print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(attn_neurons.layers(m))), n)
 EOF
 }
-quarters() {  # quarters <layers>: four layer groups, a-b each
-    local n="$1" q=$(( ($1 + 3) / 4 )) a out=()
+groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b each
+    local n="$1" q="$2" a out=()
     for ((a = 0; a < n; a += q)); do out+=("$a-$(( a + q - 1 < n - 1 ? a + q - 1 : n - 1 ))"); done
     echo "${out[@]}"
 }
@@ -152,7 +154,7 @@ for i in "${!specs[@]}"; do
     read -r sparse gated n <<< "$(props "$m")"
     have() { [ "$(ls "data/catalog/$s/neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
     groups=("0-$((n - 1))")
-    [ "$sparse" = 1 ] && read -ra groups <<< "$(quarters "$n")"
+    [ "$sparse" = 1 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
     offload=()
     [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
     # 06: the heads' statistics (a released catalog's neurons stay), or every unit
@@ -175,7 +177,7 @@ for i in "${!specs[@]}"; do
     # 17: what fires reads through the lenses
     ok=1
     if [ "$sparse" = 1 ]; then
-        for g in "${groups[@]}"; do
+        for g in $(groups_of "$n" "${FIRINGS_LAYERS:-5}"); do
             run "firings_${s}_L$g" "$m" python scripts/17_firings.py --parts neurons --layers "$g" --batch-docs "$FIRINGS_BATCH" \
                 --save-minutes 0 "${offload[@]}" || { ok=0; break; }
         done
