@@ -11,20 +11,104 @@
  },
  "lenses": {
   "text": {
-   "R_docs": 1000,
-   "R": "0.01-0.08",
-   "R_mid": "0.00-0.08",
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "rows_sha": "5dc00a9f2a45c6f7",
    "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.01-0.08",
+   "R_mid": "0.00-0.08",
+   "R_target": 30,
    "S_docs": 1000,
    "S_mid": "0.00-0.08",
    "S_out": "0.00-0.08"
   }
  },
  "held": {
-  "lenses": false,
-  "catalog": false
- }
+  "lenses": true,
+  "catalog": true
+ },
+ "configs": [
+  [
+   "olmo-3-7b-think-sft-neurons-acts",
+   "olmo-3-7b-think-sft/neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   704512
+  ],
+  [
+   "olmo-3-7b-think-sft-neurons-drivers",
+   "olmo-3-7b-think-sft/neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   704512
+  ],
+  [
+   "olmo-3-7b-think-sft-neurons-reads",
+   "olmo-3-7b-think-sft/neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   704512
+  ],
+  [
+   "olmo-3-7b-think-sft-neurons-edges",
+   "olmo-3-7b-think-sft/neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   704512
+  ],
+  [
+   "olmo-3-7b-think-sft-neurons-firings",
+   "olmo-3-7b-think-sft/neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   704512
+  ],
+  [
+   "olmo-3-7b-think-sft-neurons-sources",
+   "olmo-3-7b-think-sft/neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   682496
+  ],
+  [
+   "olmo-3-7b-think-sft-heads-acts",
+   "olmo-3-7b-think-sft/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   1024
+  ],
+  [
+   "olmo-3-7b-think-sft-heads-drivers",
+   "olmo-3-7b-think-sft/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   1024
+  ],
+  [
+   "olmo-3-7b-think-sft-heads-reads",
+   "olmo-3-7b-think-sft/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   1024
+  ],
+  [
+   "olmo-3-7b-think-sft-heads-edges",
+   "olmo-3-7b-think-sft/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   1024
+  ],
+  [
+   "olmo-3-7b-think-sft-heads-firings",
+   "olmo-3-7b-think-sft/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   1024
+  ],
+  [
+   "olmo-3-7b-think-sft-heads-sources",
+   "olmo-3-7b-think-sft/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   1024
+  ],
+  [
+   "olmo-3-7b-think-sft-tokens-reads",
+   "olmo-3-7b-think-sft/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   84448
+  ]
+ ],
+ "docs": 63990,
+ "positions": 15459394,
+ "kept": 84448
 }

@@ -581,6 +581,16 @@ def labelled(x: dict) -> list[str]:
     return [s for s in ("neurons", "attn_neurons", "heads", "experts") if f"{x['dir']}-{s.replace('_', '-')}-labels" in names]
 
 
+def media_tables(f: dict) -> bool:
+    """Whether a catalog among ``f``'s holds Gemma 4's image and sound tables (``14_media_tables.py``)."""
+    return any(c.endswith("-neurons-image") for x in f.values() for c, *_ in x.get("configs", []))
+
+
+def media_r(f: dict) -> bool:
+    """Whether a record among ``f``'s holds image or sound R-lens facts (the release holds media S-lenses either way)."""
+    return any("R_docs" in x.get("lenses", {}).get(m, {}) for x in f.values() for m in MEDIA)
+
+
 def config_rows(x: dict, config: str) -> int | None:
     return next((rows for c, _, _, rows in x.get("configs", []) if c == f"{x['dir']}-{config}"), None)
 
@@ -820,7 +830,8 @@ def lens_files_table(fam: str, f: dict) -> str:
         for media, (what, unit) in MEDIA_WHAT.items():
             basis = sorted({x["lenses"][media]["basis"] for x in f.values() if media in x.get("lenses", {})})
             if basis:
-                rows.append(f"| `<folder>/{media}/r-lens/`, `<folder>/{media}/s-lens/` | the same, fitted on {what} | read "
+                folders = (f"`<folder>/{media}/r-lens/`, " if media_r(f) else "") + f"`<folder>/{media}/s-lens/`"
+                rows.append(f"| {folders} | the same, fitted on {what} | read "
                             f"and seeded at the {unit}s' 64 slots; `K[L]` is `[d, k]` with `basis` (`k` = "
                             f"{' or '.join(map(str, basis))}) |")
     return "\n".join(rows)
@@ -926,8 +937,8 @@ from Qwen3.5-2B, and Qwen3.5-4B from Qwen3.5-9B (§20).
 - **Its layers:** sliding-window layers with 8 key-value heads of 256 and, every sixth layer, a global one with a key-value
   head of 512 whose keys are also its values. A neuron's write passes a post-feedforward norm and the layer's scalar.
 - **Images and sound.** Gemma 4 has no vision or audio encoder network: an image is 64 slots of 48 × 48-pixel patches,
-  a sound 64 slots of 40 ms at 16 kHz, each entering the residual through a few norms and one linear map. So its lenses
-  are also fitted on images and sounds (the `image/` and `audio/` files), seeded at those slots.
+  a sound 64 slots of 40 ms at 16 kHz, each entering the residual through a few norms and one linear map. So its """ + (
+            "lenses\n  are" if media_r(f) else "S-lens\n  is") + """ also fitted on images and sounds (the `image/` and `audio/` files), seeded at those slots.
 """
     if fam == "pythia":
         return """## Pythia's block
@@ -1006,17 +1017,21 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     size = x["d_model"] ** 2 * 4 * x["layers"] / 1e9
     gemma = fam == "gemma-4"
     media_intro = ("\n\nGemma 4 takes images and sound through linear embedders, so its lenses are also fitted on images "
-                   "and on sounds, where the S-lens reads back to pixels or audio samples.") if gemma else ""
+                   "and on sounds, where the S-lens reads back to pixels or audio samples." if media_r(f) else
+                   "\n\nGemma 4 takes images and sound through linear embedders, so its S-lens is also fitted on images and "
+                   "on sounds, reading back to pixels or audio samples.") if gemma else ""
     units = "MLP neuron, attention neuron and attention head" if fam == "qwen3.5" else "MLP neuron and attention head"
     media_fit = ""
     if gemma:
         gi = next((x["lenses"]["image"] for x in f.values() if "image" in x.get("lenses", {})), None)
         ga = next((x["lenses"]["audio"] for x in f.values() if "audio" in x.get("lenses", {})), None)
         if gi and ga:
-            media_fit = (f"\n- **Images:** COCO 2014 validation images (the first {gi['S_docs']:,} for the S-lens, "
-                         f"{gi['R_docs']:,} for the R-lens), 384 × 384, 64 slots of 48 × 48 patches, in a short text prompt. "
-                         f"**Sounds:** ESC-50 clips, the middle 2.56 s at 16 kHz, 64 slots of 40 ms ({ga['S_docs']:,} clips "
-                         f"for the S-lens, {ga['R_docs']:,} for the R-lens; clips with a digitally silent frame are skipped).")
+            ri = f", {gi['R_docs']:,} for the R-lens" if "R_docs" in gi else ""
+            ra = f", {ga['R_docs']:,} for the R-lens" if "R_docs" in ga else ""
+            media_fit = (f"\n- **Images:** COCO 2014 validation images (the first {gi['S_docs']:,} for the S-lens{ri}), "
+                         f"384 × 384, 64 slots of 48 × 48 patches, in a short text prompt. **Sounds:** ESC-50 clips, the "
+                         f"middle 2.56 s at 16 kHz, 64 slots of 40 ms ({ga['S_docs']:,} clips for the S-lens{ra}; clips "
+                         f"with a digitally silent frame are skipped).")
     chat = ("\n\nAn R-lens for Qwen3-8B fitted on 500 chat conversations shares the top token of a neuron's write read with "
             "this one's for a minority of neurons in the early-middle layers, but reads the same concepts and predicts "
             "steering about as well (§1).\n\n![A chat-fitted lens against the halves of this one](figures/05_chat_lens.png)"
@@ -1199,7 +1214,7 @@ def tables_table(fam: str, f: dict) -> str:
         rows.append("| `labels` | Claude Haiku 5.5's labels: where it fires, what it writes | where it fires, what it attends to, what it writes |")
     if any(config_rows(x, "neurons-lineage") for x in f.values()):
         rows.append("| `lineage` | the pole's parent in the model it was pruned from, or its child in the model pruned from it | |")
-    if fam == "gemma-4":
+    if media_tables(f):
         rows.append("| `image`, `audio` | the patch or sound it reads, its write in media contexts, the images or sounds that "
                     "drive it, and whether its media label is its text concept too | how each head attends in those "
                     "contexts, and which carry what an image or sound shows |")
@@ -1540,7 +1555,7 @@ the model say, here and later (its centred embedding row through `T`, read by th
 
 
 def media_text(fam: str, f: dict) -> str:
-    if fam != "gemma-4":
+    if fam != "gemma-4" or not media_tables(f):
         return ""
     m, media = pick(fam, "media_tables", f)
     _, opt = pick(fam, "media_optimised", f)
@@ -1662,28 +1677,29 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     x = f[lead]
     mid = x["layers"] // 2
     gemma = fam == "gemma-4"
+    media = gemma and media_tables(cat)  # the image and sound tables, when its catalog holds them
     docs = " or ".join(sorted({f"{x['docs']:,} documents, {x['positions']:,} positions" for x in cat.values()})) or "–"
     poles = "one pole each" if fam == "pythia" else "two poles each"
     units = (f"MLP neurons ({poles}), attention heads and attention neurons (the output channels of the gated mixers, "
              "two poles each)" if fam == "qwen3.5" else f"MLP neurons ({poles}) and attention heads")
     media_intro = ("\n\nGemma 4 takes images and sound too, so each of its neurons is also read through lenses fitted on images "
-                   "and sounds, and against labelled images and sounds.") if gemma else ""
+                   "and sounds, and against labelled images and sounds.") if media else ""
     causal = (f"{x['causal_picks']:,} of {name(lead)}'s neurons" if "causal_picks" in x else "32 random neurons a layer")
     media_files = ("\n- `<model>/media/{image,audio}_docs.parquet`: each image or sound document's `source`, `labels`, "
                    "`caption`, `ref` (JSON: the dataset, config, split and revision, the row's own identifiers, the media "
                    "file's path and its bytes' SHA-1) and `link`. The images and sounds are not re-hosted; "
-                   "`data/corpus/media-<modality>.provenance.json` on GitHub lists every source with its license.") if gemma else ""
+                   "`data/corpus/media-<modality>.provenance.json` on GitHub lists every source with its license.") if media else ""
     media_load = (f'\n\nimage = pd.read_parquet(f"{{base}}/neurons/image/L33.parquet").query("neuron == 6099 and pole == 1").iloc[0]\n'
                   f'docs = pd.read_parquet(f"{{base}}/media/image_docs.parquet")\n'
-                  'image[["label", "labels_str", "text_fire_rank"]], docs.loc[image["top_doc"][:4], ["labels", "link"]]') if gemma else ""
+                  'image[["label", "labels_str", "text_fire_rank"]], docs.loc[image["top_doc"][:4], ["labels", "link"]]') if media else ""
     attn_load = (f'\nattn = pd.read_parquet(f"{{base}}/attn_neurons/reads/L{x["layers"] - 5:02d}.parquet")\n'
                  'attn.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam == "qwen3.5" else ""
     limits_media = ("\n- Media labels name what a whole image or sound is about, not each patch or frame; media reads lose "
-                    "fidelity with depth (§16).") if gemma else ""
+                    "fidelity with depth (§16).") if media else ""
     limits_attn = ("\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
                    "value reads miss may be what the delta rule does between writing and reading (§31).") if fam == "qwen3.5" else ""
     media_lic = (" The media documents' labels and captions come from their source datasets, under those datasets' terms "
-                 "(some non-commercial); the images and sounds themselves are only linked.") if gemma else ""
+                 "(some non-commercial); the images and sounds themselves are only linked.") if media else ""
     return f"""---
 license: cc-by-4.0
 pretty_name: neuron-lens ({TITLE[fam]})
@@ -1692,7 +1708,7 @@ tags:
 - neurons
 - attention-heads
 - r-lens
-- s-lens{chr(10) + '- multimodal' if gemma else ''}
+- s-lens{chr(10) + '- multimodal' if media else ''}
 configs:
 {yaml}
 ---
@@ -1730,7 +1746,7 @@ The lenses are {repo_link(lrepo)} at revision `{lens_rev}`. Code, methods and fi
   `K_L` the averaged Jacobian from the embeddings to layer `L`.
 
 Each is fitted at two points of every layer: `out`, the layer's output, and `mid`, its MLP input (after attention).
-`out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs.{' Gemma 4\'s image and audio lenses are fitted the same way on images and sounds.' if gemma else ''}
+`out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs.{' Gemma 4\'s image and audio lenses are fitted the same way on images and sounds.' if media else ''}
 
 | what | where it is | R-lens read | S-lens read |
 |---|---|---|---|
@@ -1860,7 +1876,7 @@ heads.query("layer == {mid} and head == 0")[["ov_R_str", "qk_S_str", "duplicate"
 
 ## Limits
 
-- One family; the text lenses are fitted on English-heavy web text{', the media lenses on COCO photos and ESC-50 sounds' if gemma else ''}.
+- One family; the text lenses are fitted on English-heavy web text{', the media lenses on COCO photos and ESC-50 sounds' if media else ''}.
 - Activation statistics come from bf16 passes over documents of up to 256 tokens; top firings are one per document.
 - The tests are token-level, over at most 64 firings per unit and 64 exact drivers per pole. A read can be right about a
   concept that shows in no single token (§8).
