@@ -1924,8 +1924,8 @@ a card covering its models:
 
 A model's folder keeps its name and layout: {example} The R-lens of
 these releases ends at the penultimate layer, where the one this repo held ran through the whole model (findings §30).
-The 2.x release, every family's, stays in the history of {repo_link(public('qwen3')[dataset], dataset)} (revision
-`{(arch.CATALOG_2X if dataset else arch.RELEASE_2X)[:12]}`).
+The 2.x release, every family's, stays in the history of {repo_link(public('qwen3')[dataset], dataset)}, tagged `v2`
+(revision `{(arch.CATALOG_2X if dataset else arch.RELEASE_2X)[:12]}`): `revision="v2"` loads it.
 
 Code, methods and findings are on [GitHub](https://github.com/stdlogits/neuron-lens). {CREDIT}, {date}.
 """

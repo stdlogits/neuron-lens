@@ -30,7 +30,7 @@ automatically, read a direction from the weights without running the model, or r
   statistics and token drivers; what the residual holds where each unit fires, what drives it and how units are wired;
   every kept token read end to end; Qwen3.5's attention neurons; and labels in words.
 - Qwen3's two repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the
-  old names point to every family's.
+  old names point to every family's. The 2.x release, every family's, is tagged `v2` in Qwen3's two repos (`revision="v2"`).
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
   `https://neuron-lens.com/mcp` (no sign-in; in Claude, a custom connector).
 - **Results:** [docs/findings/](docs/findings/README.md). **Methods:** [docs/design.md](docs/design.md).
