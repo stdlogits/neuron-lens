@@ -160,7 +160,7 @@ design.md has a section per family.
 - One GPU process per GPU. On a shared machine a job you didn't start isn't yours to stop or run beside. Light CPU work
   can run beside a GPU job; heavy CPU work slows it on unified memory.
 - Models too big for a fit's working set keep their first `--offload N` layers on the GPU and stream the rest. Sparse
-  models run `06` and `07` in layer groups (the group from layer 0 collects the heads).
+  models run `06`, `07` and `17`'s neurons in layer groups (`06`'s and `07`'s group from layer 0 collects the heads).
 - `scripts/catalog_box.sh` and `catalog_queue.sh` run the catalog's GPU stages on a box, sending each table to a Hub
   branch as it finishes; `fit_queue.sh` fits a list of models. The box scripts' headers say how to copy results back.
 - **`12_release.py` releases a model into its family's repos** (`arch.homes`, `stdlogits/rs-lenses-<family>` and

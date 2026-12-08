@@ -13,10 +13,10 @@
 # steering check (checks/causal_lens.py measure, score). A gated attention's model adds its attention neurons (06 --site
 # attn, 17 --parts attn, 07's heads group, 16 --site attn), a sparse model its experts (06's and 07's heads groups, 17
 # --parts experts, 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is made here.
-# A sparse model runs 06 and 07 in layer groups of a quarter of its layers and 17's neurons in groups of FIRINGS_LAYERS
-# (default 5): 17's sources hold every firing's candidate sources in host memory until the group ends, and a quarter of
-# Qwen3.5-35B-A3B's 40 layers outgrew a 195 GB container. 17 and the edges check keep OFFLOAD (default 24) layers on the
-# GPU. A model's chat slice and token counts are built where this machine lacks them.
+# A sparse model runs 06, 07 and 17's neurons in layer groups of a quarter of its layers (17's of FIRINGS_LAYERS layers,
+# if set): 17's sources hold a firing's candidate sources in host memory until its pole's last top firing is in
+# (sources.Held), which at Qwen3.5-35B-A3B's size is gigabytes a layer. 17 and the edges check keep OFFLOAD (default 24)
+# layers on the GPU. A model's chat slice and token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
@@ -24,8 +24,8 @@
 # its family's repos, or for Qwen3 a branch of the 2.x repos) in the background, one upload at a time: its lenses after
 # its fit, each table after its stage, and at the end its whole catalog (for a family other than Qwen3, the released
 # tables it fetched too). DROP=1 deletes the model's weights after its stages, and after that last upload its catalog,
-# states and causal sample here. FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints don't
-# fit the disk (Qwen3-14B: 91 GB). FIRINGS_BATCH (default 32) is 17's documents per batch: Gemma 4 12B takes 16 on an
+# states and causal sample here. FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints (the
+# lists in flight, tens of GB at a large model's size) crowd the disk. FIRINGS_BATCH (default 32) is 17's documents per batch: Gemma 4 12B takes 16 on an
 # 80 GB GPU, where a batch rich in top firings outgrows it at 32. The queue's first GPU stage waits for the GPU to be free of other processes (a
 # machine may be shared).
 #
@@ -155,6 +155,8 @@ for i in "${!specs[@]}"; do
     have() { [ "$(ls "data/catalog/$s/neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
     groups=("0-$((n - 1))")
     [ "$sparse" = 1 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
+    fgroups=("${groups[@]}")
+    [ -n "${FIRINGS_LAYERS:-}" ] && read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
     offload=()
     [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
     # 06: the heads' statistics (a released catalog's neurons stay), or every unit
@@ -177,7 +179,7 @@ for i in "${!specs[@]}"; do
     # 17: what fires reads through the lenses
     ok=1
     if [ "$sparse" = 1 ]; then
-        for g in $(groups_of "$n" "${FIRINGS_LAYERS:-5}"); do
+        for g in "${fgroups[@]}"; do
             run "firings_${s}_L$g" "$m" python scripts/17_firings.py --parts neurons --layers "$g" --batch-docs "$FIRINGS_BATCH" \
                 --save-minutes 0 "${offload[@]}" || { ok=0; break; }
         done
