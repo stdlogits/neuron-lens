@@ -1,0 +1,764 @@
+{
+ "heads": {
+  "L0h7": {
+   "band": "sensory L0-L2",
+   "own": 1.0,
+   "control": 0.5,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L1h22": {
+   "band": "sensory L0-L2",
+   "own": 0.8125,
+   "control": 0.4375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L2h12": {
+   "band": "sensory L0-L2",
+   "own": 0.75,
+   "control": 0.25,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L0h20": {
+   "band": "sensory L0-L2",
+   "own": 0.78125,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.5,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L2h19": {
+   "band": "sensory L0-L2",
+   "own": 0.8125,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L0h24": {
+   "band": "sensory L0-L2",
+   "own": 0.125,
+   "control": 0.5,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L1h25": {
+   "band": "sensory L0-L2",
+   "own": 1.0,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L2h1": {
+   "band": "sensory L0-L2",
+   "own": 0.3125,
+   "control": 0.65625,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.5,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 1.0
+  },
+  "L1h18": {
+   "band": "sensory L0-L2",
+   "own": 0.75,
+   "control": 0.375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.4000000059604645,
+    "writes": 0.5
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L0h9": {
+   "band": "sensory L0-L2",
+   "own": 1.0,
+   "control": 0.75,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L2h20": {
+   "band": "sensory L0-L2",
+   "own": 0.3125,
+   "control": 0.46875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L0h18": {
+   "band": "sensory L0-L2",
+   "own": 1.0,
+   "control": 0.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.6000000238418579,
+    "attends": 0.5,
+    "writes": 0.6000000238418579
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L0h0": {
+   "band": "sensory L0-L2",
+   "control": 0.1875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L2h10": {
+   "band": "sensory L0-L2",
+   "own": 0.75,
+   "control": 0.875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L0h1": {
+   "band": "sensory L0-L2",
+   "own": 0.0,
+   "control": 0.84375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L1h6": {
+   "band": "sensory L0-L2",
+   "own": 0.40625,
+   "control": 0.59375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L1h14": {
+   "band": "sensory L0-L2",
+   "own": 0.78125,
+   "control": 0.3125,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.5,
+    "attends": 0.5,
+    "writes": 0.6000000238418579
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L2h25": {
+   "band": "sensory L0-L2",
+   "own": 0.75,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.5
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L1h4": {
+   "band": "sensory L0-L2",
+   "own": 0.8125,
+   "control": 0.375,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.6000000238418579,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 1.0
+  },
+  "L1h23": {
+   "band": "sensory L0-L2",
+   "own": 0.84375,
+   "control": 0.875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L12h10": {
+   "band": "association L3-L18",
+   "own": 0.71875,
+   "control": 0.875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L3h14": {
+   "band": "association L3-L18",
+   "own": 0.96875,
+   "control": 0.21875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.25
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L13h31": {
+   "band": "association L3-L18",
+   "own": 0.625,
+   "control": 0.75,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L10h23": {
+   "band": "association L3-L18",
+   "own": 0.75,
+   "control": 0.75,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L16h10": {
+   "band": "association L3-L18",
+   "own": 1.0,
+   "control": 0.71875,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.699999988079071,
+    "attends": 0.4000000059604645,
+    "writes": 0.699999988079071
+   },
+   "writes_auroc": 1.0
+  },
+  "L18h13": {
+   "band": "association L3-L18",
+   "own": 0.21875,
+   "control": 0.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L4h2": {
+   "band": "association L3-L18",
+   "own": 0.28125,
+   "control": 0.28125,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 1.0
+  },
+  "L5h24": {
+   "band": "association L3-L18",
+   "own": 1.0,
+   "control": 0.0,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 1.0
+  },
+  "L6h5": {
+   "band": "association L3-L18",
+   "own": 0.40625,
+   "control": 0.5,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.5,
+    "attends": 0.4000000059604645,
+    "writes": 0.5
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L18h14": {
+   "band": "association L3-L18",
+   "own": 1.0,
+   "control": 0.75,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.10000000149011612,
+    "attends": 0.30000001192092896,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L6h23": {
+   "band": "association L3-L18",
+   "own": 0.46875,
+   "control": 0.65625,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.20000000298023224,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 1.0
+  },
+  "L4h10": {
+   "band": "association L3-L18",
+   "own": 0.4375,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.4000000059604645,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L10h5": {
+   "band": "association L3-L18",
+   "own": 1.0,
+   "control": 0.40625,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.20000000298023224,
+    "writes": 0.10000000149011612
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L3h3": {
+   "band": "association L3-L18",
+   "own": 0.78125,
+   "control": 0.125,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 1.0
+  },
+  "L8h10": {
+   "band": "association L3-L18",
+   "own": 1.0,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L4h9": {
+   "band": "association L3-L18",
+   "own": 0.875,
+   "control": 1.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L18h0": {
+   "band": "association L3-L18",
+   "own": 0.9375,
+   "control": 0.125,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 1.0
+  },
+  "L12h29": {
+   "band": "association L3-L18",
+   "own": 0.75,
+   "control": 0.21875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.25,
+    "attends": 0.25,
+    "writes": 0.25
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L16h25": {
+   "band": "association L3-L18",
+   "own": 0.875,
+   "control": 0.0,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.25
+   },
+   "writes_auroc": 1.0
+  },
+  "L4h16": {
+   "band": "association L3-L18",
+   "own": 0.53125,
+   "control": 0.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.6000000238418579,
+    "attends": 0.4000000059604645,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L20h1": {
+   "band": "motor L19-L31",
+   "own": 1.0,
+   "control": 0.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.3499999940395355,
+    "attends": 0.30000001192092896,
+    "writes": 0.3499999940395355
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L22h9": {
+   "band": "motor L19-L31",
+   "own": 0.25,
+   "control": 0.5,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L26h26": {
+   "band": "motor L19-L31",
+   "own": 0.53125,
+   "control": 0.1875,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.5
+   },
+   "writes_auroc": 1.0
+  },
+  "L24h6": {
+   "band": "motor L19-L31",
+   "own": 0.5625,
+   "control": 0.53125,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L22h14": {
+   "band": "motor L19-L31",
+   "own": 0.90625,
+   "control": 0.6875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L28h3": {
+   "band": "motor L19-L31",
+   "own": 1.0,
+   "control": 1.0,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.20000000298023224
+   },
+   "writes_auroc": 1.0
+  },
+  "L28h30": {
+   "band": "motor L19-L31",
+   "own": 0.96875,
+   "control": 0.375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L23h5": {
+   "band": "motor L19-L31",
+   "own": 1.0,
+   "control": 0.28125,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.3499999940395355,
+    "writes": 0.3499999940395355
+   },
+   "writes_auroc": 1.0
+  },
+  "L22h18": {
+   "band": "motor L19-L31",
+   "own": 1.0,
+   "control": 0.5,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L24h12": {
+   "band": "motor L19-L31",
+   "own": 0.75,
+   "control": 0.8125,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L26h22": {
+   "band": "motor L19-L31",
+   "own": 0.625,
+   "control": 0.71875,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L26h2": {
+   "band": "motor L19-L31",
+   "own": 0.375,
+   "control": 0.59375,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 1.0
+  },
+  "L22h2": {
+   "band": "motor L19-L31",
+   "own": 0.75,
+   "control": 0.0,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L28h22": {
+   "band": "motor L19-L31",
+   "own": 0.75,
+   "control": 0.75,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.5,
+    "attends": 0.5,
+    "writes": 0.5
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L22h1": {
+   "band": "motor L19-L31",
+   "own": 0.5,
+   "control": 0.3125,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.5,
+    "attends": 0.4000000059604645,
+    "writes": 0.5
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L19h11": {
+   "band": "motor L19-L31",
+   "own": 0.75,
+   "control": 0.6875,
+   "writes": 1.0,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.4000000059604645,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 1.0
+  },
+  "L20h18": {
+   "band": "motor L19-L31",
+   "own": 0.25,
+   "control": 0.4375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.20000000298023224,
+    "attends": 0.20000000298023224,
+    "writes": 0.30000001192092896
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L21h25": {
+   "band": "motor L19-L31",
+   "own": 0.84375,
+   "control": 0.375,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.4000000059604645,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L21h10": {
+   "band": "motor L19-L31",
+   "own": 0.28125,
+   "control": 0.28125,
+   "writes": 0.0,
+   "conf": {
+    "fires": 0.4000000059604645,
+    "attends": 0.30000001192092896,
+    "writes": 0.4000000059604645
+   },
+   "writes_auroc": 0.3333333333333333
+  },
+  "L19h0": {
+   "band": "motor L19-L31",
+   "own": 0.90625,
+   "control": 0.5,
+   "conf": {
+    "fires": 0.30000001192092896,
+    "attends": 0.30000001192092896,
+    "writes": 0.30000001192092896
+   }
+  }
+ },
+ "batch": "msgbatch_01FCD8fW9iuY1qnshZF91dHa",
+ "scorer": "claude-sonnet-5-5",
+ "per_band": 20,
+ "shown": 4,
+ "summary": {
+  "firing": [
+   0.7055084745762712,
+   0.6345338983050848,
+   0.7733050847457628
+  ],
+  "control": [
+   0.5151041666666667,
+   0.4375,
+   0.5973958333333333
+  ],
+  "writes_auroc": [
+   0.4915254237288136,
+   0.423728813559322,
+   0.5706214689265536
+  ],
+  "writes_picked": [
+   0.23728813559322035,
+   0.13559322033898305,
+   0.3559322033898305
+  ],
+  "bands": {
+   "sensory L0-L2": {
+    "own": 0.6842105263157895,
+    "control": 0.6,
+    "writes_auroc": 0.4
+   },
+   "association L3-L18": {
+    "own": 0.73125,
+    "control": 0.46875,
+    "writes_auroc": 0.5666666666666667
+   },
+   "motor L19-L31": {
+    "own": 0.7,
+    "control": 0.4765625,
+    "writes_auroc": 0.5087719298245613
+   }
+  }
+ }
+}
