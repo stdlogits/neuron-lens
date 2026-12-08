@@ -761,7 +761,8 @@ def label_check_text(models: list[str], side: str = "neurons") -> str:
     return (f"\nChecked blind by Claude Sonnet 5.5 on {' or '.join(map(str, sorted(n)))} random firing {unit}s a model: given a "
             f"pole's `fires` label and 8 contexts, 4 of its held-out top firings (ranks 6-24, off every card) and 4 of another "
             f"firing pole of its layer, the scorer's AUROC per pole, for the label and for another pole's label on the same "
-            f"contexts" + (", and for the 2.x release's label, written from a longer card, where one exists" if old else "")
+            f"contexts" + (", and for the 2.x release's label, written from a card and prompt that said more (the firing rate, notes on the "
+            f"reads, a depth guide), where one exists (findings §13)" if old else "")
             + ":\n\n| " + " | ".join(head) + " |\n|" + "---|" * len(head) + "\n" + "\n".join(lines) + "\n")
 
 

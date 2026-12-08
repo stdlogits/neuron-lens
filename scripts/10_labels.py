@@ -11,9 +11,8 @@ then the tokens both sides share and ``neurons/acts``' first 5 top contexts. A p
 label's confidence is how clearly the card shows one theme. The prompt is shared by every model
 (``scripts/prompts/neurons.md``), with the model's name and its worked examples (``scripts/prompts/<model>/neurons.md``).
 Labels: ``fires`` and ``writes``, each with a confidence, one tab-separated line a pole. Thinking is off by default.
-The first full run (2026-10-29, on the first release's tables and an earlier card: up to eight reads of 64 tokens with
-strength percentiles): 44,244 requests of 10 neurons, $105.41 at batch prices with thinking on (effort low), checked
-blind on 100 poles (``checks/haiku_blind.py``, §13).
+The 3.0 run labelled twelve models' neurons, attention neurons and heads for $427 at batch prices, thinking off
+(Qwen3-8B: 44,244 requests of 10 neurons, $34), checked blind by ``checks/relabel_check.py`` and ``check`` (findings §13).
 
 **Attention neurons** (``--side attn``, a model with gated attention: Qwen3.5; findings §31): the card per channel
 shows the channel's gate read once (it is the same for both poles), then for each pole its value read (both value reads
@@ -383,9 +382,8 @@ def head_cards() -> None:
 
 
 def expert_cards() -> None:
-    """A sparse model's expert cards: how often the router chooses it and how often it fires, its router read (as a
-    neuron's input read at its depth), its mean map's OV read (as a head's), its drivers of output and of routing, and its
-    first top contexts."""
+    """A sparse model's expert cards: its router read (as a neuron's input read at its depth), its mean map's OV read
+    (as a head's), its drivers of output and of routing, and its first top contexts."""
     tok = tokenizer()
     cache = {}
 
@@ -926,13 +924,13 @@ def auroc(p: list[float], truth: list[int]) -> float:
 
 CARD = {  # what the summary says each side's labels and cards hold
     "heads": ("`fires` (where its output is large), `attends` (what it attends to there) and `writes` (what its output "
-              "promotes), each with a confidence 0-1. The cards show the head's pattern scores, how often it "
-              "fires, one OV read for its depth, its QK reads and its drivers as query and key (24 tokens each), and its "
-              "first 5 top contexts; nothing about its other top firings."),
+              "promotes), each with a confidence 0-1. The cards show the head's pattern scores, one OV read "
+              "for its depth, its QK·S read and its drivers as query and key (24 tokens each), and its first 5 top "
+              "contexts; nothing about its other top firings."),
     "experts": ("`fires` (where its output is large), `routed` (what the router chooses it for) and `writes` (what its "
-                "output promotes), each with a confidence 0-1. The cards show how often the router chooses "
-                "it and how often it fires, its router read, its mean map's OV read, its drivers of output and of "
-                "routing (24 tokens each), and its first 5 top contexts; nothing about its other top firings."),
+                "output promotes), each with a confidence 0-1. The cards show its router read, its mean map's "
+                "OV read, its drivers of output and of routing (24 tokens each), and its first 5 top contexts; nothing "
+                "about its other top firings."),
 }
 
 
@@ -958,7 +956,8 @@ def summarize(side: str, per: dict, result: dict) -> list[str]:
                          "bands": {b: {k: stat(k, b)[0] for k in ("own", "control", "writes_auroc")}
                                    for b in dict.fromkeys(band_of(uid) for uid in sorted(per, key=layer_of))}}
     lines = [f"Every {unit} described by Claude Haiku 5.5 from its card (batch API, effort low, no thinking): {CARD[side]}",
-             f"The prompt is `scripts/prompts/{side}.md` with `scripts/prompts/{NAME}/{side}.md` on GitHub.", "",
+             f"The prompt is `scripts/prompts/{FOLDER[side]}.md`"
+             + (f" with `scripts/prompts/{NAME}/{FOLDER[side]}.md`" if PROMPT[side].exists() else "") + " on GitHub.", "",
              f"**Checked blind** on {len(per)} random {side}, {result['per_band']} a band, by Claude Sonnet 5.5:", "",
              (f"- **Firing:** given {'a' if unit == 'head' else 'an'} {unit}'s `fires` and `{second}` labels and "
               f"{2 * result['shown']} contexts, {result['shown']} of its held-out top firings (ranks 6-24) and "

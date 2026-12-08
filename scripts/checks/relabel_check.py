@@ -81,6 +81,7 @@ def main() -> None:
     ap.add_argument("--side", choices=("neurons", "attn"), default="neurons", help="MLP neurons or attention neurons")
     ap.add_argument("--old", default=None, help="the dataset's revision holding the earlier labels (none: no such arm)")
     ap.add_argument("--summary-only", action="store_true", help="re-summarize the saved per-pole scores, no batch")
+    ap.add_argument("--batch", default=None, help="resume this submitted batch (the same poles and contexts) instead of sending one")
     args = ap.parse_args()
     stem, site = labels.NAME, labels.SITE[args.side]
     if args.side == "attn" and (args.poles == "flipped" or args.old):
@@ -122,7 +123,7 @@ def main() -> None:
                 "messages": [{"role": "user", "content": f"The {UNIT[args.side]} fires: {desc['fires']}\n\nContexts:\n{text}"}]}})
         meta[pid] = {"layer": l, "truth": [t for _, t in ctx], "conf": {arm: arms[arm]["fires_conf"] for arm in ("new", "old") if arm in arms}}
     c = labels.client()
-    batch = c.messages.batches.create(requests=reqs)
+    batch = c.messages.batches.retrieve(args.batch) if args.batch else c.messages.batches.create(requests=reqs)
     print(f"check batch {batch.id}: {len(reqs)} requests", flush=True)
     labels.wait(c, batch.id)
     got = {}
@@ -135,12 +136,11 @@ def main() -> None:
                 got[res.custom_id] = None
     per = {}
     for pid, mt in meta.items():
-        out = {"layer": mt["layer"], "conf": mt["conf"]}
+        per[pid] = {"layer": mt["layer"], "conf": mt["conf"]}
         for arm in ("new", "old", "control"):
             p = (got.get(f"{arm}_{pid}") or {}).get("p")
             if isinstance(p, list) and len(p) == len(mt["truth"]):
-                out[arm] = labels.auroc([float(x) for x in p], mt["truth"])
-        per[pid] = out
+                per[pid][arm] = labels.auroc([float(x) for x in p], mt["truth"])
     summary = summarize(per)
     out.write_text(json.dumps({"model": MODEL, "side": args.side, "batch": batch.id, "scorer": labels.SCORER, "poles_from": args.poles, "old": args.old,
                                "summary": summary, "poles": per}, indent=1))
