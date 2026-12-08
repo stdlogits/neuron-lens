@@ -511,9 +511,14 @@ def parse(side: str, text: str, part: list):
             if len(parts) == 1 + 2 * len(fields) and not parts[-1].strip():
                 cells = cells[:1] + [x.strip() for x in parts[:-1]]
         m = ID[side].match(cells[0])
-        if not m or len(cells) != 1 + 2 * len(fields):
+        if len(cells) != 1 + 2 * len(fields):
             continue
-        key = (int(m[1]), int(m[2]), 1 if m[3] == "+" else -1) if side in SITE else (int(m[1]), int(m[2]))
+        if m:
+            key = (int(m[1]), int(m[2]), 1 if m[3] == "+" else -1) if side in SITE else (int(m[1]), int(m[2]))
+        elif side not in SITE and len(want) == 1 and re.match(r"^(?:L|layer )\d+\b", cells[0]):
+            key = next(iter(want))  # a one-unit request whose id lost its unit number (L18): only one unit it can be
+        else:
+            continue
         rec = dict(zip(("layer", "neuron", "pole") if side in SITE else KEYS[side], key))
         for i, k in enumerate(fields):
             rec[k] = LEAD.sub("", cells[1 + 2 * i])
