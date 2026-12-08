@@ -83,6 +83,7 @@ The API key comes from ``ANTHROPIC_API_KEY`` or ``~/.config/anthropic/api_key``.
 """
 import argparse
 import collections
+import itertools
 import json
 import os
 import random
@@ -603,13 +604,19 @@ def submit(args) -> None:
     if cost_here > args.cap or p["parsed"] < 0.9 * answered:
         raise SystemExit(f"refusing: the projection is over ${args.cap} or the pilot parsed under 90% of its answers")
     sent = {x for b in s["batches"].values() for x in b["ids"]}
+    send(c, side, s, (request(side, cid, allc[cid], system, args.thinking) for cid in allc if cid not in sent),
+         thinking=args.thinking)
+
+
+def send(c, side: str, s: dict, requests, **info) -> None:
+    """``requests`` (an iterable) to the Batch API in batches under its limits, each recorded in ``state.json`` with
+    ``info`` as it is created."""
     batch, size = [], 0
-    for cid in [x for x in allc if x not in sent] + [None]:
-        rq = None if cid is None else request(side, cid, allc[cid], system, args.thinking)
+    for rq in itertools.chain(requests, [None]):
         n = 0 if rq is None else len(json.dumps(rq, ensure_ascii=False).encode())
         if batch and (rq is None or len(batch) >= MAX_REQUESTS or size + n > MAX_BYTES):
             b = c.messages.batches.create(requests=batch)
-            s["batches"][b.id] = {"ids": [r["custom_id"] for r in batch], "collected": False, "thinking": args.thinking}
+            s["batches"][b.id] = {"ids": [r["custom_id"] for r in batch], "collected": False} | info
             save_state(side, s)
             print(f"{time.strftime('%H:%M:%S')} submitted {b.id}: {len(batch)} requests", flush=True)
             batch, size = [], 0
@@ -666,13 +673,13 @@ def retry(args) -> None:
     ids = [y for x in s.get("failed", [])
            for y in ([f"{x}_{k}" for k in range(len(allc[x]))] if x in allc and sent[x] >= 2 else [x])]
     if ids:
-        b = c.messages.batches.create(requests=[request(side, cid, part_of(allc, cid), system, args.thinking) for cid in ids])
+        send(c, side, s, (request(side, cid, part_of(allc, cid), system, args.thinking) for cid in ids),
+             thinking=args.thinking, retry=True)
         split = set(s["failed"]) - set(ids)
-        s["batches"][b.id] = {"ids": ids, "collected": False, "thinking": args.thinking, "retry": True}
         s["failed"] = sorted(set(s["failed"]) - split)  # a split chunk's cards stand for it now
         s["refused"] = sorted(set(s.get("refused", [])) - split)
         save_state(side, s)
-        print("retry batch", b.id, len(ids), "requests", f"({len(split)} chunks card by card)" if split else "")
+        print(f"retried {len(ids)} requests", f"({len(split)} chunks card by card)" if split else "")
 
 
 def shards(args) -> None:
