@@ -33,7 +33,7 @@
   [
    "gemma-4-12b-neurons-edges",
    "gemma-4-12b/neurons/edges/*.parquet",
-   "every pole's strongest direct weight edges from earlier poles and to later ones",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
    1474560
   ],
   [
@@ -47,30 +47,6 @@
    "gemma-4-12b/neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    1443840
-  ],
-  [
-   "gemma-4-12b-neurons-image",
-   "gemma-4-12b/neurons/image/*.parquet",
-   "every pole's image read and write, the images that drive it, and its cross-modal ranks",
-   1474560
-  ],
-  [
-   "gemma-4-12b-neurons-audio",
-   "gemma-4-12b/neurons/audio/*.parquet",
-   "every pole's audio read and write, the sounds that drive it, and its cross-modal ranks",
-   1474560
-  ],
-  [
-   "gemma-4-12b-neurons-image-optimised",
-   "gemma-4-12b/neurons/image_optimised.parquet",
-   "the patch that most raises each of the best-labelled poles",
-   1728
-  ],
-  [
-   "gemma-4-12b-neurons-audio-optimised",
-   "gemma-4-12b/neurons/audio_optimised.parquet",
-   "the 40 ms of sound that most raises each of the best-labelled poles",
-   1728
   ],
   [
    "gemma-4-12b-heads-acts",
@@ -99,7 +75,13 @@
   [
    "gemma-4-12b-heads-edges",
    "gemma-4-12b/heads/edges.parquet",
-   "every head's strongest direct weight edges with earlier and later poles and heads",
+   "every head's strongest direct weight edges with earlier and later units",
+   768
+  ],
+  [
+   "gemma-4-12b-heads-firings",
+   "gemma-4-12b/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
    768
   ],
   [
@@ -109,16 +91,10 @@
    768
   ],
   [
-   "gemma-4-12b-heads-image",
-   "gemma-4-12b/heads/image.parquet",
-   "every head in image contexts",
-   768
-  ],
-  [
-   "gemma-4-12b-heads-audio",
-   "gemma-4-12b/heads/audio.parquet",
-   "every head in audio contexts",
-   768
+   "gemma-4-12b-tokens-reads",
+   "gemma-4-12b/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   123774
   ]
  ],
  "docs": 63992,
@@ -127,21 +103,22 @@
  "causal_picks": 1152,
  "lenses": {
   "text": {
-   "R_docs": 1000,
    "S_docs": 1000,
-   "R": "0.01-0.12",
    "S": "0.01-0.07",
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
-   "t_max": 128
+   "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.03-0.11",
+   "R_mid": "0.02-0.11",
+   "rows_sha": "50e3a19d5581585c",
+   "R_target": 46
   },
   "image": {
-   "R_docs": 512,
    "S_docs": 1000,
    "basis": 2048
   },
   "audio": {
-   "R_docs": 512,
    "S_docs": 1615,
    "basis": 640
   }
@@ -151,7 +128,7 @@
   "split": "0.01-0.01"
  },
  "held": {
-  "lenses": false,
-  "catalog": false
+  "lenses": true,
+  "catalog": true
  }
 }

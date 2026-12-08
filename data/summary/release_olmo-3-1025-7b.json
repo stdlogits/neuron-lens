@@ -7,16 +7,17 @@
  "heads": 32,
  "lenses": {
   "text": {
-   "R_docs": 1000,
-   "S_docs": 1000,
-   "R": "0.01-0.07",
-   "R_mid": "0.00-0.07",
-   "S_mid": "0.00-0.07",
-   "S_out": "0.00-0.07",
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "rows_sha": "5dc00a9f2a45c6f7",
-   "t_max": 128
+   "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.01-0.07",
+   "R_mid": "0.00-0.07",
+   "R_target": 30,
+   "S_docs": 1000,
+   "S_mid": "0.00-0.07",
+   "S_out": "0.00-0.07"
   }
  },
  "scale": {
@@ -45,7 +46,7 @@
   [
    "olmo-3-1025-7b-neurons-edges",
    "olmo-3-1025-7b/neurons/edges/*.parquet",
-   "every pole's strongest direct weight edges from earlier poles and to later ones",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
    704512
   ],
   [
@@ -81,7 +82,13 @@
   [
    "olmo-3-1025-7b-heads-edges",
    "olmo-3-1025-7b/heads/edges.parquet",
-   "every head's strongest direct weight edges with earlier and later poles and heads",
+   "every head's strongest direct weight edges with earlier and later units",
+   1024
+  ],
+  [
+   "olmo-3-1025-7b-heads-firings",
+   "olmo-3-1025-7b/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
    1024
   ],
   [
@@ -89,13 +96,19 @@
    "olmo-3-1025-7b/heads/sources.parquet",
    "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
    1024
+  ],
+  [
+   "olmo-3-1025-7b-tokens-reads",
+   "olmo-3-1025-7b/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   84443
   ]
  ],
  "docs": 63990,
  "positions": 15456814,
  "kept": 84443,
  "held": {
-  "lenses": false,
-  "catalog": false
+  "lenses": true,
+  "catalog": true
  }
 }
