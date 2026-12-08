@@ -736,26 +736,33 @@ def seek_text(m: str, q: dict) -> str:
             f"{qs['heads']} heads there that seek and lower that token's logit, copy suppression, at AUROC {qs['RS']:.2f}.")
 
 
-def label_check_text(models: list[str]) -> str:
-    """The card's table of the neuron labels' blind check (``checks/relabel_check.py --poles all``), for the models it ran on."""
+def label_check_text(models: list[str], side: str = "neurons") -> str:
+    """The card's table of the pole labels' blind check (``checks/relabel_check.py --poles all``, and ``--side attn`` for
+    attention neurons), for the models it ran on."""
     rows, n = [], set()
     for m in dict.fromkeys(models):
-        path = SUMMARY / f"label_check_{arch.stem(m)}.json"
+        path = SUMMARY / f"label_check_{'attn_' * (side == 'attn')}{arch.stem(m)}.json"
         if not path.exists():
             continue
         r = json.loads(path.read_text())
         x, n = r["summary"], n | {len(r["poles"])}
-        old = f"{x['old'][0]:.2f}" if "old" in x else "–"
-        bands = " / ".join(f"{x['new_by_band'][r][0]:.2f}" if r in x["new_by_band"] else "–" for r in arch.ROLES)
-        rows.append(f"| {name(m)} | {x['new'][0]:.2f} [{x['new'][1]:.2f}, {x['new'][2]:.2f}] | {x['control'][0]:.2f} | {old} | {bands} |")
+        rows.append((m, x))
     if not rows:
         return ""
-    return (f"\nChecked blind by Claude Sonnet 5.5 on {' or '.join(map(str, sorted(n)))} random firing poles a model: given a pole's `fires` "
-            "label and 8 contexts, 4 of its held-out top firings (ranks 6-24, off every card) and 4 of another firing pole of its "
-            "layer, the scorer's AUROC per pole, for the label, for another pole's label on the same contexts, and for the label a "
-            "longer card (every tier of reads, with their strengths) wrote, where one was written:\n\n"
-            "| model | label | another pole's label | longer card's label | label by band: sensory / association / workspace / motor |\n|---|---|---|---|---|\n"
-            + "\n".join(rows) + "\n")
+    old = any("old" in x for _, x in rows)
+    lines = []
+    for m, x in rows:
+        bands = " / ".join(f"{x['new_by_band'][r][0]:.2f}" if r in x["new_by_band"] else "–" for r in arch.ROLES)
+        cells = [name(m), f"{x['new'][0]:.2f} [{x['new'][1]:.2f}, {x['new'][2]:.2f}]", f"{x['control'][0]:.2f}"]
+        cells += [f"{x['old'][0]:.2f}" if "old" in x else "–"] * old + [bands]
+        lines.append("| " + " | ".join(cells) + " |")
+    unit = "pole" if side == "neurons" else "attention-neuron pole"
+    head = ["model", "label", "another pole's label"] + ["2.x label"] * old + ["label by band: sensory / association / workspace / motor"]
+    return (f"\nChecked blind by Claude Sonnet 5.5 on {' or '.join(map(str, sorted(n)))} random firing {unit}s a model: given a "
+            f"pole's `fires` label and 8 contexts, 4 of its held-out top firings (ranks 6-24, off every card) and 4 of another "
+            f"firing pole of its layer, the scorer's AUROC per pole, for the label and for another pole's label on the same "
+            f"contexts" + (", and for the 2.x release's label, written from a longer card, where one exists" if old else "")
+            + ":\n\n| " + " | ".join(head) + " |\n|" + "---|" * len(head) + "\n" + "\n".join(lines) + "\n")
 
 
 def media_table(j: dict) -> str:
@@ -1333,7 +1340,7 @@ fewer) and `writes` (what its write pushes the model toward when amplified), eac
         ms = [m for m, x in f.items() if side in labelled(x)]
         if not ms:
             continue
-        checks = []
+        checks = [label_check_text(ms, "attn").strip()] if side == "attn_neurons" and label_check_text(ms, "attn") else []
         for m in ms:
             path = SUMMARY / f"labels_{side}_{arch.stem(m)}.md"
             text = path.read_text() if path.exists() else ""

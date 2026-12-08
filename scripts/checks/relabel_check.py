@@ -4,8 +4,9 @@ Blind, on ``PER_MODEL`` random firing poles with at least ``HELD_OUT`` firings, 
 labels: a scorer (Claude Sonnet) sees a pole's ``fires`` label and 8 contexts, 4 of its held-out firings (ranks 6-24, off
 every card) and 4 of another such pole of its layer, shuffled, ending at the marked token, and gives each the probability
 that it is the described pole's. AUROC per pole for each label on the same contexts: the new one (this machine's
-catalog), the earlier one (the release at ``--old``, when it holds this model's labels), and the new one of a third pole
-of the layer as a control.
+catalog), the earlier one (Qwen3's dataset, which held every 2.x model's labels, at ``--old``, when it holds this model's),
+and the new one of a third pole of the layer as a control. ``--side attn`` tests a gated attention's attention neurons
+(``attn_neurons/``) the same way.
 
 - ``--poles flipped``: the poles on SiLU's negative lobe (``acts``' ``neg_lobe`` past a half), whose first labels were
   written from their ``â ± b̂`` reads and which ``10_labels.py cards --flipped`` labelled again from the up-row reads
@@ -13,7 +14,8 @@ of the layer as a control.
 - ``--poles all``: any firing pole, for a run of every pole (the lean card of §13), into
   ``data/summary/label_check_<model>.json``.
 
-    python scripts/checks/relabel_check.py --poles all --old 37da15370817    # after 10_labels.py shards
+    python scripts/checks/relabel_check.py --poles all --old 0eba64fbe5a2    # after 10_labels.py shards
+    python scripts/checks/relabel_check.py --side attn                       # Qwen3.5's attention neurons
 """
 import argparse
 import importlib.util
@@ -36,18 +38,21 @@ spec.loader.exec_module(labels)
 
 PER_MODEL = 150
 SHOWN = 4
-RELEASE = "stdlogits/neuron-lens"
-SYSTEM = """You test descriptions of neurons in a language model against text. Each context shows a position where some \
-neuron's activation was large: the token in ⟦ ⟧, where the context ends. Given one neuron's description, say for each context \
-how likely it is that this neuron produced it: some of the contexts are this neuron's, the others another neuron's. \
-Reply with one JSON line and nothing else: {"p": [p1, ..., pn]}, a probability from 0 to 1 per context, in order."""
+OLD_HOME = arch.homes("Qwen/Qwen3-8B")[1]  # Qwen3's dataset: the 2.x release, which held every model's labels
+UNIT = {"neurons": "neuron", "attn": "attention neuron"}
+SYSTEM = """You test descriptions of {u}s in a language model against text. Each context shows a position where some \
+{u}'s activation was large: the token in ⟦ ⟧, where the context ends. Given one {u}'s description, say for each context \
+how likely it is that this {u} produced it: some of the contexts are this {u}'s, the others another {u}'s. \
+Reply with one JSON line and nothing else: {{"p": [p1, ..., pn]}}, a probability from 0 to 1 per context, in order."""
 
 
-def firing_poles(flipped: bool) -> dict[int, list[dict]]:
+def firing_poles(flipped: bool, site: str) -> dict[int, list[dict]]:
     """Per layer, the poles (only the flipped ones, with ``flipped``) that fire with enough held-out firings to show."""
     out = {}
     for l in range(labels.LAYERS):
-        t = pq.read_table(neuron_table("acts", l), columns=["layer", "neuron", "pole", "act_top", "neg_lobe", "top_doc", "top_pos", "top_val"])
+        if not neuron_table("acts", l, site=site).exists():  # a layer without this site's units
+            continue
+        t = pq.read_table(neuron_table("acts", l, site=site), columns=["layer", "neuron", "pole", "act_top", "neg_lobe", "top_doc", "top_pos", "top_val"])
         lobe, top = t.column("neg_lobe").to_pylist(), t.column("act_top").to_pylist()
         rows = [t.slice(i, 1).to_pylist()[0] for i, (a, b) in enumerate(zip(lobe, top)) if (a > 0.5 or not flipped) and b >= labels.SILENT]
         rows = [r for r in rows if r["top_val"][HELD_OUT - 1] > 0]
@@ -61,11 +66,11 @@ def label_table(layer: int, path) -> dict:
 
 
 def earlier(stem: str, layer: int, revision: str) -> dict | None:
-    """The release's labels of this layer at ``revision``, or None where it has none."""
+    """The 2.x release's labels of this layer at ``revision``, or None where it has none."""
     if revision is None:
         return None
     try:
-        return label_table(layer, hf_hub_download(RELEASE, f"{stem}/neurons/labels/L{layer:02d}.parquet", repo_type="dataset", revision=revision))
+        return label_table(layer, hf_hub_download(OLD_HOME, f"{stem}/neurons/labels/L{layer:02d}.parquet", repo_type="dataset", revision=revision))
     except EntryNotFoundError:
         return None
 
@@ -73,24 +78,28 @@ def earlier(stem: str, layer: int, revision: str) -> dict | None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--poles", choices=("flipped", "all"), default="all")
+    ap.add_argument("--side", choices=("neurons", "attn"), default="neurons", help="MLP neurons or attention neurons")
     ap.add_argument("--old", default=None, help="the dataset's revision holding the earlier labels (none: no such arm)")
     ap.add_argument("--summary-only", action="store_true", help="re-summarize the saved per-pole scores, no batch")
     args = ap.parse_args()
-    stem = labels.NAME
+    stem, site = labels.NAME, labels.SITE[args.side]
+    if args.side == "attn" and (args.poles == "flipped" or args.old):
+        raise SystemExit("attention neurons have one run of labels: --side attn takes --poles all and no --old")
+    out = SUMMARY / (f"relabel_check_{stem}.json" if args.poles == "flipped"
+                     else f"label_check_{stem}.json" if args.side == "neurons" else f"label_check_attn_{stem}.json")
     if args.summary_only:
-        out = SUMMARY / (f"relabel_check_{stem}.json" if args.poles == "flipped" else f"label_check_{stem}.json")
         saved = json.loads(out.read_text())
         saved["summary"] = summarize(saved["poles"])
         out.write_text(json.dumps(saved, indent=1))
         print(stem, len(saved["poles"]), "poles:", json.dumps(saved["summary"]), flush=True)
         return
-    by_layer = firing_poles(args.poles == "flipped")
+    by_layer = firing_poles(args.poles == "flipped", site)
     pool = [(l, r) for l, rows in by_layer.items() for r in rows]
     rng = random.Random(1109)
     picks = rng.sample(pool, min(PER_MODEL, len(pool)))
     new, old = {}, {}
     for l in sorted({l for l, _ in picks}):
-        new[l] = label_table(l, neuron_table("labels", l))
+        new[l] = label_table(l, neuron_table("labels", l, site=site))
         old[l] = earlier(stem, l, args.old)
     tok, docs = tokenizer(), documents()
     reqs, meta = [], {}
@@ -109,8 +118,8 @@ def main() -> None:
             if not desc["fires"]:  # a pole the labeller refused: no label to score
                 continue
             reqs.append({"custom_id": f"{arm}_{pid}", "params": {
-                "model": labels.SCORER, "max_tokens": 2000, "system": SYSTEM,
-                "messages": [{"role": "user", "content": f"The neuron fires: {desc['fires']}\n\nContexts:\n{text}"}]}})
+                "model": labels.SCORER, "max_tokens": 2000, "system": SYSTEM.format(u=UNIT[args.side]),
+                "messages": [{"role": "user", "content": f"The {UNIT[args.side]} fires: {desc['fires']}\n\nContexts:\n{text}"}]}})
         meta[pid] = {"layer": l, "truth": [t for _, t in ctx], "conf": {arm: arms[arm]["fires_conf"] for arm in ("new", "old") if arm in arms}}
     c = labels.client()
     batch = c.messages.batches.create(requests=reqs)
@@ -132,9 +141,8 @@ def main() -> None:
             if isinstance(p, list) and len(p) == len(mt["truth"]):
                 out[arm] = labels.auroc([float(x) for x in p], mt["truth"])
         per[pid] = out
-    out = SUMMARY / (f"relabel_check_{stem}.json" if args.poles == "flipped" else f"label_check_{stem}.json")
     summary = summarize(per)
-    out.write_text(json.dumps({"model": MODEL, "batch": batch.id, "scorer": labels.SCORER, "poles_from": args.poles, "old": args.old,
+    out.write_text(json.dumps({"model": MODEL, "side": args.side, "batch": batch.id, "scorer": labels.SCORER, "poles_from": args.poles, "old": args.old,
                                "summary": summary, "poles": per}, indent=1))
     print(stem, len(per), "poles:", json.dumps(summary), flush=True)
 

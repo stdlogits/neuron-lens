@@ -94,6 +94,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from huggingface_hub import HfFileSystem
 
 from neuron_lens import arch, attn_neurons
 from neuron_lens.catalog import (
@@ -101,6 +102,7 @@ from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
     acts_path,
+    catalog_dir,
     context,
     corpus_doc_tokens,
     doc_tokens,
@@ -734,13 +736,24 @@ def sibling(model_id: str) -> str | None:
     return model_id.removesuffix("-Base") if model_id.endswith("-Base") else None
 
 
+def units(path: Path, keys) -> pa.Table:
+    """A table's key columns: from this machine's catalog, else from the model's home on the Hub."""
+    if path.exists():
+        return pq.read_table(path, columns=list(keys))
+    _, dataset, rev = arch.homes(MODEL)
+    rel = path.relative_to(catalog_dir(MODEL)).as_posix()
+    return pq.read_table(f"datasets/{dataset}{'@' + rev if rev else ''}/{NAME}/{rel}", columns=list(keys),
+                         filesystem=HfFileSystem())
+
+
 def inherit(args) -> None:
     """A model's labels tables, its labelled sibling's row for row: post-training keeps every neuron's and head's index,
     and a neuron's activations track its sibling's (Pearson r by layer, median over neurons: 0.81-0.98 for Qwen3's 1.7B
     and 8B bases, 0.90-0.98 for Qwen3.5's 2B base, 0.56-0.93 for OLMo 3's base against its Instruct, 0.75-0.98 for the
     Think line's checkpoints and 0.96-1.00 for the Instruct line's: findings §32), so the sibling's labels describe it.
     ``labelled_on`` names the sibling.
-    The sibling's tables must be in its local catalog (its ``shards``)."""
+    The sibling's tables must be in its local catalog (its ``shards``); this model's unit lists are read from its local
+    catalog, else from its home on the Hub (the key columns alone)."""
     sib = sibling(MODEL)
     if sib is None:
         raise SystemExit(f"{MODEL} has no post-trained sibling to inherit labels from")
@@ -753,10 +766,7 @@ def inherit(args) -> None:
     keys = ("layer", "neuron", "pole") if site else KEYS[side]
     for src, dst in pairs:
         t = pq.read_table(src)
-        if site:
-            mine = pq.read_table(neuron_table("acts", int(t.column("layer")[0].as_py()), site=site), columns=list(keys))
-        else:
-            mine = pq.read_table(table("reads"), columns=list(keys))
+        mine = units(neuron_table("acts", int(t.column("layer")[0].as_py()), site=site) if site else table("reads"), keys)
         if any(mine.column(k).to_pylist() != t.column(k).to_pylist() for k in keys):
             raise SystemExit(f"{src} and {MODEL}'s catalog list different units")
         if t.column("labelled_on")[0].as_py() != arch.stem(sib):
