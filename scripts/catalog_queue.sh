@@ -18,8 +18,11 @@
 # (sources.Held), which at Qwen3.5-35B-A3B's size is gigabytes a layer. 17 and the edges check keep OFFLOAD (default 24)
 # layers on the GPU; 17's attention neurons keep ATTN_OFFLOAD (default OFFLOAD) and split their sources SOURCE_BATCH
 # documents at a time (default 8): Qwen3.5-35B-A3B's ran at 0.9 documents a second with 24 and 8 (before its expert
-# weights upcast on the GPU), 3.6 with 24 and 16, 5.2 with 30 and 16 (73.7 of 80 GB at peak). A model's chat slice and
-# token counts are built where this machine lacks them.
+# weights upcast on the GPU), 3.6 with 24 and 16, 5.2 with 30 and 16 (73.7 of 80 GB at peak). 07 holds the whole model
+# and its prefix's cache repeated over DRIVERS_BATCH tokens in each of 8 documents; a DeltaNet layer's state is the same
+# size at any length (2 MiB a sequence in Qwen3.5-35B-A3B, 0.47 GB a token of the batch over its 30), so the 35B takes
+# DRIVERS_BATCH=16 beside its 65 GB of weights (128 asked 60 GB more; 16 runs at 43 tokens a second, 79 of 80 GB).
+# A model's chat slice and token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
