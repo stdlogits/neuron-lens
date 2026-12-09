@@ -130,7 +130,9 @@ def routed(mlp, x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, rows: torch
     if len(r) == 0:
         gate = torch.zeros(0, I, device=x.device)
         act = torch.zeros(0, I, device=x.device)
-    elif x.is_cuda and ex.gate_up_proj.dtype in (torch.bfloat16, torch.float16):
+    elif x.is_cuda:  # one grouped product, as the model's experts make it (in fp32 too, where Fp32Cast has upcast the
+        # layer): a product per expert rounds differently (sources' shares move by under 1e-6) and costs a few thousand
+        # small kernels a layer
         offs = torch.bincount(flat, minlength=E).cumsum(0).to(torch.int32)
         gu = F.grouped_mm(x[r].to(ex.gate_up_proj.dtype), ex.gate_up_proj.transpose(1, 2), offs=offs).float()
         gate, up = gu[:, :I], gu[:, I:]
@@ -238,9 +240,9 @@ class Rows:
         out = torch.empty(len(n), self.d, device=dev, dtype=torch.float32)
         ex = n_src < self.E * self.I
         if ex.any():
-            out[ex.to(dev)] = self.experts[n_src[ex] // self.I, n_src[ex] % self.I].to(dev, torch.float32)
+            out[ex.to(dev)] = self.experts[n_src[ex] // self.I, n_src[ex] % self.I].to(dev, torch.float32, non_blocking=True)
         if self.shared is not None and (~ex).any():
-            out[(~ex).to(dev)] = self.shared[n_src[~ex] - self.E * self.I].to(dev, torch.float32)
+            out[(~ex).to(dev)] = self.shared[n_src[~ex] - self.E * self.I].to(dev, torch.float32, non_blocking=True)
         return out if self.scale is None else out * self.scale.to(dev)
 
     def blocks(self, size: int = 2**14):
@@ -275,10 +277,12 @@ def layer_write_reads(lay, r: torch.Tensor) -> torch.Tensor:
     dev = r.device
     r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
     W = mlp.experts.down_proj  # [E, d, I]
-    W = W if (W.device == dev and W.dtype == torch.float32) else W.to(dev, torch.float32)
+    # non_blocking: a host tensor crosses in its half dtype and upcasts on the GPU; a blocking copy converts on the CPU
+    # first, 0.32 s against 0.011 s for an offloaded layer of Qwen3.5-35B-A3B's experts (the weights bit for bit the same)
+    W = W if (W.device == dev and W.dtype == torch.float32) else W.to(dev, torch.float32, non_blocking=True)
     out = torch.einsum("nd,edi->nei", r, W).flatten(1)
     sh = getattr(mlp, "shared_expert", None)
-    return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32)], 1)
+    return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)], 1)
 
 
 def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -306,14 +310,14 @@ def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.T
             if c:
                 we = W[e]
                 if we.device != dev or we.dtype != torch.float32:
-                    we = we.to(dev, torch.float32)
+                    we = we.to(dev, torch.float32, non_blocking=True)
                 packed[s:s + c] = r[r_idx[s:s + c]] @ we
                 s += c
         dots = torch.empty_like(packed)
         dots[order] = packed
         dots = dots.view(N, k, I)
     sh = getattr(mlp, "shared_expert", None)
-    sh_dots = None if sh is None else r @ sh.down_proj.weight.to(dev, torch.float32)
+    sh_dots = None if sh is None else r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)
     return dots, sh_dots
 
 

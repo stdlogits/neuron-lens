@@ -84,6 +84,11 @@ def _input_norm(lay):
     return anatomy.module(lay, anatomy.parts(lay).n1)
 
 
+def mixer_parts(lay) -> tuple:
+    """The modules a head's or an attention neuron's reads at layer ``lay`` use: its mixer and input norm."""
+    return anatomy.module(lay, anatomy.parts(lay).mixer), _input_norm(lay)
+
+
 def _per_head(w: torch.Tensor | None, r: torch.Tensor | None, head: int, pos, hd: int):
     """A q/k norm's scale (``[hd]``) and rsqrt (at ``pos``) for one head: per head (``r`` ``[T, H, 1]``), or OLMo's over the
     whole projection (``w`` ``[H·hd]``, ``r`` ``[T, 1]``, one rsqrt a position for every head)."""
@@ -104,6 +109,7 @@ class Fp32Cast:
     def __init__(self, stack, dev: torch.device, offload: int | None = None):
         self.stack, self.dev, self.offload = stack, torch.device(dev), offload
         self.active: int | None = None
+        self.only: set[int] | None = None  # the active layer's upcast tensors (ids), where only some are
         for child in stack.children():
             if child is not stack.layers:
                 child.to(self.dev)
@@ -127,22 +133,23 @@ class Fp32Cast:
             self.hooks.append(lay.register_forward_hook(lambda m, a, o, i=i: self.exit(i)))
         stack._fp32_cast = self
 
-    def enter(self, i: int) -> None:
-        if self.active == i:
+    def enter(self, i: int, only: set[int] | None = None) -> None:
+        """Upcast layer ``i``, or only its tensors whose ids are in ``only``."""
+        if self.active == i and self.only is None:
             return
-        if self.active is not None:
+        if self.active is not None and self.active != i:
             self.exit(self.active)
         for t, orig in self.saved[i]:
-            if orig.dtype != torch.float32 or orig.device != self.dev:
+            if (only is None or id(t) in only) and (orig.dtype != torch.float32 or orig.device != self.dev):
                 t.data = orig.to(device=self.dev, dtype=torch.float32, non_blocking=True)
-        self.active = i
+        self.active, self.only = i, only
 
     def exit(self, i: int) -> None:
         if self.active != i:
             return
         for t, orig in self.saved[i]:
             t.data = orig
-        self.active = None
+        self.active = self.only = None
 
     def restore(self) -> None:
         if self.active is not None:
@@ -156,13 +163,16 @@ class Fp32Cast:
 
 
 @contextmanager
-def fp32_layer(stack, i: int):
-    """Hold layer ``i`` upcast to fp32 on the stack's device for the duration of the block."""
+def fp32_layer(stack, i: int, parts: tuple = ()):
+    """Hold layer ``i`` upcast to fp32 on the stack's device for the duration of the block: with ``parts`` (modules of
+    the layer; ``None`` skipped), only theirs. The sources' reads at a layer use its mixer and input norm, and a sparse
+    layer's experts are most of its weights, which an offloaded layer would otherwise send over from the host."""
     c = getattr(stack, "_fp32_cast", None)
-    if c is None or c.active == i:
+    if c is None or (c.active == i and c.only is None):
         yield
         return
-    c.enter(i)
+    mods = [m for m in parts if m is not None]
+    c.enter(i, {id(t) for m in mods for t in (*m.parameters(), *m.buffers())} if mods else None)
     try:
         yield
     finally:
@@ -1053,17 +1063,17 @@ class ExpertSources(Sources):
         I = ex.intermediate_dim
         for k in e[out].unique().tolist():  # the output: one row a firing, from the expert's neurons
             idx = (out & (e == k)).nonzero().squeeze(1)
-            gu = ex.gate_up_proj[k].to(x.device, torch.float32) * gamma  # [2I, d] (an offloaded layer's from the host)
+            gu = ex.gate_up_proj[k].to(x.device, torch.float32, non_blocking=True) * gamma  # [2I, d] (an offloaded layer's from the host)
             g, up = (xn[idx] @ gu.T).split(I, 1)
             act = ex.act_fn(g)
             a = act * up
-            Wd = ex.down_proj[k].to(x.device, torch.float32)  # [d, I]
+            Wd = ex.down_proj[k].to(x.device, torch.float32, non_blocking=True)  # [d, I]
             o = a @ Wd.T
             lam = (o @ Wd) / o.pow(2).sum(1, keepdim=True)  # [n, I]: each neuron's write along the output
             cg = torch.where(g != 0, 0.5 * a / g.where(g != 0, torch.ones_like(g)), torch.zeros_like(g))
             r_eff[idx] = ((lam * cg) @ gu[:I] + (lam * 0.5 * act) @ gu[I:]) * inv[idx]
         if (~out).any():  # the router's margin over its experts' mean
-            W = lay.mlp.gate.weight.to(x.device, torch.float32) * gamma
+            W = lay.mlp.gate.weight.to(x.device, torch.float32, non_blocking=True) * gamma
             rows = (W - W.mean(0))[e[~out]]
             m = (rows * xn[~out]).sum(-1)
             r_eff[~out] = rows * (inv[~out] / m[:, None])
@@ -1334,7 +1344,7 @@ class HeadSources:
             for t, r in zip(pos[at:at + k], row[at:at + k]):
                 by_layer.setdefault(r // self.H, []).append((t, r))
             for M, items in by_layer.items():
-                with fp32_layer(self.stack, M):
+                with fp32_layer(self.stack, M, mixer_parts(flow.layers[M])):
                     y = cap["y", M]
                     inv = self.input_scale(y, M)
                     lay, xn = flow.layers[M], layers._normed(_input_norm(flow.layers[M]), y)[0]
@@ -1595,7 +1605,7 @@ class AttnSources(HeadSources):
             R, Wt, own, wts, Ms, ch, fi, db, seen = [], [], [], [], [], [], [], [], []
             for m in fM.unique().tolist():
                 at_m = (fM == m).nonzero().squeeze(1)
-                with fp32_layer(self.stack, m):  # each layer upcast once a batch
+                with fp32_layer(self.stack, m, mixer_parts(self.flow.layers[m])):  # each layer's mixer upcast once a batch
                     bs = fb[at_m].unique().tolist()
                     d_batch = None
                     if arch.layout(MODEL)[m].deltanet:
