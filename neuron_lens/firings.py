@@ -64,7 +64,7 @@ def weights(lay, dev=None) -> dict:
     gated = p.up is not None
     gate_p = anatomy.module(lay, p.gate).weight
     dev = gate_p.device if dev is None else torch.device(dev)
-    gate = gate_p.to(dev, torch.float32)
+    gate = gate_p.to(dev, torch.float32, non_blocking=True)
     norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]).to(dev), is_centred(norm_m)
     w = arch.mlp_write(lay).to(dev).T
     dot = lambda a, b: (a * b).sum(1)
@@ -75,7 +75,7 @@ def weights(lay, dev=None) -> dict:
            "centred": centred}
     if gated:
         up_p = anatomy.module(lay, p.up).weight
-        ru = up_p.to(dev, torch.float32) * norm
+        ru = up_p.to(dev, torch.float32, non_blocking=True) * norm
         um = ru.mean(1) if centred else torch.zeros(len(ru), device=dev)
         ru = ru - um[:, None]
         return out | {"up": up_p, "um": um, "uw": dot(ru, w), "uu": dot(ru, ru), "gu": dot(rg, ru)}
@@ -168,7 +168,7 @@ class Accumulator:
         """``[n, 2]``: at firings of poles ``row`` with residual ``x`` and norm scale ``k``, ``parallel`` and ``orthogonal``."""
         w = self.weights[l]
         n = row % (len(w["ww"]))
-        gather = lambda m: m[n.to(m.device)].to(x.device, torch.float32) if isinstance(m, torch.Tensor) else m[n].to(x.device)
+        gather = lambda m: m[n.to(m.device)].to(x.device, torch.float32, non_blocking=True) if isinstance(m, torch.Tensor) else m[n].to(x.device)
         xs = x.sum(-1)  # (the rows' means times it: their centring, where the norm centres)
         g = ((gather(w["gate"]) * w["norm"] * x).sum(-1) - w["gm"][n] * xs) * k
         if w["up"] is None:  # ungated: the identity rule, c = φ(g) k r

@@ -16,7 +16,10 @@
 # A sparse model runs 06, 07 and 17's neurons in layer groups of a quarter of its layers (17's of FIRINGS_LAYERS layers,
 # if set): 17's sources hold a firing's candidate sources in host memory until its pole's last top firing is in
 # (sources.Held), which at Qwen3.5-35B-A3B's size is gigabytes a layer. 17 and the edges check keep OFFLOAD (default 24)
-# layers on the GPU. A model's chat slice and token counts are built where this machine lacks them.
+# layers on the GPU; 17's attention neurons keep ATTN_OFFLOAD (default OFFLOAD) and split their sources SOURCE_BATCH
+# documents at a time (default 8): Qwen3.5-35B-A3B's ran at 0.9 documents a second with 24 and 8 (before its expert
+# weights upcast on the GPU), 3.6 with 24 and 16, 5.2 with 30 and 16 (73.7 of 80 GB at peak). A model's chat slice and
+# token counts are built where this machine lacks them.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
@@ -159,6 +162,8 @@ for i in "${!specs[@]}"; do
     [ -n "${FIRINGS_LAYERS:-}" ] && read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
     offload=()
     [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
+    attn_offload=()
+    [ "$sparse" = 1 ] && attn_offload=(--offload "${ATTN_OFFLOAD:-${OFFLOAD:-24}}")
     # 06: the heads' statistics (a released catalog's neurons stay), or every unit
     if [ "$released" = released ]; then
         [ -e "data/acts/$s.pt" ] || { run "acts_heads_$s" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers 0-0 &&
@@ -192,7 +197,8 @@ for i in "${!specs[@]}"; do
             --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
     fi
     [ "$gated" = 1 ] && [ $ok = 1 ] &&
-        { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn --batch-docs "$FIRINGS_BATCH" "${offload[@]}" || ok=0; }
+        { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn --batch-docs "$FIRINGS_BATCH" \
+            --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" --tables firings,sources
     # 07: exact drivers (lens-free: a released catalog's stay; a gated attention's neurons and a sparse model's experts

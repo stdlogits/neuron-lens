@@ -345,13 +345,17 @@ def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     over_docs(stack, acc, docs, args, "attention neuron firings")
     src = AttnSources(stack, args.device, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
-    src.run(docs)
+    if torch.cuda.is_available():
+        print(f"attention neuron firings: peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB", flush=True)
+        torch.cuda.reset_peak_memory_stats()
+    src.run(docs, args.source_batch)
+    peak = f", peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB" if torch.cuda.is_available() else ""
     remove_fp32(stack)
     del stack
     src.stack = src.flow = None
     gc.collect()
     torch.cuda.empty_cache() if torch.cuda.is_available() else None
-    print(f"{time.strftime('%H:%M:%S')} attention neurons: {int(src.count.sum())} firings' sources in {time.perf_counter() - t0:.0f}s", flush=True)
+    print(f"{time.strftime('%H:%M:%S')} attention neurons: {int(src.count.sum())} firings' sources in {time.perf_counter() - t0:.0f}s{peak}", flush=True)
     summary = {M: v for M, v in src.summary().items() if M in layers}
     for M in sorted(summary)[::max(1, len(summary) // 8)]:
         print(f"L{M}: {summary[M]}", flush=True)
@@ -648,6 +652,7 @@ def main() -> None:
     ap.add_argument("--layers", default=None, help="a-b (default all)")
     ap.add_argument("--docs", type=int, default=None, help="a smoke test over the first N documents, writing no table")
     ap.add_argument("--batch-docs", type=int, default=32)
+    ap.add_argument("--source-batch", type=int, default=8, help="documents a batch in the attention neurons' sources pass")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
