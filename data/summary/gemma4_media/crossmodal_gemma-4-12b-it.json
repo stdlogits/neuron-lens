@@ -1,0 +1,1778 @@
+{
+ "image": {
+  "neurons": 285697,
+  "fire": {
+   "median": 0.4992423951625824,
+   "share_ge_0.95": 0.054113272577524185,
+   "null_median": 0.5003787875175476,
+   "null_share_ge_0.95": 0.04991652071475983,
+   "bands": {
+    "L0-10": [
+     0.493,
+     0.064,
+     47874
+    ],
+    "L11-30": [
+     0.502,
+     0.054,
+     129780
+    ],
+    "L31-32": [
+     0.494,
+     0.046,
+     9804
+    ],
+    "L33-47": [
+     0.5,
+     0.05,
+     98239
+    ]
+   }
+  },
+  "s_read": {
+   "median": 0.5003787875175476,
+   "share_ge_0.95": 0.09310213476419449,
+   "null_median": 0.4992423951625824,
+   "null_share_ge_0.95": 0.050609562546014786,
+   "bands": {
+    "L0-10": [
+     0.524,
+     0.07,
+     47874
+    ],
+    "L11-30": [
+     0.51,
+     0.103,
+     129780
+    ],
+    "L31-32": [
+     0.502,
+     0.12,
+     9804
+    ],
+    "L33-47": [
+     0.472,
+     0.088,
+     98239
+    ]
+   }
+  },
+  "r_write": {
+   "median": 0.5079545378684998,
+   "share_ge_0.95": 0.06043815612792969,
+   "null_median": 0.5003787875175476,
+   "null_share_ge_0.95": 0.049720507115125656,
+   "bands": {
+    "L0-10": [
+     0.506,
+     0.051,
+     47874
+    ],
+    "L11-30": [
+     0.512,
+     0.068,
+     129780
+    ],
+    "L31-32": [
+     0.497,
+     0.058,
+     9804
+    ],
+    "L33-47": [
+     0.503,
+     0.055,
+     98239
+    ]
+   }
+  },
+  "all_three": 114,
+  "examples": [
+   [
+    1,
+    644,
+    1,
+    "beach"
+   ],
+   [
+    3,
+    3955,
+    1,
+    "pants"
+   ],
+   [
+    5,
+    6715,
+    1,
+    "speedboat"
+   ],
+   [
+    5,
+    14348,
+    1,
+    "triangle"
+   ],
+   [
+    6,
+    8111,
+    1,
+    "digit 8"
+   ],
+   [
+    6,
+    13682,
+    1,
+    "digit 6"
+   ],
+   [
+    8,
+    12604,
+    1,
+    "star"
+   ],
+   [
+    8,
+    15044,
+    1,
+    "cactus"
+   ],
+   [
+    9,
+    634,
+    1,
+    "tacos"
+   ],
+   [
+    9,
+    5975,
+    1,
+    "dollar bill"
+   ],
+   [
+    9,
+    7764,
+    1,
+    "pizza"
+   ],
+   [
+    10,
+    1032,
+    1,
+    "digit 9"
+   ],
+   [
+    10,
+    2402,
+    1,
+    "vault"
+   ],
+   [
+    11,
+    3425,
+    1,
+    "stone wall"
+   ],
+   [
+    11,
+    7393,
+    1,
+    "airplane"
+   ],
+   [
+    11,
+    8901,
+    1,
+    "hayfield"
+   ],
+   [
+    11,
+    10400,
+    1,
+    "forest path"
+   ],
+   [
+    11,
+    13316,
+    1,
+    "pomegranate"
+   ],
+   [
+    11,
+    13634,
+    1,
+    "wrinkled"
+   ],
+   [
+    12,
+    578,
+    1,
+    "digit 7"
+   ],
+   [
+    12,
+    12580,
+    1,
+    "umbrella"
+   ],
+   [
+    13,
+    576,
+    1,
+    "digit 9"
+   ],
+   [
+    13,
+    5065,
+    1,
+    "Sunglasses"
+   ],
+   [
+    13,
+    5778,
+    1,
+    "ambulance"
+   ],
+   [
+    13,
+    6089,
+    1,
+    "wrinkled"
+   ],
+   [
+    13,
+    12383,
+    1,
+    "tumour tissue"
+   ],
+   [
+    14,
+    8235,
+    1,
+    "flower class 53"
+   ],
+   [
+    17,
+    8990,
+    1,
+    "digit 7"
+   ],
+   [
+    18,
+    1060,
+    1,
+    "typeset equation"
+   ],
+   [
+    18,
+    11064,
+    1,
+    "digit 2"
+   ],
+   [
+    19,
+    13458,
+    1,
+    "notebook"
+   ],
+   [
+    19,
+    15258,
+    1,
+    "Sarees"
+   ],
+   [
+    20,
+    5168,
+    1,
+    "digit 0"
+   ],
+   [
+    20,
+    6658,
+    1,
+    "digit 8"
+   ],
+   [
+    21,
+    1690,
+    1,
+    "digit 7"
+   ],
+   [
+    22,
+    3719,
+    1,
+    "digit 8"
+   ],
+   [
+    23,
+    702,
+    1,
+    "A320"
+   ],
+   [
+    24,
+    8467,
+    1,
+    "NORMAL"
+   ],
+   [
+    25,
+    6478,
+    1,
+    "digit 2"
+   ],
+   [
+    25,
+    8600,
+    1,
+    "crayon"
+   ],
+   [
+    26,
+    4031,
+    1,
+    "triangle"
+   ],
+   [
+    31,
+    4090,
+    1,
+    "bathroom"
+   ],
+   [
+    34,
+    8258,
+    1,
+    "interlaced"
+   ],
+   [
+    35,
+    15283,
+    1,
+    "Ford Fiesta Sedan 2012"
+   ],
+   [
+    37,
+    6730,
+    1,
+    "digit 4"
+   ],
+   [
+    38,
+    1895,
+    1,
+    "NORMAL"
+   ],
+   [
+    38,
+    2650,
+    1,
+    "altar"
+   ],
+   [
+    38,
+    5050,
+    1,
+    "chequered"
+   ],
+   [
+    39,
+    3698,
+    1,
+    "digit 3"
+   ],
+   [
+    40,
+    8895,
+    1,
+    "cock"
+   ],
+   [
+    47,
+    3848,
+    1,
+    "Aston Martin Virage Coupe 2012"
+   ],
+   [
+    3,
+    4604,
+    -1,
+    "Comics"
+   ],
+   [
+    3,
+    10394,
+    -1,
+    "Shirts"
+   ],
+   [
+    3,
+    14309,
+    -1,
+    "contempt face"
+   ],
+   [
+    5,
+    9251,
+    -1,
+    "pizza"
+   ],
+   [
+    5,
+    10405,
+    -1,
+    "oscilloscope"
+   ],
+   [
+    5,
+    10768,
+    -1,
+    "Trousers"
+   ],
+   [
+    7,
+    12079,
+    -1,
+    "T - shirt / top"
+   ],
+   [
+    8,
+    10001,
+    -1,
+    "wheat field"
+   ],
+   [
+    8,
+    11719,
+    -1,
+    "triangle"
+   ]
+  ]
+ },
+ "audio": {
+  "neurons": 271993,
+  "fire": {
+   "median": 0.49232161045074463,
+   "share_ge_0.95": 0.04533940181136131,
+   "null_median": 0.4995483458042145,
+   "null_share_ge_0.95": 0.04949759691953659,
+   "bands": {
+    "L0-10": [
+     0.497,
+     0.065,
+     42050
+    ],
+    "L11-30": [
+     0.496,
+     0.049,
+     113663
+    ],
+    "L31-32": [
+     0.491,
+     0.037,
+     21644
+    ],
+    "L33-47": [
+     0.485,
+     0.035,
+     94636
+    ]
+   }
+  },
+  "s_read": {
+   "median": 0.5194218754768372,
+   "share_ge_0.95": 0.08203887939453125,
+   "null_median": 0.4995483458042145,
+   "null_share_ge_0.95": 0.049920402467250824,
+   "bands": {
+    "L0-10": [
+     0.503,
+     0.07,
+     42050
+    ],
+    "L11-30": [
+     0.519,
+     0.081,
+     113663
+    ],
+    "L31-32": [
+     0.488,
+     0.071,
+     21644
+    ],
+    "L33-47": [
+     0.535,
+     0.091,
+     94636
+    ]
+   }
+  },
+  "r_write": {
+   "median": 0.5004516839981079,
+   "share_ge_0.95": 0.06888044625520706,
+   "null_median": 0.5004516839981079,
+   "null_share_ge_0.95": 0.04876963794231415,
+   "bands": {
+    "L0-10": [
+     0.498,
+     0.062,
+     42050
+    ],
+    "L11-30": [
+     0.503,
+     0.08,
+     113663
+    ],
+    "L31-32": [
+     0.502,
+     0.071,
+     21644
+    ],
+    "L33-47": [
+     0.499,
+     0.057,
+     94636
+    ]
+   }
+  },
+  "all_three": 92,
+  "examples": [
+   [
+    0,
+    14855,
+    1,
+    "clock alarm"
+   ],
+   [
+    4,
+    11547,
+    1,
+    "chainsaw"
+   ],
+   [
+    4,
+    15126,
+    1,
+    "Polish"
+   ],
+   [
+    6,
+    4396,
+    1,
+    "Georgian"
+   ],
+   [
+    7,
+    2394,
+    1,
+    "Mandarin Chinese"
+   ],
+   [
+    7,
+    7915,
+    1,
+    "Macedonian"
+   ],
+   [
+    7,
+    8918,
+    1,
+    "rooster"
+   ],
+   [
+    7,
+    9084,
+    1,
+    "chainsaw"
+   ],
+   [
+    7,
+    9980,
+    1,
+    "Mandarin Chinese"
+   ],
+   [
+    7,
+    10006,
+    1,
+    "Arabic"
+   ],
+   [
+    7,
+    11170,
+    1,
+    "Portuguese"
+   ],
+   [
+    7,
+    15042,
+    1,
+    "Mandarin Chinese"
+   ],
+   [
+    8,
+    1539,
+    1,
+    "enunciated"
+   ],
+   [
+    8,
+    7377,
+    1,
+    "laughing"
+   ],
+   [
+    8,
+    7726,
+    1,
+    "essentials"
+   ],
+   [
+    8,
+    13500,
+    1,
+    "thunderstorm"
+   ],
+   [
+    8,
+    15004,
+    1,
+    "Polish"
+   ],
+   [
+    9,
+    7815,
+    1,
+    "Italian"
+   ],
+   [
+    10,
+    11738,
+    1,
+    "Mandarin Chinese"
+   ],
+   [
+    14,
+    8206,
+    1,
+    "Arabic"
+   ],
+   [
+    15,
+    14888,
+    1,
+    "Portuguese"
+   ],
+   [
+    19,
+    6717,
+    1,
+    "Telugu"
+   ],
+   [
+    19,
+    8073,
+    1,
+    "Maori"
+   ],
+   [
+    21,
+    12154,
+    1,
+    "Arabic"
+   ],
+   [
+    22,
+    3853,
+    1,
+    "essentials"
+   ],
+   [
+    23,
+    2535,
+    1,
+    "essentials"
+   ],
+   [
+    23,
+    2690,
+    1,
+    "Baby laughter"
+   ],
+   [
+    23,
+    9190,
+    1,
+    "essentials"
+   ],
+   [
+    23,
+    15065,
+    1,
+    "essentials"
+   ],
+   [
+    24,
+    1238,
+    1,
+    "essentials"
+   ],
+   [
+    24,
+    4180,
+    1,
+    "Georgian"
+   ],
+   [
+    24,
+    10922,
+    1,
+    "essentials"
+   ],
+   [
+    25,
+    11408,
+    1,
+    "laughing"
+   ],
+   [
+    25,
+    11984,
+    1,
+    "essentials"
+   ],
+   [
+    26,
+    5170,
+    1,
+    "essentials"
+   ],
+   [
+    26,
+    7731,
+    1,
+    "essentials"
+   ],
+   [
+    26,
+    10207,
+    1,
+    "essentials"
+   ],
+   [
+    28,
+    2582,
+    1,
+    "essentials"
+   ],
+   [
+    29,
+    13437,
+    1,
+    "Polish"
+   ],
+   [
+    30,
+    5904,
+    1,
+    "English by a native en accented speaker"
+   ],
+   [
+    30,
+    13345,
+    1,
+    "essentials"
+   ],
+   [
+    33,
+    645,
+    1,
+    "Mandarin Chinese"
+   ],
+   [
+    33,
+    7234,
+    1,
+    "essentials"
+   ],
+   [
+    34,
+    6729,
+    1,
+    "Gujarati"
+   ],
+   [
+    34,
+    8325,
+    1,
+    "essentials"
+   ],
+   [
+    35,
+    194,
+    1,
+    "English by a native en accented speaker"
+   ],
+   [
+    36,
+    14304,
+    1,
+    "essentials"
+   ],
+   [
+    38,
+    21,
+    1,
+    "English by a native en accented speaker"
+   ],
+   [
+    40,
+    2433,
+    1,
+    "Gujarati"
+   ],
+   [
+    40,
+    12037,
+    1,
+    "essentials"
+   ],
+   [
+    47,
+    1292,
+    1,
+    "German"
+   ],
+   [
+    5,
+    3574,
+    -1,
+    "Polish"
+   ],
+   [
+    5,
+    10120,
+    -1,
+    "enunciated"
+   ],
+   [
+    5,
+    12797,
+    -1,
+    "Gujarati"
+   ],
+   [
+    5,
+    13249,
+    -1,
+    "Gujarati"
+   ],
+   [
+    5,
+    13681,
+    -1,
+    "Gujarati"
+   ],
+   [
+    7,
+    4234,
+    -1,
+    "Mandarin Chinese"
+   ],
+   [
+    7,
+    15160,
+    -1,
+    "Gujarati"
+   ],
+   [
+    8,
+    12206,
+    -1,
+    "Gujarati"
+   ],
+   [
+    8,
+    12311,
+    -1,
+    "Telugu"
+   ]
+  ]
+ },
+ "text_image_audio": {
+  "all_three": {
+   "scored_in_both": 56083,
+   "passing_both": 0,
+   "expected_if_independent": 0.0048499545316762665,
+   "poles": []
+  },
+  "fire": {
+   "scored_in_both": 56083,
+   "passing_both": 123,
+   "expected_if_independent": 138.74792717935918,
+   "poles": [
+    [
+     2,
+     10624,
+     -1,
+     "bench",
+     "clock alarm"
+    ],
+    [
+     3,
+     13417,
+     1,
+     "fibrous",
+     "Crumpling"
+    ],
+    [
+     4,
+     8501,
+     -1,
+     "Parenting",
+     "Harmonica"
+    ],
+    [
+     4,
+     12695,
+     -1,
+     "crayon",
+     "Macedonian"
+    ],
+    [
+     5,
+     42,
+     1,
+     "digit 1",
+     "enunciated"
+    ],
+    [
+     5,
+     2673,
+     -1,
+     "triangle",
+     "Gujarati"
+    ],
+    [
+     5,
+     5466,
+     1,
+     "crayon",
+     "Arabic"
+    ],
+    [
+     5,
+     14549,
+     1,
+     "digit 4",
+     "Boom"
+    ],
+    [
+     6,
+     14500,
+     1,
+     "football helmet",
+     "accent Romanian"
+    ],
+    [
+     7,
+     6570,
+     -1,
+     "lacelike",
+     "Tamil"
+    ],
+    [
+     7,
+     7544,
+     1,
+     "handwriting",
+     "Italian"
+    ],
+    [
+     7,
+     7807,
+     1,
+     "star",
+     "Cheering"
+    ],
+    [
+     7,
+     8312,
+     1,
+     "Sports Shoes",
+     "English by a native en accented speaker"
+    ],
+    [
+     7,
+     8575,
+     1,
+     "eyeglasses",
+     "accent Jamaican English"
+    ],
+    [
+     7,
+     8954,
+     -1,
+     "Sunglasses",
+     "Italian"
+    ],
+    [
+     7,
+     12800,
+     -1,
+     "sunscreen",
+     "insects"
+    ],
+    [
+     8,
+     849,
+     1,
+     "dalmatian",
+     "Portuguese"
+    ],
+    [
+     8,
+     948,
+     -1,
+     "lacelike",
+     "Gujarati"
+    ],
+    [
+     8,
+     8428,
+     -1,
+     "Polaroid camera",
+     "Gujarati"
+    ],
+    [
+     9,
+     12836,
+     -1,
+     "studded",
+     "Knock"
+    ],
+    [
+     10,
+     10137,
+     1,
+     "line",
+     "Mandarin Chinese"
+    ],
+    [
+     11,
+     6908,
+     1,
+     "marbled",
+     "Battle cry"
+    ],
+    [
+     11,
+     7433,
+     1,
+     "NORMAL",
+     "Oriya"
+    ],
+    [
+     11,
+     7842,
+     -1,
+     "lacelike",
+     "accent Italian"
+    ],
+    [
+     11,
+     12280,
+     1,
+     "flower class 53",
+     "accent Indian English"
+    ],
+    [
+     11,
+     13774,
+     -1,
+     "washing machine",
+     "Mandarin Chinese"
+    ],
+    [
+     11,
+     14595,
+     1,
+     "NORMAL",
+     "Arabic"
+    ],
+    [
+     16,
+     6128,
+     1,
+     "NORMAL",
+     "Mandarin Chinese"
+    ],
+    [
+     16,
+     14962,
+     1,
+     "vault",
+     "Mandarin Chinese"
+    ],
+    [
+     17,
+     4637,
+     -1,
+     "galaxy barred spiral",
+     "Giggle"
+    ],
+    [
+     17,
+     11110,
+     -1,
+     "mosque outdoor",
+     "Mandarin Chinese"
+    ],
+    [
+     17,
+     11735,
+     -1,
+     "king snake",
+     "Crash cymbal"
+    ],
+    [
+     18,
+     494,
+     1,
+     "bathroom",
+     "essentials"
+    ],
+    [
+     18,
+     1249,
+     1,
+     "contempt face",
+     "hen"
+    ],
+    [
+     18,
+     1455,
+     1,
+     "intersection",
+     "accent Scottish English"
+    ],
+    [
+     18,
+     3688,
+     1,
+     "catacomb",
+     "Frying (food)"
+    ],
+    [
+     18,
+     4373,
+     1,
+     "teddy-bear",
+     "essentials"
+    ],
+    [
+     18,
+     4585,
+     1,
+     "Sarees",
+     "Portuguese"
+    ],
+    [
+     18,
+     5719,
+     -1,
+     "bathroom",
+     "Gujarati"
+    ],
+    [
+     18,
+     8341,
+     1,
+     "digit 7",
+     "essentials"
+    ],
+    [
+     18,
+     9785,
+     1,
+     "altar",
+     "Gujarati"
+    ],
+    [
+     19,
+     620,
+     -1,
+     "digit 1",
+     "essentials"
+    ],
+    [
+     19,
+     1596,
+     1,
+     "baklava",
+     "Mandarin Chinese"
+    ],
+    [
+     19,
+     9553,
+     -1,
+     "jaguar",
+     "footsteps"
+    ],
+    [
+     19,
+     12418,
+     -1,
+     "ambulance",
+     "Mandarin Chinese"
+    ],
+    [
+     19,
+     12952,
+     -1,
+     "monastery outdoor",
+     "Mandarin Chinese"
+    ],
+    [
+     19,
+     13166,
+     -1,
+     "Sunglasses",
+     "essentials"
+    ],
+    [
+     19,
+     13325,
+     -1,
+     "bathroom",
+     "Malayalam"
+    ],
+    [
+     20,
+     9827,
+     -1,
+     "bathroom",
+     "essentials"
+    ],
+    [
+     20,
+     12016,
+     1,
+     "speedboat",
+     "essentials"
+    ],
+    [
+     21,
+     533,
+     -1,
+     "cannon",
+     "essentials"
+    ],
+    [
+     21,
+     1671,
+     1,
+     "Sunglasses",
+     "essentials"
+    ],
+    [
+     21,
+     7832,
+     1,
+     "bathroom",
+     "Galician"
+    ],
+    [
+     21,
+     9388,
+     1,
+     "digit 9",
+     "accent Indonesian"
+    ],
+    [
+     22,
+     4756,
+     -1,
+     "digit 8",
+     "Mandarin Chinese"
+    ],
+    [
+     22,
+     9351,
+     1,
+     "NORMAL",
+     "essentials"
+    ],
+    [
+     22,
+     10234,
+     -1,
+     "digit 1",
+     "accent Romanian"
+    ],
+    [
+     22,
+     13462,
+     -1,
+     "galley",
+     "Gujarati"
+    ],
+    [
+     22,
+     15071,
+     -1,
+     "digit 7",
+     "Galician"
+    ],
+    [
+     23,
+     3524,
+     -1,
+     "digit 1",
+     "accent Ghanain English"
+    ],
+    [
+     23,
+     6606,
+     -1,
+     "NORMAL",
+     "essentials"
+    ],
+    [
+     23,
+     9496,
+     -1,
+     "flower class 14",
+     "Macedonian"
+    ],
+    [
+     23,
+     11123,
+     1,
+     "forest",
+     "Galician"
+    ],
+    [
+     23,
+     15188,
+     1,
+     "buildings",
+     "essentials"
+    ],
+    [
+     24,
+     1857,
+     -1,
+     "digit 3",
+     "Mandarin Chinese"
+    ],
+    [
+     24,
+     14869,
+     -1,
+     "digit 9",
+     "accent Indonesian"
+    ],
+    [
+     25,
+     1200,
+     -1,
+     "digit 1",
+     "Galician"
+    ],
+    [
+     25,
+     9647,
+     -1,
+     "handwriting",
+     "Arabic"
+    ],
+    [
+     25,
+     10393,
+     1,
+     "Music & Audio",
+     "Mandarin Chinese"
+    ],
+    [
+     25,
+     11100,
+     1,
+     "digit 8",
+     "enunciated"
+    ],
+    [
+     25,
+     12214,
+     -1,
+     "Dating",
+     "essentials"
+    ],
+    [
+     25,
+     12256,
+     1,
+     "News & Magazines",
+     "accent Indonesian"
+    ],
+    [
+     26,
+     2620,
+     1,
+     "flower class 100",
+     "accent Don't know"
+    ],
+    [
+     26,
+     3836,
+     -1,
+     "typeset equation",
+     "Kabuverdianu"
+    ],
+    [
+     26,
+     4381,
+     1,
+     "galley",
+     "Marimba"
+    ],
+    [
+     27,
+     12672,
+     1,
+     "handwriting",
+     "Mandarin Chinese"
+    ],
+    [
+     27,
+     13392,
+     -1,
+     "dining hall",
+     "Arabic"
+    ],
+    [
+     28,
+     8467,
+     -1,
+     "paisley",
+     "Alarm clock"
+    ],
+    [
+     28,
+     10800,
+     -1,
+     "digit 8",
+     "essentials"
+    ],
+    [
+     29,
+     45,
+     1,
+     "digit 7",
+     "Polish"
+    ],
+    [
+     29,
+     726,
+     1,
+     "digit 7",
+     "accent Vietnamese"
+    ],
+    [
+     29,
+     3101,
+     -1,
+     "digit 7",
+     "footsteps"
+    ],
+    [
+     29,
+     3326,
+     -1,
+     "mouse",
+     "Mandarin Chinese"
+    ],
+    [
+     29,
+     13455,
+     1,
+     "digit 7",
+     "accent Romanian"
+    ],
+    [
+     30,
+     2925,
+     1,
+     "fireplace",
+     "Typewriter"
+    ],
+    [
+     30,
+     8458,
+     1,
+     "presentation slide",
+     "Polish"
+    ],
+    [
+     31,
+     2895,
+     -1,
+     "leaf",
+     "Telugu"
+    ],
+    [
+     31,
+     4373,
+     -1,
+     "contempt face",
+     "Mandarin Chinese"
+    ],
+    [
+     31,
+     5370,
+     -1,
+     "eyeglasses",
+     "accent Ghanain English"
+    ],
+    [
+     31,
+     8395,
+     1,
+     "digit 8",
+     "Mandarin Chinese"
+    ],
+    [
+     31,
+     12044,
+     1,
+     "digit 8",
+     "essentials"
+    ],
+    [
+     32,
+     5104,
+     -1,
+     "Dungeness crab",
+     "accent Romanian"
+    ],
+    [
+     32,
+     12957,
+     1,
+     "galaxy barred spiral",
+     "Arabic"
+    ],
+    [
+     33,
+     5969,
+     -1,
+     "digit 1",
+     "Swahili"
+    ],
+    [
+     33,
+     6347,
+     -1,
+     "roller coaster",
+     "Double bass"
+    ],
+    [
+     33,
+     9333,
+     -1,
+     "NORMAL",
+     "essentials"
+    ],
+    [
+     33,
+     11647,
+     1,
+     "banana",
+     "Polish"
+    ],
+    [
+     34,
+     5935,
+     -1,
+     "Trouser",
+     "Mandarin Chinese"
+    ],
+    [
+     34,
+     14049,
+     1,
+     "typeset equation",
+     "Mandarin Chinese"
+    ],
+    [
+     35,
+     5249,
+     -1,
+     "monitor",
+     "Gujarati"
+    ],
+    [
+     35,
+     8179,
+     1,
+     "handwriting",
+     "Arabic"
+    ],
+    [
+     36,
+     3913,
+     1,
+     "apple",
+     "essentials"
+    ],
+    [
+     36,
+     6617,
+     1,
+     "utility room",
+     "Hair dryer"
+    ],
+    [
+     37,
+     8290,
+     -1,
+     "altar",
+     "Mandarin Chinese"
+    ],
+    [
+     37,
+     13073,
+     1,
+     "comic",
+     "Arabic"
+    ],
+    [
+     37,
+     14224,
+     -1,
+     "digit 7",
+     "Hair dryer"
+    ],
+    [
+     37,
+     15160,
+     1,
+     "NORMAL",
+     "Mandarin Chinese"
+    ],
+    [
+     38,
+     65,
+     -1,
+     "typeset equation",
+     "Double bass"
+    ],
+    [
+     38,
+     7765,
+     1,
+     "NORMAL",
+     "essentials"
+    ],
+    [
+     39,
+     4247,
+     1,
+     "digit 7",
+     "accent Romanian"
+    ],
+    [
+     39,
+     4389,
+     -1,
+     "digit 3",
+     "essentials"
+    ],
+    [
+     39,
+     6280,
+     -1,
+     "brass",
+     "essentials"
+    ],
+    [
+     39,
+     11003,
+     -1,
+     "digit 3",
+     "Gujarati"
+    ],
+    [
+     39,
+     14862,
+     -1,
+     "Belts",
+     "enunciated"
+    ],
+    [
+     42,
+     5731,
+     -1,
+     "digit 8",
+     "Mandarin Chinese"
+    ],
+    [
+     42,
+     9959,
+     1,
+     "digit 9",
+     "accent Indonesian"
+    ],
+    [
+     43,
+     438,
+     1,
+     "keyboard",
+     "Maori"
+    ],
+    [
+     43,
+     13095,
+     1,
+     "NORMAL",
+     "Mandarin Chinese"
+    ],
+    [
+     44,
+     3429,
+     1,
+     "chequered",
+     "rooster"
+    ],
+    [
+     44,
+     5102,
+     1,
+     "chaparral",
+     "Amharic"
+    ],
+    [
+     44,
+     9562,
+     -1,
+     "butte",
+     "Waterfall"
+    ],
+    [
+     45,
+     2990,
+     1,
+     "cardoon",
+     "door wood knock"
+    ],
+    [
+     45,
+     14028,
+     -1,
+     "Ford F-150 Regular Cab 2012",
+     "Belly laugh"
+    ]
+   ]
+  }
+ }
+}

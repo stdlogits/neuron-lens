@@ -28,14 +28,22 @@
    "S_mid": "0.01-0.13",
    "S_out": "0.02-0.13",
    "basis": 2048,
-   "S_carried": true
+   "S_carried": true,
+   "R_docs": 512,
+   "R": "0.01-0.14",
+   "R_mid": "0.01-0.16",
+   "R_target": 46
   },
   "audio": {
    "S_docs": 1615,
    "S_mid": "0.02-0.61",
    "S_out": "0.02-0.56",
    "basis": 640,
-   "S_carried": true
+   "S_carried": true,
+   "R_docs": 512,
+   "R": "0.01-0.43",
+   "R_mid": "0.01-0.47",
+   "R_target": 46
   }
  },
  "configs": [

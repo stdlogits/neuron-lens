@@ -7,19 +7,19 @@
    "L0-L19": {
     "reliable": 0.2840445963541667,
     "auroc_heldout": 0.9677734375,
-    "text_all_three": 0.018650165138065247,
+    "text_all_three": 0.017753876754208257,
     "scored": 81447
    },
    "L20-L32": {
     "reliable": 0.4289312900641026,
     "auroc_heldout": 0.96875,
-    "text_all_three": 0.010430329936434266,
+    "text_all_three": 0.009913227726768238,
     "scored": 79288
    },
    "L33-L47": {
     "reliable": 0.2958528645833333,
     "auroc_heldout": 0.9736328125,
-    "text_all_three": 0.021880709296077376,
+    "text_all_three": 0.02106394411606663,
     "scored": 93050
    }
   }
@@ -32,19 +32,19 @@
    "L0-L19": {
     "reliable": 0.37207194010416667,
     "auroc_heldout": 0.88671875,
-    "text_all_three": 0.002637579552802641,
+    "text_all_three": 0.0025865296259742028,
     "scored": 58766
    },
    "L20-L32": {
     "reliable": 0.34619140625,
     "auroc_heldout": 0.833984375,
-    "text_all_three": 0.002978957725881726,
+    "text_all_three": 0.0027893876887801618,
     "scored": 110777
    },
    "L33-L47": {
     "reliable": 0.1721310763888889,
     "auroc_heldout": 0.779296875,
-    "text_all_three": 0.003121416740986113,
+    "text_all_three": 0.002879347687603516,
     "scored": 78490
    }
   }
