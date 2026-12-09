@@ -38,6 +38,7 @@ the LayerNorm's bias). With it the shares still sum to 1. An ungated activation 
 identity rule; no half rule), and in a parallel block (GPT-NeoX's) a layer's MLP reads its input, so its heads' sources
 are the earlier layers'. Where the norms are LayerNorms, the reads are centred and the scale is ``1 / std``.
 """
+import bisect
 import functools
 import time
 from collections import Counter, defaultdict
@@ -72,6 +73,8 @@ RANK = 256  # candidates kept per firing for driven-by
 RANK_WITH = 1024  # ... and for fires-with, where a source shared by several firings needs to survive each
 FIRE = 1 / 4  # of act_top: the acts tables' rate threshold
 PIECE = 2**26  # entries in one [firings, M·f] table at a time: Qwen3-14B's late layers made 2 GB ones a batch
+ROWS = 2**27  # entries in one [rows, f] table of AttnSources.split_rows at a time: Qwen3.5-35B-A3B's f = 131,584 made 10 GB
+# ones at a document dense in firings (a batch of 16 documents is ~800 rows, one piece; each piece reads the writes again)
 CHANNELS = ("v", "q", "k")  # a head's inputs: value, query, key
 
 
@@ -1527,18 +1530,26 @@ class AttnSources(HeadSources):
         document's (``db``, in the batch) positions by ``w`` ``[F, T]``: ``emb``, ``const``, ``neurons`` ``[F]`` and ``heads``
         ``[F, L·H]``, their sources' parts, ``ntop`` and ``atop``, the largest of the neuron and attention neuron poles,
         ``(ids, parts)`` ``[F, RANK]``; and ``with``, ``(ids, lift)`` ``[F', RANK_WITH]``, the poles firing at the firings
-        ``fw`` (their layers, sorted, documents and positions). A layer's weights are read once for the batch, and the
-        weighted sums over each document's positions are one batched product."""
+        ``fw`` (their layers, sorted, documents and positions). Rows meet a layer's neurons ``ROWS`` entries at a time, and
+        the weighted sums over a document's positions are a product per document (a product batched over documents
+        pads each to the batch's most rows: 10 GB at a document dense in firings)."""
         flow, dev, f, P, H, W, sc = self.flow, self.dev, self.f, self.P, self.H, self.W, self.sc
         (F_, T), B = w.shape, cap["emb"].shape[0]
-        order = db.argsort(stable=True)
-        counts = torch.bincount(db, minlength=B)
-        slot = torch.empty_like(db)
-        slot[order] = torch.arange(F_, device=dev) - (counts.cumsum(0) - counts)[db[order]]
-        W3 = torch.zeros(B, int(counts.max()), T, device=dev)
-        W3[db, slot] = w
-        mix = lambda X, o: torch.bmm(W3, X)[db[o:], slot[o:]]
-        out = {"emb": (r * mix(cap["emb"], 0)).sum(-1) * sc[Ms], "const": (r * flow.bias_in[Ms]).sum(-1) * w.sum(-1),
+        step = max(1, ROWS // f)
+        order = db.argsort(stable=True)  # each document's rows, ascending, found on the host once (no sync per product)
+        ends = torch.bincount(db, minlength=B).cumsum(0).tolist()
+        listed = order.tolist()
+        by_doc = [(listed[a:z], order[a:z]) for a, z in zip([0, *ends[:-1]], ends)]
+
+        def mix(X, s, e):  # [e - s, ·]: rows s:e's weighted sums of X [B, T, ·] over their documents' positions
+            y = torch.empty(e - s, X.shape[-1], device=dev)
+            for b, (rows, i) in enumerate(by_doc):
+                lo, hi = bisect.bisect_left(rows, s), bisect.bisect_left(rows, e)
+                if lo < hi:
+                    y[i[lo:hi] - s] = w[i[lo:hi]] @ X[b]
+            return y
+
+        out = {"emb": (r * mix(cap["emb"], 0, F_)).sum(-1) * sc[Ms], "const": (r * flow.bias_in[Ms]).sum(-1) * w.sum(-1),
                "heads": torch.zeros(F_, self.L * H, device=dev), "neurons": torch.zeros(F_, device=dev)}
         nid, nval = torch.full((F_, RANK), -1, device=dev), torch.zeros(F_, RANK, device=dev)
         aid, aval = torch.full((F_, RANK), -1, device=dev), torch.zeros(F_, RANK, device=dev)
@@ -1547,30 +1558,36 @@ class AttnSources(HeadSources):
         starts, geo = [0, *flow.head_end[:-1]], arch.layout(MODEL)
         for l in range(int(Ms.max())):
             o = int(torch.searchsorted(Ms, l, right=True))  # the rows at layers past l
-            rr, k = r[o:], (sc[Ms[o:]] / sc[l])[:, None]
+            k = (sc[Ms] / sc[l])[:, None]
             a0, a1 = starts[l], flow.head_end[l]
             z = cap["z", l] * (cap["attn", l][..., None] if ("attn", l) in cap else 1)
-            rw = (rr @ flow.all_heads[:, a0:a1]) * k
-            pp, pn = rw * mix(z.clamp_min(0), o), rw * mix(z.clamp_max(0), o)
+            rw = (r[o:] @ flow.all_heads[:, a0:a1]) * k[o:]
+            pp, pn = rw * mix(z.clamp_min(0), o, F_), rw * mix(z.clamp_max(0), o, F_)
             out["heads"][o:].index_add_(1, flow.head_of[a0:a1], pp + pn)
             if geo[l].gated:
                 ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                 aid[o:], aval[o:] = keep_top(aid[o:], aval[o:], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
             a = acts_at(cap, l, B, T)
-            A = a * cap["mlp", l][..., None] if ("mlp", l) in cap else a
-            rn = flow.layer_reads(rr, l) * k
-            pp, pn = rn * mix(A.clamp_min(0), o), rn * mix(A.clamp_max(0), o)
-            parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
-            out["neurons"][o:] += parts.sum(1)
-            nid[o:], nval[o:] = keep_top(nid[o:], nval[o:], l * P * f + torch.arange(P * f, device=dev), parts, RANK)
-            ow = int(torch.searchsorted(Mw, l, right=True))
-            if ow < len(Mw):  # fires with: the poles of layer l active at the firings past it
-                at_t = a[dw[ow:], tw[ow:]]
+            for s in range(int(torch.searchsorted(Mw, l, right=True)), len(Mw), step):
+                e = min(s + step, len(Mw))  # fires with: the poles of layer l active at the firings past it
+                at_t = a[dw[s:e], tw[s:e]]
                 pid = l * P * f + torch.arange(f, device=dev) + (f * (at_t < 0) if P == 2 else 0)
                 top = self.act_top[pid]
                 fires = (at_t.abs() >= FIRE * top) & (top > 0)
                 lift = torch.where(fires, 1 / self.rate[pid].clamp_min(self.rate_floor), 0.0)
-                wid[ow:], wl[ow:] = keep_top(wid[ow:], wl[ow:], pid, lift, RANK_WITH)
+                wid[s:e], wl[s:e] = keep_top(wid[s:e], wl[s:e], pid, lift, RANK_WITH)
+            A = a * cap["mlp", l][..., None] if ("mlp", l) in cap else a
+            del a
+            Ap, An = A.clamp_min(0), A.clamp_max(0)
+            del A
+            ids = l * P * f + torch.arange(P * f, device=dev)
+            for s in range(o, F_, step):
+                e = min(s + step, F_)
+                rn = flow.layer_reads(r[s:e], l) * k[s:e]
+                pp, pn = rn * mix(Ap, s, e), rn * mix(An, s, e)
+                parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
+                out["neurons"][s:e] += parts.sum(1)
+                nid[s:e], nval[s:e] = keep_top(nid[s:e], nval[s:e], ids, parts, RANK)
         return out | {"ntop": (nid, nval), "atop": (aid, aval), "with": (wid, wl)}
 
     @torch.inference_mode()
