@@ -44,8 +44,7 @@ is `±W_down[:, n]`, its *read direction* `â ± b̂` (the gate and up rows). It
 each of its 64 top documents, and `act_top`, its typical high activation, is the median of the first 24 (§3 and §4 use
 those 24). The *depth bands* are cut from each model's reading plan (§8): for Qwen3-8B, sensory L0-L3, association L4-L8,
 workspace L9-L20 and motor L21-L35. Tables are by band, except where a test was sampled or measured in other layer
-groups: §14's persona rows, §16's media panel, §19's quarters of relative depth (to compare sizes) and §21's ablation
-windows. A *mismatched control* scores another
+groups: §14's persona rows, §16's media panel and §19's quarters of relative depth (to compare sizes). A *mismatched control* scores another
 unit of the same layer on this unit's tokens. *Kept tokens* are the tokens seen 5+ times in the activation corpora,
 without byte-fallback pieces (103,830 for Qwen3-8B, 123,774 for Gemma 4); every token read covers them.
 
@@ -54,17 +53,17 @@ and this index says which document holds each. A new result folds into its secti
 in the document it belongs to. A number is never reused, and a section that leaves keeps its row here, saying where
 it went.
 
-## Slated to move to experiment repositories
+## Moved to experiment repositories
 
-These sections rest on their own checks and data more than on the catalog's tables, and are slated to move, with
-their checks, to separate experiment repositories. Until then they are here, under the same numbers.
+These sections rest on their own checks and data more than on the catalog's tables, so they moved, with their checks
+and summaries, to experiment repositories of their own, under the same numbers.
 
 | | § | in one line |
 |---|---|---|
-| **[What the lenses miss](residual-geometry.md#what-the-lenses-miss)** | [§21](residual-geometry.md#21-the-dark-sector-what-the-r-lens-barely-reads) | the dark sector matters 300-5,700 times more than the lens predicts; what prompts differ in turns bright, and the rest is inert |
-| | [§22](residual-geometry.md#22-coordinate-sectors-where-the-residual-keeps-what-the-lenses-read) | the R-lens reads a block of raw coordinates that the writes avoid; where it meets the S-lens's, a core carries each position's token through mid-depth, and late the prediction moves into the rest |
-| **[Mixed units](relict.md)** | [§23](relict.md#23-two-mixed-units-and-their-fossils-relict-generalization) | Qwen3-32B's Colorado neuron and its Tornado mode come from the 14B; one L11 unit joins Tornado code to high plateaus, and carries fossils of a MongoDB link it no longer uses. A baseball and blood-glucose unit is fed by a baseball unit that fires as hard on SSH, and their reads keep the senses between (credentials, yeast) with no working route |
-| | [§24](relict.md#24-secondary-modes-weights-propose-contexts-check) | 15-33% of Qwen3-8B's poles have a weight-wired input from an unrelated domain at a third of their peak, 2-4% at half; weights propose them, but only contexts and labels say which are unrelated |
-| | [§25](relict.md#25-secondary-modes-over-training-pythia-and-olmo-3-7b) | over Pythia's checkpoints (160M-6.9B), half of the confirmed inputs look unrelated at the end, with no net drift (a noisy first look); in OLMo 3 7B a mixed pole's two jobs both respond by step 1k, at chance at initialization, the second weaker, and no bridge the measures see comes and goes as it rises |
-| **[Circuits by task](task-circuits.md)** | [§26](task-circuits.md#26-circuits-by-task-ten-kinds-of-question-traced) | ten kinds of question traced whole: the middle layers sort them by kind, the late by answer; choices travel where the readout is blind and attention reads |
-| **[Across model families](residual-geometry.md#across-model-families)** | [§27](residual-geometry.md#27-units-across-families-matched-by-where-they-fire) | Gemma 4's and Qwen3-8B's units matched by shared top firings, no map: they agree in their tails, and a map of the states, which carries next-token content across, doesn't align them |
+| **[What the lenses miss](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md)** (residual-geometry-experiment) | [§21](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md#21-the-dark-sector-what-the-r-lens-barely-reads) | the dark sector matters 300-5,700 times more than the lens predicts; what prompts differ in turns bright, and the rest is inert |
+| | [§22](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md#22-coordinate-sectors-where-the-residual-keeps-what-the-lenses-read) | the R-lens reads a block of raw coordinates that the writes avoid; where it meets the S-lens's, a core carries each position's token through mid-depth, and late the prediction moves into the rest |
+| **[Mixed units](https://github.com/stdlogits/relict-experiment/blob/main/docs/findings.md)** (relict-experiment) | [§23](https://github.com/stdlogits/relict-experiment/blob/main/docs/findings.md#23-two-mixed-units-and-their-fossils-relict-generalization) | Qwen3-32B's Colorado neuron and its Tornado mode come from the 14B; one L11 unit joins Tornado code to high plateaus, and carries fossils of a MongoDB link it no longer uses. A baseball and blood-glucose unit is fed by a baseball unit that fires as hard on SSH, and their reads keep the senses between (credentials, yeast) with no working route |
+| | [§24](https://github.com/stdlogits/relict-experiment/blob/main/docs/findings.md#24-secondary-modes-weights-propose-contexts-check) | 15-33% of Qwen3-8B's poles have a weight-wired input from an unrelated domain at a third of their peak, 2-4% at half; weights propose them, but only contexts and labels say which are unrelated |
+| | [§25](https://github.com/stdlogits/relict-experiment/blob/main/docs/findings.md#25-secondary-modes-over-training-pythia-and-olmo-3-7b) | over Pythia's checkpoints (160M-6.9B), half of the confirmed inputs look unrelated at the end, with no net drift (a noisy first look); in OLMo 3 7B a mixed pole's two jobs both respond by step 1k, at chance at initialization, the second weaker, and no bridge the measures see comes and goes as it rises |
+| **[Circuits by task](https://github.com/stdlogits/task-circuits-experiment/blob/main/docs/findings.md)** (task-circuits-experiment) | [§26](https://github.com/stdlogits/task-circuits-experiment/blob/main/docs/findings.md#26-circuits-by-task-ten-kinds-of-question-traced) | ten kinds of question traced whole: the middle layers sort them by kind, the late by answer; choices travel where the readout is blind and attention reads |
+| **[Across model families](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md)** (residual-geometry-experiment) | [§27](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md#27-units-across-families-matched-by-where-they-fire) | Gemma 4's and Qwen3-8B's units matched by shared top firings, no map: they agree in their tails, and a map of the states, which carries next-token content across, doesn't align them |
