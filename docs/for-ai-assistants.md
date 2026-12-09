@@ -9,7 +9,7 @@ release covers five families:
 |---|---|---|---|
 | Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | [`stdlogits/rs-lenses-qwen3`](https://huggingface.co/stdlogits/rs-lenses-qwen3) | [`stdlogits/neuron-lens-qwen3`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3) |
 | Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
-| Gemma 4 | 12B IT and base, in text, images and sound | [`stdlogits/rs-lenses-gemma-4`](https://huggingface.co/stdlogits/rs-lenses-gemma-4) | [`stdlogits/neuron-lens-gemma-4`](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4) |
+| Gemma 4 | 12B IT and base in text, the base also in images and sound | [`stdlogits/rs-lenses-gemma-4`](https://huggingface.co/stdlogits/rs-lenses-gemma-4) | [`stdlogits/neuron-lens-gemma-4`](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4) |
 | OLMo 3 | 7B: the base, Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | [`stdlogits/rs-lenses-olmo-3`](https://huggingface.co/stdlogits/rs-lenses-olmo-3) | [`stdlogits/neuron-lens-olmo-3`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3) |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | [`stdlogits/rs-lenses-pythia`](https://huggingface.co/stdlogits/rs-lenses-pythia) | [`stdlogits/neuron-lens-pythia`](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia) |
 
@@ -47,8 +47,8 @@ the pipeline doesn't read yet (below).
   (Qwen3.5), each output channel is a unit too, an *attention neuron*, read as a neuron is.
 - **Three readings of each unit.** From the weights alone, through two Jacobian lenses; from activations over about 15M
   positions of web, Chinese, Python and chat text (rate, strength, top firings); and from exact token drivers (every
-  common token substituted into real documents). Gemma 4's neurons are also read through 49,694 images and 49,703 sounds
-  (those tables come later in the release).
+  common token substituted into real documents). The base Gemma 4's neurons are also read through 49,694 images and
+  49,703 sounds (the IT's wait on a run in its chat template).
 - **The lenses.** The R-lens is the J-lens (an averaged Jacobian from a layer onward, read through the unembedding)
   under RelP's propagation rules; it says what a vector makes the model say. It ends at the penultimate layer, read with
   the model's own final norm and unembedding: carried through the last block, its reads lean toward Chinese tokens and

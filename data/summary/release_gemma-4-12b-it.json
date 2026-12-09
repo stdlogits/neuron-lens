@@ -22,28 +22,6 @@
    "S_docs": 1000,
    "S_mid": "0.01-0.10",
    "S_out": "0.01-0.11"
-  },
-  "image": {
-   "S_docs": 1000,
-   "S_mid": "0.01-0.13",
-   "S_out": "0.02-0.13",
-   "basis": 2048,
-   "S_carried": true,
-   "R_docs": 512,
-   "R": "0.01-0.14",
-   "R_mid": "0.01-0.16",
-   "R_target": 46
-  },
-  "audio": {
-   "S_docs": 1615,
-   "S_mid": "0.02-0.61",
-   "S_out": "0.02-0.56",
-   "basis": 640,
-   "S_carried": true,
-   "R_docs": 512,
-   "R": "0.01-0.43",
-   "R_mid": "0.01-0.47",
-   "R_target": 46
   }
  },
  "configs": [
@@ -90,30 +68,6 @@
    1443840
   ],
   [
-   "gemma-4-12b-it-neurons-image",
-   "gemma-4-12b-it/neurons/image/*.parquet",
-   "every pole's image read and write, the images that drive it, and its cross-modal ranks",
-   1474560
-  ],
-  [
-   "gemma-4-12b-it-neurons-audio",
-   "gemma-4-12b-it/neurons/audio/*.parquet",
-   "every pole's audio read and write, the sounds that drive it, and its cross-modal ranks",
-   1474560
-  ],
-  [
-   "gemma-4-12b-it-neurons-image-optimised",
-   "gemma-4-12b-it/neurons/image_optimised.parquet",
-   "the patch that most raises each of the best-labelled poles",
-   1728
-  ],
-  [
-   "gemma-4-12b-it-neurons-audio-optimised",
-   "gemma-4-12b-it/neurons/audio_optimised.parquet",
-   "the 40 ms of sound that most raises each of the best-labelled poles",
-   1728
-  ],
-  [
    "gemma-4-12b-it-heads-acts",
    "gemma-4-12b-it/heads/acts.parquet",
    "every head's output statistics, top firings and attention patterns",
@@ -153,18 +107,6 @@
    "gemma-4-12b-it-heads-sources",
    "gemma-4-12b-it/heads/sources.parquet",
    "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
-   768
-  ],
-  [
-   "gemma-4-12b-it-heads-image",
-   "gemma-4-12b-it/heads/image.parquet",
-   "every head in image contexts",
-   768
-  ],
-  [
-   "gemma-4-12b-it-heads-audio",
-   "gemma-4-12b-it/heads/audio.parquet",
-   "every head in audio contexts",
    768
   ],
   [
