@@ -99,7 +99,7 @@ sounds, and a neuron's read direction can be carried back to pixels or samples.
 
 **Setup.** *Media lenses* (`02_fit.py --modality image|audio`): both lenses fitted on media documents
 (a short prompt around one image or sound), seeded and read at its 64 slots: COCO 2014 validation
-images (1,000 for the S-lens, 512 for the R-lens, a whole-model one: §30) and ESC-50 clips (1,615 and 512). The S-lenses are
+images (1,000 for the S-lens, 512 for the R-lens, which ends at the penultimate layer: §30) and ESC-50 clips (1,615 and 512). The S-lenses are
 seeded only in the subspace the embedder reaches (2,048 directions for images, the patch embedder's
 rank being 2,041; 640 for audio), which is exact and cuts their cost to 0.1-0.3 of a text document's.
 Their maps match autograd to 1e-6. *Exemplars* (`13_media_activations.py`): every pole's mean
@@ -165,22 +165,25 @@ groups, which split Gemma 4's association band where the embedder's reach ends:
 **Limits.** A read is one slot pattern summed over the 64 slots, not a map of where in an image it
 sits. Media lenses are fitted on photos (COCO) and environmental sounds (ESC-50) only. Labels name
 what a document is about, not each patch or frame. The audio tests' held-out clips are among the audio
-S-lens's fitting clips (all of ESC-50), though not the optimisation's.
+S-lens's fitting clips (all of ESC-50), though not the optimisation's. These are the base's results; the IT's media
+tables were measured in the same raw-text prompt, which the IT doesn't take up: it continues an image's prompt with
+"It shows the. It shows the." and puts the right label below a wrong one for 56% of 16 images, against 94% in its chat
+template, and from L12 on its image slots' activations depend more on the prompt than on the image.
 
 ### §17. One concept in text, images and sound
 
 **Setup** (`checks/crossmodal.py`). For every pole with a reliable image or audio label (§16; labels
 that name a whole collection or a synthetic probe are left out), the label's rank among the
 modality's labels on the text side, three ways: how hard the pole fires on `Here is an example:
-{label}.`, its text S-lens read (`read_S`) and its write through the whole-model text R-lens (§30), each scoring
+{label}.`, its text S-lens read (`read_S`) and its write through the text R-lens (§30), each scoring
 the label's tokens. A rank of 0.95 or more passes; a shuffled pairing passes 5%.
 
 | | image labels: share passing | audio labels: share passing |
 |---|---|---|
 | its words fire it | 31% (by band 22 / 29 / 41%) | 9% |
 | the text S-lens reads it | 8% | 9% |
-| the text R-lens writes it | 14% (by band 13 / 12 / 15%) | 8% |
-| all three | 4,382 poles | 730 poles |
+| the text R-lens writes it | 13% (by band 13 / 12 / 15%) | 7% |
+| all three | 4,192 poles | 687 poles |
 | poles scored | 253,785 | 248,033 |
 
 ![One concept in text, images and sound](../figures/22_crossmodal.png)
@@ -191,14 +194,14 @@ the label's tokens. A rank of 0.95 or more passes; a shuffled pairing passes 5%.
 - **Sound is weaker:** 9% fire on their label's name, about twice chance.
 - **19 poles hold one concept across all three modalities.** Of 48,497 poles with a reliable label in
   both images and sound, 19 pass all three text tests for both, where independent lists would share
-  2.0. They are places and peoples, with their language:
+  1.8. They are places and peoples, with their language:
 
 | pole | image label | audio label | exact text drivers | R-lens read of its write |
 |---|---|---|---|---|
-| `L14 n8313 +` | mosque indoor | Arabic | Amal, أ, Mohamed, Noor | Arabic, Quran, islamic, Saudi |
-| `L23 n2831 +` | Sarees | Gujarati | Tendulkar, Karnataka, Bengaluru, lakhs | Mumbai, India, Hyderabad, Delhi |
+| `L14 n8313 +` | mosque indoor | Arabic | Amal, أ, Mohamed, Noor | Arabic, Saudi, Quran, islam |
+| `L21 n3475 −` | hartebeest | Afrikaans | Gauteng, Pretoria, lekker (nice), baie (very) | Namib, Gauteng, Pretoria, Afrika |
 | `L33 n5249 +` | tacos | Spanish | Peruvian, Ecuadorian, Mexican, Aztecs | Mexican, 墨西哥 (Mexico), Mexico |
-| `L33 n6099 +` | pagoda | Mandarin Chinese | WeChat, Xiaomi, Weibo, Shanghai | Chinese, China, Beijing, 中国 |
+| `L33 n6099 +` | pagoda | Mandarin Chinese | WeChat, Xiaomi, Weibo, Shanghai | China, Chinese, Beijing, 中国 |
 | `L36 n14109 +` | totem pole | Maori | Cherokee, Navajo, Apache, Mohawk | Native, Indian, Indigenous, Cherokee |
 | `L37 n7165 +` | giant panda | Mandarin Chinese | 熊猫 (panda), 四川 (Sichuan), 成都 (Chengdu) | panda, 熊猫, Chengdu |
 
@@ -219,8 +222,8 @@ ESC-50 clips (49 classes), each in the media prompt and followed by ` a <label>`
 class's. Per head: attention from the text after the image or sound to its slots, against an even
 spread over the keys; within the media, attention to the same slot, the other slots and grid
 neighbours; each head zeroed in turn, the rise in the right label's loss minus a wrong one's, as a z
-over documents (*content carriers*); and the head's output at the article read through the whole-model
-R-lens's `mid` (§30), as the right class's mean percentile among the classes, against 200 label shuffles with BH
+over documents (*content carriers*); and the head's output at the article read through the R-lens's
+`mid` (§30), as the right class's mean percentile among the classes, against 200 label shuffles with BH
 over heads (*label writers*). Per-head values are in `heads/image` and `heads/audio`.
 
 - **The model knows what it sees, but barely what it hears.** The right label's loss is below a wrong
@@ -230,8 +233,9 @@ over heads (*label writers*). Per-head values are in `heads/image` and `heads/au
   and L44 (L24h13 and L44h7 at 0.96 of an even spread). Zeroing single heads costs the right label
   more than a wrong one, most for L28h6 (z 9.9), L29h1 (9.7), L29h9 (8.4) and L25h2 (7.9): 33% of the
   workspace band's heads pass z > 3 (association 4%, motor 9%). By the size of the loss, early heads L8h15 and L7h13 cost the most
-  (0.75 and 0.65 nats, z 5). 44% of the workspace band's heads and 39% of motor's write the right class
-  (q ≤ 0.05; association 17%), most at L35-L46 (L37h10 and L44h7: the right class's mean percentile 0.955).
+  (0.75 and 0.65 nats, z 5). 40% of the workspace band's heads and 38% of motor's write the right class
+  (q ≤ 0.05; association 13%), most at L35-L46 (L44h7 and L37h10: the right class's mean percentile 0.954 and
+  0.952).
 - **Sound: heads read it early and nothing carries it.** The text attends to the audio most at L0-L10
   (L8h5: 1.40 times an even spread), but no head passes z > 3 and no head writes the right class.
 - Which heads read the media is shared across modalities (Spearman +0.51 between image and audio
