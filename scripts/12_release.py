@@ -580,6 +580,30 @@ def media_tables(f: dict) -> bool:
     return any(c.endswith("-neurons-image") for x in f.values() for c, *_ in x.get("configs", []))
 
 
+def media_split(f: dict, part: str) -> tuple[list[str], list[str]]:
+    """Gemma 4's models whose home holds media ``part`` (``lenses``: image lens facts in the record; ``catalog``: image
+    tables among its configs), and those whose home doesn't."""
+    has = ((lambda x: "image" in x.get("lenses", {})) if part == "lenses" else
+           (lambda x: any(c.endswith("-neurons-image") for c, *_ in x.get("configs", []))))
+    return [m for m, x in f.items() if has(x)], [m for m, x in f.items() if not has(x)]
+
+
+def media_whose(f: dict, part: str) -> str:
+    """A sentence naming whose media ``part`` the release holds, where some models' are missing; empty where all are there.
+    The IT's media wait on a run in its chat template: in the raw-text media prompt it doesn't take up the image (§16)."""
+    yes, no = media_split(f, part)
+    if not yes or not no:
+        return ""
+    return (f" These are {listing(f'`{name(m)}`' for m in yes)}'s; {listing(f'`{name(m)}`' for m in no)}'s wait on a run "
+            f"in its chat template (§16).")
+
+
+def media_folder(f: dict) -> str:
+    """The lens folder that holds media lenses: ``<folder>`` where every model's does, else the first that does."""
+    yes, no = media_split(f, "lenses")
+    return "<folder>" if not no or not yes else f[yes[0]]["dir"]
+
+
 def media_r(f: dict) -> bool:
     """Whether a record among ``f``'s holds image or sound R-lens facts (the release holds media S-lenses either way)."""
     return any("R_docs" in x.get("lenses", {}).get(m, {}) for x in f.values() for m in MEDIA)
@@ -832,7 +856,8 @@ def lens_files_table(fam: str, f: dict) -> str:
         for media, (what, unit) in MEDIA_WHAT.items():
             basis = sorted({x["lenses"][media]["basis"] for x in f.values() if media in x.get("lenses", {})})
             if basis:
-                folders = (f"`<folder>/{media}/r-lens/`, " if media_r(f) else "") + f"`<folder>/{media}/s-lens/`"
+                d = media_folder(f)
+                folders = (f"`{d}/{media}/r-lens/`, " if media_r(f) else "") + f"`{d}/{media}/s-lens/`"
                 rows.append(f"| {folders} | the same, fitted on {what} | read "
                             f"and seeded at the {unit}s' 64 slots; `K[L]` is `[d, k]` with `basis` (`k` = "
                             f"{' or '.join(map(str, basis))}) |")
@@ -940,8 +965,8 @@ from Qwen3.5-2B, and Qwen3.5-4B from Qwen3.5-9B (§20).
   head of 512 whose keys are also its values. A neuron's write passes a post-feedforward norm and the layer's scalar.
 - **Images and sound.** Gemma 4 has no vision or audio encoder network: an image is 64 slots of 48 × 48-pixel patches,
   a sound 64 slots of 40 ms at 16 kHz, each entering the residual through a few norms and one linear map. So its """ + (
-            "lenses\n  are" if media_r(f) else "S-lens\n  is") + """ also fitted on images and sounds (the `image/` and `audio/` files), seeded at those slots.
-"""
+            "lenses\n  are" if media_r(f) else "S-lens\n  is") + """ also fitted on images and sounds (the `image/` and `audio/` files), seeded at those slots.""" + (
+            media_whose(f, "lenses") + "\n")
     if fam == "pythia":
         return """## Pythia's block
 
@@ -1021,7 +1046,7 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     media_intro = ("\n\nGemma 4 takes images and sound through linear embedders, so its lenses are also fitted on images "
                    "and on sounds, where the S-lens reads back to pixels or audio samples." if media_r(f) else
                    "\n\nGemma 4 takes images and sound through linear embedders, so its S-lens is also fitted on images and "
-                   "on sounds, reading back to pixels or audio samples.") if gemma else ""
+                   "on sounds, reading back to pixels or audio samples.") + media_whose(f, "lenses") if gemma else ""
     units = "MLP neuron, attention neuron and attention head" if fam == "qwen3.5" else "MLP neuron and attention head"
     media_fit = ""
     if gemma:
@@ -1038,7 +1063,7 @@ def lens_card(fam: str, f: dict, date: str) -> str:
             "this one's for a minority of neurons in the early-middle layers, but reads the same concepts and predicts "
             "steering about as well (§1).\n\n![A chat-fitted lens against the halves of this one](figures/05_chat_lens.png)"
             if fam == "qwen3" else "")
-    media_load = (f'\nimg = torch.load(hf_hub_download("{lrepo}", "{x["dir"]}/image/s-lens/mid.pt"), weights_only=True)\n'
+    media_load = (f'\nimg = torch.load(hf_hub_download("{lrepo}", "{media_folder(f).replace("<folder>", x["dir"])}/image/s-lens/mid.pt"), weights_only=True)\n'
                   f'K_img = img["K"][8] @ img["basis"]   # image embeddings -> layer 8\'s MLP input') if gemma else ""
     media_lic = (", and the media lenses on [COCO 2014](https://cocodataset.org) images (CC BY 4.0, Flickr terms for the "
                  "images) and [ESC-50](https://github.com/karolpiczak/ESC-50) (CC BY-NC 3.0)") if gemma else ""
@@ -1600,7 +1625,7 @@ percentile among the classes, against 200 label shuffles); `top1_mid`, `top1_log
 """ if hm else "")
     return f"""
 ## Images and sound
-
+{media_whose(f, "catalog").strip() + chr(10) if media_whose(f, "catalog") else ""}
 ### `<model>-neurons-image`, `<model>-neurons-audio`
 
 An image is 64 slots of 48 × 48-pixel patches (384 pixels a side) and a sound 64 slots of 40 ms at 16 kHz, each entering
@@ -1685,7 +1710,7 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     units = (f"MLP neurons ({poles}), attention heads and attention neurons (the output channels of the gated mixers, "
              "two poles each)" if fam == "qwen3.5" else f"MLP neurons ({poles}) and attention heads")
     media_intro = ("\n\nGemma 4 takes images and sound too, so each of its neurons is also read through lenses fitted on images "
-                   "and sounds, and against labelled images and sounds.") if media else ""
+                   "and sounds, and against labelled images and sounds." + media_whose(f, "catalog")) if media else ""
     causal = (f"{x['causal_picks']:,} of {name(lead)}'s neurons" if "causal_picks" in x else "32 random neurons a layer")
     media_files = ("\n- `<model>/media/{image,audio}_docs.parquet`: each image or sound document's `source`, `labels`, "
                    "`caption`, `ref` (JSON: the dataset, config, split and revision, the row's own identifiers, the media "

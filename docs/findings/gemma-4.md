@@ -165,10 +165,11 @@ groups, which split Gemma 4's association band where the embedder's reach ends:
 **Limits.** A read is one slot pattern summed over the 64 slots, not a map of where in an image it
 sits. Media lenses are fitted on photos (COCO) and environmental sounds (ESC-50) only. Labels name
 what a document is about, not each patch or frame. The audio tests' held-out clips are among the audio
-S-lens's fitting clips (all of ESC-50), though not the optimisation's. These are the base's results; the IT's media
-tables were measured in the same raw-text prompt, which the IT doesn't take up: it continues an image's prompt with
-"It shows the. It shows the." and puts the right label below a wrong one for 56% of 16 images, against 94% in its chat
-template, and from L12 on its image slots' activations depend more on the prompt than on the image.
+S-lens's fitting clips (all of ESC-50), though not the optimisation's. These are the base's results, and the release
+holds the base's media lenses and tables alone. The IT doesn't take up the raw-text media prompt: it continues an
+image's prompt with "It shows the. It shows the." and puts the right label below a wrong one for 56% of 16 images,
+against 94% in its chat template, and from L12 on its image slots' activations depend more on the prompt than on the
+image. Its media lenses and tables wait on a run in its chat template.
 
 ### §17. One concept in text, images and sound
 
