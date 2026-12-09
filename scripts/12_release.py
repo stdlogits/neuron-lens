@@ -82,11 +82,12 @@ from neuron_lens.lenses import means
 from neuron_lens.transport import SKIP_FIRST, Accumulator
 
 REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x release's names (stubs); each model's home
-FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "pythia")  # arch.FAMILIES in the stub cards' order
+FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia")  # arch.FAMILIES in the stub cards' order
 QWEN3 = ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-4B",
          "Qwen/Qwen3-4B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B-Base", "Qwen/Qwen3-14B", "Qwen/Qwen3-14B-Base", "Qwen/Qwen3-32B",
          "Qwen/Qwen3-30B-A3B")
 PYTHIA = tuple(f"EleutherAI/pythia-{s}" for s in ("14m", "70m", "160m", "410m", "1b", "1.4b", "2.8b", "6.9b", "12b"))
+OLMICRO = tuple(f"allenai/olmicro-{s}-base" for s in ("275m", "450m", "810m", "1.4b", "2.7b"))
 # Each family's models in its cards' order; a card covers those with a release record.
 FAMILY_MODELS = {
     "qwen3": QWEN3,
@@ -95,18 +96,30 @@ FAMILY_MODELS = {
     "gemma-4": ("google/gemma-4-12B-it", "google/gemma-4-12B"),
     "olmo-3": ("allenai/Olmo-3-1025-7B",) + tuple(f"allenai/Olmo-3-7B-{s}" for s in ("Instruct-SFT", "Instruct-DPO", "Instruct",
                                                                                        "Think-SFT", "Think-DPO", "Think")),
+    "olmo-hybrid": ("allenai/Olmo-Hybrid-7B",) + tuple(f"allenai/Olmo-Hybrid-{s}-7B" for s in ("Instruct-SFT", "Instruct-DPO",
+                                                                                              "Think-SFT")),
+    "olmicro": OLMICRO,
     "pythia": PYTHIA,
 }
 # The model whose summaries a card quotes, in order of preference (``pick``): the family's model read in most depth.
 LEAD = {"qwen3": ("Qwen/Qwen3-8B",), "qwen3.5": ("Qwen/Qwen3.5-2B",), "gemma-4": ("google/gemma-4-12B-it", "google/gemma-4-12B"),
-        "olmo-3": ("allenai/Olmo-3-1025-7B",), "pythia": ("EleutherAI/pythia-6.9b", "EleutherAI/pythia-2.8b")}
-TITLE = {"qwen3": "Qwen3", "qwen3.5": "Qwen3.5", "gemma-4": "Gemma 4 12B", "olmo-3": "OLMo 3 7B", "pythia": "Pythia"}
+        "olmo-3": ("allenai/Olmo-3-1025-7B",), "olmo-hybrid": ("allenai/Olmo-Hybrid-7B",),
+        "olmicro": ("allenai/olmicro-2.7b-base", "allenai/olmicro-1.4b-base"),
+        "pythia": ("EleutherAI/pythia-6.9b", "EleutherAI/pythia-2.8b")}
+TITLE = {"qwen3": "Qwen3", "qwen3.5": "Qwen3.5", "gemma-4": "Gemma 4 12B", "olmo-3": "OLMo 3 7B", "olmo-hybrid": "Olmo Hybrid 7B",
+         "olmicro": "Olmicro", "pythia": "Pythia"}
 ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released dense bases up to 14B), and its mixture of experts",
          "qwen3.5": "Qwen's Qwen3.5 family, hybrids of Gated DeltaNet and gated softmax attention, post-trained and base",
          "gemma-4": "Google's Gemma 4 12B, instruction-tuned and base, which also takes images and sound",
          "olmo-3": "AI2's OLMo 3 7B, its base model and the checkpoints of its two post-training lines, Instruct and Think",
+         "olmo-hybrid": "AI2's Olmo Hybrid 7B, a hybrid of Gated DeltaNet and softmax attention: its base model and three "
+                        "post-trained checkpoints",
+         "olmicro": "AI2's Olmicro suite, small hybrids of Gated DeltaNet and gated softmax attention from 275M to 2.7B "
+                    "parameters, base models",
          "pythia": "EleutherAI's Pythia suite (GPT-NeoX models, every size trained on one data order)"}
-ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "pythia": "GELU"}
+ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
+              "olmicro": "SiLU", "pythia": "GELU"}
+DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are attention neurons
 PARTS = ("lenses", "r", "s", "scale", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
@@ -822,7 +835,8 @@ def head_media_text(j: dict) -> str:
 
 
 def other_families(fam: str, dataset: bool) -> str:
-    return listing(f"{TITLE[g]} ({repo_link(public(g)[dataset], dataset)})" for g in FAMILIES if g != fam)
+    """The released families but this one, linked (a family is released once one of its models has a record)."""
+    return listing(f"{TITLE[g]} ({repo_link(public(g)[dataset], dataset)})" for g in FAMILIES if g != fam and family_facts(g))
 
 
 # ---------------------------------------------------------------- the lens card
@@ -872,7 +886,7 @@ def reads_table(fam: str) -> str:
             "| what an attention head reads: a late query (what the position is about to say) | layer `L − 1`'s output | "
             "`r-lens/lens.pt` | |",
             "| what an attention head writes | layer `L`'s MLP input | `r-lens/mid.pt` | `s-lens/mid.pt` |"]
-    if fam == "qwen3.5":
+    if fam in DELTANET:
         rows += ["| an attention neuron's value and gate rows (what its channel carries, when it opens) | layer `L − 1`'s "
                  "output | `r-lens/lens.pt` | `s-lens/out.pt` |",
                  "| an attention neuron's write | layer `L`'s MLP input | `r-lens/mid.pt` | `s-lens/mid.pt` |"]
@@ -898,6 +912,15 @@ def rules_text(fam: str) -> str:
                          "chosen experts and the shared expert's gate. DeltaNet's per-head output norm takes the norm rule, the "
                          "SiLU after its convolution the activation rule, and the elementwise output gates, DeltaNet's "
                          "`norm(o) · silu(z)` and gated attention's `o · σ(gate)`, the half rule."),
+             "olmo-hybrid": (" Softmax attention (which has no RoPE) and its q/k norms keep their true derivative, and so do "
+                             "Gated DeltaNet's mixing matrix `A` (through q, k, β and the decay) and its L2 norms. DeltaNet's "
+                             "per-head output norm takes the norm rule, the SiLU after its convolution the activation rule, and "
+                             "its elementwise output gate, `norm(o) · silu(z)`, the half rule."),
+             "olmicro": (" Softmax attention (which has no RoPE) and its per-head q/k norms keep their true derivative, and so "
+                         "do Gated DeltaNet's mixing matrix `A` (through q, k, β and the decay) and its L2 norms. DeltaNet's "
+                         "per-head output norm takes the norm rule, the SiLU after its convolution the activation rule, and the "
+                         "elementwise output gates, DeltaNet's `norm(o) · silu(z)` and gated attention's `o · σ(gate)`, the "
+                         "half rule."),
              "pythia": " Attention and RoPE keep their true derivative."}.get(fam, " Attention, the q/k norms and RoPE keep their true derivative.")
     return (f"- **The rules:** {norms}; {mlp}.{extra} Under the rules each layer is a fixed linear map per document, and the "
             "R-lens's backward map is exactly the transpose of the S-lens's forward one.")
@@ -987,6 +1010,41 @@ from Qwen3.5-2B, and Qwen3.5-4B from Qwen3.5-9B (§20).
   model) and Think (SFT, DPO, the released model), each with lenses of its own, so a read can be followed through
   post-training.
 """
+    if fam == "olmo-hybrid":
+        return """## Gated DeltaNet and softmax attention
+
+Olmo Hybrid 7B interleaves three Gated DeltaNet layers with one softmax-attention layer (24 and 8 of its 32 layers). A
+DeltaNet layer is read as attention: per value head its output is `o = A v`, with `A` the delta rule's mixing matrix
+(through the queries, keys, the write strength β, up to 2 here, and the decay), a matrix that does not depend on `v`, so
+the lens maps push tangents through it as through softmax attention's pattern. Its keys are 96 wide and its values 192;
+its value heads are the catalog's heads.
+
+- **Two layouts.** Its DeltaNet layers norm their sublayers' inputs, as Qwen3.5's do; its attention layers norm their
+  outputs, as OLMo 3's do, so there the MLP and the heads read the residual itself.
+- **No positional encoding** in its attention layers: order reaches them through the DeltaNet layers.
+- **Attention neurons.** DeltaNet gates its output elementwise (`norm(o) · silu(z)`), which makes each output channel a
+  unit with a neuron's symmetry (§31): the catalog's attention neurons, read at the attention's input and written at the
+  MLP input (Files, below). Its attention layers are ungated.
+- **The checkpoints.** The base model and three post-trained checkpoints (Instruct SFT and DPO, Think SFT), each with
+  lenses of its own.
+"""
+    if fam == "olmicro":
+        return """## Olmicro's block
+
+Olmicro (275M to 2.7B parameters) interleaves four Gated DeltaNet layers, Olmo Hybrid's, with one softmax-attention
+layer. A DeltaNet layer is read as attention: per value head its output is `o = A v`, with `A` the delta rule's mixing
+matrix (through the queries, keys, the write strength β and the decay), a matrix that does not depend on `v`, so the
+lens maps push tangents through it as through softmax attention's pattern. Its value heads are the catalog's heads.
+
+- **Peri-norm:** each sublayer is normed on its input and on its output.
+- **An embedding norm:** the residual starts at `embed_norm(E · embed_scale)`, so both lenses start at the norm's output
+  and the S-lens reads the embeddings through it.
+- **Gated attention with no positional encoding:** the attention's output gate `σ(W_g x)` has its own projection, and
+  its q/k norms run per head.
+- **Attention neurons** in both mixers (DeltaNet's `norm(o) · silu(z)`, attention's `o · σ(gate)`; §31), the DeltaNet
+  layers' twice as many as the attention layers'.
+- **Base models only,** with no BOS token; AI2's training checkpoints are not fitted here.
+"""
     return ""
 
 
@@ -1018,8 +1076,9 @@ def which_lens_text(fam: str, f: dict) -> str:
                "suppressors among them (§10, §15).")
     if fam == "qwen3":
         out.append("\n![Which lens on each side of a head](figures/13_head_lens_sides.png)\n")
-    if fam == "qwen3.5":
-        out.append("- **Attention neurons:** a channel's value row names what drives it from the positions its head attends "
+    if fam in DELTANET:
+        where = "" if fam == "qwen3.5" else " (measured on Qwen3.5-2B)"
+        out.append(f"- **Attention neurons{where}:** a channel's value row names what drives it from the positions its head attends "
                    "to, through the S-lens most often; the gate's own part names the token early only; the write promotes "
                    "what follows from about two thirds of the depth (§31).")
     if fam == "gemma-4":
@@ -1047,7 +1106,7 @@ def lens_card(fam: str, f: dict, date: str) -> str:
                    "and on sounds, where the S-lens reads back to pixels or audio samples." if media_r(f) else
                    "\n\nGemma 4 takes images and sound through linear embedders, so its S-lens is also fitted on images and "
                    "on sounds, reading back to pixels or audio samples.") + media_whose(f, "lenses") if gemma else ""
-    units = "MLP neuron, attention neuron and attention head" if fam == "qwen3.5" else "MLP neuron and attention head"
+    units = "MLP neuron, attention neuron and attention head" if fam in DELTANET else "MLP neuron and attention head"
     media_fit = ""
     if gemma:
         gi = next((x["lenses"]["image"] for x in f.values() if "image" in x.get("lenses", {})), None)
@@ -1198,7 +1257,7 @@ and fitted on [`{corpus}`](https://huggingface.co/datasets/{corpus}) (CC BY 4.0)
 # ---------------------------------------------------------------- the catalog card
 
 def catalog_models_table(fam: str, f: dict) -> str:
-    attn = fam == "qwen3.5"
+    attn = fam in DELTANET
     head = ("| model | folder | neurons | poles | heads |" + (" attention neuron poles |" if attn else "")
             + " kept tokens | labels | R-lens reads writes from |")
     rows = [head, "|" + "---|" * (head.count("|") - 1)]
@@ -1247,7 +1306,7 @@ def tables_table(fam: str, f: dict) -> str:
                     "contexts, and which carry what an image or sound shows |")
     out = "\n".join(rows)
     extra = []
-    if fam == "qwen3.5":
+    if fam in DELTANET:
         extra.append("`attn-neurons-<table>`: a gated attention's output channels, attention neurons, with every neuron table "
                      "but `labels` and `lineage` (below)")
     if sparse(f):
@@ -1300,11 +1359,23 @@ def conventions_text(fam: str, f: dict) -> str:
     if sparse(f):
         out.append("- **Experts.** In a sparse layer, neuron `e·I + i` is neuron `i` of expert `e` (`I` its width; a shared "
                    "expert last), and its activation includes the routing weight.")
-    if fam == "qwen3.5":
-        out.append("- **Qwen3.5.** A Gated DeltaNet layer's heads are its value heads; a layer's heads are numbered within "
-                   "it, and the head tables list the heads that exist. An attention neuron `n = h · d_head + c` is coordinate "
-                   "`n` of the output projection's input, the gate applied, channel `c` of head `h` (`a` in a unit's name: "
-                   "`L3 a165 +`).")
+    if fam in DELTANET:
+        out.append(f"- **{TITLE[fam]}.** A Gated DeltaNet layer's heads are its value heads; a layer's heads are numbered "
+                   "within it, and the head tables list the heads that exist. An attention neuron `n = h · d_head + c` is "
+                   "coordinate `n` of the output projection's input, the gate applied, channel `c` of head `h` (`a` in a "
+                   "unit's name: `L3 a165 +`)." + {
+                       "olmo-hybrid": " Its attention layers have no output gate, so its attention neurons are its DeltaNet "
+                                      "layers' channels. Its DeltaNet layers norm their sublayers' inputs, as Qwen3.5's do; its "
+                                      "attention layers norm their outputs, as OLMo 3's do, so there a neuron reads the residual "
+                                      "itself, through its raw gate and up rows, and its write passes the post-feedforward "
+                                      "norm's weight. The base model has no chat template: its chat slice is plain `User:` / "
+                                      "`Assistant:` turns.",
+                       "olmicro": " Its DeltaNet layers have twice the attention neurons its attention layers have, so lists "
+                                  "of units (sources, edges) number attention neuron poles on a grid of the widest layer's "
+                                  "width `W`, pole `n` of layer `L` as `L · 2W + n` (`+ W` for its `−` pole), while each "
+                                  "layer's tables list the units it has. Its residual starts at the embedding norm's output, "
+                                  "and each sublayer is normed on its input and its output. With no chat template, its chat "
+                                  "slice is plain `User:` / `Assistant:` turns."}.get(fam, ""))
     if fam == "gemma-4":
         out.append("- **Gemma 4.** A neuron's write is what reaches the residual, `s · γ_post ⊙ W_down[:, n]` (its MLP output "
                    "passes a post-feedforward RMSNorm, whose scale the lenses hold constant, and the layer's output is scaled "
@@ -1376,7 +1447,7 @@ The labels tables of {listing(map(name, ms))}, by Claude Haiku 5.5: {fields}, ea
 
 
 def attn_neurons_text(fam: str, f: dict) -> str:
-    if fam != "qwen3.5":
+    if fam not in DELTANET:
         return ""
     m, j = pick(fam, "reads_at_firings", f)
     census = ""
@@ -1497,11 +1568,11 @@ def heads_text(fam: str, f: dict) -> str:
                 "opens the head's output (`_neg`: closes it) |\n| `beta_S`, `beta_R`, `decay_S`, `decay_R` | a Gated DeltaNet "
                 "head's write-strength row (what makes it write its value into its memory harder) and decay row (what makes "
                 "its memory forget faster; `_neg`: slower), through the S-lens and from L1 the R-lens at `L − 1`'s output |"
-                if fam == "qwen3.5" else "")
+                if fam in DELTANET else "")
     deltanet_qk = (" A Gated DeltaNet head's OV map runs through its value rows with the convolution's taps summed and its "
                    "output gate averaged over positions, and its QK map is `q̂ · k̂` through its key head, without RoPE; "
                    "its mixing matrix also carries the decay and the delta rule's corrections, which a token map leaves out."
-                   if fam == "qwen3.5" else "")
+                   if fam in DELTANET else "")
     return f"""
 ## Heads
 
@@ -1691,6 +1762,22 @@ index, so a unit can be followed down the ladder by its key. §25 reads secondar
 Pythia from {sizes[0]} to {sizes[-1]}, every size trained on one data order, catalogued alike. Its training checkpoints,
 which §25 reads, are not released here.
 """
+    if fam == "olmo-hybrid":
+        return """
+## The checkpoints
+
+The base model and three post-trained checkpoints (Instruct SFT and DPO, Think SFT) are catalogued alike, each through
+its own lenses. Post-training keeps a neuron's index, so a unit can be followed from the base by its key. The family has
+no reading plan yet, so its units have no labels.
+"""
+    if fam == "olmicro":
+        sizes = [name(m).removeprefix("olmicro-").removesuffix("-base").upper() for m in f]
+        return f"""
+## The suite
+
+Olmicro's base models from {sizes[0]} to {sizes[-1]}, catalogued alike. The family has no reading plan yet, so its units
+have no labels.
+"""
     return ""
 
 
@@ -1708,7 +1795,7 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     docs = " or ".join(sorted({f"{x['docs']:,} documents, {x['positions']:,} positions" for x in cat.values()})) or "–"
     poles = "one pole each" if fam == "pythia" else "two poles each"
     units = (f"MLP neurons ({poles}), attention heads and attention neurons (the output channels of the gated mixers, "
-             "two poles each)" if fam == "qwen3.5" else f"MLP neurons ({poles}) and attention heads")
+             "two poles each)" if fam in DELTANET else f"MLP neurons ({poles}) and attention heads")
     media_intro = ("\n\nGemma 4 takes images and sound too, so each of its neurons is also read through lenses fitted on images "
                    "and sounds, and against labelled images and sounds." + media_whose(f, "catalog")) if media else ""
     causal = (f"{x['causal_picks']:,} of {name(lead)}'s neurons" if "causal_picks" in x else "32 random neurons a layer")
@@ -1720,11 +1807,11 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
                   f'docs = pd.read_parquet(f"{{base}}/media/image_docs.parquet")\n'
                   'image[["label", "labels_str", "text_fire_rank"]], docs.loc[image["top_doc"][:4], ["labels", "link"]]') if media else ""
     attn_load = (f'\nattn = pd.read_parquet(f"{{base}}/attn_neurons/reads/L{x["layers"] - 5:02d}.parquet")\n'
-                 'attn.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam == "qwen3.5" else ""
+                 'attn.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam in DELTANET else ""
     limits_media = ("\n- Media labels name what a whole image or sound is about, not each patch or frame; media reads lose "
                     "fidelity with depth (§16).") if media else ""
     limits_attn = ("\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
-                   "value reads miss may be what the delta rule does between writing and reading (§31).") if fam == "qwen3.5" else ""
+                   "value reads miss may be what the delta rule does between writing and reading (§31).") if fam in DELTANET else ""
     media_lic = (" The media documents' labels and captions come from their source datasets, under those datasets' terms "
                  "(some non-commercial); the images and sounds themselves are only linked.") if media else ""
     return f"""---
@@ -1780,7 +1867,7 @@ Each is fitted at two points of every layer: `out`, the layer's output, and `mid
 | a neuron's write | layer `L`'s output | `write_R` | `write_S` |
 | a neuron's read direction `â ± b̂` | layer `L`'s MLP input | `read_R` | `read_S` |
 | what a head reads | layer `L − 1`'s output | a late query (`qk_self_R`) | the token's footprint (keys and values of `ov_*`, `qk_*`) |
-| what a head writes | layer `L`'s MLP input | `ov_R` | `ov_S` |{chr(10) + '| an attention neuron\'s value and gate rows | layer `L − 1`\'s output | `value_R`, `gate_R` | `value_S`, `gate_S` |' + chr(10) + '| an attention neuron\'s write | layer `L`\'s MLP input | `write_R` | `write_S` |' if fam == 'qwen3.5' else ''}
+| what a head writes | layer `L`'s MLP input | `ov_R` | `ov_S` |{chr(10) + '| an attention neuron\'s value and gate rows | layer `L − 1`\'s output | `value_R`, `gate_R` | `value_S`, `gate_S` |' + chr(10) + '| an attention neuron\'s write | layer `L`\'s MLP input | `write_R` | `write_S` |' if fam in DELTANET else ''}
 
 ## Which read to use where
 
@@ -1928,6 +2015,8 @@ def stub_card(dataset: bool, date: str) -> str:
     rows = []
     for fam in FAMILIES:
         ms = [name(m) for m in family_facts(fam)]
+        if not ms:  # not released yet
+            continue
         rows.append(f"| {TITLE[fam]} | {listing(ms)} | {repo_link(public(fam)[dataset], dataset)} |")
     what = ("the catalog of every MLP neuron and attention head" if dataset else "the R-lens and S-lens")
     example = ("`hf://datasets/stdlogits/neuron-lens/qwen3-8b/neurons/reads/L18.parquet` is now "
