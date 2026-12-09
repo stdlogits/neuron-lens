@@ -39,12 +39,11 @@ automatically, read a direction from the weights without running the model, or r
 |---|---|---|
 | Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | every pole and head of the post-trained models; each base takes its sibling's |
 | Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases | every pole, head and attention neuron of the post-trained models; each base takes its sibling's |
-| Gemma 4 | 12B IT and base, in text; the image and sound S-lenses | each its own |
+| Gemma 4 | 12B IT and base, in text, images and sound | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
-The labels are Claude Haiku 5.5's. Still to come: the mixtures of experts Qwen3-30B-A3B and Qwen3.5-35B-A3B, and
-Gemma 4's image and sound tables and media R-lenses.
+The labels are Claude Haiku 5.5's. Still to come: the mixtures of experts Qwen3-30B-A3B and Qwen3.5-35B-A3B.
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
@@ -185,7 +184,7 @@ reads), `acts` (activation statistics and top firings), `drivers` (exact token d
 holds, what the layer writes and what the model predicts where a unit fires), `sources` (what drives a unit when it
 fires, and what fires with it), `edges` (the strongest direct weight edges) and `labels` (Claude Haiku 5.5's labels in
 words, with `labelled_on` naming the model whose evidence was labelled). Tokens get `tokens/reads`; Qwen3's pruned pairs
-and their bases add `lineage`; Gemma 4's image and audio tables come later. Each family's dataset card documents every
+and their bases add `lineage`; Gemma 4 adds `image`, `audio` and their optimised inputs. Each family's dataset card documents every
 column.
 
 **Which read to use where.** No single read works at every depth. Each model's *reading plan* names the most coherent
@@ -692,9 +691,10 @@ print(tok.convert_ids_to_tokens((E @ h).topk(8).indices))      # tied unembeddin
 ```
 
 Its catalog is `hf://datasets/stdlogits/neuron-lens-gemma-4/gemma-4-12b` (the IT's, `gemma-4-12b-it`), laid out as
-Qwen3's. Its image and sound S-lenses are `<folder>/image/s-lens/` and `<folder>/audio/s-lens/`, where `K[L]` is
-`[d, k]` with a `basis`: `K[L] @ basis` maps image or sound embeddings to layer `L`. The image and audio tables come
-later.
+Qwen3's. Its image and sound lenses are `<folder>/image/` and `<folder>/audio/`, each an `r-lens/` and an `s-lens/`; the
+S-lens's `K[L]` is `[d, k]` with a `basis`: `K[L] @ basis` maps image or sound embeddings to layer `L`. The image and
+audio tables are `neurons/image/`, `neurons/audio/`, `neurons/{image,audio}_optimised.parquet` and
+`heads/{image,audio}.parquet`.
 
 ## Reproducing
 
