@@ -785,7 +785,7 @@ checkpoints) are composed from `layers.py`'s components and run through every st
 reading plan (`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of OLMo 3 (OLMo 2's layers beside sliding
 ones), OLMoE and Olmo Hybrid against brute-force Jacobians and `tests/test_olmicro.py` Olmicro's, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's
 lenses are released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its
-checkpoints (`checks/mixed_units.py`). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
+checkpoints ([relict-experiment](https://github.com/stdlogits/relict-experiment)). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
 each with its two Hub repos), with no fits yet.
 
 - **Norms on the outputs.** OLMo 2 and 3 norm only their sublayers' outputs (`h + norm(attn(h))`), so each sublayer
