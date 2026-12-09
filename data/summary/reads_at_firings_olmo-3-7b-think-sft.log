@@ -1,0 +1,17 @@
+neurons, allenai/Olmo-3-7B-Think-SFT: 704,512 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector          read_R          read_S         write_R         write_S    write_orth_R    write_orth_S
+L0-7               0.00            0.19            0.09     0.01 [0.03]     0.94 [0.80]     0.00 [0.01]     0.33 [0.27]     0.00 [0.00]     0.02 [0.05]
+L8-15              0.00            0.08            0.04     0.01 [0.04]     0.27 [0.21]     0.00 [0.02]     0.05 [0.08]     0.00 [0.01]     0.01 [0.02]
+L16-23             0.00            0.16            0.07     0.09 [0.11]     0.17 [0.17]     0.15 [0.16]     0.09 [0.10]     0.10 [0.12]     0.02 [0.04]
+L24-31             0.00            0.12            0.07     0.04 [0.06]     0.00 [0.03]     0.14 [0.15]     0.00 [0.01]     0.11 [0.11]     0.00 [0.01]
+L0-31              0.00            0.14            0.07     0.04 [0.06]     0.34 [0.30]     0.07 [0.08]     0.12 [0.12]     0.05 [0.06]     0.01 [0.03]
+
+heads, allenai/Olmo-3-7B-Think-SFT: 1024 heads in 32 layers; share of each band's heads passing each test at a 5% false discovery rate (BH over all heads); detectors: a third of firings share a query or attended token; pattern: prev > 0.5, self > 0.5, induction > 0.3, duplicate > 0.3
+
+band          ov_R    ov_copy       ov_S       qk_S    cur_det    src_det       mode    pattern   ov_R_p05  ov_copy_p05   ov_S_p05   qk_S_p05
+L0-7          0.01       0.01       0.00       0.02       0.20       0.25       0.32       0.05       0.05       0.13       0.25       0.10
+L8-15         0.00       0.01       0.00       0.00       0.07       0.11       0.15       0.06       0.03       0.05       0.09       0.06
+L16-23        0.13       0.15       0.00       0.05       0.15       0.14       0.23       0.04       0.33       0.26       0.12       0.13
+L24-31        0.23       0.17       0.00       0.10       0.35       0.18       0.39       0.02       0.38       0.26       0.11       0.19
+L0-31         0.09       0.08       0.00       0.04       0.19       0.17       0.27       0.04       0.20       0.18       0.14       0.12
