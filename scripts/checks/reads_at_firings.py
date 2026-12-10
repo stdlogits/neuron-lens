@@ -116,9 +116,14 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
     """Each row's mean z over its usable tokens, where a token's score under a row is
     ``table[token] · vecs[row]``, z-scored per token across the rows; and the same for the rows in
     ``perm`` order, scored on each row's own tokens (the mismatched pairs)."""
-    n, dev = len(vecs), vecs.device
+    # a zero row reads nothing (a DeltaNet channel's taps summing to zero; a zeroed neuron, 41% of
+    # Qwen3.5-35B-A3B's layer-0 expert neurons), and normalising one gives NaN, which would poison every token's moments
+    dev = vecs.device
+    live = torch.isfinite(vecs).all(1) & (vecs.float().norm(dim=1) > 0)
+    vecs = torch.where(live[:, None], vecs, 0)
+    n = int(live.sum())
     s1, s2 = torch.zeros(len(table), device=dev), torch.zeros(len(table), device=dev)
-    for s in range(0, n, CHUNK):
+    for s in range(0, len(vecs), CHUNK):
         sc = (vecs[s:s + CHUNK] @ table.T).float()
         s1 += sc.sum(0)
         s2 += sc.pow(2).sum(0)
@@ -128,12 +133,12 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
     out = []
     for v in (vecs, vecs[perm]):
         z = torch.empty(tok.shape)
-        for s in range(0, n, CHUNK):
+        for s in range(0, len(v), CHUNK):
             tt = t[s:s + CHUNK].to(dev)
             g = torch.einsum("ckd,cd->ck", table[tt], v[s:s + CHUNK]).float()
             z[s:s + CHUNK] = ((g - mean[tt]) / std[tt]).cpu()
         stat = (z * ok).sum(1) / ok.sum(1).clamp_min(1)
-        live = v.float().norm(dim=1).cpu() > 0  # a zero row (a DeltaNet channel's taps summing to zero) reads nothing
+        live = v.float().norm(dim=1).cpu() > 0
         out.append(torch.where((ok.sum(1) >= MIN_FIRINGS) & live, stat, torch.nan))
     return out[0], out[1]
 
@@ -186,7 +191,7 @@ def score(stats: dict, row: dict, silent: torch.Tensor, unit_q: dict, rows: torc
         q = torch.ones(len(m))
         q[ok] = bh(null_p(m[ok], n))
         unit_q.setdefault(test, []).append(q if rows is None else torch.ones(n_rows).index_copy_(0, rows, q))
-        thr = n[~n.isnan()].quantile(NULL_Q).item()
+        thr = n[~n.isnan()].quantile(NULL_Q).item() if (~n.isnan()).any() else float("inf")
         row[test] = (q <= FDR).float().mean().item()
         row[f"{test}_net"] = (((m > thr) & ~silent).float().mean() - ((n > thr) & ~silent).float().mean()).item()
 
