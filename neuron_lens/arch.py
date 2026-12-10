@@ -434,8 +434,9 @@ class Plan:
     follow its census of head reads; Qwen3.5's are the Qwen3 ladder's at the same relative depth, and its census of
     heads finds their weight reads weak at every depth (§31), so its cards take one head line throughout. Olmicro's sizes
     were rated as Qwen3.5's were (a size between two rated ones of its depth takes their input edges) and take their
-    next-word edges from their census; their steering follows ``write_R`` at every depth (median r 0.67 and up), so they
-    have no write edge, and their heads, gated, take Qwen3.5's head edges at the same relative depth.
+    next-word edges from their census; their steering follows ``write_R`` at every depth (median r 0.54 and up), so they
+    have no write edge, but for the 2.7B's L0 (0.27), and their heads, gated, take Qwen3.5's head edges at the same
+    relative depth.
     Attention neurons (§31) take an input edge of their own for both their reads, rated the same way
     (``checks/depth_reads.py --site attn``): the value's and the gate's S read through ``attn_s_last``, the neurons'
     ``s_last`` unless their rating puts it elsewhere (Qwen3.5-0.8B's and 2B's agree with their neurons', the 4B's comes
@@ -535,6 +536,19 @@ PLANS = {
     # L14), gate_S through L9 and at L13-L14, gate_R at L11-L12 and L15-L18 (1.06-1.75 against 0.75-1.31): they take
     # the neurons' edge, the value's S read shown beside its R read from L12
     "olmicro-1.4b-base": Plan(20, s_last=11, assoc_last=19, write_edge=0, late=12, heads_early=2, heads_late=14),
+    # rated (Claude and Gemini, 14 layers over two rounds, Pearson 0.80): read_S ahead at L0, L3 and L12 (0.69-0.94
+    # against 0.12-0.44), and the census names peak tokens with it for 37-97% of firing poles through L9 against 1-3%,
+    # though read_R rated ahead at L6 and L9 (0.59-1.06 against 0.34-0.81); read_R from L13, agreeing with the contexts
+    # for more poles at every rated layer from there (0.25-0.56 against 0.12-0.31), while read_S stays as coherent
+    # (0.69-1.06 against 0.44-0.94); read_R never agrees for most poles, so the association band runs to the end, the
+    # one Olmicro size with one. write_R over 10% from L18 (0.04 at L16, 0.08 at L17, 0.16 at L18); steering follows it
+    # from L1 (median r 0.43-1.00; 0.27 at L0). Attention neurons (17 layers, Pearson 0.85): value_S ahead or level at
+    # most depths through L18 (value_R at L7 and L14: 0.88-1.12 against 0.56-0.62), the R read ahead at L19, L22 and
+    # L29 but the S read at the global L24 (0.94 against 0.50; the census names the firing token with it for 77% of
+    # poles there); gate_S ahead through L7 and at L14-L17 (0.81-0.94 against 0.25-0.50): their S read runs to L17, past
+    # the neurons' edge, and the value's S read is shown beside its R read from L18
+    "olmicro-2.7b-base": Plan(30, s_last=12, assoc_last=29, write_edge=1, late=18, heads_early=3, heads_late=21,
+                              attn_s_last=17),
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 
