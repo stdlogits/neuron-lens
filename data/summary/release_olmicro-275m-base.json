@@ -1,0 +1,169 @@
+{
+ "model": "allenai/olmicro-275m-base",
+ "dir": "olmicro-275m-base",
+ "layers": 10,
+ "neurons": 5120,
+ "heads": 8,
+ "configs": [
+  [
+   "olmicro-275m-base-neurons-acts",
+   "olmicro-275m-base/neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   102400
+  ],
+  [
+   "olmicro-275m-base-neurons-drivers",
+   "olmicro-275m-base/neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   102400
+  ],
+  [
+   "olmicro-275m-base-neurons-reads",
+   "olmicro-275m-base/neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   102400
+  ],
+  [
+   "olmicro-275m-base-neurons-labels",
+   "olmicro-275m-base/neurons/labels/*.parquet",
+   "every pole's labels, by Claude Haiku 5.5",
+   102400
+  ],
+  [
+   "olmicro-275m-base-neurons-edges",
+   "olmicro-275m-base/neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   102400
+  ],
+  [
+   "olmicro-275m-base-neurons-firings",
+   "olmicro-275m-base/neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   102400
+  ],
+  [
+   "olmicro-275m-base-neurons-sources",
+   "olmicro-275m-base/neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   92160
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-acts",
+   "olmicro-275m-base/attn_neurons/acts/*.parquet",
+   "every attention neuron pole's activation statistics, gate and top firings",
+   36864
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-drivers",
+   "olmicro-275m-base/attn_neurons/drivers/*.parquet",
+   "every attention neuron pole's 64 token drivers in real contexts",
+   36864
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-reads",
+   "olmicro-275m-base/attn_neurons/reads/*.parquet",
+   "every attention neuron pole's value, gate and write read through both lenses",
+   36864
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-firings",
+   "olmicro-275m-base/attn_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
+   36864
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-sources",
+   "olmicro-275m-base/attn_neurons/sources/*.parquet",
+   "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
+   36864
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-edges",
+   "olmicro-275m-base/attn_neurons/edges/*.parquet",
+   "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
+   36864
+  ],
+  [
+   "olmicro-275m-base-attn-neurons-labels",
+   "olmicro-275m-base/attn_neurons/labels/*.parquet",
+   "every attention neuron pole's labels, by Claude Haiku 5.5",
+   36864
+  ],
+  [
+   "olmicro-275m-base-heads-acts",
+   "olmicro-275m-base/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   80
+  ],
+  [
+   "olmicro-275m-base-heads-drivers",
+   "olmicro-275m-base/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   80
+  ],
+  [
+   "olmicro-275m-base-heads-reads",
+   "olmicro-275m-base/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   80
+  ],
+  [
+   "olmicro-275m-base-heads-labels",
+   "olmicro-275m-base/heads/labels.parquet",
+   "every head's labels, by Claude Haiku 5.5",
+   80
+  ],
+  [
+   "olmicro-275m-base-heads-edges",
+   "olmicro-275m-base/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   80
+  ],
+  [
+   "olmicro-275m-base-heads-firings",
+   "olmicro-275m-base/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   80
+  ],
+  [
+   "olmicro-275m-base-heads-sources",
+   "olmicro-275m-base/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   80
+  ],
+  [
+   "olmicro-275m-base-tokens-reads",
+   "olmicro-275m-base/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   84443
+  ]
+ ],
+ "provisional": true,
+ "d_model": 640,
+ "lenses": {
+  "text": {
+   "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
+   "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
+   "rows_sha": "5dc00a9f2a45c6f7",
+   "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.01-0.03",
+   "R_mid": "0.01-0.03",
+   "R_target": 8,
+   "S_docs": 1000,
+   "S_mid": "0.00-0.03",
+   "S_out": "0.01-0.03"
+  }
+ },
+ "scale": {
+  "docs": 1000,
+  "split": "0.01-0.02"
+ },
+ "docs": 63990,
+ "positions": 15456814,
+ "kept": 84443,
+ "held": {
+  "lenses": true,
+  "catalog": true
+ }
+}

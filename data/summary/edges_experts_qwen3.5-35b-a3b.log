@@ -1,0 +1,46 @@
+expert edges, Qwen/Qwen3.5-35B-A3B: share of experts (or of the receiving poles and heads) with an edge, median top |cos|, by band
+L0-9
+  mlp_to_expert_o      0.89   0.031
+  mlp_to_expert_r      0.90   0.142
+  attn_to_expert_o     1.00   0.025
+  attn_to_expert_r     0.99   0.070
+  expert_to_expert_o   0.80   0.023
+  expert_to_expert_r   0.89   0.038
+  expert_to_mlp        0.32   0.030
+  experts' effective rank (their mean map's, in the metrics): median 152 (IQR 114-198) of 512
+L10-19
+  mlp_to_expert_o      1.00   0.030
+  mlp_to_expert_r      1.00   0.151
+  attn_to_expert_o     1.00   0.026
+  attn_to_expert_r     0.98   0.049
+  expert_to_expert_o   0.92   0.023
+  expert_to_expert_r   0.99   0.038
+  expert_to_mlp        0.73   0.030
+  experts' effective rank (their mean map's, in the metrics): median 138 (IQR 113-176) of 512
+L20-29
+  mlp_to_expert_o      1.00   0.030
+  mlp_to_expert_r      1.00   0.168
+  attn_to_expert_o     1.00   0.025
+  attn_to_expert_r     0.96   0.049
+  expert_to_expert_o   0.95   0.023
+  expert_to_expert_r   1.00   0.045
+  expert_to_mlp        0.74   0.030
+  experts' effective rank (their mean map's, in the metrics): median 152 (IQR 115-202) of 512
+L30-39
+  mlp_to_expert_o      1.00   0.032
+  mlp_to_expert_r      1.00   0.183
+  attn_to_expert_o     1.00   0.026
+  attn_to_expert_r     0.96   0.052
+  expert_to_expert_o   0.99   0.023
+  expert_to_expert_r   1.00   0.049
+  expert_to_mlp        0.80   0.031
+  experts' effective rank (their mean map's, in the metrics): median 130 (IQR 98-162) of 512
+L0-39
+  mlp_to_expert_o      0.97   0.030
+  mlp_to_expert_r      0.98   0.158
+  attn_to_expert_o     1.00   0.025
+  attn_to_expert_r     0.97   0.053
+  expert_to_expert_o   0.91   0.023
+  expert_to_expert_r   0.97   0.042
+  expert_to_mlp        0.65   0.030
+  experts' effective rank (their mean map's, in the metrics): median 141 (IQR 110-186) of 512
