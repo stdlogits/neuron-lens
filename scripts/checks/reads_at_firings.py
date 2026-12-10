@@ -61,6 +61,10 @@ embeddings × √d; each head's ``W_O`` times the post-attention norm weight, ke
 layers, and the values through ``v_norm``'s averaged true derivative, as ``08_reads.py`` reads them.
 
     python scripts/checks/reads_at_firings.py [--parts neurons,attn,heads]
+    python scripts/checks/reads_at_firings.py --summary-only    # the saved census cut again by the model's bands
+
+A census usually runs before its model has a reading plan, so it is cut into quarters; ``--summary-only`` cuts the saved
+per-layer results again by the plan's bands, without the model or the catalog.
 """
 import argparse
 import json
@@ -203,6 +207,32 @@ def detectors(layer: int, fr: dict) -> dict:
             "next_detector": ((fr["next_mode"] >= PAST) & ~silent).float().mean().item()}
 
 
+def summary(part: str, per: list[dict]) -> tuple[list[str], dict]:
+    """A part's log lines and band shares from its per-layer rows, cut by the model's current bands. A neuron or
+    attention neuron band's share is the mean over its layers; a head band's is over its heads, each layer's share
+    weighed by the heads it has."""
+    L = arch.text_config(MODEL).num_hidden_layers
+    if part == "neurons":
+        bands = band_rows(per, L)
+        return band_lines("neurons", len(SIGNS) * experts.width(MODEL) * L, bands, TESTS), bands
+    if part == "attn":
+        bands = band_rows(per, L)
+        poles = sum(2 * attn_neurons.width(MODEL, r["layer"]) for r in per)
+        return band_lines("attention neurons", poles, bands, tuple(t for t in ATTN_TESTS if any(t in r for r in per))), bands
+    n = arch.head_grid(MODEL).sum(1).tolist()
+    keys = [k for k in per[0] if k != "layer"]
+    bands = {}
+    for lo, hi in BANDS + ((0, L - 1),):
+        rows = [r for r in per if lo <= r["layer"] <= hi and n[r["layer"]]]
+        w = sum(n[r["layer"]] for r in rows)
+        bands[f"L{lo}-{hi}"] = {k: sum(r[k] * n[r["layer"]] for r in rows) / max(1, w) for k in keys}
+    lines = [(f"heads, {MODEL}: {int(sum(n))} heads in {L} layers; share of each band's heads passing each test at a {FDR:.0%} false discovery "
+              "rate (BH over all heads); detectors: a third of firings share a query or attended token; pattern: "
+              f"{', '.join(f'{k} > {v}' for k, v in PATTERN.items())}"), "", "band     " + "  ".join(f"{k:>9s}" for k in keys)]
+    lines += [b.ljust(8) + " " + "  ".join(f"{x:9.2f}" for x in r.values()) for b, r in bands.items()]
+    return lines, bands
+
+
 def band_lines(what: str, n: int, bands: dict, tests: tuple[str, ...]) -> list[str]:
     keys = ("silent", "token_detector", "next_detector", *tests)
     lines = [(f"{what}, {MODEL}: {n:,} poles; share of each band's poles (mean over layers) passing each test at "
@@ -262,14 +292,13 @@ def neurons(dev) -> tuple[list[str], dict]:
         per.append(row)
         print(f"{time.strftime('%H:%M:%S')} neurons L{layer}: " + " ".join(f"{k} {row[k]:.2f}" for k in
               ("silent", *TESTS)) + f" in {time.perf_counter() - t0:.0f}s", flush=True)
-    bands = band_rows(per, L)
-    lines = band_lines("neurons", len(SIGNS) * f * L, bands, TESTS)
+    lines, bands = summary("neurons", per)
     return lines, {"layers": per, "bands": bands}, {"q": {t: torch.stack(v) for t, v in unit_q.items()}}
 
 
 def attn(dev) -> tuple[list[str], dict]:
     """The attention neurons' tests, by gated layer (bands over those layers)."""
-    L, kidx = arch.text_config(MODEL).num_hidden_layers, kept_index()
+    kidx = kept_index()
     unembed, gamma, emb = vocab(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
@@ -323,9 +352,7 @@ def attn(dev) -> tuple[list[str], dict]:
         print(f"{time.strftime('%H:%M:%S')} attention neurons L{layer}: " + " ".join(
             f"{k} {row[k]:.2f}" for k in ("silent", *ATTN_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
             flush=True)
-    bands = band_rows(per, L)
-    poles = sum(2 * attn_neurons.width(MODEL, l) for l in layers)
-    lines = band_lines("attention neurons", poles, bands, tuple(t for t in ATTN_TESTS if any(t in r for r in per)))
+    lines, bands = summary("attn", per)
     q = {t: torch.stack(v) for t, v in unit_q.items() if len(v) == len(layers)}  # [layers, 2W]: rows on the grid
     q |= {t: torch.stack([torch.ones(2 * W)] + v) for t, v in unit_q.items() if len(v) == len(layers) - 1}  # no R at L0
     return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
@@ -397,14 +424,8 @@ def heads(saved: dict, dev) -> tuple[list[str], dict]:
     flags = {t: q[t] <= FDR for t in HEAD_TESTS} | {"cur_det": cur_mode >= PAST, "src_det": src_mode >= PAST,
                                                     "mode": (cur_mode >= PAST) | (src_mode >= PAST), "pattern": pattern}
     flags |= {f"{t}_p05": pval[t] <= 0.05 for t in HEAD_TESTS}  # uncorrected; 5% by chance
-    lines = [(f"heads, {MODEL}: {int(grid.sum())} heads in {L} layers; share of each band's heads passing each test at a {FDR:.0%} false discovery "
-              "rate (BH over all heads); detectors: a third of firings share a query or attended token; pattern: "
-              f"{', '.join(f'{k} > {v}' for k, v in PATTERN.items())}"), "", "band     " + "  ".join(f"{k:>9s}" for k in flags)]
-    bands = {}
-    for lo, hi in BANDS + ((0, L - 1),):
-        bands[f"L{lo}-{hi}"] = {k: v[lo:hi + 1][grid[lo:hi + 1]].float().mean().item() for k, v in flags.items()}
-        lines.append(f"L{lo}-{hi}".ljust(8) + " " + "  ".join(f"{x:9.2f}" for x in bands[f"L{lo}-{hi}"].values()))
     layers = [{"layer": l, **{k: v[l, grid[l]].float().mean().item() for k, v in flags.items()}} for l in range(L)]
+    lines, bands = summary("heads", layers)
     return lines, {"layers": layers, "bands": bands}, {"q": q, "p": pval}
 
 
@@ -412,9 +433,20 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default="neurons,attn,heads", help="attn: a gated attention's neurons, where the model has them")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
+    ap.add_argument("--summary-only", action="store_true", help="cut the saved census again by the model's current bands")
     args = ap.parse_args()
     parts = set(args.parts.split(","))
     path = SUMMARY / f"reads_at_firings_{STEM}.json"
+    if args.summary_only:
+        table = json.loads(path.read_text())
+        for part in ("neurons", "attn", "heads"):
+            if part in parts and part in table:
+                table[f"{part}_log"], table[part]["bands"] = summary(part, table[part]["layers"])
+        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("neurons", "attn", "heads") if f"{p}_log" in table)
+        print(text)
+        (SUMMARY / f"reads_at_firings_{STEM}.log").write_text(text + "\n")
+        path.write_text(json.dumps(table))
+        return
     units_path = UNITS
     units = torch.load(units_path, weights_only=False) if units_path.exists() else {}
     table = json.loads(path.read_text()) if path.exists() else {}

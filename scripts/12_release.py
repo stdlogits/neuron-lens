@@ -1408,7 +1408,8 @@ def labels_text(fam: str, f: dict) -> str:
              "olmo-3": "the Instruct, for itself and for every other checkpoint, which takes its labels row for row "
                        "(training keeps every unit, and a checkpoint's neuron activations track the Instruct's at a median Pearson r of "
                        "0.56-0.93 by layer in the base, 0.75-0.98 in the Think line and 0.96-1.00 in the Instruct line, "
-                       "findings §32)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
+                       "findings §32)",
+             "olmicro": "the model itself (the five are base models, each labelled from its own cards)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
                                                  "takes row for row (post-training keeps every unit, and a base neuron's "
                                                  "activations track its sibling's at Pearson r 0.8-0.98 by layer in "
                                                  "Qwen3-1.7B, findings §32)")
