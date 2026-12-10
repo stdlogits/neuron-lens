@@ -214,6 +214,13 @@ def write_columns(cols: dict, wd: torch.Tensor, signs: tuple[int, ...], null: to
     cols["vocab_kurt"] = pa.array(torch.cat([kurt.cpu()] * P).numpy())
 
 
+def put_live(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor, dead: torch.Tensor) -> None:
+    """A token list (``put``), empty in the rows marked ``dead`` ([rows, 1]): a zero direction reads nothing (a zeroed
+    neuron, its weights all 0, as 54,257 of Qwen3.5-35B-A3B's 131,072 layer-0 expert neurons are; a DeltaNet channel
+    whose convolution's taps sum to zero), where its reads would be the lens's ties or a zero vector's."""
+    put(cols, name, ids.masked_fill(dead, -1), val.masked_fill(dead, float("nan")))
+
+
 def empty(cols: dict, name: str, n: int) -> None:
     """Empty token lists for ``n`` rows (a read without its lens: an input read's R side at L0)."""
     for x in (name, f"{name}_z"):
@@ -237,6 +244,7 @@ def neurons(layers: list[int], dev) -> None:
         w_norm = wd.norm(dim=0).cpu()
         cos_gate_up = torch.full((f,), float("nan")) if b is None else (a * metric.vector(b, s2)).sum(1).cpu()
         cos_gate, cos_up = (x.cpu() for x in write_cosines(wd, a, b, lobe.to(dev), s2))
+        dead = torch.cat([w_norm == 0] * P)[:, None]  # a zero write
         cols["w_norm"] = pa.array(torch.cat([w_norm] * P).numpy())
         cols["cos_gate_up"] = pa.array(torch.cat([cos_gate_up] * P).numpy())
         cols["cos_write_gate"], cols["cos_write_up"] = pa.array(cos_gate.numpy()), pa.array(cos_up.numpy())
@@ -249,34 +257,35 @@ def neurons(layers: list[int], dev) -> None:
             skew, kurt = r["skew"], r["kurt"]
         cols["vocab_skew"] = pa.array(torch.cat([s * skew for s in SIGNS]).numpy())
         cols["vocab_kurt"] = pa.array(torch.cat([kurt] * P).numpy())
-        put(cols, "write_R", keep[by_sign(r["ids"])], by_sign(r["probs"]))
-        put(cols, "write_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]))
+        put_live(cols, "write_R", keep[by_sign(r["ids"])], by_sign(r["probs"]), dead)
+        put_live(cols, "write_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]), dead)
         K = K_out[layer].to(dev)
         PK = metric.polar(K) @ K  # [d, d_in]: the footprints' rotation, U (§29)
         sw = wd.T @ PK  # [f, d_in]: each write as a covector on the embeddings
         s = s_tops(sw / sw.norm(dim=1, keepdim=True), emb, SIGNS, TOP)
         for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
-            put(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]))
+            put_live(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]), dead)
         orth = orthogonal_write(wd, a, b, s2)
         r = layer_reads(orth, unembed, gamma, J_out[layer] if layer < len(J_out) else None, signs=SIGNS, k=TOP, kz=TOP,
                         softcap=CAP, centre=CENTRE)
-        put(cols, "write_orth_R", keep[by_sign(r["ids"])], by_sign(r["probs"]))
-        put(cols, "write_orth_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]))
+        put_live(cols, "write_orth_R", keep[by_sign(r["ids"])], by_sign(r["probs"]), dead)
+        put_live(cols, "write_orth_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]), dead)
         so = orth.T @ PK
         s = s_tops(so / so.norm(dim=1, keepdim=True), emb, SIGNS, TOP)
         for kind, name in (("raw", "write_orth_S"), ("z", "write_orth_S_z")):
-            put(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]))
+            put_live(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]), dead)
         del orth, so, K, PK
         c, v = p["cov"], p["vec"]  # [P·f, d]: the read covectors and their vectors, + poles then −
         del p
+        dead = (c.norm(dim=1) == 0).cpu()[:, None]  # a zero read
         reads = [layer_reads(v[i * f:(i + 1) * f].T, unembed, gamma, J_mid[layer], signs=(1,), k=TOP, kz=TOP, softcap=CAP,
                              centre=CENTRE) for i in range(P)]
-        put(cols, "read_R", keep[torch.cat([r["ids"][1] for r in reads])], torch.cat([r["probs"][1] for r in reads]))
-        put(cols, "read_R_z", keep[torch.cat([r["zids"][1] for r in reads])], torch.cat([r["z"][1] for r in reads]))
+        put_live(cols, "read_R", keep[torch.cat([r["ids"][1] for r in reads])], torch.cat([r["probs"][1] for r in reads]), dead)
+        put_live(cols, "read_R_z", keep[torch.cat([r["zids"][1] for r in reads])], torch.cat([r["z"][1] for r in reads]), dead)
         cs = c @ K_mid[layer].to(dev)
         s = s_tops(cs / cs.norm(dim=1, keepdim=True), emb, (1,), TOP)  # unit rows, as the R side's norm
         for kind, name in (("raw", "read_S"), ("z", "read_S_z")):
-            put(cols, name, keep[s[kind, 1][0]], s[kind, 1][1])
+            put_live(cols, name, keep[s[kind, 1][0]], s[kind, 1][1], dead)
         write(cols, neuron_table("reads", layer))
         print(f"{time.strftime('%H:%M:%S')} neurons L{layer}: {len(SIGNS) * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
 
@@ -316,9 +325,8 @@ def attn_reads(layers: list[int], dev) -> None:
         G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
         for name, c, sg in (("value", u["value"], signs), ("gate", u["gate"], (1,))):
             rows = lambda x: x if len(sg) == 2 else torch.cat([x, x])  # noqa: E731  # both poles' rows
-            # a zero row reads nothing (a DeltaNet channel whose convolution's taps sum to zero): empty lists
-            dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]
-            out = lambda x, ids, val: put(cols, x, ids.masked_fill(dead, -1), val.masked_fill(dead, float("nan")))  # noqa: E731
+            dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]  # a zero row
+            out = lambda x, ids, val: put_live(cols, x, ids, val, dead)  # noqa: E731
             if layer:
                 r = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=sg, k=TOP,
                                 kz=TOP, softcap=CAP, centre=CENTRE)
