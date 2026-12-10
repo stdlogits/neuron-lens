@@ -55,13 +55,15 @@ nothing is sent to the API without an explicit stage):
   negative lobe (``acts``' ``neg_lobe`` past a half), whose input reads turned round when those poles began to be read
   the right way (findings §7), for relabelling just those: ``shards`` lands the new labels on the table already there;
 - ``pilot``: one batch of ``--n`` random requests; measures tokens (thinking included, with ``--thinking on``) and the parse
-  rate and projects the full run's cost into ``state.json``;
+  rate and projects the full run's cost into ``state.json``. One pilot a family is enough: the family's other models
+  price from it;
 - ``submit``: every request, in batches under the API's limits; refuses unless a pilot at the same thinking setting
-  (this model's, else the newest of another's, scaled to this model's cards) projects under ``--cap`` dollars and
-  parsed 90% of the requests the API answered (a refusal, the API's own, is ``retry``'s to split card by card);
+  (this model's, else the newest of its family's or of any model's, scaled to this model's cards) projects under
+  ``--cap`` dollars and parsed 90% of the requests the API answered (a refusal, the API's own, is ``retry``'s to split
+  card by card);
 - ``status``, ``collect`` (labels to ``labels/L<layer>.jsonl``), ``retry`` (failed or unparsed
-  requests: as they were the first time, card by card once a request has failed twice, so a card the API refuses
-  costs only its own labels);
+  requests: as they were the first time, card by card once a request has failed twice or the API refused it, so a
+  card the API refuses costs only its own labels);
 - ``shards``: the ``labels`` table, ``neurons/labels/L<layer>.parquet``, ``heads/labels.parquet`` or
   ``experts/labels.parquet``; a unit
   left without a label gets empty labels and NaN confidences; ``labelled_on`` names the model whose
@@ -561,16 +563,26 @@ def projected(p: dict, whole: dict) -> float:
 
 
 def latest_pilot(side: str, thinking: str) -> tuple[str, dict] | None:
-    """This model's pilot at this thinking setting, else the newest of any model's."""
+    """This model's pilot at this thinking setting, else the newest of its family's, else the newest of any model's. A
+    pilot checks the prompt and the parse and prices the run; one a family does that for the family (Olmicro's five
+    sizes priced from two pilots within 1% of what they cost), so a family's other models need none."""
     own = load_state(side).get(f"pilot_{thinking}")
     if own and "size" in own:
         return NAME, own
+
+    def family(name: str) -> str | None:
+        try:
+            return arch.family(name)
+        except ValueError:
+            return None
+
     found = []
     for path in (DATA / "labels").glob(f"*/{FOLDER[side]}/state.json"):
         p = json.loads(path.read_text()).get(f"pilot_{thinking}")
         if p and "size" in p:
-            found.append((path.stat().st_mtime, path.parent.parent.name, p))
-    return max(found)[1:] if found else None
+            name = path.parent.parent.name
+            found.append((family(name) == family(NAME), path.stat().st_mtime, name, p))
+    return max(found)[2:] if found else None
 
 
 def pilot(args) -> None:

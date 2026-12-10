@@ -15,8 +15,8 @@ from its activations over a large corpus (rate, strength, top firings), and from
 attention is gated (Qwen3.5), its output channels are units too, attention neurons, catalogued as neurons are; each kept
 token's embedding and unembedding rows are read end to end. Units with
 a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are read in
-the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3 and Pythia run through the same stages, and Olmo
-Hybrid and Olmicro are supported, without fits yet.
+the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmicro and Pythia run through the same stages, and
+Olmo Hybrid is supported, without released fits yet.
 `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py` publishes the
 lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
 `stdlogits/neuron-lens-<family>`), one card per repo covering the family's models.
@@ -159,6 +159,10 @@ design.md has a section per family.
   `caffeinate` on macOS), log to `logs/`, save periodically and resume when rerun.
 - One GPU process per GPU. On a shared machine a job you didn't start isn't yours to stop or run beside. Light CPU work
   can run beside a GPU job; heavy CPU work slows it on unified memory.
+- **A pilot is a sanity check, one a model family.** The labeller's `pilot` checks the prompt and the parse and prices
+  the run; the family's other models price from it (`10_labels.py submit` takes the family's newest), and Olmicro's
+  five sizes, priced from two pilots, cost within 1% of the projection. A new family, prompt or card layout is what
+  earns a new one.
 - Models too big for a fit's working set keep their first `--offload N` layers on the GPU and stream the rest. Sparse
   models run `06`, `07` and `17`'s neurons in layer groups (`06`'s and `07`'s group from layer 0 collects the heads).
 - `scripts/catalog_box.sh` and `catalog_queue.sh` run the catalog's GPU stages on a box, sending each table to a Hub
