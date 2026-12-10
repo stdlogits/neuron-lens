@@ -717,8 +717,9 @@ def plan_text(m: str) -> str:
     gated = any(lay.gated for lay in arch.layout(m))
     if gated:
         a = p.s_last if p.attn_s_last is None else p.attn_s_last
-        write += (f"; an attention neuron's value and gate are read through the S-lens through L{a} and the R-lens after, "
-                  f"the value's S read beside its R read from L{p.late}")
+        write += ("; an attention neuron's value and gate are read through the S-lens at every depth" if a >= p.layers - 1 else
+                  f"; an attention neuron's value and gate are read through the S-lens through L{a} and the R-lens after, "
+                  f"the value's S read beside its R read from L{max(p.late, a + 1)}")
     heads = ("a head's weight reads average its gate out and name what it does at its firings barely above chance "
              "(findings §31), so its labels rest on its contexts, drivers and attention scores"
              if gated else
