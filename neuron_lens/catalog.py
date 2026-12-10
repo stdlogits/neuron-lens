@@ -46,6 +46,26 @@ HELD_OUT = 24  # label checks draw held-out firings from ranks past N_CONTEXTS u
 TYPICAL = 24  # act_top, a unit's typical high activation, is the median over its top this many documents (the definition doses and rates rest on)
 
 
+SILENT = 0.05  # act_top under this: near-silent (§2, §8, §13), at the scale a write meets the residual (silent_floor)
+
+
+def silent_floor(act_top, layer: int, model: str = MODEL, site: str = "mlp") -> float:
+    """The ``act_top`` under which a pole of ``layer`` is near-silent (§2). Where the sublayer's write adds to the residual
+    as it is (pre-norm), that is ``SILENT``: Qwen3-8B's near-silent L1 neurons (§2) are silent at the residual's scale.
+    Where a norm takes the sublayer's output first (``anatomy``'s sandwich and outputs-only layouts: Gemma 4, OLMo,
+    Olmicro), the sublayer writes at the norm's scale whatever its units' size, so a pole is measured against its layer's
+    median pole: ``SILENT`` times that median, when it is under 1. Olmicro's DeltaNet attention neurons run 20-50 times
+    smaller than Qwen3.5's (a layer's median ``act_top`` 0.01-0.08, its global attention layers' 0.3-0.5), and the fixed
+    floor called 57-77% of them silent; in Gemma 4's and OLMo 3's catalogs the rule moves 0-22 poles of 352k-737k."""
+    import numpy as np
+
+    from neuron_lens.anatomy import layer_parts
+    p = layer_parts(model, layer)
+    if (p.post1 if site == "attn" else p.post2) is None:
+        return SILENT
+    return SILENT * min(1.0, float(np.nanmedian(np.asarray(act_top, dtype=float))))
+
+
 def catalog_dir(model: str = MODEL):
     return DATA / "catalog" / model.split("/")[-1].lower()
 

@@ -97,10 +97,11 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
 from neuron_lens import arch, attn_neurons
-from neuron_lens.catalog import (
+from neuron_lens.catalog import (  # noqa: F401  (SILENT: the checks read it through this module)
     HELD_OUT,
     MODEL,
     N_CONTEXTS,
+    SILENT,
     acts_path,
     catalog_dir,
     context,
@@ -113,6 +114,7 @@ from neuron_lens.catalog import (
     load_layer,
     neuron_keys,
     neuron_table,
+    silent_floor,
     tokenizer,
     write,
 )
@@ -133,7 +135,6 @@ FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"
 KEYS = {"heads": ("layer", "head"), "experts": ("layer", "expert")}  # a unit's key, on the sides without poles
 MAX_TOKENS = 12000
 MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,000 and 256 MB
-SILENT = 0.05  # act_top under this: near-silent (§8, §13)
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
 HUB = 0.03  # a raw read's token in this share of the layer's top 64s is a hub (§7)
 SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
@@ -278,6 +279,7 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
     hub = hubs(t, reads)
     rows = t.select(["act_top", "contexts"] + [b + "_ids" for b in reads]).to_pylist()
     lobe = t.column("neg_lobe").to_pylist()
+    quiet = silent_floor(t.column("act_top").to_pylist(), layer)
     with open(OUT["neurons"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             if flipped and lobe[n] <= 0.5 and lobe[f + n] <= 0.5:
@@ -286,13 +288,13 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
             for pole, r, partner, on_lobe in ((1, rows[n], rows[f + n], lobe[n]), (-1, rows[f + n], rows[n], lobe[f + n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 # a faint shadow of the other pole (§7): its input read would name what that pole fires on
-                shadow = on_lobe > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
+                shadow = on_lobe > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
                 toks = {b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]] for b in reads}
                 stems = {b: {stem(x) for x in toks[b]} - {""} for b in reads}
                 for b in reads[shadow:]:
                     lines.append(f"{READ[b]}: " + (grouped(toks[b][:SHOW])[0] or "(only the layer's hub tokens)"))
                 lines += [] if shadow else shared(stems[reads[0]], stems[reads[1]])
-                lines += context_lines(r["contexts"], r["act_top"] < SILENT)
+                lines += context_lines(r["contexts"], r["act_top"] < quiet)
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
 
@@ -322,6 +324,7 @@ def cards_attn_layer(layer: int) -> int:
     ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
     rows = t.select(["act_top", "neg_lobe", ctx] + [b + "_ids" for b in used]).to_pylist()
     kind = kinds()[layer]
+    quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="attn")
     with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0 = rows[n]
@@ -332,11 +335,11 @@ def cards_attn_layer(layer: int) -> int:
             lines = [f"## layer {layer}, attention neuron {n}{kind}", f"{READ[gate]} (both poles): " + shown(r0, gate)]
             for pole, r, partner in ((1, rows[n], rows[f + n]), (-1, rows[f + n], rows[n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
-                shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= SILENT and r["act_top"] < SHADOW * partner["act_top"]
+                shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
                 for b in ([out] if shadow else [*values, out]):
                     lines.append(f"{READ[b]}: " + shown(r, b))
                 lines += [] if shadow else shared(stems(r0, gate).union(*(stems(r, b) for b in values)), stems(r, out))
-                lines += context_lines(r[ctx], r["act_top"] < SILENT)
+                lines += context_lines(r[ctx], r["act_top"] < quiet)
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
 

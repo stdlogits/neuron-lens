@@ -82,6 +82,7 @@ from neuron_lens.catalog import (
     kept_index,
     lobe_signs,
     neuron_table,
+    silent_floor,
 )
 from neuron_lens.heads import norm_derivative
 from neuron_lens.heads import weights as head_weights
@@ -97,7 +98,6 @@ ACTS = acts_path()
 TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"
 UNITS = DATA / "checks" / f"reads_at_firings-{STEM}.pt"
 PAST = 1 / 3
-SILENT = 0.05
 MIN_FIRINGS = 3
 FDR = 0.05
 NULL_Q = 0.99
@@ -178,7 +178,7 @@ def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
     k_cur, k_nxt = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in (cur, nxt))
     return {"fired": fired, "doc": doc, "cur": k_cur, "nxt": k_nxt, "ok_cur": fired & (k_cur >= 0),
             "ok_nxt": fired & (k_nxt >= 0),
-            "silent": torch.tensor(acts["act_top"]) < SILENT, "cur_mode": torch.tensor(acts["cur_mode"]),
+            "silent": torch.tensor(acts["act_top"]) < silent_floor(acts["act_top"], layer, site=site), "cur_mode": torch.tensor(acts["cur_mode"]),
             "next_mode": torch.tensor(acts["next_mode"])}
 
 

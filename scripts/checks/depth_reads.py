@@ -3,7 +3,7 @@
 write read a card shows at each depth, and what its prompt says about them).
 
 ``deck``: for ``N_LAYERS`` layers spread over the model's depth, ``PER_LAYER`` random poles each that fire (``act_top`` at
-least ``SILENT``) and aren't a faint shadow of their partner. Per pole, its top contexts and its weight reads as a label
+least ``catalog.silent_floor``) and aren't a faint shadow of their partner. Per pole, its top contexts and its weight reads as a label
 card shows them (the first 24 tokens, raw reads without the layer's hub tokens, variants merged), the input reads
 shuffled and named I1..., the write reads O1..., per site (``READS``):
 
@@ -42,7 +42,7 @@ import statistics
 from pathlib import Path
 
 from neuron_lens import arch
-from neuron_lens.catalog import MODEL, N_CONTEXTS, SITES, load_layer, tokenizer
+from neuron_lens.catalog import MODEL, N_CONTEXTS, SITES, load_layer, silent_floor, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
 spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parents[1] / "10_labels.py")
@@ -129,11 +129,12 @@ def deck(args) -> None:
                 c.update(set(ids))
             hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= lb.HUB}
         rows = t.select(["act_top", "neg_lobe", "contexts"] + [b + "_ids" for b in INS + OUTS]).to_pylist()
+        quiet = silent_floor(t.column("act_top").to_pylist(), layer, site=args.site)
         ok = []
         for i, r in enumerate(rows):
             other = rows[i + f if i < f else i - f]
-            shadow = r["neg_lobe"] > 0.5 and other["act_top"] >= lb.SILENT and r["act_top"] < lb.SHADOW * other["act_top"]
-            if r["act_top"] >= lb.SILENT and not shadow and r["contexts"]:
+            shadow = r["neg_lobe"] > 0.5 and other["act_top"] >= quiet and r["act_top"] < lb.SHADOW * other["act_top"]
+            if r["act_top"] >= quiet and not shadow and r["contexts"]:
                 ok.append(i)
         for i in rng.sample(ok, min(PER_LAYER, len(ok))):
             r = rows[i]
