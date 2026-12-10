@@ -1,0 +1,15 @@
+depth_reads, neurons, allenai/olmicro-275m-base: raters claude, gemini; per layer, each read's mean coherence (0-2) and, for input reads, agreement with the contexts (0-1), over raters and poles; the census (reads_at_firings net shares of firing poles) beside
+
+raters claude / gemini: 768 lists, Pearson 0.84, same score 76%
+
+layer           read_S         read_S_z           read_R         read_R_z |    write_R   write_R_z     write_S   write_S_z | census read_S read_S_z read_R read_R_z write_R write_R_z write_S write_S_z
+L0          0.81/0.62        0.75/0.62        0.00/0.00        0.00/0.00 |       0.38        0.69        0.88        0.88 | 0.83 0.06 0.04 0.12
+L1          0.94/0.62        0.94/0.62        0.75/0.38        0.81/0.50 |       0.81        1.00        0.75        0.81 | 0.80 0.09 0.04 0.23
+L2          1.31/0.69        1.19/0.75        0.00/0.00        0.19/0.06 |       0.88        0.75        0.56        0.50 | 0.61 0.10 0.05 0.16
+L3          1.31/0.50        1.31/0.50        0.25/0.19        0.56/0.50 |       0.75        0.88        0.38        0.44 | 0.50 0.05 0.06 0.08
+L4          1.31/0.44        1.00/0.38        0.75/0.31        0.81/0.31 |       0.88        0.88        0.25        0.25 | 0.58 0.07 0.06 0.09
+L5          1.50/0.62        1.44/0.62        0.88/0.31        1.06/0.38 |       1.00        1.00        0.88        0.88 | 0.57 0.06 0.10 0.13
+L6          1.03/0.44        0.94/0.41        0.78/0.34        0.84/0.38 |       0.72        0.88        0.28        0.34 | 0.52 0.08 0.21 0.08
+L7          1.06/0.75        1.12/0.62        1.12/0.56        1.25/0.56 |       1.31        1.50        0.62        0.62 | 0.45 0.08 0.35 0.08
+L8          1.00/0.31        0.97/0.44        0.94/0.53        1.09/0.62 |       0.97        1.09        0.41        0.44 | 0.56 0.07 0.19 0.03
+L9          1.00/0.50        0.88/0.50        0.94/0.62        0.94/0.62 |       0.50        0.56        0.81        0.88 | 0.53 0.05 0.06 0.01

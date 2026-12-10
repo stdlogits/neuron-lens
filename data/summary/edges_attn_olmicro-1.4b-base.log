@@ -1,0 +1,6 @@
+attention neuron edges, allenai/olmicro-1.4b-base: share of attention neuron poles with an edge, median top |cos|
+  mlp_to_attn_v    0.83   0.196
+  mlp_to_attn_g    0.80   0.176
+  attn_to_attn_v   0.77   0.174
+  attn_to_attn_g   0.74   0.166
+  attn_to_mlp      0.91   0.268

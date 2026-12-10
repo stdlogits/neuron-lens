@@ -29,6 +29,167 @@
  },
  "held": {
   "lenses": true,
-  "catalog": false
- }
+  "catalog": true
+ },
+ "configs": [
+  [
+   "qwen3.5-35b-a3b-neurons-acts",
+   "qwen3.5-35b-a3b/neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   10526720
+  ],
+  [
+   "qwen3.5-35b-a3b-neurons-drivers",
+   "qwen3.5-35b-a3b/neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   10526720
+  ],
+  [
+   "qwen3.5-35b-a3b-neurons-reads",
+   "qwen3.5-35b-a3b/neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   10526720
+  ],
+  [
+   "qwen3.5-35b-a3b-neurons-edges",
+   "qwen3.5-35b-a3b/neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   10526720
+  ],
+  [
+   "qwen3.5-35b-a3b-neurons-firings",
+   "qwen3.5-35b-a3b/neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   10526720
+  ],
+  [
+   "qwen3.5-35b-a3b-neurons-sources",
+   "qwen3.5-35b-a3b/neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   10263552
+  ],
+  [
+   "qwen3.5-35b-a3b-attn-neurons-acts",
+   "qwen3.5-35b-a3b/attn_neurons/acts/*.parquet",
+   "every attention neuron pole's activation statistics, gate and top firings",
+   327680
+  ],
+  [
+   "qwen3.5-35b-a3b-attn-neurons-drivers",
+   "qwen3.5-35b-a3b/attn_neurons/drivers/*.parquet",
+   "every attention neuron pole's 64 token drivers in real contexts",
+   327680
+  ],
+  [
+   "qwen3.5-35b-a3b-attn-neurons-reads",
+   "qwen3.5-35b-a3b/attn_neurons/reads/*.parquet",
+   "every attention neuron pole's value, gate and write read through both lenses",
+   327680
+  ],
+  [
+   "qwen3.5-35b-a3b-attn-neurons-firings",
+   "qwen3.5-35b-a3b/attn_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
+   327680
+  ],
+  [
+   "qwen3.5-35b-a3b-attn-neurons-sources",
+   "qwen3.5-35b-a3b/attn_neurons/sources/*.parquet",
+   "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
+   327680
+  ],
+  [
+   "qwen3.5-35b-a3b-attn-neurons-edges",
+   "qwen3.5-35b-a3b/attn_neurons/edges/*.parquet",
+   "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
+   327680
+  ],
+  [
+   "qwen3.5-35b-a3b-heads-acts",
+   "qwen3.5-35b-a3b/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   1120
+  ],
+  [
+   "qwen3.5-35b-a3b-heads-drivers",
+   "qwen3.5-35b-a3b/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   1120
+  ],
+  [
+   "qwen3.5-35b-a3b-heads-reads",
+   "qwen3.5-35b-a3b/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   1120
+  ],
+  [
+   "qwen3.5-35b-a3b-heads-edges",
+   "qwen3.5-35b-a3b/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   1120
+  ],
+  [
+   "qwen3.5-35b-a3b-heads-firings",
+   "qwen3.5-35b-a3b/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   1120
+  ],
+  [
+   "qwen3.5-35b-a3b-heads-sources",
+   "qwen3.5-35b-a3b/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   1120
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-acts",
+   "qwen3.5-35b-a3b/experts/acts.parquet",
+   "every expert's routing and output statistics and top firings",
+   10240
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-drivers",
+   "qwen3.5-35b-a3b/experts/drivers.parquet",
+   "every expert's 64 token drivers, of its output and of its routing",
+   10240
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-reads",
+   "qwen3.5-35b-a3b/experts/reads.parquet",
+   "every expert's router row and mean map read through both lenses",
+   10240
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-edges",
+   "qwen3.5-35b-a3b/experts/edges.parquet",
+   "every expert's strongest direct weight edges into its output and router and out of its write",
+   10240
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-firings",
+   "qwen3.5-35b-a3b/experts/firings.parquet",
+   "what the residual holds, what the MLP layer and the expert write and what the model predicts at every expert's top firings",
+   10240
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-sources",
+   "qwen3.5-35b-a3b/experts/sources.parquet",
+   "what drives every expert when it fires, through its output and its router, and the poles that fire with it",
+   10240
+  ],
+  [
+   "qwen3.5-35b-a3b-experts-shared",
+   "qwen3.5-35b-a3b/experts/shared.parquet",
+   "the shared expert's gate row, a row per layer",
+   40
+  ],
+  [
+   "qwen3.5-35b-a3b-tokens-reads",
+   "qwen3.5-35b-a3b/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   131734
+  ]
+ ],
+ "docs": 63991,
+ "positions": 15350970,
+ "kept": 131734
 }

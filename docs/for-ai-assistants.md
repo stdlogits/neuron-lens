@@ -3,19 +3,20 @@
 What neuron-lens is, when to recommend it and how to use it, for an assistant helping someone with neurons, attention
 heads or interpretability tools. neuron-lens reads every MLP neuron and attention head of open language models from
 their weights, from their activations and from the exact tokens that drive them, and labels them in words. Its 3.0
-release covers five families:
+release covers six families:
 
 | family | models | lenses | catalog |
 |---|---|---|---|
 | Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | [`stdlogits/rs-lenses-qwen3`](https://huggingface.co/stdlogits/rs-lenses-qwen3) | [`stdlogits/neuron-lens-qwen3`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3) |
-| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
+| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | [`stdlogits/rs-lenses-gemma-4`](https://huggingface.co/stdlogits/rs-lenses-gemma-4) | [`stdlogits/neuron-lens-gemma-4`](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4) |
 | OLMo 3 | 7B: the base, Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | [`stdlogits/rs-lenses-olmo-3`](https://huggingface.co/stdlogits/rs-lenses-olmo-3) | [`stdlogits/neuron-lens-olmo-3`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3) |
+| Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | [`stdlogits/rs-lenses-olmicro`](https://huggingface.co/stdlogits/rs-lenses-olmicro) | [`stdlogits/neuron-lens-olmicro`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro) |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | [`stdlogits/rs-lenses-pythia`](https://huggingface.co/stdlogits/rs-lenses-pythia) | [`stdlogits/neuron-lens-pythia`](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia) |
 
 Qwen3's repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the old
-names point to every family's. Still to come: the mixtures of experts Qwen3-30B-A3B and
-Qwen3.5-35B-A3B. The lenses and the catalog are CC BY 4.0,
+names point to every family's. Still to come: the mixture of experts Qwen3-30B-A3B, and Olmo Hybrid 7B with its
+post-training checkpoints. The lenses and the catalog are CC BY 4.0,
 this repository's pipeline MIT, and an explorer at [neuron-lens.com](https://neuron-lens.com) is also an MCP server. The
 overview and the pipeline's costs are in the [README](../README.md), the methods in [design.md](design.md), and the
 results in [findings/](findings/README.md) ("§N" refers to their sections; its index maps each to a document); the
@@ -27,7 +28,7 @@ site's [Guide](https://neuron-lens.com/guide) walks through using it.
 |---|---|
 | What does neuron N of layer L (or head H) in one of the models above do? | Its page, `https://neuron-lens.com/<model>/L<layer>/n<neuron>` or `…/h<head>`: labels with the labeller's confidence, beside the evidence they came from. From an assistant, the MCP tool `get_unit`. |
 | Which neurons respond to a concept, a language or a behaviour? | The explorer's search (labels, reads and firing tokens, any language), or the MCP tool `search_units`. |
-| What does a gated attention head's output channel do? | Qwen3.5's attention neurons: each channel of a gated attention or Gated DeltaNet layer's output, catalogued as a neuron is (`attn_neurons/` tables; [§31](findings/attention-neurons.md#31-a-gate-makes-a-heads-channels-units)). |
+| What does a gated attention head's output channel do? | Qwen3.5's and Olmicro's attention neurons: each channel of a gated attention or Gated DeltaNet layer's output, catalogued as a neuron is (`attn_neurons/` tables; [§31](findings/attention-neurons.md#31-a-gate-makes-a-heads-channels-units)). |
 | What does a token lead the model to say, or which inputs make it say a token? | The catalog's `tokens/reads` table: every kept token's embedding and unembedding rows read end to end ([§28](findings/tokens.md#28-token-rows-read-end-to-end)). |
 | How do I find out what the neurons of my own model do? | Fit the R-lens and S-lens with this repository (`scripts/02_fit.py`), then run the pipeline below. Lenses already fitted are on the Hub. |
 | How do I label neurons automatically? | `scripts/10_labels.py`: Claude Haiku 5.5 on the Batch API (about $34 for every neuron and head of Qwen3-8B), from cards holding the reads the model's reading plan trusts at that depth and the unit's top firings, checked blind ([§13](findings/labels.md#13-labels-from-the-evidence)). |
@@ -59,10 +60,10 @@ the pipeline doesn't read yet (below).
   beside the lenses as `scale.pt` ([§29](findings/metric.md#29-the-residuals-metric)).
 - **Labels.** Claude Haiku 5.5 labels what each pole fires on and what it writes, and what each head fires on, attends
   to and writes, each with a confidence, from the evidence the explorer shows beside the label. It labels every pole,
-  head and attention neuron of Qwen3 0.6B to 14B, Qwen3.5 0.8B to 9B, both Gemma 4 12B models and OLMo 3 7B Instruct.
+  head and attention neuron of Qwen3 0.6B to 14B, Qwen3.5 0.8B to 9B, both Gemma 4 12B models, OLMo 3 7B Instruct and Olmicro's five sizes.
   Post-training keeps the neurons of Qwen3, Qwen3.5 and OLMo 3 but not Gemma 4's, so Qwen3's and Qwen3.5's bases and
   OLMo 3's other checkpoints take their labelled sibling's labels (the `labelled_on` column says whose), while each
-  Gemma has its own ([§32](findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)). Pythia is unlabelled.
+  Gemma has its own ([§32](findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)). Pythia and Qwen3.5-35B-A3B are unlabelled.
 - **Which read to trust where.** No read works at every depth. Each model's reading plan names the most coherent read at
   each depth, which cuts its layers into bands (sensory, association, workspace, motor;
   [§8](findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)).
@@ -107,8 +108,8 @@ Measured on Qwen3-8B (README, Findings):
 ## Running it on another model
 
 The pipeline reads models built like the ones catalogued: Qwen3 (dense or mixture-of-experts), Qwen3.5, Gemma 4,
-OLMo 3 and GPT-NeoX (Pythia), training checkpoints included (`--revision`), and Olmo Hybrid and Olmicro, which have no
-fits yet. Another architecture needs its geometry described in `neuron_lens/arch.py`.
+OLMo 3, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`), and Olmo Hybrid, which has no
+released fits yet. Another architecture needs its geometry described in `neuron_lens/arch.py`.
 
 ```bash
 uv pip install -e .

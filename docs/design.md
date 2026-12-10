@@ -786,7 +786,8 @@ reading plan (`arch.PLANS`). `tests/test_olmo.py` checks tiny random models of O
 ones), OLMoE and Olmo Hybrid against brute-force Jacobians and `tests/test_olmicro.py` Olmicro's, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's
 lenses are released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its
 checkpoints ([relict-experiment](https://github.com/stdlogits/relict-experiment)). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
-each with its two Hub repos), with no fits yet.
+each with its two Hub repos). Olmicro's five sizes are released, lenses and catalog (split-half 0.00-0.06 for both
+lenses, 0.01-0.02 for the scale); Olmo Hybrid has no released fits yet.
 
 - **Norms on the outputs.** OLMo 2 and 3 norm only their sublayers' outputs (`h + norm(attn(h))`), so each sublayer
   reads the residual itself, the third layout `anatomy.parts` knows, and `post_attention_layernorm` is the attention
