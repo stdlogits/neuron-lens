@@ -526,6 +526,15 @@ PLANS = {
     # level with value_R at the DeltaNet layers (R ahead at L6 and L10), gate_S ahead through L4 and level after (R ahead
     # at L10-L11): they take the neurons' edge, the value's S read shown beside its R read from L10
     "olmicro-810m-base": Plan(15, s_last=9, assoc_last=14, write_edge=0, late=8, heads_early=2, heads_late=11),
+    # rated (Claude and Gemini, 15 layers over two rounds, Pearson 0.82): read_S the more coherent through L11 (0.75-1.06
+    # against 0.25-0.88 from L1; L0's lists are incoherent under both), read_R from L12 (1.25 against 0.50), agreeing with
+    # the contexts for at least as many poles at every rated layer from there (0.38-0.88 against 0.06-0.62); the two are
+    # level in coherence at L13-L18, and the census names peak tokens with read_S for 16-38% of firing poles there against
+    # 8-24%. write_R over 10% from L12 (0.06 at L11, 0.11 at L12), and steering follows it at every depth (median r
+    # 0.54-1.00). Attention neurons (17 layers, Pearson 0.86): value_S ahead at most depths (value_R at L6, L9, L12 and
+    # L14), gate_S through L9 and at L13-L14, gate_R at L11-L12 and L15-L18 (1.06-1.75 against 0.75-1.31): they take
+    # the neurons' edge, the value's S read shown beside its R read from L12
+    "olmicro-1.4b-base": Plan(20, s_last=11, assoc_last=19, write_edge=0, late=12, heads_early=2, heads_late=14),
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 
