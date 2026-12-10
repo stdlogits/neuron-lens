@@ -15,7 +15,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - gate·S (both poles): `	P×2 | (Object×4 | (E | 	B×2 | 	O×3 | 	k ‖ (T | 	N | *p | >E | (C | >B | 	V | 	D`
    - value·S: ` hundred |  Lace |  dome |  seventeen |  fifteen |  eighteen |  pore | _three ‖  porous | -filled |  fiery |  forty |  magnificent |  fifty | Several`
    - out·R: `ocracy | atan | ’t | antanamo | odom | ise | rat | /op ‖ ulous |  Cathedral | ama | oint | 个 |  conspiracy`
-   - contexts: `are the top ⟪14⟫ things people … shit people say' video."⏎  ⟦14⟧. "This`, `The top⟪ ten⟫ men and … 9. Sonia Gandhi⏎⏎⟦10⟧. Leon Trotsky`, `Here are all ⟪12⟫ Zodiac signs … 11.  Pisces.⏎⏎⟦12⟧.  Vir`, `Top⟪ Ten⟫ Playlist and … Carly Rae Jensen -⏎⏎⟦10⟧. Boyfriend`
+   - contexts: `are the top ⟪14⟫ things people … shit people say' video."⏎  ⟦14⟧. "This`, `Leaders⏎⏎The top⟪ ten⟫ men and …  Dewey⏎⏎9. Sonia Gandhi⏎⏎⟦10⟧. Leon Trotsky`, `Here are all ⟪12⟫ Zodiac signs … arius.⏎⏎11.  Pisces.⏎⏎⟦12⟧.  Vir`, `Marchena: Top⟪ Ten⟫ Playlist and …  Me Maybe Remix: Carly Rae Jensen -⏎⏎⟦10⟧. Boyfriend`
 
    → fires: "a numbered list's last number, read back to the count in its title (top 14 things | 14., Top Ten | 10.)", 0.85; writes: "unclear: fragments", 0.1.
 
@@ -31,7 +31,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - gate·S (both poles): `tweet×5 | ubber |  jsonData |  mur ‖ -kit |  turbo |  whe |  Shannon |  burst | buzz`
    - value·S: ` dark×6 |  darken |  darker ‖  darkness×2 |  shadow×2 | Hor×2 |  dir×3 |  north |  horizon×2 |  reverse×2`
    - out·R: ` dark×6 |  darken | Hor×2 |  Reverse×4 ‖ BAR×2 |  darkness |  steep |  graveyard |  Horizontal×2 |  Horizon`
-   - shared by both sides: `backward | dark | darken | darkness | horizon | horizontal | revers | shadow | steep`
-   - contexts: `4. The⟪ Dark⟫ King⏎⏎   ⟦ The⟧ Dark King Well`, `Gavin⟪ Dark⟫lighter … this wiki⏎G⟦avin⟧ Darklighter`, `Ten⟪ Hor⟫rible Deep … Email This Post to a Friend⏎"⟦Ten⟧ Horrible`, `import reverse, No⟪Reverse⟫Match⏎ … except⟦ No⟧ReverseMatch:⏎`
+   - shared by both sides: `backward | dark | darken | darknes | horizon | horizontal | revers | shadow | steep`
+   - contexts: `4. The⟪ Dark⟫ King⏎⏎   ⟦ The⟧ Dark King Well`, `Gavin⟪ Dark⟫lighter … 483pages on⏎this wiki⏎G⟦avin⟧ Darklighter`, `Ten⟪ Hor⟫rible Deep … Email This Post to a Friend⏎"⟦Ten⟧ Horrible`, `import reverse, No⟪Reverse⟫Match⏎ … (user_track), request_params)⏎                except⟦ No⟧ReverseMatch:⏎`
 
    → fires: "the word before a name said again, read back to the name's 'Dark', 'Hor' or 'Reverse' (The | Dark King, No|ReverseMatch)", 0.8; writes: "dark, horizon, reverse: the repeated word as the next token", 0.75.
