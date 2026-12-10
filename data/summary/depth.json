@@ -400,5 +400,83 @@
     "last": 31
    }
   ]
+ },
+ "olmicro-275m-base": {
+  "plan": {
+   "layers": 10,
+   "s_last": 7,
+   "assoc_last": 9,
+   "write_edge": 0,
+   "late": 5,
+   "heads_early": 1,
+   "heads_late": 7,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_s_last": 9
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 4
+   },
+   {
+    "role": "motor",
+    "first": 5,
+    "last": 9
+   }
+  ]
+ },
+ "olmicro-450m-base": {
+  "plan": {
+   "layers": 15,
+   "s_last": 9,
+   "assoc_last": 14,
+   "write_edge": 0,
+   "late": 8,
+   "heads_early": 2,
+   "heads_late": 11,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 7
+   },
+   {
+    "role": "motor",
+    "first": 8,
+    "last": 14
+   }
+  ]
+ },
+ "olmicro-810m-base": {
+  "plan": {
+   "layers": 15,
+   "s_last": 9,
+   "assoc_last": 14,
+   "write_edge": 0,
+   "late": 8,
+   "heads_early": 2,
+   "heads_late": 11,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 7
+   },
+   {
+    "role": "motor",
+    "first": 8,
+    "last": 14
+   }
+  ]
  }
 }
