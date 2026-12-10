@@ -478,5 +478,31 @@
     "last": 14
    }
   ]
+ },
+ "olmicro-1.4b-base": {
+  "plan": {
+   "layers": 20,
+   "s_last": 11,
+   "assoc_last": 19,
+   "write_edge": 0,
+   "late": 12,
+   "heads_early": 2,
+   "heads_late": 14,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 11
+   },
+   {
+    "role": "motor",
+    "first": 12,
+    "last": 19
+   }
+  ]
  }
 }
