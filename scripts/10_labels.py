@@ -675,9 +675,11 @@ def retry(args) -> None:
     side = args.side
     s, c, system, allc = load_state(side), client(), system_prompt(side), chunks(side)
     sent = collections.Counter(x for b in s["batches"].values() for x in b["ids"])
-    # a chunk that failed twice goes card by card: a refusal never passes as it was, and one card's slip sinks ten
+    # a refused chunk goes card by card at once (a refusal never passes as it was), and any chunk that failed twice (one
+    # card's slip sinks ten)
+    refused = set(s.get("refused", []))
     ids = [y for x in s.get("failed", [])
-           for y in ([f"{x}_{k}" for k in range(len(allc[x]))] if x in allc and sent[x] >= 2 else [x])]
+           for y in ([f"{x}_{k}" for k in range(len(allc[x]))] if x in allc and (sent[x] >= 2 or x in refused) else [x])]
     if ids:
         send(c, side, s, (request(side, cid, part_of(allc, cid), system, args.thinking) for cid in ids),
              thinking=args.thinking, retry=True)
