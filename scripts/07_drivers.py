@@ -67,6 +67,14 @@ SEQ = 128  # the documents' length: full-length ones are typical text
 AT, AFTER = 24, 16
 
 
+def put_drivers(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
+    """A ranked list of drivers (``put``), where a token whose mean is exactly 0 drives nothing: the unit was never active
+    after it (a zeroed neuron, its weights all 0, as 54,257 of Qwen3.5-35B-A3B's 131,072 layer-0 expert neurons are; an
+    expert, or an expert's neuron, that none of its documents' tokens were routed to)."""
+    none = val == 0
+    put(cols, name, ids.masked_fill(none, -1), val.masked_fill(none, float("nan")))
+
+
 def documents(dev) -> torch.Tensor:
     """``[8, AT + 1 + AFTER]``: the documents the tokens go into, up to the last position read."""
     tok = tokenizer()
@@ -303,7 +311,7 @@ def main() -> None:
     for l in layers:
         cols = neuron_keys(l, f)
         for key, name in (("at", "drivers"), ("sum", "drivers_sum")):
-            put(cols, name, torch.cat([best_ids[key][nl[l], p] for p in range(P)]).cpu(),
+            put_drivers(cols, name, torch.cat([best_ids[key][nl[l], p] for p in range(P)]).cpu(),
                 torch.cat([best[key][nl[l], p] for p in range(P)]).cpu())  # times the pole's sign, as top_val
         write(cols, neuron_table("drivers", l))
     if not heads:
@@ -313,17 +321,17 @@ def main() -> None:
         w = attn_neurons.width(MODEL, l)
         cols = neuron_keys(l, w, site="attn")
         for key, name in (("a_at", "drivers"), ("a_sum", "drivers_sum")):
-            put(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
+            put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
                 torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
         write(cols, neuron_table("drivers", l, site="attn"))
     cols = head_keys()
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
-        put(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
+        put_drivers(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
     write_heads(cols, head_table("drivers"))
     if xl:
         cols = expert_keys(list(xl), E)
         for key, name in (("x_out", "drivers"), ("x_route", "routes")):
-            put(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
+            put_drivers(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
         write(cols, expert_table("drivers"))
     print(f"{time.strftime('%H:%M:%S')} drivers written, {time.time() - t0:.0f}s", flush=True)
 
