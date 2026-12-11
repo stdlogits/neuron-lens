@@ -535,5 +535,36 @@
     "last": 29
    }
   ]
+ },
+ "olmo-hybrid-instruct-dpo-7b": {
+  "plan": {
+   "layers": 32,
+   "s_last": 7,
+   "assoc_last": 25,
+   "write_edge": 8,
+   "late": 22,
+   "heads_early": 3,
+   "heads_late": 23,
+   "s_read": "read_S_z",
+   "heads_early_read": "ov_S",
+   "attn_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 7
+   },
+   {
+    "role": "association",
+    "first": 8,
+    "last": 21
+   },
+   {
+    "role": "motor",
+    "first": 22,
+    "last": 31
+   }
+  ]
  }
 }

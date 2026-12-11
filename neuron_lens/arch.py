@@ -436,7 +436,7 @@ class Plan:
     were rated as Qwen3.5's were (a size between two rated ones of its depth takes their input edges) and take their
     next-word edges from their census; their steering follows ``write_R`` at every depth (median r 0.54 and up), so they
     have no write edge, but for the 2.7B's L0 (0.27), and their heads, gated, take Qwen3.5's head edges at the same
-    relative depth.
+    relative depth. Olmo Hybrid's Instruct DPO, the checkpoint labelled, was rated and edged in the same way.
     Attention neurons (§31) take an input edge of their own for both their reads, rated the same way
     (``checks/depth_reads.py --site attn``): the value's and the gate's S read through ``attn_s_last``, the neurons'
     ``s_last`` unless their rating puts it elsewhere (Qwen3.5-0.8B's and 2B's agree with their neurons', the 4B's comes
@@ -549,6 +549,18 @@ PLANS = {
     # the neurons' edge, and the value's S read is shown beside its R read from L18
     "olmicro-2.7b-base": Plan(30, s_last=12, assoc_last=29, write_edge=1, late=18, heads_early=3, heads_late=21,
                               attn_s_last=17),
+    "olmo-hybrid-instruct-dpo-7b": Plan(32, s_last=7, assoc_last=25, write_edge=8, late=22, heads_early=3, heads_late=23,
+                                        s_read="read_S_z"),
+    # rated (Claude and Gemini, 15 layers over two rounds, Pearson 0.84): the S read the more coherent through L7
+    # (read_S_z 0.75-1.44, read_S 0.69-1.06, read_R 0.00-0.88), read_R from L8 (0.62 against 0.25-0.44); read_S_z ahead
+    # of read_S or level at every layer rated through L7 (0.96 against 0.81 on average, agreeing with the contexts for
+    # 58% of poles against 51%) and as literal by eye (lectures×4, ENT×9, satisfaction), so the cards show it, as
+    # Qwen3-4B's do. Every read fades at L10-L14 (0.00-0.38). read_R agrees with the contexts for 0-62% of poles
+    # through L25 and 75% at L27. write_R over 10% from L22 (0.07 at L21, 0.15 at L22); steering's median r passes 0.4
+    # at L8 (0.09-0.28 at L0-L7) and dips at each softmax-attention layer. Its heads take Qwen3.5's 32-layer head edges
+    # (its DeltaNet heads are gated). Attention neurons (its DeltaNet layers', 13 layers, Pearson 0.86): value_S and
+    # gate_S ahead through L6 (value 0.56-1.19 against 0.06-0.50, gate 0.56-0.94 against 0.00-0.50), value_R and gate_R
+    # from L8 (0.62-0.94 against 0.25-0.56): the neurons' edge (L7 is a softmax-attention layer)
 }
 ROLES = ("sensory", "association", "workspace", "motor")
 
