@@ -180,6 +180,26 @@ the depth away.
   32B L32-L55 copy L8-L31): the 14B's L0-L7, its L8-L31 twice and its L32-L39 make the 32B's 64 layers. The copy that
   sits at its origin's relative depth (14B L31, 78% of the way up, at 32B L55, 86%) kept closer to it than the copy at
   32B L31 (48%).
+- **Both mixtures of experts are grown in depth** (`checks/depth_copies.py`, weights only). Each pair of a model's layers
+  is compared on 4M sampled entries of each weight (the experts' down, gate and up projections, the shared expert's down,
+  the mixer's output projection); a copied block shows as pairs `(i, i + k)` far above the rest, whose experts' down
+  weights stay under 0.006. Qwen3-30B-A3B's L6-L17 recur twice, expert for expert: at L18-L29 (down weights 0.24-0.30)
+  and at L30-L41 (0.08-0.24), with L18-L29 against L30-L41 at 0.12-0.34 and the attention's output projections pairing
+  too (0.19-0.68). That is a 24-layer parent's L0-L5, its L6-L17 three times and its L18-L23. Qwen3.5-35B-A3B's L8-L19
+  recur once, at L20-L31 (down 0.09-0.17, the shared expert's 0.24-0.39, the mixers' 0.23-0.42): the 32B's recipe from
+  the same layer, a 28-layer parent's L0-L7, its L8-L19 twice and its L20-L27; a block of 12 keeps the 3:1 DeltaNet
+  period of 4. Neuron by neuron the copies drifted far apart: same-index neurons' gate rows, up rows and down columns
+  have median cosines of 0.07-0.34 in the 30B and 0.08-0.17 in the 35B, at most 5.5% past 0.5, against 0.05-0.07 for
+  the 99th percentile with one layer's neurons shuffled; the 32B's L55 kept 0.68-0.75 to the 14B's L31. In the 30B the
+  two later copies are the closest at the block's start (L18 against L30: down 0.33) and the furthest apart at its end
+  (L29 against L41: 0.12). Qwen's Qwen3 report describes neither growth.
+- **Dead neurons date the 35B's copy.** 59,093 of its 5,242,880 expert neurons are dead (54,257 of L0's 131,072; L1
+  2,153, L2 952, L3 370, then 0-254 a layer; no expert wholly, none of the shared experts' down columns): their gate
+  rows, up rows and down columns are all under 1e-30 in magnitude, near 1e-37, where the weakest live neuron's largest
+  weight is 0.002. Products of weights that small underflow, so such a neuron gets no gradient and AdamW's step on it is
+  0: weight decay only shrinks it, and a dead neuron stays dead. Within each copied pair the dead masks are identical
+  neuron for neuron (24 at L8 and L20, 212 at L11 and L23, 35 at L17 and L29, ...), and no neuron died in one copy only:
+  they died before the copy, and both copies inherited them. The 30B has none.
 - **Qwen3.5 repeats the pattern** (`checks/lineage.py --parts coords`, weights only). Its 0.8B and 2B share 24 layers, 8
   attention heads and 16 DeltaNet value heads, and its 4B and 9B share 32 layers, 16 and 32. Each pair differs in width,
   with residuals of 1,024 against 2,048 and 2,560 against 4,096. 953 of the 0.8B's 1,024 embedding columns match distinct
@@ -205,8 +225,12 @@ from larger models in post-training; it doesn't mention pruning.
 - **Index ranges.** In these two models a range of neuron indices is a slice by activation rank, not a random sample. The
   catalog's statistics cover every neuron and its steering check samples them at random, so its tables and §19's shares
   stand; a pilot, plot or test over an index range in these models doesn't.
+- **Units across a mixture's layers.** In the copied blocks (the 30B's L6-L41, the 35B's L8-L31) a neuron or expert has
+  index-mates in the other copies, related by descent though far drifted, so two units that read alike there may share
+  an origin rather than converge.
 
-**Limits.** The parents are the released models, so the network at the cut is inferred. The activations cover 49k-196k
+**Limits.** The parents are the released models, so the network at the cut is inferred; the mixtures' parents (24 and
+28 layers) are unreleased and inferred from the copies alone. The activations cover 49k-196k
 positions of three slices (DCLM, Chinese web text, code), not chat. "Identified" means two methods agree, each over a whole
 layer, and its error rate is estimated from shuffled neurons only: a wrong parent that both writes and fires like the true
 one, such as a redundant neuron of the parent's, would pass. Where the signals don't agree, the weight match is a best
@@ -225,4 +249,6 @@ the same), and neuron-lens.com links each neuron to its counterpart.
 - What ranked the 4B's neurons at L0, L2 and L8-L11, where the order doesn't follow the 8B's activations, and what would
   identify the parents of the 0.6B's last 15% and the 4B's last layer (§20): chat documents, longer contexts, or matching
   the heads' and neurons' joint wiring.
+- Whether Qwen3-30B-A3B's three copies came at once or in two steps (its L18 is closer to its L30 than either is to its
+  L6), and whether a copy's units keep their origin's meaning (§20).
 - Whether the poles of larger models read as coherently to a rater as they pass token-level tests (§19 counts hits only).

@@ -120,8 +120,8 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
     """Each row's mean z over its usable tokens, where a token's score under a row is
     ``table[token] · vecs[row]``, z-scored per token across the rows; and the same for the rows in
     ``perm`` order, scored on each row's own tokens (the mismatched pairs)."""
-    # a zero row reads nothing (a DeltaNet channel's taps summing to zero; a zeroed neuron, 41% of
-    # Qwen3.5-35B-A3B's layer-0 expert neurons), and normalising one gives NaN, which would poison every token's moments
+    # a zero row reads nothing (a DeltaNet channel's taps summing to zero; a dead neuron, 41% of Qwen3.5-35B-A3B's
+    # layer-0 expert neurons, whose weights under 1e-30 underflow its norm), and normalising one gives NaN, which would poison every token's moments
     dev = vecs.device
     live = torch.isfinite(vecs).all(1) & (vecs.float().norm(dim=1) > 0)
     vecs = torch.where(live[:, None], vecs, 0)

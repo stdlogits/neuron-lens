@@ -244,7 +244,7 @@ def neurons(layers: list[int], dev) -> None:
         w_norm = wd.norm(dim=0).cpu()
         cos_gate_up = torch.full((f,), float("nan")) if b is None else (a * metric.vector(b, s2)).sum(1).cpu()
         cos_gate, cos_up = (x.cpu() for x in write_cosines(wd, a, b, lobe.to(dev), s2))
-        dead = torch.cat([w_norm == 0] * P)[:, None]  # a zero write
+        dead = torch.cat([w_norm == 0] * P)[:, None]  # a zero write, or a dead neuron's (weights under 1e-30: the norm underflows)
         cols["w_norm"] = pa.array(torch.cat([w_norm] * P).numpy())
         cols["cos_gate_up"] = pa.array(torch.cat([cos_gate_up] * P).numpy())
         cols["cos_write_gate"], cols["cos_write_up"] = pa.array(cos_gate.numpy()), pa.array(cos_up.numpy())

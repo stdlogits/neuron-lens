@@ -7,7 +7,7 @@ release covers six families:
 
 | family | models | lenses | catalog |
 |---|---|---|---|
-| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | [`stdlogits/rs-lenses-qwen3`](https://huggingface.co/stdlogits/rs-lenses-qwen3) | [`stdlogits/neuron-lens-qwen3`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3) |
+| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases; 30B-A3B | [`stdlogits/rs-lenses-qwen3`](https://huggingface.co/stdlogits/rs-lenses-qwen3) | [`stdlogits/neuron-lens-qwen3`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3) |
 | Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | [`stdlogits/rs-lenses-gemma-4`](https://huggingface.co/stdlogits/rs-lenses-gemma-4) | [`stdlogits/neuron-lens-gemma-4`](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4) |
 | OLMo 3 | 7B: the base, Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | [`stdlogits/rs-lenses-olmo-3`](https://huggingface.co/stdlogits/rs-lenses-olmo-3) | [`stdlogits/neuron-lens-olmo-3`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3) |
@@ -15,8 +15,7 @@ release covers six families:
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | [`stdlogits/rs-lenses-pythia`](https://huggingface.co/stdlogits/rs-lenses-pythia) | [`stdlogits/neuron-lens-pythia`](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia) |
 
 Qwen3's repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the old
-names point to every family's. Still to come: the mixture of experts Qwen3-30B-A3B, and Olmo Hybrid 7B with its
-post-training checkpoints. The lenses and the catalog are CC BY 4.0,
+names point to every family's. Still to come: Olmo Hybrid 7B with its post-training checkpoints. The lenses and the catalog are CC BY 4.0,
 this repository's pipeline MIT, and an explorer at [neuron-lens.com](https://neuron-lens.com) is also an MCP server. The
 overview and the pipeline's costs are in the [README](../README.md), the methods in [design.md](design.md), and the
 results in [findings/](findings/README.md) ("§N" refers to their sections; its index maps each to a document); the
@@ -63,7 +62,7 @@ the pipeline doesn't read yet (below).
   head and attention neuron of Qwen3 0.6B to 14B, Qwen3.5 0.8B to 9B, both Gemma 4 12B models, OLMo 3 7B Instruct and Olmicro's five sizes.
   Post-training keeps the neurons of Qwen3, Qwen3.5 and OLMo 3 but not Gemma 4's, so Qwen3's and Qwen3.5's bases and
   OLMo 3's other checkpoints take their labelled sibling's labels (the `labelled_on` column says whose), while each
-  Gemma has its own ([§32](findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)). Pythia and Qwen3.5-35B-A3B are unlabelled.
+  Gemma has its own ([§32](findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)). Pythia and the two mixtures of experts (Qwen3-30B-A3B, Qwen3.5-35B-A3B) are unlabelled.
 - **Which read to trust where.** No read works at every depth. Each model's reading plan names the most coherent read at
   each depth, which cuts its layers into bands (sensory, association, workspace, motor;
   [§8](findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)).
