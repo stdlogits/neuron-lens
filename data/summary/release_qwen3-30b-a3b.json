@@ -106,10 +106,40 @@
    6144
   ],
   [
+   "qwen3-30b-a3b-experts-drivers",
+   "qwen3-30b-a3b/experts/drivers.parquet",
+   "every expert's 64 token drivers, of its output and of its routing",
+   6144
+  ],
+  [
    "qwen3-30b-a3b-experts-reads",
    "qwen3-30b-a3b/experts/reads.parquet",
    "every expert's router row and mean map read through both lenses",
    6144
+  ],
+  [
+   "qwen3-30b-a3b-experts-edges",
+   "qwen3-30b-a3b/experts/edges.parquet",
+   "every expert's strongest direct weight edges into its output and router and out of its write",
+   6144
+  ],
+  [
+   "qwen3-30b-a3b-experts-firings",
+   "qwen3-30b-a3b/experts/firings.parquet",
+   "what the residual holds, what the MLP layer and the expert write and what the model predicts at every expert's top firings",
+   6144
+  ],
+  [
+   "qwen3-30b-a3b-experts-sources",
+   "qwen3-30b-a3b/experts/sources.parquet",
+   "what drives every expert when it fires, through its output and its router, and the poles that fire with it",
+   6144
+  ],
+  [
+   "qwen3-30b-a3b-tokens-reads",
+   "qwen3-30b-a3b/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   103830
   ]
  ],
  "docs": 63990,
@@ -117,5 +147,6 @@
  "held": {
   "lenses": true,
   "catalog": true
- }
+ },
+ "kept": 103830
 }

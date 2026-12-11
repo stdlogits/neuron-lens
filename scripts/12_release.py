@@ -1358,8 +1358,13 @@ def conventions_text(fam: str, f: dict) -> str:
            "within this corpus. A write read is the pole's average push, which steering shows; before the motor band, what "
            "one firing does depends on its context (§4)."]
     if sparse(f):
+        grown = {"qwen3": "Qwen3-30B-A3B's L6-L17 recur at L18-L29 and L30-L41",
+                 "qwen3.5": "Qwen3.5-35B-A3B's L8-L19 recur at L20-L31"}[fam]
         out.append("- **Experts.** In a sparse layer, neuron `e·I + i` is neuron `i` of expert `e` (`I` its width; a shared "
-                   "expert last), and its activation includes the routing weight.")
+                   f"expert last), and its activation includes the routing weight. {grown}, expert for expert and neuron "
+                   "for neuron, far drifted: the model was grown in depth (§20)."
+                   + (" 59,093 of its expert neurons (54,257 at L0) are dead, their gate row, up row and down column all "
+                      "under 1e-30: they never fire, and their token lists are empty." if fam == "qwen3.5" else ""))
     if fam in DELTANET:
         out.append(f"- **{TITLE[fam]}.** A Gated DeltaNet layer's heads are its value heads; a layer's heads are numbered "
                    "within it, and the head tables list the heads that exist. An attention neuron `n = h · d_head + c` is "

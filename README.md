@@ -30,7 +30,7 @@ automatically, read a direction from the weights without running the model, or r
   [Olmicro](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro) and
   [Pythia](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia). Every neuron's and head's reads, activation
   statistics and token drivers; what the residual holds where each unit fires, what drives it and how units are wired;
-  every kept token read end to end; Qwen3.5's and Olmicro's attention neurons; the 35B-A3B's experts; and labels in words.
+  every kept token read end to end; Qwen3.5's and Olmicro's attention neurons; the experts of the 30B-A3B and 35B-A3B; and labels in words.
 - Qwen3's two repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the
   old names point to every family's. The 2.x release, every family's, is tagged `v2` in Qwen3's two repos (`revision="v2"`).
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
@@ -39,15 +39,14 @@ automatically, read a direction from the weights without running the model, or r
 
 | family | models in this release | labels |
 |---|---|---|
-| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases | every pole and head of the post-trained models; each base takes its sibling's |
+| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases; 30B-A3B | every pole and head of the post-trained models; each base takes its sibling's; none for the 30B-A3B |
 | Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | every pole, head and attention neuron of the post-trained models; each base takes its sibling's; none for the 35B-A3B |
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every pole, head and attention neuron |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
-The labels are Claude Haiku 5.5's. Still to come: the mixture of experts Qwen3-30B-A3B, and Olmo Hybrid 7B with its
-post-training checkpoints.
+The labels are Claude Haiku 5.5's. Still to come: Olmo Hybrid 7B with its post-training checkpoints.
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
@@ -520,7 +519,7 @@ repositories, under the same section numbers:
 ### Limits
 
 - Two models read in depth, the rest through the same stages; labels for the models in the table above, Pythia and
-  Qwen3.5-35B-A3B unlabelled. One lens corpus for text (English-heavy web text), COCO photos and ESC-50 sounds for Gemma 4's media
+  the two mixtures of experts (Qwen3-30B-A3B, Qwen3.5-35B-A3B) unlabelled. One lens corpus for text (English-heavy web text), COCO photos and ESC-50 sounds for Gemma 4's media
   lenses; lenses averaged over 128-token documents, which a lens depends on (finding 33).
 - The R-lens ends at the penultimate layer, so the last block's units read with the logit lens (finding 30).
 - Activations are bf16 passes over documents of up to 256 tokens; the exact drivers match an fp32 rerun through L9 on

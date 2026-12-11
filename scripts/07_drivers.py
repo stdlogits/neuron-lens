@@ -69,7 +69,7 @@ AT, AFTER = 24, 16
 
 def put_drivers(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
     """A ranked list of drivers (``put``), where a token whose mean is exactly 0 drives nothing: the unit was never active
-    after it (a zeroed neuron, its weights all 0, as 54,257 of Qwen3.5-35B-A3B's 131,072 layer-0 expert neurons are; an
+    after it (a dead neuron, its weights all under 1e-30, as 54,257 of Qwen3.5-35B-A3B's 131,072 layer-0 expert neurons are; an
     expert, or an expert's neuron, that none of its documents' tokens were routed to)."""
     none = val == 0
     put(cols, name, ids.masked_fill(none, -1), val.masked_fill(none, float("nan")))
