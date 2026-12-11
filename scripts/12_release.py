@@ -1782,8 +1782,7 @@ no reading plan yet, so its units have no labels.
         return f"""
 ## The suite
 
-Olmicro's base models from {sizes[0]} to {sizes[-1]}, catalogued alike. The family has no reading plan yet, so its units
-have no labels.
+Olmicro's base models from {sizes[0]} to {sizes[-1]}, catalogued and labelled alike, each size from its own cards.
 """
     return ""
 
