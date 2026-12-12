@@ -180,7 +180,7 @@ Fused projections and CUDA graphs gave nothing more.
 - **Scale:** the same documents, `02_fit.py --lens scale` (forward passes only, a minute or two on an M5 Max): the
   residual's per-coordinate σ at every norm's input, the metric that turns a covector into a vector (Reading
   neurons); split-half 0.01-0.04.
-- **For comparison:** an R-lens fitted on 500 UltraChat conversations (`data/lenses/chat`, §1), and,
+- **For comparison:** an R-lens fitted on 500 UltraChat conversations (findings §1), and,
   in `checks/lens_compare.py`, the logit lens and Neuronpedia's J-lens. Borrowed lenses stay in checks;
   the catalog ships only the lenses of record.
 
