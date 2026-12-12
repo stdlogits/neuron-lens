@@ -7,14 +7,14 @@
  "heads": 30,
  "lenses": {
   "text": {
-   "R_docs": 1000,
-   "R": "0.00-0.07",
-   "R_mid": "0.00-0.07",
-   "R_target": 30,
    "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
    "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
    "rows_sha": "5dc00a9f2a45c6f7",
    "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.00-0.07",
+   "R_mid": "0.00-0.07",
+   "R_target": 30,
    "S_docs": 1000,
    "S_mid": "0.00-0.07",
    "S_out": "0.00-0.07"
@@ -23,5 +23,146 @@
  "scale": {
   "docs": 1000,
   "split": "0.01-0.01"
+ },
+ "configs": [
+  [
+   "olmo-hybrid-think-sft-7b-neurons-acts",
+   "olmo-hybrid-think-sft-7b/neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   704512
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-neurons-drivers",
+   "olmo-hybrid-think-sft-7b/neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   704512
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-neurons-reads",
+   "olmo-hybrid-think-sft-7b/neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   704512
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-neurons-labels",
+   "olmo-hybrid-think-sft-7b/neurons/labels/*.parquet",
+   "every pole's labels, by Claude Haiku 5.5",
+   704512
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-neurons-edges",
+   "olmo-hybrid-think-sft-7b/neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   704512
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-neurons-firings",
+   "olmo-hybrid-think-sft-7b/neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   704512
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-neurons-sources",
+   "olmo-hybrid-think-sft-7b/neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   682496
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-acts",
+   "olmo-hybrid-think-sft-7b/attn_neurons/acts/*.parquet",
+   "every attention neuron pole's activation statistics, gate and top firings",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-drivers",
+   "olmo-hybrid-think-sft-7b/attn_neurons/drivers/*.parquet",
+   "every attention neuron pole's 64 token drivers in real contexts",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-reads",
+   "olmo-hybrid-think-sft-7b/attn_neurons/reads/*.parquet",
+   "every attention neuron pole's value, gate and write read through both lenses",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-firings",
+   "olmo-hybrid-think-sft-7b/attn_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-sources",
+   "olmo-hybrid-think-sft-7b/attn_neurons/sources/*.parquet",
+   "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-edges",
+   "olmo-hybrid-think-sft-7b/attn_neurons/edges/*.parquet",
+   "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-attn-neurons-labels",
+   "olmo-hybrid-think-sft-7b/attn_neurons/labels/*.parquet",
+   "every attention neuron pole's labels, by Claude Haiku 5.5",
+   276480
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-acts",
+   "olmo-hybrid-think-sft-7b/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-drivers",
+   "olmo-hybrid-think-sft-7b/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-reads",
+   "olmo-hybrid-think-sft-7b/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-labels",
+   "olmo-hybrid-think-sft-7b/heads/labels.parquet",
+   "every head's labels, by Claude Haiku 5.5",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-edges",
+   "olmo-hybrid-think-sft-7b/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-firings",
+   "olmo-hybrid-think-sft-7b/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-heads-sources",
+   "olmo-hybrid-think-sft-7b/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   960
+  ],
+  [
+   "olmo-hybrid-think-sft-7b-tokens-reads",
+   "olmo-hybrid-think-sft-7b/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   84450
+  ]
+ ],
+ "docs": 63990,
+ "positions": 15458844,
+ "kept": 84450,
+ "held": {
+  "lenses": true,
+  "catalog": true
  }
 }
