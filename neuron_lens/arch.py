@@ -70,11 +70,8 @@ def stem(model_id: str) -> str:
 
 FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia")  # the release's repos, one per family
 REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the release's names: a family's repos add "-<family>";
-# these two, the 2.x release's names, are cards pointing to them (12_release.py --stubs)
-# The 2.x release, every family's, in the history of Qwen3's repos (``homes``), which were REPO and DATASET until 3.0
-# renamed them: the lens repo's and the dataset's last revisions before 3.0 replaced them (the whole-model R-lens, ``hub``
-# in ``lens_means``; the 2.x labels, ``checks/relabel_check.py``), tagged ``v2`` in both.
-RELEASE_2X, CATALOG_2X = "02b456f384469d61b35de4ec7cb987295f41b0c1", "0eba64fbe5a2b6948ccca662aca284cfeee04627"
+# these two, the 2.x release's names, are cards pointing to them (12_release.py --stubs). The 2.x release is no longer
+# hosted: each repo keeps only its current release.
 
 
 def homes(model_id: str) -> tuple[str, str, str | None]:
@@ -336,8 +333,7 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
     """``K_out``, ``K_mid`` (``[L, d, d_in]``: embeddings, or for the image and audio S-lenses
     ``basis`` directions, to each layer's output and MLP input), ``J_out`` (``[L − 1, d, d]``, each
     layer's output below the last) and ``J_mid`` (``[L, d, d]``). From the fit files when given and present, else from
-    the Hub: a fit ``hub`` from the 2.x release (``RELEASE_2X``, the whole-model R-lens), any other R-lens and the S-lens
-    from the model's home (``homes``: the penultimate R-lens of record; an error until its lenses are there); ``sub``: ""
+    the Hub, from the model's home (``homes``: the penultimate R-lens of record; an error until its lenses are there); ``sub``: ""
     (text), "image/" or "audio/" (released media lenses)."""
     fit = {"K": s_fit, "J": r_fit}
     out = {}
@@ -352,8 +348,7 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
     files = {"K_out": "s-lens/out.pt", "K_mid": "s-lens/mid.pt", "J_out": "r-lens/lens.pt", "J_mid": "r-lens/mid.pt"}
     n = text_config(model_id).num_hidden_layers
     for k in (k for k in parts if k not in out):
-        repo, _, rev = (homes("Qwen/Qwen3-8B")[0], None, RELEASE_2X) if k[0] == "J" and r_fit == "hub" else homes(model_id)
-        x = torch.load(hf_hub_download(repo, f"{stem(model_id)}/{sub}{files[k]}", revision=rev),
+        x = torch.load(hf_hub_download(homes(model_id)[0], f"{stem(model_id)}/{sub}{files[k]}"),
                        weights_only=True, map_location="cpu", mmap=True)
         m = x["K" if k.startswith("K") else "J"]
         out[k] = torch.stack([m[l].float() for l in range(n - 1 if k == "J_out" else n)])
@@ -772,10 +767,9 @@ def cap(model_id: str, logits: torch.Tensor) -> torch.Tensor:
 
 def lens(model_id: str, kind: str, fit: str | None):
     """A lens mean by layer, indexable by layer: ``kind`` ``R_out``, ``R_mid``, ``S_out`` or
-    ``S_mid``, from the fit ``data/fits/<fit>.pt`` or, for ``home``/``None``, the Hub's lens of record (``lens_means``),
-    for ``hub`` the 2.x release."""
+    ``S_mid``, from the fit ``data/fits/<fit>.pt`` or, for ``home``/``None``, the Hub's lens of record (``lens_means``)."""
     lens_kind = {"R_out": "J_out", "R_mid": "J_mid", "S_out": "K_out", "S_mid": "K_mid"}[kind]
-    if fit and fit not in ("home", "hub"):
+    if fit and fit != "home":
         from neuron_lens.lenses import load_fits, means
         metas, acc = load_fits([FITS / f"{fit}.pt"], kind[0], model_id)
         return means(acc, metas[0], kind[2:])
@@ -786,7 +780,7 @@ def fits(model_id: str) -> tuple[str, str]:
     """``(R fit, S fit)`` of record: each lens's DCLM fit file in ``data/fits/`` (``02_fit.py``; the R-lens's ends at
     the penultimate layer, ``L<n−1>``), else, where it is not on this machine, the lens of record on the Hub (``home``:
     ``lens_means``), each lens on its own (a box that refits one lens reads the other from the Hub).
-    ``NEURON_LENS_FITS`` (``<R fit>,<S fit>``, either ``home``, or ``hub`` for the 2.x release) sets them instead, to
+    ``NEURON_LENS_FITS`` (``<R fit>,<S fit>``, either ``home`` or a fit's stem) sets them instead, to
     run a stage with other lenses."""
     if os.environ.get("NEURON_LENS_FITS"):
         return tuple(os.environ["NEURON_LENS_FITS"].split(","))

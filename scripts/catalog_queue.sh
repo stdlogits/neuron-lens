@@ -27,7 +27,7 @@
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
 # resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
 # (13, 14), which need about 220 GB of RAM. UPLOAD=1 sends each model's files to its 3.0 home (12_release.py's homes:
-# its family's repos, or for Qwen3 a branch of the 2.x repos) in the background, one upload at a time: its lenses after
+# its family's repos) in the background, one upload at a time: its lenses after
 # its fit, each table after its stage, and at the end its whole catalog (for a family other than Qwen3, the released
 # tables it fetched too). DROP=1 deletes the model's weights after its stages, and after that last upload its catalog,
 # states and causal sample here. FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints (the
@@ -69,7 +69,7 @@ up() {  # up <stage> <model> <12_release.py's flags>: in the background, after a
 }
 stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 # the released catalog's tables that no lens touches, its causal sample and token counts, where this machine lacks them
-fetch() {  # fetch <model>; prints "released" when the Hub holds the model's catalog (its 3.0 home's, else 2.x's)
+fetch() {  # fetch <model>; prints "released" when the Hub holds the model's catalog (its home's)
     local m="$1" s
     s="$(stem "$1")"
     python - "$m" "$s" <<'EOF'

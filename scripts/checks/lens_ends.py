@@ -15,12 +15,12 @@ through the last block's averaged map).
 - ``han --roots <a>,<b>``: the share of Han characters in the top 16 of each R read in two catalogs' ``neurons/reads``
   tables (each root a data directory), by layer, against their share of the kept tokens.
 
-``--whole`` names the whole-model R-lens (default ``hub``, the 2.x release's, which no machine keeps as a fit any more;
-or a fit, ``data/fits/<stem>.pt``) and ``--pen`` the penultimate one (default the lens of record, ``arch.fits``). ``distance`` and ``han`` write
+``--whole`` names the whole-model R-lens, a fit (``data/fits/<stem>.pt``; ``02_fit.py --layers <n>``), which
+``distance`` and ``run`` need (the 2.x release's, which these runs read, is no longer hosted), and ``--pen`` the penultimate one (default the lens of record, ``arch.fits``). ``distance`` and ``han`` write
 ``data/summary/lens_ends_<model>.{json,log}`` (each part its own keys).
 
-    python scripts/checks/lens_ends.py distance
-    NEURON_LENS_DATA=<dir> NEURON_LENS_FITS=composite,hub python scripts/checks/lens_ends.py run scripts/08_reads.py --parts neurons
+    python scripts/checks/lens_ends.py distance --whole <stem>
+    NEURON_LENS_DATA=<dir> NEURON_LENS_FITS=composite,home python scripts/checks/lens_ends.py run scripts/08_reads.py --parts neurons
     python scripts/checks/lens_ends.py han --roots <whole-lens data dir>,<penultimate data dir>
 """
 import argparse
@@ -46,8 +46,9 @@ READS = ("write_R", "write_R_z", "read_R", "read_R_z")
 
 
 def fits(args) -> tuple[str, str]:
-    return (args.whole or "hub",
-            args.pen or arch.fits(MODEL)[0])
+    if not args.whole and args.part != "han":
+        raise SystemExit("--whole: the whole-model R-lens's fit stem (02_fit.py --layers <n>)")
+    return args.whole, args.pen or arch.fits(MODEL)[0]
 
 
 def composite(whole: str, pen: str) -> dict[str, torch.Tensor]:
@@ -123,7 +124,7 @@ def run(whole: str, pen: str, argv: list[str]) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("part", choices=("distance", "run", "han"))
-    ap.add_argument("--whole", default=None, help="the whole-model R-lens: hub (default, the 2.x release) or a fit's stem")
+    ap.add_argument("--whole", default=None, help="the whole-model R-lens's fit stem (distance, run)")
     ap.add_argument("--pen", default=None, help="the penultimate R fit (default the lens of record)")
     ap.add_argument("--roots", default=None, help="han: two data directories, comma-separated")
     args, rest = ap.parse_known_args()
