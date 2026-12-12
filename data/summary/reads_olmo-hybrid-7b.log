@@ -1,0 +1,10 @@
+head reads, allenai/Olmo-Hybrid-7B: 960 heads in 32 layers, 84443 tokens; QK statistics over 63990 documents, 56483 tokens seen 10+ times as keys
+
+qk_self_S against duplicate-token heads (duplicate > 0.3, 9 heads): AUROC 0.99, Spearman with the duplicate score +0.22; qk_self_R 0.97 (from L1)
+
+by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
+  L0-7: ctx +0.10/+0.08 (0.25/0.17)  align +0.042/+0.023 (+ 0.03/0.02, − 0.00/0.00)  copy R +0.33 S +0.69  self S +0.60 R +0.02
+  L8-15: ctx +0.00/-0.01 (0.05/0.00)  align +0.018/+0.007 (+ 0.01/0.00, − 0.00/0.00)  copy R +0.10 S +0.29  self S +0.37 R +0.02
+  L16-23: ctx -0.02/-0.03 (0.05/0.01)  align +0.023/+0.007 (+ 0.05/0.00, − 0.01/0.01)  copy R +0.10 S +0.23  self S +0.88 R +0.04
+  L24-31: ctx +0.00/-0.04 (0.09/0.00)  align +0.021/+0.001 (+ 0.05/0.00, − 0.02/0.00)  copy R +0.11 S +0.22  self S +1.01 R +0.03
+  L0-31: ctx +0.02/+0.00 (0.11/0.05)  align +0.026/+0.009 (+ 0.03/0.01, − 0.01/0.01)  copy R +0.14 S +0.43  self S +0.71 R +0.03
