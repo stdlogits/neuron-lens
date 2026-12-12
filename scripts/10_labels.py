@@ -754,12 +754,17 @@ OLMO_3 = tuple(f"allenai/Olmo-3-{s}" for s in ("1025-7B", "7B-Instruct-SFT", "7B
                                                 "7B-Think"))
 
 
+OLMO_HYBRID = tuple(f"allenai/Olmo-Hybrid-{s}7B" for s in ("", "Instruct-SFT-", "Think-SFT-"))
+
+
 def sibling(model_id: str) -> str | None:
-    """The labelled model whose labels this one takes (``inherit``): a base model's post-trained sibling, and for OLMo
-    3's base and the other checkpoints of its two post-training lines, the Instruct. Gemma 4 12B's base has none: its
-    IT's neurons don't track it (findings §32), so each is labelled on its own."""
+    """The labelled model whose labels this one takes (``inherit``): a base model's post-trained sibling, for OLMo
+    3's base and the other checkpoints of its two post-training lines the Instruct, and for Olmo Hybrid's the Instruct
+    DPO. Gemma 4 12B's base has none: its IT's neurons don't track it (findings §32), so each is labelled on its own."""
     if model_id in OLMO_3:
         return "allenai/Olmo-3-7B-Instruct"
+    if model_id in OLMO_HYBRID:
+        return "allenai/Olmo-Hybrid-Instruct-DPO-7B"
     return model_id.removesuffix("-Base") if model_id.endswith("-Base") else None
 
 
@@ -778,6 +783,7 @@ def inherit(args) -> None:
     and a neuron's activations track its sibling's (Pearson r by layer, median over neurons: 0.81-0.98 for Qwen3's 1.7B
     and 8B bases, 0.90-0.98 for Qwen3.5's 2B base, 0.56-0.93 for OLMo 3's base against its Instruct, 0.75-0.98 for the
     Think line's checkpoints and 0.96-1.00 for the Instruct line's: findings §32), so the sibling's labels describe it.
+    Olmo Hybrid's checkpoints take its Instruct DPO's unmeasured, on OLMo 3's and Qwen3.5's numbers.
     ``labelled_on`` names the sibling.
     The sibling's tables must be in its local catalog (its ``shards``); this model's unit lists are read from its local
     catalog, else from its home on the Hub (the key columns alone)."""

@@ -1,0 +1,18 @@
+direct weight edges, allenai/Olmo-Hybrid-7B: top 64 in and out per pole by |push| among |cos| >= 5.0/sqrt(d) = 0.081; residual RMS at the MLP input L0 0.1, L4 0.1, L8 0.1, L12 0.1, L16 0.2, L20 0.4, L24 0.7, L28 1.1, L31 1.5
+
+band     prev  rotated  edged  top|cos|  top push  in-edges  gap1  gap  pos   hubs | out-edged  out-edges  out gap
+  (prev, rotated: median of each pole's largest |cos| with the layer before's writes, and with them rotated at random; edged: share of poles with an in-edge; top |cos|, top push: medians of the strongest in-edge's; in-edges: median count above the floor, of k; gap1: share of strongest in-edges from the layer before; gap: median layer gap; pos: share of strongest in-edges that drive the pole; hubs: share of the band's in-list entries held by the 1% most-listed sources; out-: the same for out-lists)
+L0-7     0.104    0.065   0.76     0.097     1.337         6  0.58    1  0.76  0.17 |      0.91         15        2
+L8-15    0.127    0.064   0.96     0.104     0.911        60  0.37    2  0.68  0.10 |      0.99         64        2
+L16-23   0.103    0.065   0.88     0.102     0.667        32  0.45    2  0.72  0.12 |      0.84         19        2
+L24-31   0.067    0.065   0.52     0.092     0.571         2  0.23    4  0.63  0.28 |      0.34          0        3
+L0-31    0.099    0.064   0.78     0.100     0.861        12  0.42    2  0.70  0.12 |      0.77         15        2
+
+head weight edges (tail-matched floor): edged  median-edges  top-cos  top-push
+  attn_to_mlp          1.00            64   0.0837     2.604
+  mlp_to_attn_v        0.97            64   0.0386     1.446
+  mlp_to_attn_q        0.97            64   0.0361     1.393
+  mlp_to_attn_k        0.97            64   0.0351     1.701
+  attn_to_attn_v       0.97            64   0.0303     0.960
+  attn_to_attn_q       0.97            64   0.0364     1.140
+  attn_to_attn_k       0.97            64   0.0354     1.066

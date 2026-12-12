@@ -786,8 +786,8 @@ ones), OLMoE and Olmo Hybrid against brute-force Jacobians and `tests/test_olmic
 lenses are released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its
 checkpoints ([relict-experiment](https://github.com/stdlogits/relict-experiment)). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
 each with its two Hub repos). Olmicro's five sizes are released, lenses and catalog (split-half 0.00-0.06 for both
-lenses, 0.01-0.02 for the scale), and so are Olmo Hybrid's base, Instruct-SFT and Instruct-DPO (0.00-0.08, 0.01),
-with Think-SFT to come.
+lenses, 0.01-0.02 for the scale), and so are Olmo Hybrid's four checkpoints (0.00-0.08, 0.01), labelled through
+Instruct-DPO's reading plan, whose labels the other three take.
 
 - **Norms on the outputs.** OLMo 2 and 3 norm only their sublayers' outputs (`h + norm(attn(h))`), so each sublayer
   reads the residual itself, the third layout `anatomy.parts` knows, and `post_attention_layernorm` is the attention

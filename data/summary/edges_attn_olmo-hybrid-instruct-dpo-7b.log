@@ -1,0 +1,6 @@
+attention neuron edges, allenai/Olmo-Hybrid-Instruct-DPO-7B: share of attention neuron poles with an edge, median top |cos|
+  mlp_to_attn_v    0.86   0.124
+  mlp_to_attn_g    0.86   0.110
+  attn_to_attn_v   0.82   0.128
+  attn_to_attn_g   0.84   0.112
+  attn_to_mlp      0.95   0.161

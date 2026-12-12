@@ -102,7 +102,7 @@ FAMILY_MODELS = {
     "pythia": PYTHIA,
 }
 # Models still being run whose family is already public: its cards name them as landing until they have a record.
-COMING = {"olmo-hybrid": ("allenai/Olmo-Hybrid-Think-SFT-7B",)}
+COMING: dict[str, tuple[str, ...]] = {}
 # The model whose summaries a card quotes, in order of preference (``pick``): the family's model read in most depth.
 LEAD = {"qwen3": ("Qwen/Qwen3-8B",), "qwen3.5": ("Qwen/Qwen3.5-2B",), "gemma-4": ("google/gemma-4-12B-it", "google/gemma-4-12B"),
         "olmo-3": ("allenai/Olmo-3-1025-7B",), "olmo-hybrid": ("allenai/Olmo-Hybrid-7B",),
@@ -1417,7 +1417,9 @@ def labels_text(fam: str, f: dict) -> str:
                        "0.56-0.93 by layer in the base, 0.75-0.98 in the Think line and 0.96-1.00 in the Instruct line, "
                        "findings §32)",
              "olmicro": "the model itself (the five are base models, each labelled from its own cards)",
-             "olmo-hybrid": "Instruct DPO, labelled from its own cards"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
+             "olmo-hybrid": "Instruct DPO, for itself and for the other three, which take its labels row for row "
+                            "(training keeps every unit; unlike OLMo 3's, these checkpoints' activations weren't compared "
+                            "with the labelled one's, findings §32)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
                                                  "takes row for row (post-training keeps every unit, and a base neuron's "
                                                  "activations track its sibling's at Pearson r 0.8-0.98 by layer in "
                                                  "Qwen3-1.7B, findings §32)")
@@ -1778,7 +1780,7 @@ which §25 reads, are not released here.
 
 The base model and three post-trained checkpoints (Instruct SFT and DPO, Think SFT) are catalogued alike, each through
 its own lenses. Post-training keeps a neuron's index, so a unit can be followed from the base by its key. Instruct DPO
-is labelled from its own cards; the other checkpoints take its labels where their units track its own (findings §32).
+is labelled from its own cards, and the other three take its labels row for row.
 """
     if fam == "olmicro":
         sizes = [name(m).removeprefix("olmicro-").removesuffix("-base").upper() for m in f]

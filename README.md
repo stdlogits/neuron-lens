@@ -44,11 +44,10 @@ automatically, read a direction from the weights without running the model, or r
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every pole, head and attention neuron |
-| Olmo Hybrid | 7B: the base, Instruct-SFT, Instruct-DPO; Think-SFT to come | Instruct-DPO's: every pole, head and attention neuron |
+| Olmo Hybrid | 7B: the base ([Olmo-Hybrid-7B](https://huggingface.co/allenai/Olmo-Hybrid-7B)), Instruct-SFT, Instruct-DPO, Think-SFT | Instruct-DPO's, which the others take |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
-The labels are Claude Haiku 5.5's. Olmo Hybrid's Think-SFT is still to come, and whether its other checkpoints take
-Instruct-DPO's labels waits on how closely their units track it (findings §32).
+The labels are Claude Haiku 5.5's.
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
