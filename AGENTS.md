@@ -15,8 +15,7 @@ from its activations over a large corpus (rate, strength, top firings), and from
 attention is gated (Qwen3.5), its output channels are units too, attention neurons, catalogued as neurons are; each kept
 token's embedding and unembedding rows are read end to end. Units with
 a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are read in
-the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmicro and Pythia run through the same stages, and
-Olmo Hybrid is supported, without released fits yet.
+the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmo Hybrid, Olmicro and Pythia run through the same stages.
 `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py` publishes the
 lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
 `stdlogits/neuron-lens-<family>`), one card per repo covering the family's models.
@@ -169,12 +168,14 @@ design.md has a section per family.
   branch as it finishes; `fit_queue.sh` fits a list of models. The box scripts' headers say how to copy results back.
 - **`12_release.py` releases a model into its family's repos** (`arch.homes`, `stdlogits/rs-lenses-<family>` and
   `stdlogits/neuron-lens-<family>`; Qwen3's were renamed at 3.0 from the 2.x release's `stdlogits/rs-lenses` and
-  `stdlogits/neuron-lens`, whose names now hold stub cards, and their history holds the 2.x release, `arch.RELEASE_2X`)
+  `stdlogits/neuron-lens`, whose names now hold stub cards; the 2.x release is no longer hosted)
   and rebuilds both family cards from every model with a
   `data/summary/release_<model>.json`. A full release deletes what this machine's catalog lacks from the model's
   folder, so `--dry-run` (the cards in `data/release/<family>/`, and the deletions listed) comes first; `--parts ""`
   builds the cards alone, and `--hub-facts` first refreshes the records' lens, scale and catalog facts from the homes, where
   the boxes send them. A catalog a box sent to a branch reaches `main` with `--from-branch`, a server-side copy. Lens-only
-  models release with `--parts lenses`.
+  models release with `--parts lenses`. The Hub keeps every file a repo's history holds, so a replaced table costs its size
+  again: `--squash` cuts a family's repos to one commit and deletes the files only their history held (then rebuild the
+  cards, which name the lens repo's revision).
 - The code and docs are MIT; the lenses and catalog are CC BY 4.0 (set in `12_release.py`'s cards). Contributions come
   as branches and pull requests.

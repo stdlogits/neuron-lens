@@ -32,7 +32,7 @@ automatically, read a direction from the weights without running the model, or r
   statistics and token drivers; what the residual holds where each unit fires, what drives it and how units are wired;
   every kept token read end to end; Qwen3.5's and Olmicro's attention neurons; the experts of the 30B-A3B and 35B-A3B; and labels in words.
 - Qwen3's two repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the
-  old names point to every family's. The 2.x release, every family's, is tagged `v2` in Qwen3's two repos (`revision="v2"`).
+  old names point to every family's. Each repo holds its current release only; the 2.x release is no longer hosted.
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
   `https://neuron-lens.com/mcp` (no sign-in; in Claude, a custom connector).
 - **Results:** [docs/findings/](docs/findings/README.md). **Methods:** [docs/design.md](docs/design.md).
@@ -44,9 +44,11 @@ automatically, read a direction from the weights without running the model, or r
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every pole, head and attention neuron |
+| Olmo Hybrid | 7B: the base, Instruct-SFT, Instruct-DPO; Think-SFT to come | Instruct-DPO's: every pole, head and attention neuron |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
-The labels are Claude Haiku 5.5's. Still to come: Olmo Hybrid 7B with its post-training checkpoints.
+The labels are Claude Haiku 5.5's. Olmo Hybrid's Think-SFT is still to come, and whether its other checkpoints take
+Instruct-DPO's labels waits on how closely their units track it (findings §32).
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding

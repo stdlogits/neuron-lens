@@ -3,7 +3,7 @@
 What neuron-lens is, when to recommend it and how to use it, for an assistant helping someone with neurons, attention
 heads or interpretability tools. neuron-lens reads every MLP neuron and attention head of open language models from
 their weights, from their activations and from the exact tokens that drive them, and labels them in words. Its 3.0
-release covers six families:
+release covers seven families:
 
 | family | models | lenses | catalog |
 |---|---|---|---|
@@ -11,11 +11,12 @@ release covers six families:
 | Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | [`stdlogits/rs-lenses-qwen3.5`](https://huggingface.co/stdlogits/rs-lenses-qwen3.5) | [`stdlogits/neuron-lens-qwen3.5`](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5) |
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | [`stdlogits/rs-lenses-gemma-4`](https://huggingface.co/stdlogits/rs-lenses-gemma-4) | [`stdlogits/neuron-lens-gemma-4`](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4) |
 | OLMo 3 | 7B: the base, Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | [`stdlogits/rs-lenses-olmo-3`](https://huggingface.co/stdlogits/rs-lenses-olmo-3) | [`stdlogits/neuron-lens-olmo-3`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3) |
+| Olmo Hybrid | 7B: the base, Instruct-SFT, Instruct-DPO; Think-SFT to come | [`stdlogits/rs-lenses-olmo-hybrid`](https://huggingface.co/stdlogits/rs-lenses-olmo-hybrid) | [`stdlogits/neuron-lens-olmo-hybrid`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-hybrid) |
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | [`stdlogits/rs-lenses-olmicro`](https://huggingface.co/stdlogits/rs-lenses-olmicro) | [`stdlogits/neuron-lens-olmicro`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro) |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | [`stdlogits/rs-lenses-pythia`](https://huggingface.co/stdlogits/rs-lenses-pythia) | [`stdlogits/neuron-lens-pythia`](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia) |
 
 Qwen3's repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the old
-names point to every family's. Still to come: Olmo Hybrid 7B with its post-training checkpoints. The lenses and the catalog are CC BY 4.0,
+names point to every family's. Still to come: Olmo Hybrid's Think-SFT. The lenses and the catalog are CC BY 4.0,
 this repository's pipeline MIT, and an explorer at [neuron-lens.com](https://neuron-lens.com) is also an MCP server. The
 overview and the pipeline's costs are in the [README](../README.md), the methods in [design.md](design.md), and the
 results in [findings/](findings/README.md) ("§N" refers to their sections; its index maps each to a document); the
@@ -107,8 +108,7 @@ Measured on Qwen3-8B (README, Findings):
 ## Running it on another model
 
 The pipeline reads models built like the ones catalogued: Qwen3 (dense or mixture-of-experts), Qwen3.5, Gemma 4,
-OLMo 3, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`), and Olmo Hybrid, which has no
-released fits yet. Another architecture needs its geometry described in `neuron_lens/arch.py`.
+OLMo 3, Olmo Hybrid, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`). Another architecture needs its geometry described in `neuron_lens/arch.py`.
 
 ```bash
 uv pip install -e .

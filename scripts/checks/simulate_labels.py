@@ -7,8 +7,8 @@ tokens, shuffled: around held-out top firings (ranks 6-24, off every card), arou
 ``act_top``, under the top regime the detection test draws from) and at random, the last two from random documents
 outside the pole's top 64. True activations come from a forward pass over each excerpt's whole document, the pole's sign
 applied and clipped at zero. The score is the correlation of simulated with true activations, over all excerpts (Bills's
-top-and-random score) and within each kind. Three labels are simulated on the same excerpts: the pole's own, its 2.x
-label (the release at ``OLD``), and another firing pole of the layer's (the control). Beside the
+top-and-random score) and within each kind. Two labels are simulated on the same excerpts: the pole's own and another
+firing pole of the layer's (the control). Beside the
 correlation, coarser reads of the same predictions: the correlation of each excerpt's predicted and true peaks (which
 excerpts fire, and how strongly, wherever in them), whether an excerpt's predicted peak ranks top or weak excerpts above
 random ones without a firing (AUROC), and how often a top excerpt's predicted peak falls within a token of the true one.
@@ -28,7 +28,6 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
-from huggingface_hub import hf_hub_download
 
 from neuron_lens import arch
 from neuron_lens.catalog import (
@@ -54,8 +53,7 @@ KINDS = ("top", "weak", "random")
 WEAK = (0.25, 0.5)  # a weak excerpt's peak, as a share of act_top (a quarter is where the catalog's rate counts a firing)
 FIRES = 0.25  # an excerpt holds a firing when its true peak passes this share of act_top
 PRICE = {"input": 1.0, "output": 5.0}  # $/MTok, Claude Sonnet 5.5's batch prices
-ARMS = ("own", "earlier", "control")
-RELEASE, OLD = arch.homes("Qwen/Qwen3-8B")[1], arch.CATALOG_2X  # Qwen3's dataset at the 2.x release (findings §13)
+ARMS = ("own", "control")
 SYSTEM = """You simulate one neuron of a language model. Given a description of where the neuron fires, predict its \
 activation at every token of some text excerpts, from 0 to 10: 0 where it is silent, 10 for its strongest typical firing. \
 A neuron is silent on most tokens, and only some excerpts hold a firing. Its activation at a token depends only on that \
@@ -176,12 +174,6 @@ def controls(poles: list[str], rng) -> dict:
     return out
 
 
-def earlier(layer: int) -> dict:
-    """The 2.x release's labels of this layer at ``OLD`` (as ``relabel_check.py --old``)."""
-    path = hf_hub_download(RELEASE, f"{NAME}/neurons/labels/L{layer:02d}.parquet", repo_type="dataset", revision=OLD)
-    return {(r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()}
-
-
 def shown(tok, e: dict) -> str:
     text = tok.decode(e["ids"]).replace("\n", "⏎")
     toks = " | ".join(f"{i} {json.dumps(tok.decode([t]).replace(chr(10), '⏎'), ensure_ascii=False)}" for i, t in enumerate(e["ids"]))
@@ -274,7 +266,6 @@ def run(args) -> None:
     poles = checked_poles()[:args.poles] if args.poles else checked_poles()
     poles = [p for p in poles if p in ex]
     pairs = controls(poles, rng)
-    old = {l: earlier(l) for l in sorted({pole_key(p)[0] for p in poles})}
     tok = tokenizer()
     order, reqs, conf = {}, [], {}
     for p in poles:
@@ -285,8 +276,7 @@ def run(args) -> None:
         rng.shuffle(o)
         order[p], conf[p] = o, own["fires_conf"]
         body = "\n\n".join(f"Excerpt {k + 1}\n{shown(tok, ex[p]['excerpts'][i])}" for k, i in enumerate(o))
-        prev = old[pole_key(p)[0]].get(pole_key(p)[1:])
-        for arm, desc in (("own", own), ("earlier", prev), ("control", ctl)):
+        for arm, desc in (("own", own), ("control", ctl)):
             if not desc or not desc["fires"]:
                 continue
             reqs.append({"custom_id": f"{arm}_{p}", "params": {
@@ -333,9 +323,8 @@ def run(args) -> None:
     stat = lambda xs: (sum(xs) / len(xs), *labels.boot(xs)) if xs else None
     vals = lambda arm, k: [v[arm][k] for v in per.values() if arm in v and not math.isnan(v[arm].get(k, math.nan))]
     summary = {arm: {k: stat(vals(arm, k)) for k in ("all", "excerpt", *KINDS, "finds_top", "finds_weak", "peak")} for arm in ARMS}
-    for arm in ("control", "earlier"):
-        both = [v for v in per.values() if "own" in v and arm in v]
-        summary[f"own_minus_{arm}"] = stat([v["own"]["all"] - v[arm]["all"] for v in both])
+    both = [v for v in per.values() if "own" in v and "control" in v]
+    summary["own_minus_control"] = stat([v["own"]["all"] - v["control"]["all"] for v in both])
     hi = [v["own"]["all"] for v in per.values() if "own" in v and v["conf"] >= 0.7]
     lo = [v["own"]["all"] for v in per.values() if "own" in v and v["conf"] < 0.4]
     summary["own_all_by_conf"] = {"0.7+": stat(hi), "under 0.4": stat(lo)}

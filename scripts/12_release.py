@@ -1,9 +1,9 @@
 """Release the lenses and the catalog on the Hugging Face Hub (pipeline stage 12), one pair of repos per model family
-(``arch.FAMILIES``: Qwen3, Qwen3.5, Gemma 4, OLMo 3, Pythia): the lenses to ``stdlogits/rs-lenses-<family>``, the catalog
+(``arch.FAMILIES``): the lenses to ``stdlogits/rs-lenses-<family>``, the catalog
 to the dataset ``stdlogits/neuron-lens-<family>``, each with one card covering the family's models, rebuilt on every run.
 ``arch.homes`` says where a model's files go: its family's repos (a new family's created private). The 2.x release's
 names, ``stdlogits/rs-lenses`` and ``stdlogits/neuron-lens``, carry stub cards pointing to each family's repos
-(``--stubs``); Qwen3's repos were renamed from them, so their history holds the 2.x release (``arch.RELEASE_2X``).
+(``--stubs``); Qwen3's repos were renamed from them. Each repo keeps one commit, its current release.
 
 **Lenses.** Per model, ``<model>/r-lens/lens.pt`` is the stacked-Jacobian dictionary of
 ``camilablank/workspace-lenses`` (``J``, ``n_prompts``, ``source_layers``, ``d_model``, ``provenance``): the R-lens of
@@ -101,6 +101,8 @@ FAMILY_MODELS = {
     "olmicro": OLMICRO,
     "pythia": PYTHIA,
 }
+# Models still being run whose family is already public: its cards name them as landing until they have a record.
+COMING = {"olmo-hybrid": ("allenai/Olmo-Hybrid-Think-SFT-7B",)}
 # The model whose summaries a card quotes, in order of preference (``pick``): the family's model read in most depth.
 LEAD = {"qwen3": ("Qwen/Qwen3-8B",), "qwen3.5": ("Qwen/Qwen3.5-2B",), "gemma-4": ("google/gemma-4-12B-it", "google/gemma-4-12B"),
         "olmo-3": ("allenai/Olmo-3-1025-7B",), "olmo-hybrid": ("allenai/Olmo-Hybrid-7B",),
@@ -1414,7 +1416,8 @@ def labels_text(fam: str, f: dict) -> str:
                        "(training keeps every unit, and a checkpoint's neuron activations track the Instruct's at a median Pearson r of "
                        "0.56-0.93 by layer in the base, 0.75-0.98 in the Think line and 0.96-1.00 in the Instruct line, "
                        "findings §32)",
-             "olmicro": "the model itself (the five are base models, each labelled from its own cards)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
+             "olmicro": "the model itself (the five are base models, each labelled from its own cards)",
+             "olmo-hybrid": "Instruct DPO, labelled from its own cards"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
                                                  "takes row for row (post-training keeps every unit, and a base neuron's "
                                                  "activations track its sibling's at Pearson r 0.8-0.98 by layer in "
                                                  "Qwen3-1.7B, findings §32)")
@@ -1774,8 +1777,8 @@ which §25 reads, are not released here.
 ## The checkpoints
 
 The base model and three post-trained checkpoints (Instruct SFT and DPO, Think SFT) are catalogued alike, each through
-its own lenses. Post-training keeps a neuron's index, so a unit can be followed from the base by its key. The family has
-no reading plan yet, so its units have no labels.
+its own lenses. Post-training keeps a neuron's index, so a unit can be followed from the base by its key. Instruct DPO
+is labelled from its own cards; the other checkpoints take its labels where their units track its own (findings §32).
 """
     if fam == "olmicro":
         sizes = [name(m).removeprefix("olmicro-").removesuffix("-base").upper() for m in f]
@@ -2044,8 +2047,7 @@ a card covering its models:
 
 A model's folder keeps its name and layout: {example} The R-lens of
 these releases ends at the penultimate layer, where the one this repo held ran through the whole model (findings §30).
-The 2.x release, every family's, stays in the history of {repo_link(public('qwen3')[dataset], dataset)}, tagged `v2`
-(revision `{(arch.CATALOG_2X if dataset else arch.RELEASE_2X)[:12]}`): `revision="v2"` loads it.
+The 2.x release is no longer hosted.
 
 Code, methods and findings are on [GitHub](https://github.com/stdlogits/neuron-lens). {CREDIT}, {date}.
 """
@@ -2129,6 +2131,28 @@ def release_stubs(dry_run: bool) -> None:
         print(f"{time.strftime('%H:%M:%S')} {repo}: stub card", flush=True)
 
 
+def squash(model: str, dry_run: bool) -> None:
+    """The model's family repos each to one commit, main as it stands, and the files only their history held deleted for
+    good: the Hub keeps every LFS file a repo's history holds, so a replaced table or lens costs its size again. Other
+    branches, tags and the dataset viewer's converted refs keep their files; a file pushed in the last day is kept too,
+    since an upload pushes its files before its commit. The catalog card names the lens repo's revision, which moves:
+    rebuild the cards after (``--parts ""``)."""
+    api, cutoff = HfApi(), time.time() - 86400
+    for repo, kind in zip(arch.homes(model)[:2], ("model", "dataset")):
+        commits = len(api.list_repo_commits(repo, repo_type=kind))
+        if commits > 1 and not dry_run:
+            api.super_squash_history(repo, repo_type=kind, commit_message="Current release (history squashed)")
+        refs = api.list_repo_refs(repo, repo_type=kind)
+        revs = [r.name for r in (*refs.branches, *refs.tags)] + [r.ref for r in refs.converts or []]
+        held = {f.lfs.sha256 for rev in revs for f in api.list_repo_tree(repo, repo_type=kind, revision=rev, recursive=True)
+                if getattr(f, "lfs", None)}
+        gone = [f for f in api.list_lfs_files(repo, repo_type=kind) if f.file_oid not in held and f.pushed_at.timestamp() < cutoff]
+        print(f"{time.strftime('%H:%M:%S')} {repo}: {commits} commits{'' if dry_run else ', squashed'}; {len(gone)} files only "
+              f"history held, {sum(f.size for f in gone) / 1e9:.1f} GB{'' if dry_run else ', deleted'}", flush=True)
+        for i in range(0, 0 if dry_run else len(gone), 500):
+            api.permanently_delete_lfs_files(repo, gone[i:i + 500], repo_type=kind)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default="lenses,catalog", help=f"what to build and upload: {', '.join(PARTS)}; empty for the cards alone")
@@ -2141,7 +2165,11 @@ def main() -> None:
                                                         "them, not this machine's: copied on the Hub")
     ap.add_argument("--hub-facts", action="store_true", help="refresh every family model's catalog facts from its home first")
     ap.add_argument("--stubs", action="store_true", help="the 2.x repos' names as stubs pointing to each family's repos")
+    ap.add_argument("--squash", action="store_true", help="the family's repos to one commit each, the files only history held deleted")
     args = ap.parse_args()
+    if args.squash:
+        squash(MODEL, args.dry_run)
+        return
     if args.tables is not None:
         upload_tables(MODEL, args.tables.split(","), args.branch)
         return
@@ -2210,15 +2238,16 @@ def main() -> None:
         shutil.rmtree(root / "figures", ignore_errors=True)
         for n in names:
             link(FIGURES / n, root / "figures" / n)
+    coming = tuple(model_link(m) for m in COMING.get(fam, ()) if m not in f)
     (lens_root / "README.md").write_text(to_come(lens_card(fam, f_lens, date), f,
-                                                 {m for m, x in f_lens.items() if x.get("lenses") or x.get("scale")}))
+                                                 {m for m, x in f_lens.items() if x.get("lenses") or x.get("scale")}, coming))
     cat_shown = {m for m, x in f_cat.items() if "configs" in x}
     media = () if fam != "gemma-4" or any("-neurons-image" in c for m in cat_shown for c, *_ in f[m]["configs"]) \
         else ("the image and sound tables",)
     stale = ["figures/*"] + ([f"{stem}/*", f"{stem}/**"] if built else [])
     if args.dry_run:
         if with_catalog:
-            (data_root / "README.md").write_text(to_come(catalog_card(fam, f_cat, "(dry run)", date), f, cat_shown, media))
+            (data_root / "README.md").write_text(to_come(catalog_card(fam, f_cat, "(dry run)", date), f, cat_shown, media + coming))
         print(f"dry run: {fam}'s cards in {lens_root}" + (f" and {data_root}" if with_catalog else " (no catalog on the Hub yet)"))
         if args.from_branch:
             for repo, kind, part in ((lens_repo, "model", "lenses"), (dataset, "dataset", "catalog")):
@@ -2242,7 +2271,7 @@ def main() -> None:
     if not with_catalog:
         print(f"{fam}: no catalog on the Hub yet, so no catalog card", flush=True)
         return
-    (data_root / "README.md").write_text(to_come(catalog_card(fam, f_cat, lens_rev, date), f, cat_shown, media))
+    (data_root / "README.md").write_text(to_come(catalog_card(fam, f_cat, lens_rev, date), f, cat_shown, media + coming))
     if args.from_branch and "catalog" in parts:
         copy_branch(dataset, "dataset", stem, args.from_branch, branch, dry_run=False)
     api.upload_folder(repo_id=dataset, repo_type="dataset", folder_path=data_root, revision=branch,
