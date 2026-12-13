@@ -33,15 +33,21 @@ At a read, what the query neuron adds to attention neuron ``j`` of value head ``
 an exact share of that attention neuron's activation (the rms held), and it splits exactly over writers ``r ≤ t``:
 ``q̂_{t,c} Γ_tr k̂_{r,c} u_r[j] ⊙ gate / rms``. A write survives intact but for the decay; a later write that corrects it
 is a negative term in a later ``u``.
+
+``unrolled`` gives a batch's parts in that form (``layers.delta_pattern``'s triangular solve, all positions at once), and
+``read_parts``, ``writer_shares``, ``attn_split`` and ``key_writes`` take them apart at firings, for
+``17_firings.py --parts query`` and ``--parts attn``; ``sides`` runs the rule a position at a time, for
+``06_activations.py``, which needs every position's state.
 """
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import arch
+from neuron_lens import arch, layers as _layers
 from neuron_lens.rules import delta_parts
 
 
@@ -53,8 +59,8 @@ def layers(model_id: str) -> list[int]:
 @functools.cache
 def width(model_id: str, layer: int | None = None) -> int:
     """The query neurons layer ``layer`` has (``key heads · d_k``, 0 for a layer without), or with no layer the grid's
-    width ``W``, the widest layer's; pole ``n`` of a layer is id ``layer · 2W + n``, ``+ W`` for its query side, as
-    ``attn_neurons.width``'s grid."""
+    width ``W``, the widest layer's. In a list of poles, pole ``n`` of a layer is id ``layer · 2W + n``, ``+ W`` for its
+    ``−`` pole, as ``attn_neurons.width``'s grid; rows with sides (``rows``) are ``layer · 4W + pole · 2W + side · W + n``."""
     geo = arch.layout(model_id)
     if layer is not None:
         return geo[layer].kv_heads * geo[layer].kd if geo[layer].deltanet else 0
@@ -66,6 +72,100 @@ def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]
     kd = arch.layout(model_id)[layer].kd
     n = torch.arange(width(model_id, layer))
     return n // kd, n % kd
+
+
+def rows(model_id: str, layer: int) -> torch.Tensor:
+    """``[2, 2, n]`` (pole, side, query neuron): the rows of ``layer``'s sided poles on the grid, ``layer · 4W + pole · 2W
+    + side · W + n``, the ``+`` pole and the key side first."""
+    W, w = width(model_id), width(model_id, layer)
+    return layer * 4 * W + (2 * W * torch.arange(2)).view(2, 1, 1) + (W * torch.arange(2)).view(1, 2, 1) + torch.arange(w)
+
+
+def sided(table, name: str) -> torch.Tensor:
+    """``[2, 2, n, ...]`` (pole, side, query neuron): a query neuron table's ``k_<name>`` and ``q_<name>``."""
+    from neuron_lens.catalog import column
+    k, q = column(table, f"k_{name}"), column(table, f"q_{name}")
+    return torch.stack([k.view(2, -1, *k.shape[1:]), q.view(2, -1, *q.shape[1:])], 1)
+
+
+class Unrolled(NamedTuple):
+    """A DeltaNet mixer's parts over a batch of documents, fp32 (``unrolled``)."""
+    A: torch.Tensor  # [B, Hv, T, T]: o_t = Σ_s A_ts v_s
+    c: torch.Tensor  # [B, T, 2·C + Hv·dv]: the convolution's output before its SiLU (queries, keys, values)
+    q: torch.Tensor  # [B, T, C]: q̂, unit and scaled by d_k^−½
+    k: torch.Tensor  # [B, T, C]: k̂, unit
+    u: torch.Tensor  # [B, Hv, T, dv]: the pseudo-values
+    gc: torch.Tensor  # [B, Hv, T]: the cumulative log decay
+    gate: torch.Tensor  # [B, T, Hv, dv]: the output norm's weight and rsqrt times silu(z)
+    rep: int  # value heads a key head
+    dk: int
+
+
+def unrolled(la, x: torch.Tensor) -> Unrolled:
+    """A DeltaNet mixer ``la``'s parts over documents ``x`` ``[B, T, d]`` (the mixer's input), all positions at once."""
+    d = _layers.delta_pattern(la, x, need_u=True)
+    B, T, dk = x.shape[0], x.shape[1], la.head_k_dim
+    q = (_layers._l2(d.q0)[0] * dk ** -0.5).reshape(B, T, -1)
+    k = _layers._l2(d.k0)[0].reshape(B, T, -1)
+    return Unrolled(d.A, d.c, q, k, d.u, d.gc, d.gate, la.num_v_heads // la.num_k_heads, dk)
+
+
+def _decay(un: Unrolled, b: int, t: torch.Tensor, heads: torch.Tensor | None = None) -> torch.Tensor:
+    """``Γ_tr`` at each firing's position ``t`` ``[F]`` of document ``b``, over writers ``r``: ``[F, Hv, T]``, or with
+    ``heads`` ``[F]`` each firing's value head alone, ``[F, T]``; 0 past ``t``."""
+    G = un.gc[b]  # [Hv, T]
+    T = G.shape[-1]
+    late = torch.arange(T, device=G.device)[None] > t[:, None]  # [F, T]
+    if heads is not None:
+        g = G[heads, t][:, None] - G[heads]
+        return g.masked_fill(late, float("-inf")).exp()
+    g = G[:, t].T[:, :, None] - G[None]
+    return g.masked_fill(late[:, None], float("-inf")).exp()
+
+
+def read_parts(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reads by query neurons ``n`` ``[F]`` at positions ``t`` of document ``b``: ``coef`` ``[F, Hv, T]``, each writer
+    ``r``'s ``q̂_{t,c} Γ_tr k̂_{r,c}`` on the key head's value heads (0 on the others), and ``part`` ``[F, Hv, dv]``, the
+    query neuron's term in each attention neuron's activation there (0 off its value heads)."""
+    Hv = un.u.shape[1]
+    own = (torch.arange(Hv, device=t.device)[None] // un.rep) == (n // un.dk)[:, None]  # [F, Hv]
+    coef = un.q[b, t, n][:, None, None] * _decay(un, b, t) * un.k[b][:, n].T[:, None, :] * own[..., None]
+    part = torch.einsum("fvr,vrj->fvj", coef, un.u[b]) * un.gate[b, t]
+    return coef, part
+
+
+def writer_shares(un: Unrolled, b: int, t: torch.Tensor, coef: torch.Tensor, part: torch.Tensor) -> torch.Tensor:
+    """``[F, T]``: each writer's exact share of a read (``read_parts``), its term projected on the read's part over the
+    part's squared norm; they sum to 1 over ``r ≤ t``."""
+    y = torch.einsum("vrj,fvj->fvr", un.u[b], un.gate[b, t] * part)
+    return (coef * y).sum(1) / part.pow(2).sum((1, 2)).clamp_min(1e-30)[:, None]
+
+
+def attn_split(un: Unrolled, b: int, t: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+    """``[F, d_k]``: attention neurons ``a`` ``[F]`` (``v · dv + j``) at positions ``t`` of document ``b``, each split
+    exactly over its key head's query neurons, ``q̂_{t,c} S_t[c, j] gate_j``; the terms sum to its activation."""
+    dv = un.u.shape[-1]
+    v, j = a // dv, a % dv
+    h = v // un.rep
+    gam = _decay(un, b, t, v)  # [F, T]
+    T = gam.shape[-1]
+    kh = un.k[b].view(T, -1, un.dk)[:, h].transpose(0, 1)  # [F, T, dk]
+    S = torch.einsum("fr,frc->fc", gam * un.u[b, v, :, j], kh)
+    return un.q[b, t].view(len(t), -1, un.dk)[torch.arange(len(t), device=t.device), h] * S * un.gate[b, t, v, j][:, None]
+
+
+def key_writes(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """``[F, Hv, dv]``: what keys ``n`` ``[F]`` at positions ``t`` of document ``b`` write, as the document's reads of
+    their slots take it: ``k̂_{t,c} u_t`` passed to the output projection by every later read, ``Σ_{t' ≥ t} q̂_{t',c}
+    Γ_{t't} k̂_{t,c} u_t ⊙ gate_{t'}`` (0 off the key head's value heads), each read's term in its attention neurons'
+    activations, exactly."""
+    Hv, T = un.u.shape[1], un.u.shape[2]
+    own = (torch.arange(Hv, device=t.device)[None] // un.rep) == (n // un.dk)[:, None]
+    G = un.gc[b]
+    early = torch.arange(T, device=t.device)[None] < t[:, None]  # [F, T]
+    ahead = (G[None] - G[:, t].T[:, :, None]).masked_fill(early[:, None], float("-inf")).exp()  # [F, Hv, T']: Γ_{t't}
+    gate = torch.einsum("fvs,svj->fvj", un.q[b][:, n].T[:, None, :] * ahead * own[..., None], un.gate[b])
+    return un.k[b, t, n][:, None, None] * un.u[b][:, t].transpose(0, 1) * gate
 
 
 def sides(la, x: torch.Tensor, keep: bool = False) -> dict:

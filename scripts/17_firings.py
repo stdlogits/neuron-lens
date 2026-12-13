@@ -84,9 +84,29 @@ of ``o`` (its output, along itself) and ``r`` (its router logit's margin over th
 lists the heads' table has, and ``with_*``, the poles firing at the firing's position. Per layer in
 ``data/summary/expert_sources_<model>.json``.
 
+``query_neurons/sources/L<layer>.parquet`` (``--parts query``), a row per query neuron pole (``neuron_lens.query_neurons``),
+each column twice, ``k_*`` and ``q_*``, at each side's first ``N_CONTEXTS`` top firings (``query_neurons/acts``): what drives
+it through its own input (``neuron_lens.sources.QuerySources``: its channel of the convolution, through the window's
+positions), the shares and lists an attention neuron's channels have, and ``with_*``. At every top firing of the query
+side, what it read: the writer with the largest exact share (``q_src_pos``, ``q_src_share``, ``q_src_tokens``,
+``q_src_contexts``, as an attention neuron's looked-at position), and over its first ``N_CONTEXTS`` the attention neurons
+the read goes to (``q_feeds_layer``, ``q_feeds_neuron``, ``q_feeds_pole``, ``q_feeds_share``: each one's share of the
+part's squared norm, in the pole the part pushes it toward). Per layer in ``data/summary/query_sources_<model>.json``,
+with ``looked``: the share of reads whose top writer is the read's own position or 1-3 back, and the top writer's mean
+share.
+
+``query_neurons/firings/L<layer>.parquet`` (``--parts query``), per side, the means at its top firings: ``before_*``,
+``attn_*`` and ``pred`` as an attention neuron's, and ``write_*``, what the side writes through the output projection,
+exactly (a read's part; a key's term in every later read of its slot in the document), through the lens at the point the
+heads write;
+``q_src_*``, the residual entering the layer at each read's top writer (through the previous layer's ``out``), what
+the slot was written from. ``k_n_firings``, ``q_n_firings``.
+
 In a model with attention neurons, every ``driven`` list of heads (the neurons', heads' and attention neurons' sources)
 has an attention neuron twin, ``driven_attn_layer``, ``driven_attn_neuron``, ``driven_attn_pole``, ``driven_attn_share``
 (per channel in the head tables): the same parts kept by attention neuron, each in the pole its activation's sign gives.
+A DeltaNet layer's attention neurons' sources add ``driven_query_layer``, ``driven_query_neuron``, ``driven_query_pole``,
+``driven_query_share``: each firing split exactly over the query neurons it read through (``AttnSources``).
 
 The neurons' pass saves every ``--save-minutes`` and resumes there; the checkpoints go with the tables.
 
@@ -100,7 +120,7 @@ weights exceed 55% of VRAM (or with ``--cast`` / ``--offload N``), decoder layer
 (or pinned host memory) and upcast one layer at a time to fp32 (``sources.load_fp32_stack``), fitting 27B–35B models on
 an 80 GB GPU with bit-identical weights.
 
-    python scripts/17_firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts neurons,heads,attn,experts]
+    python scripts/17_firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts neurons,heads,attn,query,experts]
 
 ``--docs N`` is a smoke test: only the first N documents, printing what it collected, writing no table.
 """
@@ -116,7 +136,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, attn_neurons, experts, metric
+from neuron_lens import arch, attn_neurons, experts, metric, query_neurons
 from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -149,6 +169,7 @@ from neuron_lens.sources import (
     AttnSources,
     ExpertSources,
     HeadSources,
+    QuerySources,
     Sources,
     load_fp32_stack,
     remove_fp32,
@@ -372,41 +393,114 @@ def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     prev |= {str(k): v for k, v in summary.items()}
     p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
     del src
-    keep, unembed, gamma, emb = readout(args.device)
-    dev = args.device
+    rd = readout(args.device)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     for l in layers:
         t0 = time.perf_counter()
         cnt = acc.count[l].cpu()
         fired = cnt > 0
-        m = {k: v[fired].to(dev) for k, v in acc.means(l).items()}
+        m = {k: v[fired].to(args.device) for k, v in acc.means(l).items()}
         cols = neuron_keys(l, attn_neurons.width(MODEL, l), site="attn")
         cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
-        add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
-        for site, J, K in (("before", J_out[l - 1] if l > 0 else None, K_out[l - 1] if l > 0 else None),
-                           ("attn", J_w[l], K_w[l])):
-            if K is None:  # the residual entering L0 is the embedding: no lens to read it through
-                cov = m[site]
-                for name in (f"{site}_R", f"{site}_R_z"):
-                    put(cols, name, torch.full((len(fired), TOP), -1), torch.full((len(fired), TOP), float("nan")))
-            else:
-                r = layer_reads(m[site].T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP,
-                                centre=arch.centred(MODEL))
-                add(f"{site}_R", r["ids"][1], r["probs"][1])
-                add(f"{site}_R_z", r["zids"][1], r["z"][1])
-                K = K.to(dev)
-                cov = m[site] @ (metric.polar(K) @ K)  # a vector against the footprints' rotation (§29)
-            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
-            for kind, name in (("raw", f"{site}_S"), ("z", f"{site}_S_z")):
-                add(name, s[kind, 1][0], s[kind, 1][1])
-        r = layer_reads(m["pred"].T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
-        add("pred", r["ids"][1], r["probs"][1])
-        add("pred_z", r["zids"][1], r["z"][1])
+        read_means(cols, "before", m["before"], fired, J_out[l - 1] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
+        read_means(cols, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
+        read_means(cols, "pred", m["pred"], fired, None, None, rd)
         write(cols, neuron_table("firings", l, site="attn"))
         for site in acc.sum:
             acc.sum[site].pop(l, None)
         print(f"{time.strftime('%H:%M:%S')} attn_neurons/firings L{l} in {time.perf_counter() - t0:.0f}s", flush=True)
+
+
+def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J, K, rd: tuple) -> None:
+    """``<site>_R``, ``_R_z``, ``_S``, ``_S_z`` of mean vectors ``vec`` ``[rows that fired, d]`` (``fired`` ``[rows]``)
+    through lenses ``J`` and ``K``: with no lens, the S side alone, of the embedding (the residual entering L0); for
+    ``site`` ``pred``, the mean logit (``pred``, ``pred_z``). ``rd``: ``readout``'s."""
+    keep, unembed, gamma, emb = rd
+    add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
+    if site == "pred":
+        r = layer_reads(vec.T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
+        add("pred", r["ids"][1], r["probs"][1])
+        add("pred_z", r["zids"][1], r["z"][1])
+        return
+    if K is None:
+        cov = vec
+        for name in (f"{site}_R", f"{site}_R_z"):
+            put(cols, name, torch.full((len(fired), TOP), -1), torch.full((len(fired), TOP), float("nan")))
+    else:
+        r = layer_reads(vec.T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=arch.centred(MODEL))
+        add(f"{site}_R", r["ids"][1], r["probs"][1])
+        add(f"{site}_R_z", r["zids"][1], r["z"][1])
+        K = K.to(vec.device)
+        cov = vec @ (metric.polar(K) @ K)  # a vector against the footprints' rotation (§29)
+    s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
+    for kind, name in (("raw", f"{site}_S"), ("z", f"{site}_S_z")):
+        add(name, s[kind, 1][0], s[kind, 1][1])
+
+
+def query_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
+    """``query_neurons/sources/L<layer>.parquet``, what drives each query neuron pole's two sides and what its reads
+    retrieve, and ``query_neurons/firings/L<layer>.parquet``, the residual at each side's top firings, read: one stack for
+    both, the sources first (a read's top writer is where the firings' ``src`` is read)."""
+    if args.device == "cuda":
+        torch.set_float32_matmul_precision("high")
+    QW, dev = query_neurons.width(MODEL), args.device
+    stack = load_fp32_stack(MODEL, dev, offload=args.offload, cast=True if args.cast else None)
+    src = QuerySources(stack, dev, sum(len(d) for d in docs), layers)
+    t0 = time.perf_counter()
+    src.run(docs, args.source_batch)
+    print(f"{time.strftime('%H:%M:%S')} query neurons: {int(src.count.sum())} firings' sources in {time.perf_counter() - t0:.0f}s", flush=True)
+    keep = src.doc < len(docs)
+    doc, pos, row, rank = src.doc[keep], src.pos[keep], src.row[keep].long(), src.rank[keep].long()
+    sp = src.src_pos[row, rank]  # a read's top writer, −1 for a key
+    plan = {l: (doc[row // (4 * QW) == l].int(), pos[row // (4 * QW) == l].int(), sp[row // (4 * QW) == l].int(),
+                (row[row // (4 * QW) == l] - l * 4 * QW).int()) for l in layers}
+    acc = HeadAccumulator(plan, {l: 4 * QW for l in layers}, stack.config.hidden_size, dev, centred=arch.centred(MODEL))
+    over_docs(stack, acc, docs, args, "query neuron firings")
+    remove_fp32(stack)
+    del stack
+    src.stack = src.flow = None
+    gc.collect()
+    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    summary = {M: v for M, v in src.summary().items() if M in layers}
+    for M in sorted(summary):
+        print(f"L{M}: {summary[M]}", flush=True)
+    if args.docs is not None:
+        for l in layers:
+            print(f"L{l}: {int((acc.count[l] > 0).sum())} query neuron sides with a firing in {args.docs} documents")
+            src.table(l)
+        return
+    for l in layers:
+        write(src.table(l), neuron_table("sources", l, site="query"))
+    p = SUMMARY / f"query_sources_{STEM}.json"
+    prev = json.loads(p.read_text()) if p.exists() else {}
+    prev |= {str(k): v for k, v in summary.items()}
+    p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
+    rd = readout(dev)
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    for l in layers:
+        t0 = time.perf_counter()
+        cnt, scnt = acc.count[l].cpu(), acc.src_count[l].cpu()
+        means = acc.means(l) | {"write": src.means(l, cnt)}
+        fired, sfired = cnt > 0, scnt > 0
+        m = {k: v[sfired if k == "src" else fired].to(dev) for k, v in means.items()}
+        rows = {"n_firings": pa.array(cnt.to(torch.int16).numpy())}
+        before = (J_out[l - 1], K_out[l - 1]) if l > 0 else (None, None)
+        read_means(rows, "before", m["before"], fired, *before, rd)
+        read_means(rows, "src", m["src"], sfired, *before, rd)
+        read_means(rows, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
+        read_means(rows, "write", m["write"], fired, J_w[l], K_w[l], rd)
+        read_means(rows, "pred", m["pred"], fired, None, None, rd)
+        R = query_neurons.rows(MODEL, l) - l * 4 * QW  # [2, 2, n]: the layer's rows, a pole's sides
+        cols = neuron_keys(l, query_neurons.width(MODEL, l), site="query")
+        for s, side in enumerate("kq"):
+            take = pa.array(R[:, s].flatten().numpy())
+            cols |= {f"{side}_{k}": v.take(take) for k, v in rows.items() if side == "q" or not k.startswith("src_")}
+        write(cols, neuron_table("firings", l, site="query"))
+        for site in acc.sum:
+            acc.sum[site].pop(l, None)
+        print(f"{time.strftime('%H:%M:%S')} query_neurons/firings L{l} in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccumulator:
@@ -657,7 +751,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
+    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources), query (query neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
@@ -706,6 +800,8 @@ def main() -> None:
         expert_firings(args, docs)
     if "attn" in parts:
         attn_firings(args, [l for l in attn_neurons.layers(MODEL) if lo <= l <= hi], docs)
+    if "query" in parts:
+        query_firings(args, [l for l in query_neurons.layers(MODEL) if lo <= l <= hi], docs)
     if args.docs is not None:
         print("smoke test done: no table written", flush=True)
 

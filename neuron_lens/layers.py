@@ -516,9 +516,12 @@ class DeltaPattern(NamedTuple):
     k0: torch.Tensor
     gate: torch.Tensor | None  # [B, T, Hv, dv]: what multiplies o on its way to the output projection, the output
     # norm's scale and rsqrt times silu(z); None from ``delta_pattern(..., need_gate=False)``
+    u: torch.Tensor | None = None  # [B, Hv, T, dv]: the pseudo-values U = L⁻¹ diag(β) V, what each position writes
+    # (``delta_pattern(..., need_u=True)``; neuron_lens.query_neurons)
+    gc: torch.Tensor | None = None  # [B, Hv, T]: the cumulative log decay, with ``u``
 
 
-def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True) -> DeltaPattern:
+def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True, need_u: bool = False) -> DeltaPattern:
     """The DeltaNet mixer ``la``'s mixing matrix over documents ``x`` ``[B, T, d]`` (the mixer's input), unrolled as in the
     module docstring: ``A = W L⁻¹ diag(β)``, each head's attention-like pattern, and the parts the catalog's statistics
     read (``DeltaPattern``). Causal: padding after a document's end changes none of its rows. The products with the
@@ -543,13 +546,16 @@ def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True) -> DeltaPatter
         gam, strict = _decay_mask(gc, gc, 0)  # [B, Hv, T, T]
         L = torch.eye(T, device=x.device) + beta[..., None] * (kk.repeat_interleave(rep, 1) * gam * strict)
         W = qk.repeat_interleave(rep, 1) * gam
-    A = W @ (_unit_tril_inv(L) * beta[..., None, :])
+    M = _unit_tril_inv(L) * beta[..., None, :]
+    A = W @ M
+    vh = v.view(B, T, hv, dv).transpose(1, 2)
+    u = (M @ vh, gc) if need_u else (None, None)
     if not need_gate:
-        return DeltaPattern(A, c, q0, k0, None)
-    o = (A @ v.view(B, T, hv, dv).transpose(1, 2)).transpose(1, 2)  # [B, T, Hv, dv]
+        return DeltaPattern(A, c, q0, k0, None, *u)
+    o = (A @ vh).transpose(1, 2)  # [B, T, Hv, dv]
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon)
     z = F.linear(x, w.z).float().view(B, T, hv, dv)
-    return DeltaPattern(A, c, q0, k0, w.norm.weight.float() * r * F.silu(z))
+    return DeltaPattern(A, c, q0, k0, w.norm.weight.float() * r * F.silu(z), *u)
 
 
 def _decays(gc):
