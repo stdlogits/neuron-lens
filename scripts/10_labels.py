@@ -258,7 +258,7 @@ def hubs(t: pa.Table, reads: list[str]) -> dict:
 def context_lines(contexts: str, silent: bool = False) -> list[str]:
     if silent:
         return ["- no contexts: it barely fires"]
-    return [f"- context: {c}" for c in str(contexts).split(" ‖ ")[:N_CONTEXTS] if c]
+    return [f"- context: {c}".replace("\r", "␍") for c in str(contexts).split(" ‖ ")[:N_CONTEXTS] if c]  # as reads show it
 
 
 def shared(a: set, b: set) -> list[str]:

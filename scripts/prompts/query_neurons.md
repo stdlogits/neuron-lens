@@ -13,12 +13,13 @@ For each pole, two columns:
   - its **top 5 contexts**, the token where it wrote strongest in ⟦ ⟧.
 - **the query** (where the slot is read), with the same kind of reads (`query·S`, `query·R`);
   - **what its reads write** (`query·out·R`);
-  - its **top 5 contexts**: the token where it read strongest in ⟦ ⟧, and the token that wrote most of what it read in ⟪ ⟫.
+  - its **top 5 contexts**: the token where it read strongest in ⟦ ⟧, and the token that wrote most of what it read in ⟪ ⟫; where that is the reading token itself, only ⟦ ⟧ is shown.
 
 ## How to read a card
 
 - **Look for the theme, not the exact tokens.** It is often an overarching idea, writing style, tone, or format.
 - **Key and query are two halves of one lookup.** The key often fires on a word and the query on what follows it later (a modal and the verb it governs, an opening bracket and its close, a name and its later mention); a context's ⟪ ⟫ shows which earlier token the read found.
+- **Writes needn't echo the reads.** A slot often holds the other side of a pair (read at she, writing his; at your, writing myself): label each from its own evidence.
 - **A write read can be fragments.** Then say "unclear" with a low confidence rather than guess.
 
 {examples}
