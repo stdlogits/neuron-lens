@@ -17,9 +17,10 @@ One forward pass per batch of documents, eager attention in bf16, over every doc
 - **query neurons** (``--site query``, a pass of their own: a Gated DeltaNet's query and key channels,
   ``neuron_lens.query_neurons``), at each DeltaNet layer's mixer, the delta rule run exactly beside the model's own:
   each query neuron's key side (``β̄ k̂_c``, the write) and query side (``q̂_c ‖S[c, :] ⊙ gate‖ / rms``, the read), each
-  signed, as ``2W`` sided channels (the key sides, then the query sides) collected as the neurons are, ``+`` and ``−``
-  poles; at each top firing the key side's ``β̄`` or the query side's ``q̂_c`` (``top_gate``: how much of a write is
-  its strength, of a read the asking rather than the slot), and no ``neg_lobe``;
+  signed, collected as ``2W`` sided channels (the key sides, then the query sides) as the neurons are and written a
+  row per pole with every column twice, ``k_*`` and ``q_*``; at each top firing the key side's ``β̄`` or the query
+  side's ``q̂_c`` (``top_gate``: how much of a write is its strength, of a read the asking rather than the slot), and no
+  ``neg_lobe``;
 - **heads,** at each layer's ``o_proj`` input, from position 16 (where the lenses start; a head
   with few keys attends sharply): the norm of each head's output ``W_O^h z``, counted on the same
   grid, and its top ``TOP`` documents, each with the position it attends to most past the sink
@@ -976,7 +977,7 @@ def _neuron_layer(li: int) -> None:
     E = E_s.sum(0)
     mean = st["sum"][:, li][..., own].sum(0) / n
     std = (st["sumsq"][:, li][..., own].sum(0) / n - mean.pow(2)).clamp_min(0).sqrt()
-    cols = neuron_keys(layer, f, site=site)
+    cols = neuron_keys(layer, f, site=site) if site != "query" else {}
     # where a gate's pre-activation below zero turns the activation's sign: SiLU's negative lobe (an MLP's, a DeltaNet's
     # silu(z)); gated attention's σ has none
     lobed = site == "mlp" or (site == "attn" and arch.layout(MODEL)[layer].deltanet)
@@ -1049,6 +1050,11 @@ def _neuron_layer(li: int) -> None:
                                      for p in range(P) for nn in range(f)])
     cols["first_chat"] = pa.array(torch.cat([s * extra["first_chat"][li][own] for s in site_signs(MODEL, site)]).numpy())
     cols |= {k: pa.array(v.float().numpy()) for k, v in neuron_modes(saved, top).items()}
+    if site == "query":  # 4W rows (+: key sides, query sides; −: the same) → a row per pole, each column twice
+        W = f // 2
+        rows = 2 * W * torch.arange(2).view(2, 1, 1) + W * torch.arange(2).view(1, 2, 1) + torch.arange(W)  # [pole, side, n]
+        idx = {"k": pa.array(rows[:, 0].flatten().numpy()), "q": pa.array(rows[:, 1].flatten().numpy())}
+        cols = neuron_keys(layer, W, site=site) | {f"{s}_{k}": v.take(idx[s]) for s in "kq" for k, v in cols.items()}
     path = neuron_table("acts", layer, site=site)
     write(cols, path)
     print(f"{time.strftime('%H:%M:%S')} {path.parent.parent.name}/acts L{layer} in {time.perf_counter() - t0:.0f}s", flush=True)

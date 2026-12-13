@@ -13,19 +13,21 @@ with ``u`` the pseudo-values (``layers.py``: ``U = L⁻¹ diag(β) V``; one step
 S_{t−1}ᵀ k̂_t)``, the part of ``v_t`` the memory didn't already predict) and ``Γ_tr = e^{gc_t − gc_r}`` the decay. A
 query neuron is a slot: written where its key fires, read where its query fires, carrying what its writers left.
 
-Two sides, each with two poles: the key side (where the slot is written) and the query side (where it is read), their
-activations signed, as an attention neuron's. Each side's activation is a SiLU output through its head's L2 norm, which
-rescales SiLU's shallow negative lobe to full size wherever a head's channels are all small, so ``−`` poles are as real
-as ``+`` ones (in Olmicro-275M the ``−`` pole is the larger of a side's two in 7-38% of query neurons, by layer and
-side). The activations:
+Two poles, each with two sides, as a neuron's poles each have a read and a write: the key side (where the slot is
+written) and the query side (where it is read), their activations signed. Each is a SiLU output through its head's L2
+norm, which rescales SiLU's shallow negative lobe to full size wherever a head's channels are all small, so ``−``
+firings are as large as ``+`` ones (in Olmicro-275M a side's ``−`` firings outsize its ``+`` ones in 7-38% of query
+neurons, by layer and side). A slot's content is mostly written by its ``+`` key side, and reads of either sign
+retrieve it: a ``−`` read retrieves the negation of what the ``+`` key side wrote, as a neuron's ``−`` pole writes its
+``+`` pole's write negated (in Olmicro-275M, 47-80% of a ``+`` read's writers by exact share write with ``k̂ > 0``, and
+66-83% of a ``−`` read's). The activations:
 
 - **key side:** ``β̄_t k̂_{t,c}``, the write strength, ``β̄`` the mean of the key head's value heads' ``β``;
 - **query side:** ``q̂_{t,c} ‖S_t[c, :] ⊙ gate_t / rms_t‖`` (in square summed over the key head's value heads), the size
   of what it adds to the attention neurons of those value heads (``attn_neurons``), signed by ``q̂``: a read counts only
   where the slot holds something.
 
-A layer's tables list ``2W`` sided channels, its query neurons' key sides then their query sides (``catalog.neuron_keys``),
-each with ``+`` and ``−`` poles.
+A layer's tables have a row per pole, each column twice: ``k_*`` for the key side, ``q_*`` for the query side.
 
 At a read, what the query neuron adds to attention neuron ``j`` of value head ``v`` is ``q̂_{t,c} S_t[c, j] ⊙ gate / rms``,
 an exact share of that attention neuron's activation (the rms held), and it splits exactly over writers ``r ≤ t``:
