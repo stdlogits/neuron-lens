@@ -608,7 +608,7 @@ def compute_query_edges(k: int, dev, stats: tuple) -> dict:
     d, f = first[0].shape
     del first
     store = "cpu" if L * P * f * (k * 40 + d * 2) > STORE else dev
-    to = lambda x, where: tuple(t.to(where) for t in x)  # noqa: E731
+    to = lambda x, where: tuple(t.to(where) for t in x)
     q_in = {s: {t: _empty(w[t], k, dev) for t in Q} for s in "kq"}       # units', from MLP poles
     q_in_attn = {s: {t: _empty(w[t], k, dev) for t in Q} for s in "kq"}  # units', from attention neurons
     n_out = {s: [_empty(P * f, k, store) for _ in range(L)] for s in "kq"}
@@ -633,7 +633,7 @@ def compute_query_edges(k: int, dev, stats: tuple) -> dict:
                     q_in_attn[s][t], a_out[s][m] = pair(units[t][0][s], attn[m][0], attn[m][1], (1, -1), units[t][1],
                                                         gain, q_in_attn[s][t], a_out[s][m], m * 2 * na, t * nq, k, na)
         print(f"{time.strftime('%H:%M:%S')} query neuron edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
-    cpu = lambda x: tuple(t.cpu() for t in x)  # noqa: E731
+    cpu = lambda x: tuple(t.cpu() for t in x)
     return {"nq": nq, "na": na, "w": w, "f": f,
             "q_in": {s: {t: cpu(v) for t, v in x.items()} for s, x in q_in.items()},
             "q_in_attn": {s: {t: cpu(v) for t, v in x.items()} for s, x in q_in_attn.items()},
@@ -644,7 +644,7 @@ def compute_query_edges(k: int, dev, stats: tuple) -> dict:
 def query_tables(e: dict) -> None:
     """``query_neurons/edges`` and the neuron and attention neuron tables' query columns from ``compute_query_edges``."""
     nq, na, f = e["nq"], e["na"], e["f"]
-    by_pole = lambda x: tuple(torch.cat([t, -t if i >= 2 else t]) for i, t in enumerate(x))  # noqa: E731  # − reads −row
+    by_pole = lambda x: tuple(torch.cat([t, -t if i >= 2 else t]) for i, t in enumerate(x))  # − reads −row
     for t in query_neurons.layers(MODEL):
         cols = neuron_keys(t, e["w"][t], site="query")
         for s in "kq":  # a unit's in-lists on both its poles' rows, signed by the pole
