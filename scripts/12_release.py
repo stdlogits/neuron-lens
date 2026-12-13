@@ -19,7 +19,7 @@ facts read from its provenance.
 
 **Catalog.** Per model, the catalog as ``neuron_lens.catalog`` lays it out, one viewer config per table:
 ``neurons/<table>/L<layer>.parquet``, ``attn_neurons/<table>/L<layer>.parquet`` (a gated attention's channels,
-Qwen3.5's), ``heads/<table>.parquet``, ``experts/<table>.parquet`` (a sparse model's), ``tokens/reads.parquet`` and
+Qwen3.5's), ``query_neurons/<table>/L<layer>.parquet`` (a Gated DeltaNet's key and query channels), ``heads/<table>.parquet``, ``experts/<table>.parquet`` (a sparse model's), ``tokens/reads.parquet`` and
 ``docs.parquet``, each activation document's source. Beside them, as plain files, ``token_counts.pt`` and the causal
 sample, ``causal/causal.pt``. Gemma 4 adds the image and audio tables (``14_media_tables.py``,
 ``15_media_optimised.py``, ``checks/head_media.py``) and ``media/<modality>_docs.parquet``, each image's or sound's
@@ -74,7 +74,7 @@ from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOpera
 from huggingface_hub.errors import EntryNotFoundError, RemoteEntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 from huggingface_hub.utils import filter_repo_objects
 
-from neuron_lens import anatomy, arch, experts
+from neuron_lens import anatomy, arch, experts, query_neurons
 from neuron_lens.catalog import MODEL, TOP, TYPICAL, catalog_dir, kept
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS, ROOT, SUMMARY
 from neuron_lens.rules import HALF_RULE_BETA
@@ -133,7 +133,7 @@ DATA_FIGURES = {"qwen3": ("01_anatomy.png", "03_depth_map.png", "12_rank_depth.p
                           "15_lens_blind.png", "14_head_census.png"),
                 "gemma-4": ("01_anatomy.png", "17_two_models.png", "19_gemma_census.png", "21_media_gallery.png",
                             "22_crossmodal.png", "23_heads_media.png")}
-SHARDED = ("neurons", "attn_neurons")  # a table per layer, L<layer>.parquet; the other sides' tables are one file each
+SHARDED = ("neurons", "attn_neurons", "query_neurons")  # a table per layer, L<layer>.parquet; the other sides' tables are one file each
 TABLES = {"neurons": {"acts": "every pole's activation statistics and top firings",
                       "drivers": "every pole's 64 token drivers in real contexts",
                       "reads": "every pole's weight-only reads through both lenses",
@@ -151,6 +151,13 @@ TABLES = {"neurons": {"acts": "every pole's activation statistics and top firing
                            "sources": "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
                            "edges": "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
                            "labels": "every attention neuron pole's labels, by Claude Haiku 5.5"},
+          "query_neurons": {"acts": "every query neuron pole's key and query activation statistics and top firings",
+                            "drivers": "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
+                            "reads": "every query neuron pole's key and query rows read through both lenses",
+                            "firings": "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
+                            "sources": "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
+                            "edges": "every query neuron pole's strongest direct weight edges into its key and its query",
+                            "labels": "every query neuron pole's labels, by Claude Haiku 5.5"},
           "heads": {"acts": "every head's output statistics, top firings and attention patterns",
                     "drivers": "every head's 64 token drivers, as query and as key",
                     "reads": "every head's OV and QK circuits read per token",
@@ -584,10 +591,10 @@ def pick(fam: str, kind: str, f: dict) -> tuple[str | None, dict | None]:
 
 
 def labelled(x: dict) -> list[str]:
-    """The sides (neurons, attention neurons, heads, experts) the model's catalog has labels for, from its record's
-    configs."""
+    """The sides (neurons, attention neurons, query neurons, heads, experts) the model's catalog has labels for, from its
+    record's configs."""
     names = {c for c, *_ in x.get("configs", [])}
-    return [s for s in ("neurons", "attn_neurons", "heads", "experts") if f"{x['dir']}-{s.replace('_', '-')}-labels" in names]
+    return [s for s in ("neurons", "attn_neurons", "query_neurons", "heads", "experts") if f"{x['dir']}-{s.replace('_', '-')}-labels" in names]
 
 
 def media_tables(f: dict) -> bool:
@@ -1261,7 +1268,7 @@ and fitted on [`{corpus}`](https://huggingface.co/datasets/{corpus}) (CC BY 4.0)
 
 def catalog_models_table(fam: str, f: dict) -> str:
     attn = fam in DELTANET
-    head = ("| model | folder | neurons | poles | heads |" + (" attention neuron poles |" if attn else "")
+    head = ("| model | folder | neurons | poles | heads |" + (" attention neuron poles | query neuron poles |" if attn else "")
             + " kept tokens | labels | R-lens reads writes from |")
     rows = [head, "|" + "---|" * (head.count("|") - 1)]
     for m, x in f.items():
@@ -1271,10 +1278,10 @@ def catalog_models_table(fam: str, f: dict) -> str:
         neurons = f"{L} × {x['experts']} × {x['expert_width']:,}" if "experts" in x else f"{L} × {x['neurons']:,}"
         poles = arch.n_poles(m) * L * x["neurons"]
         heads = f"{x['total_heads']:,}" if "total_heads" in x else f"{L} × {x['heads']}"
-        an = config_rows(x, "attn-neurons-acts")
+        an, qn = config_rows(x, "attn-neurons-acts"), config_rows(x, "query-neurons-acts")
         lab = ", ".join(labelled(x)) or "–"
         rows.append(f"| {model_link(m)} | `{x['dir']}/` | {neurons} | {poles:,} | {heads} |"
-                    + (f" {an:,} |" if attn and an else " – |" if attn else "")
+                    + "".join(f" {c:,} |" if c else " – |" for c in ((an, qn) if attn else ()))
                     + (f" {x['kept']:,} |" if x.get("kept") else " – |") + f" {lab} | {steer_edge(m)} |")
     lone = [name(m) for m, x in f.items() if "configs" not in x]
     out = "\n".join(rows)
@@ -1311,7 +1318,10 @@ def tables_table(fam: str, f: dict) -> str:
     extra = []
     if fam in DELTANET:
         extra.append("`attn-neurons-<table>`: a gated attention's output channels, attention neurons, with every neuron table "
-                     "but `labels` and `lineage` (below)")
+                     "but `lineage` (below)")
+        if any(config_rows(x, "query-neurons-acts") for x in f.values()):
+            extra.append("`query-neurons-<table>`: a Gated DeltaNet's key and query channels, query neurons, with every "
+                         "neuron table but `lineage`, each with a key and a query column (below)")
     if sparse(f):
         extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
                      "head's own, and `experts-shared` (below)")
@@ -1436,6 +1446,8 @@ fewer) and `writes` (what its write pushes the model toward when amplified), eac
     for side, unit, fields in (
             ("attn_neurons", "attention neuron pole", ("`fires` (where the pole fires) and `writes` (what its write "
                                                        "pushes the model toward)")),
+            ("query_neurons", "query neuron pole", ("`key` (where the pole's key writes its slot), `query` (where its "
+                                                    "query reads the slot) and `writes` (what reading the slot writes)")),
             ("heads", "head", ("`fires` (where the head's output is large), `attends` (what it attends to there) and "
                                "`writes` (what its output promotes)")),
             ("experts", "expert", ("`fires` (where the expert's output is large), `routed` (what the router chooses it "
@@ -1503,6 +1515,54 @@ reads, the gate's shared direction). Every neuron table but `lineage` has an att
 - **`edges`:** direct weight edges into the value (`v_in_*`) and the gate (`g_in_*`) from earlier poles and attention
   neurons (`*_in_attn_*`), and out of the write to later poles (`out_*`) and attention neurons' value and gate
   (`v_out_attn_*`, `g_out_attn_*`), scored as neurons' edges are.{census}
+"""
+
+
+def query_neurons_text(fam: str, f: dict) -> str:
+    if fam not in DELTANET or not any(config_rows(x, "query-neurons-acts") for x in f.values()):
+        return ""
+    return """
+## Query neurons
+
+A Gated DeltaNet layer keeps a memory per key head, a row (a *slot*) per key channel: at each token the key's channel
+`c` writes the slot, with the write strength `β`, and the query's channel `c` reads it back, the gated delta rule erasing
+what the slot held as it writes. Each channel passes its own convolution and SiLU before its head's L2 norm, and the
+channels are privileged as a gated head's output channels are: a rotation of the key space leaves the layer unchanged,
+yet blind raters find the channels more legible than rotated units (§34). So each (key head, channel) pair is a unit, a
+*query neuron*, `n = h · d_k + c`, numbered as attention neurons are and named `q` (L7 q440 +). Its two sides are its
+**key** (`β̄ · k̂_c`, `β̄` the write strength over its value heads) and its **query** (`q̂_c` times the size of what it reads
+from the slot, through the output gate and norm). Each side takes both signs, and a read of either sign mostly retrieves
+what the `+` key side wrote (§34), so a query neuron has a `+` and a `−` pole, each with a key column and a query column,
+as a neuron's pole has a read and a write. Every table is a row per pole, every column twice, `k_*` and `q_*`, keyed
+`layer`, `neuron`, `pole`, with `head` (the key head) and `channel` beside them. A query neuron has no fixed write: its
+slot is filled by its context, so what it writes comes from its firings. Full-attention layers have none.
+
+- **`reads`:** `k_read_R`, `k_read_S`, `q_read_R`, `q_read_S`: each side's row of the mixer's input projection, with the
+  convolution's taps summed (a token held over the window), on the pole's sign, read at the layer's input through the
+  R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens, each with `_z`. `k_lag`, `q_lag`: the
+  lag of each side's largest tap (0 the token itself), and `k_tap`, `q_tap`, that tap's share of the taps' absolute sum;
+  `cos_key_query`, the two rows' cosine.
+- **`acts`:** each side's activation statistics and top firings as a neuron's, with `top_gate` holding the key side's `β̄`
+  (how much of the write is its strength) or the query side's `q̂_c` (how much of the read is the asking rather than the
+  slot's content) at each top firing, and `neg_lobe` 0.
+- **`drivers`:** each side's 64 token drivers (`k_drivers`, `q_drivers`) and their summed form over the positions after
+  (`*_drivers_sum`), as a neuron's, the delta rule run exactly from the memory each document's prefix left.
+- **`firings`:** at each side's top firings, `before_R`, `before_S` (the residual entering the mixer), `attn_R`, `attn_S`
+  (the layer's whole mixer write), `write_R`, `write_S` (what the side writes: a read's part of the mixer's output,
+  through the output projection; a key's term in every later read of its slot in the document) and `pred` (the model's
+  next-token logit), each with `_z`; the query side adds `q_src_R`, `q_src_S`, the residual at each read's top writer.
+- **`sources`:** each side's input split exactly at its first 5 top firings over the embedding, heads, neurons, attention
+  neurons and constant terms, with the units driving it most (`*_driven_*`, `*_driven_attn_*`, `*_driven_head_*`) and the
+  poles firing with it (`*_with_*`), as an attention neuron's value; each side's write over those firings (`*_write_*`, as
+  `firings`' `write_*`). The query side adds where each read came from, the read split exactly over the positions that
+  wrote the slot: the top writer's position (`q_src_pos`), its share (`q_src_share`), the tokens there (`q_src_tokens`)
+  and the first 5 contexts with it in ⟪ ⟫ (`q_src_contexts`); and the attention neurons the read feeds (`q_feeds_*`, its
+  part over its value heads' channels, each one's share of the part's squared norm, in the pole the part pushes it
+  toward). Attention neurons' `sources` gain the reverse, `driven_query_*`: the query neurons whose reads make up their
+  firings.
+- **`edges`:** direct weight edges into each side's row from earlier poles (`k_in_*`, `q_in_*`) and attention neurons
+  (`*_in_attn_*`), scored as neurons' edges are; `neurons-edges` and `attn-neurons-edges` gain the reverse,
+  `k_out_query_*` and `q_out_query_*`. A query neuron has no weight edges out: what it feeds is `sources`' `q_feeds_*`.
 """
 
 
@@ -1819,10 +1879,16 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
                   'image[["label", "labels_str", "text_fire_rank"]], docs.loc[image["top_doc"][:4], ["labels", "link"]]') if media else ""
     attn_load = (f'\nattn = pd.read_parquet(f"{{base}}/attn_neurons/reads/L{x["layers"] - 5:02d}.parquet")\n'
                  'attn.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam in DELTANET else ""
+    if fam in DELTANET and config_rows(x, "query-neurons-acts"):
+        ql = max(query_neurons.layers(lead))
+        attn_load += (f'\nqn = pd.read_parquet(f"{{base}}/query_neurons/sources/L{ql:02d}.parquet")\n'
+                      'qn.query("head == 0 and pole == 1")[["channel", "k_write_R_str", "q_write_R_str", "q_src_contexts"]]')
     limits_media = ("\n- Media labels name what a whole image or sound is about, not each patch or frame; media reads lose "
                     "fidelity with depth (§16).") if media else ""
     limits_attn = ("\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
-                   "value reads miss may be what the delta rule does between writing and reading (§31).") if fam in DELTANET else ""
+                   "value reads miss may be what the delta rule does between writing and reading (§31). A query neuron's "
+                   "write is its slot's content, read from its firings, not its weights; its two columns are labelled "
+                   "together, and only about one in seven was rated clean blind (§34).") if fam in DELTANET else ""
     media_lic = (" The media documents' labels and captions come from their source datasets, under those datasets' terms "
                  "(some non-commercial); the images and sounds themselves are only linked.") if media else ""
     return f"""---
@@ -1970,7 +2036,7 @@ the layer scalars and norm scales between the two poles, where the model has the
 drives the later pole; negative: it pushes against it. Edges rank by |push| among those with |cos| ≥ 5/√d; `−1` and NaN
 fill shorter lists. Edges are wiring, not traffic (§12). Each pole also lists its {TOP} strongest head in-edges
 (`in_head_*`) and head out-edges per receiving channel (`{{v,q,k}}_out_head_*`), scored as in `heads-edges` below.
-{attn_neurons_text(fam, f)}{experts_text(f)}{heads_text(fam, f)}{tokens_text(f)}{media_text(fam, f)}
+{attn_neurons_text(fam, f)}{query_neurons_text(fam, f)}{experts_text(f)}{heads_text(fam, f)}{tokens_text(f)}{media_text(fam, f)}
 ## Plain files
 
 Per model folder:
@@ -2059,7 +2125,7 @@ Code, methods and findings are on [GitHub](https://github.com/stdlogits/neuron-l
 
 def upload_tables(model: str, tables: list[str], branch: str | None = None) -> None:
     """``tables`` of the model's catalog, as they are, to its dataset (``homes``; ``branch`` overrides the home's). A
-    table is its ``neurons/<t>/``, ``attn_neurons/<t>/`` shards, ``heads/<t>.parquet``, ``experts/<t>.parquet``,
+    table is its ``neurons/<t>/``, ``attn_neurons/<t>/``, ``query_neurons/<t>/`` shards, ``heads/<t>.parquet``, ``experts/<t>.parquet``,
     ``tokens/<t>.parquet`` and ``neurons/<t>_optimised.parquet``, whichever exist; ``docs`` is ``docs.parquet``, ``media``
     the media documents, ``tokens`` the token tables; ``files`` the plain files (the documents, ``token_counts.pt``, the
     causal sample, the media documents); ``all`` every table and file the model has here (files already up are not
@@ -2077,7 +2143,8 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
         api.create_commit(dataset, repo_type="dataset", revision=branch, commit_message=f"{stem}: files",
                           operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in plain])
     if rest := [t for t in tables if t != "files"]:
-        pats = [p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"attn_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
+        pats = [p for t in rest for p in named.get(t, [f"neurons/{t}/L*.parquet", f"attn_neurons/{t}/L*.parquet",
+                                                       f"query_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
                                                        f"experts/{t}.parquet", f"neurons/{t}_optimised.parquet",
                                                        *(["experts/shared.parquet"] if t == "reads" else [])])]
         api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
