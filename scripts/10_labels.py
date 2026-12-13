@@ -149,7 +149,8 @@ MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,00
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
 HUB = 0.03  # a raw read's token in this share of the layer's top 64s is a hub (§7)
 SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
-THROUGH = 0.1  # a query neuron an attention neuron's read goes through, on its card, at this mean share or more
+THROUGH = 0.1  # a query neuron an attention neuron's read goes through, on its card, at this mean share or more (a
+# negative share pushed against the firing)
 READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z": "in·R z",
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
@@ -349,7 +350,7 @@ def cards_attn_layer(layer: int) -> int:
 
     def read_through(r: dict) -> list[str]:  # the query neurons its read goes through, with their labels
         got = [f"q{n} {'+' if p > 0 else '−'} ({s:.0%}): key “{qlab[n, p]['key']}”, query “{qlab[n, p]['query']}”"
-               for n, p, s in zip(*(r[x] for x in through)) if n >= 0 and abs(s) >= THROUGH and (n, p) in qlab]
+               for n, p, s in zip(*(r[x] for x in through)) if n >= 0 and s >= THROUGH and (n, p) in qlab]
         return ["reads its memory through: " + "; ".join(got[:3])] if got else []
     with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
