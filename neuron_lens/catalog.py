@@ -4,6 +4,10 @@
   first, then ``−``, with ``layer``, ``neuron`` and ``pole`` in front;
 - ``attn_neurons/<table>/L<layer>.parquet``: the same for a gated attention's neurons (``neuron_lens.attn_neurons``),
   with ``head`` and ``channel`` after the keys, in the layers whose mixer output is gated;
+- ``query_neurons/<table>/L<layer>.parquet``: the same for a Gated DeltaNet's query neurons (``neuron_lens.query_neurons``),
+  each a key side and a query side with both signs: rows over the layer's ``2W`` sided channels (its query neurons'
+  key sides, then their query sides), ``+`` poles first, then ``−``, with ``side`` (``k`` or ``q``), ``head`` and
+  ``channel`` after the keys (``neuron`` the query neuron, the same on both sides);
 - ``heads/<table>.parquet``: a row per query head, with ``layer``, ``head`` and ``kv_head`` in front;
 - ``experts/<table>.parquet``: a sparse model's, a row per (layer, expert) of its sparse layers, ``layer`` and
   ``expert`` in front.
@@ -22,7 +26,8 @@ stage reads it from here.
     python -m neuron_lens.catalog expert 12 37            # layer, expert (a sparse model's)
     python -m neuron_lens.catalog search 'Bible|圣经' [--column write_R_str] [--layers 8-20]
 
-``--site attn`` shows and searches attention neurons instead (``show 3 517 +`` is layer 3's attention neuron 517).
+``--site attn`` shows and searches attention neurons instead (``show 3 517 +`` is layer 3's attention neuron 517),
+``--site query`` query neurons (``show 7 440 k+`` is the key side's ``+`` pole of layer 7's query neuron 440).
 """
 import argparse
 import functools
@@ -121,7 +126,7 @@ def corpus_doc_tokens(model: str = MODEL, seq_len: int = 256) -> list[list[int]]
     return out
 
 
-SITES = {"mlp": "neurons", "attn": "attn_neurons"}  # a unit site's directory: the MLP's neurons, a gated attention's
+SITES = {"mlp": "neurons", "attn": "attn_neurons", "query": "query_neurons"}  # a unit site's directory
 
 
 def neuron_table(table: str, layer: int, model: str = MODEL, site: str = "mlp"):
@@ -221,10 +226,19 @@ def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp") -> di
     """The key columns of a neuron table: ``+`` poles of neurons ``0..f-1``, then ``−`` poles (an ungated MLP's
     neurons have the ``+`` pole only: ``arch.n_poles``). A sparse layer's neuron ``e · I + i`` is neuron ``i`` of expert
     ``e``, and its shared expert's come after its experts' (``neuron_lens.experts``). An attention neuron's table
-    (``site`` ``attn``) adds its ``head`` and ``channel`` (``n = head · d_head + channel``)."""
+    (``site`` ``attn``) adds its ``head`` and ``channel`` (``n = head · d_head + channel``). A query neuron's (``query``)
+    rows are over ``f`` sided channels, its ``f / 2`` query neurons' key sides then their query sides: ``neuron`` is the
+    query neuron, and ``side`` (``k`` or ``q``), ``head`` and ``channel`` follow the keys."""
     s = site_signs(model, site)
-    out = {"layer": pa.array([layer] * len(s) * f, pa.int16()), "neuron": pa.array(list(range(f)) * len(s), neuron_type(f)),
+    n = torch.arange(f) % (f // 2) if site == "query" else torch.arange(f)
+    out = {"layer": pa.array([layer] * len(s) * f, pa.int16()), "neuron": pa.array(n.repeat(len(s)).numpy(), neuron_type(f)),
            "pole": pa.array([x for x in s for _ in range(f)], pa.int8())}
+    if site == "query":
+        from neuron_lens.query_neurons import head_channel
+        h, c = head_channel(model, layer)
+        out |= {"side": pa.array((["k"] * (f // 2) + ["q"] * (f // 2)) * len(s)),
+                "head": pa.array(h.repeat(2 * len(s)).numpy(), pa.int16()),
+                "channel": pa.array(c.repeat(2 * len(s)).numpy(), pa.int16())}
     if site == "attn":
         from neuron_lens.attn_neurons import head_channel
         h, c = head_channel(model, layer)
@@ -233,7 +247,8 @@ def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp") -> di
 
 
 def site_signs(model: str = MODEL, site: str = "mlp") -> tuple[int, ...]:
-    """A site's poles: the MLP's (``arch.signs``), or both signs for attention neurons, whose value is signed."""
+    """A site's poles: the MLP's (``arch.signs``), or both signs for attention neurons and query neurons, whose
+    activations are signed (a query neuron's on each of its sides)."""
     from neuron_lens.arch import signs
     return signs(model) if site == "mlp" else (1, -1)
 
@@ -320,9 +335,11 @@ def load_heads(model: str = MODEL) -> pa.Table:
     return pa.table(cols)
 
 
-def entry(layer: int, neuron: int, pole: int, model: str = MODEL, site: str = "mlp") -> dict:
+def entry(layer: int, neuron: int, pole: int, model: str = MODEL, site: str = "mlp", side: str = "k") -> dict:
+    """A pole's row of every table; a query neuron's on ``side`` (``k`` or ``q``)."""
     t = load_layer(layer, model, site)
-    row = neuron if pole > 0 else len(t) // len(site_signs(model, site)) + neuron
+    f = len(t) // len(site_signs(model, site))
+    row = (0 if pole > 0 else f) + (f // 2 if site == "query" and side == "q" else 0) + neuron
     return {k: v[0] for k, v in t.slice(row, 1).to_pydict().items()}
 
 
@@ -406,14 +423,18 @@ def main() -> None:
     ap.add_argument("--layers", default=None, help="a-b or a,b,c")
     ap.add_argument("--column", default="write_R_str")
     ap.add_argument("--limit", type=int, default=40)
-    ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="attn: a gated attention's neurons")
+    ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="attn: a gated attention's neurons; query: a DeltaNet's query neurons")
     args = ap.parse_args()
-    unit = "n" if args.site == "mlp" else "a"
+    unit = {"mlp": "n", "attn": "a", "query": "q"}[args.site]
     if args.what == "show":
         layer, neuron = int(args.args[0]), int(args.args[1])
-        for pole in site_signs(MODEL, args.site) if len(args.args) < 3 else [1 if args.args[2] == "+" else -1]:
-            print(f"\nL{layer} {unit}{neuron} {'+' if pole > 0 else '−'}")
-            show(entry(layer, neuron, pole, site=args.site))
+        want = args.args[2].replace("-", "−") if len(args.args) > 2 else None
+        for side in ("k", "q") if args.site == "query" else ("",):
+            for pole in site_signs(MODEL, args.site):
+                tag = f"{side}{'+' if pole > 0 else '−'}"
+                if want is None or want == tag:
+                    print(f"\nL{layer} {unit}{neuron} {tag}")
+                    show(entry(layer, neuron, pole, site=args.site, side=side or "k"))
     elif args.what == "head":
         layer, head = int(args.args[0]), int(args.args[1])
         print(f"\nL{layer}h{head}")
@@ -435,9 +456,11 @@ def main() -> None:
         for layer in layers:
             col = load_layer(layer, site=args.site).column(args.column).to_pylist()
             f = len(col) // len(site_signs(MODEL, args.site))
+            w = f // 2 if args.site == "query" else f
             for row, s in enumerate(col):
                 if s and pattern.search(s):
-                    print(f"L{layer} {unit}{row % f} {'+' if row < f else '−'}  {s}")
+                    side = ("k" if row % f < w else "q") if args.site == "query" else ""
+                    print(f"L{layer} {unit}{row % w} {side}{'+' if row < f else '−'}  {s}")
                     hits += 1
                     if hits >= args.limit:
                         return
