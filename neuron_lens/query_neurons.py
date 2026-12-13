@@ -129,34 +129,47 @@ def unrolled(la, x: torch.Tensor) -> Unrolled:
     return Unrolled(d.A, d.c, q, k, d.u, d.gc, d.gate, la.num_v_heads // la.num_k_heads, dk)
 
 
-def _decay(un: Unrolled, b: int, t: torch.Tensor, heads: torch.Tensor | None = None) -> torch.Tensor:
-    """``Γ_tr`` at each firing's position ``t`` ``[F]`` of document ``b``, over writers ``r``: ``[F, Hv, T]``, or with
-    ``heads`` ``[F]`` each firing's value head alone, ``[F, T]``; 0 past ``t``."""
-    G = un.gc[b]  # [Hv, T]
+def _docs(b: int | torch.Tensor, t: torch.Tensor) -> tuple[torch.Tensor, list]:
+    """Document ``b`` (one, or one per firing ``[F]``) as ``[F]``, and its documents with their firings' indices, for the
+    products with a document's whole memory, taken a document at a time (one firing's copy of it is a document's size)."""
+    if not torch.is_tensor(b) or b.dim() == 0:
+        return torch.as_tensor(b, device=t.device).expand_as(t), [(int(b), slice(None))]
+    ds = b.unique().tolist()
+    return b, [(d, (b == d).nonzero().squeeze(1)) for d in ds] if len(ds) > 1 else [(ds[0], slice(None))]
+
+
+def _decay(un: Unrolled, b: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """``Γ_tr`` at each firing's position ``t`` ``[F]`` of its document ``b`` ``[F]``, over writers ``r``: ``[F, Hv, T]``,
+    0 past ``t``."""
+    G = un.gc[b]  # [F, Hv, T]
     T = G.shape[-1]
     late = torch.arange(T, device=G.device)[None] > t[:, None]  # [F, T]
-    if heads is not None:
-        g = G[heads, t][:, None] - G[heads]
-        return g.masked_fill(late, float("-inf")).exp()
-    g = G[:, t].T[:, :, None] - G[None]
+    g = G.gather(2, t[:, None, None].expand(-1, G.shape[1], 1)) - G
     return g.masked_fill(late[:, None], float("-inf")).exp()
 
 
-def read_parts(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reads by query neurons ``n`` ``[F]`` at positions ``t`` of document ``b``: ``coef`` ``[F, Hv, T]``, each writer
-    ``r``'s ``q̂_{t,c} Γ_tr k̂_{r,c}`` on the key head's value heads (0 on the others), and ``part`` ``[F, Hv, dv]``, the
-    query neuron's term in each attention neuron's activation there (0 off its value heads)."""
+def read_parts(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reads by query neurons ``n`` ``[F]`` at positions ``t`` of document ``b`` (one, or one per firing ``[F]``): ``coef``
+    ``[F, Hv, T]``, each writer ``r``'s ``q̂_{t,c} Γ_tr k̂_{r,c}`` on the key head's value heads (0 on the others), and
+    ``part`` ``[F, Hv, dv]``, the query neuron's term in each attention neuron's activation there (0 off its value
+    heads)."""
+    b, docs = _docs(b, t)
     Hv = un.u.shape[1]
     own = (torch.arange(Hv, device=t.device)[None] // un.rep) == (n // un.dk)[:, None]  # [F, Hv]
-    coef = un.q[b, t, n][:, None, None] * _decay(un, b, t) * un.k[b][:, n].T[:, None, :] * own[..., None]
-    part = torch.einsum("fvr,vrj->fvj", coef, un.u[b]) * un.gate[b, t]
-    return coef, part
+    coef = un.q[b, t, n][:, None, None] * _decay(un, b, t) * un.k[b, :, n][:, None, :] * own[..., None]
+    part = coef.new_empty(len(t), Hv, un.u.shape[-1])
+    for d, i in docs:
+        part[i] = torch.einsum("fvr,vrj->fvj", coef[i], un.u[d])
+    return coef, part * un.gate[b, t]
 
 
-def writer_shares(un: Unrolled, b: int, t: torch.Tensor, coef: torch.Tensor, part: torch.Tensor) -> torch.Tensor:
-    """``[F, T]``: each writer's exact share of a read (``read_parts``), its term projected on the read's part over the
-    part's squared norm; they sum to 1 over ``r ≤ t``."""
-    y = torch.einsum("vrj,fvj->fvr", un.u[b], un.gate[b, t] * part)
+def writer_shares(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, coef: torch.Tensor, part: torch.Tensor) -> torch.Tensor:
+    """``[F, T]``: each writer's exact share of a read (``read_parts``, document ``b`` as there), its term projected on
+    the read's part over the part's squared norm; they sum to 1 over ``r ≤ t``."""
+    b, docs = _docs(b, t)
+    gp, y = un.gate[b, t] * part, torch.empty_like(coef)
+    for d, i in docs:
+        y[i] = torch.einsum("vrj,fvj->fvr", un.u[d], gp[i])
     return (coef * y).sum(1) / part.pow(2).sum((1, 2)).clamp_min(1e-30)[:, None]
 
 
@@ -167,7 +180,7 @@ def attn_split(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, a: torch.Te
     dv, T = un.u.shape[-1], un.gc.shape[-1]
     v, j = a // dv, a % dv
     h = v // un.rep
-    b = torch.as_tensor(b, device=t.device).expand_as(t)
+    b = _docs(b, t)[0]
     G = un.gc[b, v]  # [F, T]
     late = torch.arange(T, device=t.device)[None] > t[:, None]
     gam = (G.gather(1, t[:, None]) - G).masked_fill(late, float("-inf")).exp()  # Γ_tr
@@ -177,18 +190,22 @@ def attn_split(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, a: torch.Te
     return un.q[b[:, None], t[:, None], c[:, 0]] * S * un.gate[b, t, v, j][:, None]
 
 
-def key_writes(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
-    """``[F, Hv, dv]``: what keys ``n`` ``[F]`` at positions ``t`` of document ``b`` write, as the document's reads of
-    their slots take it: ``k̂_{t,c} u_t`` passed to the output projection by every later read, ``Σ_{t' ≥ t} q̂_{t',c}
-    Γ_{t't} k̂_{t,c} u_t ⊙ gate_{t'}`` (0 off the key head's value heads), each read's term in its attention neurons'
-    activations, exactly."""
+def key_writes(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """``[F, Hv, dv]``: what keys ``n`` ``[F]`` at positions ``t`` of document ``b`` (one, or one per firing ``[F]``)
+    write, as the document's reads of their slots take it: ``k̂_{t,c} u_t`` passed to the output projection by every
+    later read, ``Σ_{t' ≥ t} q̂_{t',c} Γ_{t't} k̂_{t,c} u_t ⊙ gate_{t'}`` (0 off the key head's value heads), each read's
+    term in its attention neurons' activations, exactly."""
+    b, docs = _docs(b, t)
     Hv, T = un.u.shape[1], un.u.shape[2]
     own = (torch.arange(Hv, device=t.device)[None] // un.rep) == (n // un.dk)[:, None]
-    G = un.gc[b]
+    G = un.gc[b]  # [F, Hv, T]
     early = torch.arange(T, device=t.device)[None] < t[:, None]  # [F, T]
-    ahead = (G[None] - G[:, t].T[:, :, None]).masked_fill(early[:, None], float("-inf")).exp()  # [F, Hv, T']: Γ_{t't}
-    gate = torch.einsum("fvs,svj->fvj", un.q[b][:, n].T[:, None, :] * ahead * own[..., None], un.gate[b])
-    return un.k[b, t, n][:, None, None] * un.u[b][:, t].transpose(0, 1) * gate
+    ahead = (G - G.gather(2, t[:, None, None].expand(-1, Hv, 1))).masked_fill(early[:, None], float("-inf")).exp()  # Γ_{t't}
+    w = un.q[b, :, n][:, None, :] * ahead * own[..., None]  # [F, Hv, T']
+    gate = w.new_empty(len(t), Hv, un.u.shape[-1])
+    for d, i in docs:
+        gate[i] = torch.einsum("fvs,svj->fvj", w[i], un.gate[d])
+    return un.k[b, t, n][:, None, None] * un.u[b, :, t] * gate
 
 
 def _rule(k, q, v, beta, decay, gate, eps, s0=None, keep=False, final=False):

@@ -1159,10 +1159,10 @@ class HeadSources:
         return hooks
 
     def input_scale(self, y: torch.Tensor, M: int) -> torch.Tensor:
-        """``[T, 1]``: layer ``M``'s input norm's scale over the residual ``y`` ``[T, d]`` entering its mixer."""
+        """``[..., T, 1]``: layer ``M``'s input norm's scale over the residual ``y`` ``[..., T, d]`` entering its mixer."""
         ln = _input_norm(self.flow.layers[M])
         yc = y - y.mean(-1, keepdim=True) if self.flow.centred else y
-        return torch.ones_like(y[:, :1]) if ln is None else torch.rsqrt(yc.pow(2).mean(-1, keepdim=True) + norm_eps(ln))
+        return torch.ones_like(y[..., :1]) if ln is None else torch.rsqrt(yc.pow(2).mean(-1, keepdim=True) + norm_eps(ln))
 
     def reads(self, m: layers.Attention, M: int, h: int, t: int, inv: torch.Tensor) -> dict:
         """Per channel, ``(R [n, d], pos [n], const)``: the reads of the residual entering layer ``M``, each at its position,
@@ -1482,6 +1482,14 @@ class AttnSources(HeadSources):
         return query_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer),
                                       layers._normed(_input_norm(lay), cap["y", m][bs])[0])
 
+    def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
+        """Layer ``m``'s firings ``at`` (documents ``fb[at]``, among the batch's ``bs``) as ``run`` reads them: a document at
+        a time, ``(bi, firings, y [T, d], inv [T, 1])``, its index in ``bs``, its firings, the residual entering the mixer
+        and the norm's scale."""
+        for bi, b in enumerate(bs):
+            y = cap["y", m][b, :lens[b]]
+            yield bi, at[fb[at] == b], y, self.input_scale(y, m)
+
     def doc_reads(self, m: int, prep, bi: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
         """``neuron_reads`` at one document's firings (``bi`` in the batch ``prepare`` saw)."""
         return self.neuron_reads(m, j, t, y, inv, pattern=None if prep is None else (prep.A[bi], prep.c[bi]))
@@ -1672,10 +1680,8 @@ class AttnSources(HeadSources):
                 with fp32_layer(self.stack, m, mixer_parts(self.flow.layers[m])):  # each layer's mixer upcast once a batch
                     bs = fb[at_m].unique().tolist()
                     prep = self.prepare(m, bs, cap)
-                    for bi, b in enumerate(bs):
-                        idx = at_m[fb[at_m] == b]
-                        y = cap["y", m][b, :lens[b]]
-                        reads = self.doc_reads(m, prep, bi, fr[idx] % per, ft[idx], y, self.input_scale(y, m))
+                    for bi, idx, y, inv in self.groups(m, bs, at_m, fb, cap, lens):
+                        reads = self.doc_reads(m, prep, bi, fr[idx] % per, ft[idx], y, inv)
                         seen.append((idx, *self.look(m, prep, bi, fr[idx], ft[idx], fk[idx], reads, y)))
                         keep = split[idx]
                         if not keep.any():
@@ -1683,9 +1689,9 @@ class AttnSources(HeadSources):
                         idx = idx[keep]
                         for c, (rr, ww, oo, wt) in enumerate(reads.values()):  # per layer, each channel's rows: sorted by layer
                             rr, ww, oo, wt = rr[keep], ww[keep], oo[keep], wt[keep]
-                            R.append(rr), Wt.append(torch.nn.functional.pad(ww, (0, T - lens[b]))), own.append(oo), wts.append(wt)
+                            R.append(rr), Wt.append(torch.nn.functional.pad(ww, (0, T - ww.shape[1]))), own.append(oo), wts.append(wt)
                             fi.append(idx), Ms.append(torch.full_like(idx, m)), ch.append(torch.full_like(idx, c))
-                            db.append(torch.full_like(idx, b))
+                            db.append(fb[idx])
             self.flush()
             idx, at, sh = (torch.cat(x) for x in zip(*seen))
             ok = at >= 0
@@ -1867,16 +1873,24 @@ class QuerySources(AttnSources):
         return query_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer),
                                       layers._normed(_input_norm(lay), cap["y", m][bs])[0])
 
-    def doc_reads(self, m: int, prep, bi: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
-        """Per firing, its side's channel of the convolution as a read of the residual at the window's positions:
-        ``{"x": (r [F, d], w [F, T], own [F], wt [F])}``, the weights summing the reads to the side's SiLU output."""
+    def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
+        """The batch's documents at once (a document at a time, the per-document launches were most of the pass's time):
+        ``(bi [F], firings, y [B, T, d], inv [B, T, 1])``, each firing's document's index in ``bs``."""
+        b = torch.tensor(bs, device=self.dev)
+        y = cap["y", m][b]
+        yield torch.searchsorted(b, fb[at]), at, y, self.input_scale(y, m)
+
+    def doc_reads(self, m: int, prep, bi: torch.Tensor, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
+        """Per firing (its document ``bi`` among ``y``'s, ``[B, T, d]``), its side's channel of the convolution as a read of
+        the residual at the window's positions: ``{"x": (r [F, d], w [F, T], own [F], wt [F])}``, the weights summing the
+        reads to the side's SiLU output."""
         lay = self.flow.layers[m]
         mix = anatomy.module(lay, anatomy.parts(lay).mixer)
         ln = _input_norm(lay)
         gamma = 1.0 if ln is None else norm_weight(ln).float()
         side, n = (j // self.QW) % 2, j % self.QW
         col = torch.where(side == 0, mix.key_dim + n, n)  # the convolution's channels: queries, keys, values
-        F_, T = len(j), y.shape[0]
+        F_, T = len(j), y.shape[1]
         c = prep.c[bi, t, col]
         sv = torch.sigmoid(c)  # SiLU's ratio, held
         at = torch.zeros(F_, T, device=self.dev)
@@ -1885,24 +1899,25 @@ class QuerySources(AttnSources):
         r = layers.delta_parts(mix).qkv[col].float() * gamma
         r = r - r.mean(-1, keepdim=True) if self.flow.centred else r
         one = torch.ones(F_, device=self.dev)
-        return {"x": (r, coef * inv[:, 0] / (sv * c)[:, None], torch.zeros(F_, device=self.dev), one)}
+        return {"x": (r, coef * inv[bi, :, 0] / (sv * c)[:, None], torch.zeros(F_, device=self.dev), one)}
 
-    def look(self, m: int, prep, bi: int, rows: torch.Tensor, t: torch.Tensor, rank: torch.Tensor, reads: dict,
+    def look(self, m: int, prep, bi: torch.Tensor, rows: torch.Tensor, t: torch.Tensor, rank: torch.Tensor, reads: dict,
              y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """At one document's firings: each read's top writer ``(position, share)`` (−1 for keys), the attention neurons
-        the reads split into sources feed, and every firing's write."""
+        """At the batch's firings (their documents ``bi`` among ``y``'s): each read's top writer ``(position, share)`` (−1
+        for keys), the attention neurons the reads split into sources feed, and every firing's write."""
         j = rows % self.per_layer
         side, n = (j // self.QW) % 2, j % self.QW
         at, sh = torch.full_like(t, -1), torch.full(t.shape, float("nan"), device=self.dev)
         a0 = 0 if m == 0 else self.flow.head_end[m - 1]
         Wo = self.flow.all_heads[:, a0:self.flow.head_end[m]]  # [d, Hv · dv]: the output projection's columns
-        yc = y[t] - y[t].mean(-1, keepdim=True) if self.flow.centred else y[t]
+        yt = y[bi, t]
+        yc = yt - yt.mean(-1, keepdim=True) if self.flow.centred else yt
         rms = yc.pow(2).mean(-1).sqrt().clamp_min(1e-12)  # the writes on the scale of the residual entering the layer
         vec = torch.zeros(len(t), Wo.shape[0], device=self.dev)
         q = side == 1
         if q.any():
-            coef, part = query_neurons.read_parts(prep, bi, t[q], n[q])
-            share = query_neurons.writer_shares(prep, bi, t[q], coef, part)
+            coef, part = query_neurons.read_parts(prep, bi[q], t[q], n[q])
+            share = query_neurons.writer_shares(prep, bi[q], t[q], coef, part)
             share[:, 0] = torch.where(t[q] > 0, -torch.inf, share[:, 0])  # past the first, as an attention neuron's
             a = share.argmax(1)
             at[q], sh[q] = a, share.gather(1, a[:, None])[:, 0]
@@ -1918,7 +1933,7 @@ class QuerySources(AttnSources):
                 self.buf.append((self.feeds[m], rows[q][keep], ids, v))
         k = ~q
         if k.any():
-            vec[k] = query_neurons.key_writes(prep, bi, t[k], n[k]).flatten(1) @ Wo.T
+            vec[k] = query_neurons.key_writes(prep, bi[k], t[k], n[k]).flatten(1) @ Wo.T
         self.wbuf.append((m, j, vec / rms[:, None], rank < N_CONTEXTS))
         return at, sh
 
