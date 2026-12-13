@@ -11,8 +11,13 @@
 # 08, the reads-at-firings check, 18 (tokens) and the steering check's score. A new model runs every stage: 06, 17, 07,
 # 08, the reads-at-firings check, 18, 16, the edges check (checks/edges_in_context.py: measure, then score) and the
 # steering check (checks/causal_lens.py measure, score). A gated attention's model adds its attention neurons (06 --site
-# attn, 17 --parts attn, 07's heads group, 16 --site attn), a sparse model its experts (06's and 07's heads groups, 17
-# --parts experts, 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is made here.
+# attn, 17 --parts attn, 07's heads group, 16 --site attn), a Gated DeltaNet's its query neurons (06 --site query, 17
+# --parts query, 07's heads group, 08's query part, 16 --site query), a sparse model its experts (06's and 07's heads
+# groups, 17 --parts experts, 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is
+# made here. APPEND=query adds query neurons to a released catalog and runs nothing else: 06 --site query, 17 --parts
+# query, 17 --parts attn again (attention neurons' sources gain driven_query), 07's heads group (query neurons' drivers
+# ride it), 08 --parts query and 16 --site query (neurons' and attention neurons' edges gain the query columns), with
+# the released attention-neuron acts and edges fetched beside the tables it keeps.
 # A sparse model runs 06, 07 and 17's neurons in layer groups of a quarter of its layers (17's of FIRINGS_LAYERS layers,
 # if set): 17's sources hold a firing's candidate sources in host memory until its pole's last top firing is in
 # (sources.Held), which at Qwen3.5-35B-A3B's size is gigabytes a layer. 17 and the edges check keep OFFLOAD (default 24)
@@ -73,7 +78,7 @@ fetch() {  # fetch <model>; prints "released" when the Hub holds the model's cat
     local m="$1" s
     s="$(stem "$1")"
     python - "$m" "$s" <<'EOF'
-import shutil, sys
+import os, shutil, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from huggingface_hub import HfApi, hf_hub_download
@@ -82,6 +87,8 @@ from neuron_lens import arch
 model, s = sys.argv[1:]
 keep = ("neurons/acts/", "neurons/drivers/", "neurons/edges/", "neurons/labels/", "neurons/lineage/", "heads/drivers.",
         "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt")
+if os.environ.get("APPEND"):  # what an append's passes read or extend: the attention neurons' plan and edges
+    keep += ("attn_neurons/acts/", "attn_neurons/edges/")
 for repo, rev in (arch.homes(model)[1:],):
     try:
         files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev) if f.startswith(f"{s}/")]
@@ -113,13 +120,14 @@ inputs() {  # inputs <model>: its chat slice (05_act_corpus.py; a provenance rec
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/03_token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <layers>"
+props() {  # props <model>: "<sparse> <gated> <query> <layers>"
     python - "$1" <<'EOF'
 import sys
-from neuron_lens import anatomy, arch, attn_neurons
+from neuron_lens import anatomy, arch, attn_neurons, query_neurons
 m = sys.argv[1]
 n = arch.text_config(m).num_hidden_layers
-print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(attn_neurons.layers(m))), n)
+print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(attn_neurons.layers(m))),
+      int(bool(query_neurons.layers(m))), n)
 EOF
 }
 groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b each
@@ -157,7 +165,7 @@ for i in "${!specs[@]}"; do
             { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue.log"; continue; }
         up "lenses_$s" "$m" --lenses r,s,scale
     fi
-    read -r sparse gated n <<< "$(props "$m")"
+    read -r sparse gated query n <<< "$(props "$m")"
     have() { [ "$(ls "data/catalog/$s/neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
     groups=("0-$((n - 1))")
     [ "$sparse" = 1 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
@@ -167,6 +175,25 @@ for i in "${!specs[@]}"; do
     [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
     attn_offload=()
     [ "$sparse" = 1 ] && attn_offload=(--offload "${ATTN_OFFLOAD:-${OFFLOAD:-24}}")
+    if [ "${APPEND-}" = query ]; then  # query neurons into a released catalog, and the tables that gain their columns
+        { [ "$released" = released ] && [ "$query" = 1 ]; } ||
+            { echo "$(date '+%F %T') SKIPPED $m: APPEND=query takes a released catalog with query neurons"; continue; }
+        run "acts_query_$s" "$m" python scripts/06_activations.py --site query --batch-docs "$ACTS_BATCH" || continue
+        up "acts_query_$s" "$m" --tables acts
+        run "firings_query_$s" "$m" python scripts/17_firings.py --parts query --batch-docs "$FIRINGS_BATCH" \
+            --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || continue
+        run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn --batch-docs "$FIRINGS_BATCH" \
+            --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || continue
+        up "firings_query_$s" "$m" --tables firings,sources
+        run "drivers_heads_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 &&
+            up "drivers_heads_$s" "$m" --tables drivers
+        run "reads_query_$s" "$m" python scripts/08_reads.py --parts query && up "reads_query_$s" "$m" --tables reads
+        run "edges_query_$s" "$m" python scripts/16_edges.py --site query && up "edges_query_$s" "$m" --tables edges
+        if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
+            echo "$(date '+%F %T') dropped $m from the cache"
+        fi
+        continue
+    fi
     # 06: the heads' statistics (a released catalog's neurons stay), or every unit
     if [ "$released" = released ]; then
         [ -e "data/acts/$s.pt" ] || { run "acts_heads_$s" "$m" python scripts/06_activations.py --batch-docs "$ACTS_BATCH" --layers 0-0 &&
@@ -183,6 +210,10 @@ for i in "${!specs[@]}"; do
     if [ "$gated" = 1 ]; then
         run "acts_attn_$s" "$m" python scripts/06_activations.py --site attn --batch-docs "$ACTS_BATCH" || continue
         up "acts_attn_$s" "$m" --tables acts
+    fi
+    if [ "$query" = 1 ]; then
+        run "acts_query_$s" "$m" python scripts/06_activations.py --site query --batch-docs "$ACTS_BATCH" || continue
+        up "acts_query_$s" "$m" --tables acts
     fi
     # 17: what fires reads through the lenses
     ok=1
@@ -201,6 +232,9 @@ for i in "${!specs[@]}"; do
     fi
     [ "$gated" = 1 ] && [ $ok = 1 ] &&
         { run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn --batch-docs "$FIRINGS_BATCH" \
+            --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || ok=0; }
+    [ "$query" = 1 ] && [ $ok = 1 ] &&
+        { run "firings_query_$s" "$m" python scripts/17_firings.py --parts query --batch-docs "$FIRINGS_BATCH" \
             --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" --tables firings,sources
@@ -227,6 +261,7 @@ for i in "${!specs[@]}"; do
             run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
     fi
     [ "$gated" = 1 ] && run "edges_attn_$s" "$m" python scripts/16_edges.py --site attn && up "edges_attn_$s" "$m" --tables edges
+    [ "$query" = 1 ] && run "edges_query_$s" "$m" python scripts/16_edges.py --site query && up "edges_query_$s" "$m" --tables edges
     [ "$sparse" = 1 ] && run "edges_experts_$s" "$m" python scripts/16_edges.py --site experts &&
         up "edges_experts_$s" "$m" --tables edges
     [ -e "data/causal/$s-causal.pt" ] || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure
@@ -239,7 +274,7 @@ for i in "${!specs[@]}"; do
     fi
     if [ -n "$UPLOAD" ]; then  # the whole catalog to its home, then (DROP=1) this machine's copy gone
         ( flock 9; run "upload_all_$s" "$m" python scripts/12_release.py --tables all && [ "${DROP:-0}" = 1 ] &&
-            rm -rf "data/catalog/$s" "data/acts/$s.pt" "data/acts/$s-attn.pt" "data/acts/$s-firings.pt" \
+            rm -rf "data/catalog/$s" "data/acts/$s.pt" "data/acts/$s-attn.pt" "data/acts/$s-query.pt" "data/acts/$s-firings.pt" \
                 "data/acts/$s-sources.pt" "data/acts/$s"-L[0-9]*.pt "data/causal/$s-causal.pt" ) 9> logs/upload.lock &
     fi
     if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
