@@ -8,7 +8,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: ` millions×2 |  thousands×2 |  billions |  ever |  forever |  countless |  never ‖  vast |  literally |  truly |  worldwide |  hundreds |  everything`
    - contexts: `will protect you 100⟪0⟫s⟦ of⟧ dollars, and`, `POSSIBLE MILL⟪IONS⟫⟦ OF⟧ TIMES LARGER`, `could be valued today in the quadr⟪illions⟫⟦ of⟧ US dollars.`, `you can records hours of movies or 100⟪0⟫'s⟦ of⟧ songs on a`
 
-   → fires: "'of' after a huge round number, read back to the number (1000s | of dollars, MILLIONS | OF, quadrillions | of)", 0.85; writes: "vast numbers (millions, thousands, billions, countless)", 0.7.
+   → fires: "'of' after a huge round number (1000s | of, MILLIONS | OF)", 0.85; attends: "the number's last piece (100|0s, MILL|IONS, quadr|illions)", 0.55; writes: "vast numbers (millions, thousands, billions, countless)", 0.7.
 
 2. **Layer 4, global attention, − pole.**
    - gate·S (both poles): ` argparse |  }␍⏎␍⏎×2 | —you |  plaintiff |  MyApp | }⏎⏎⏎⏎ |  };⏎⏎×2 ‖ }⏎⏎⏎ |  }⏎⏎ |  coalition |  mech |  Alice×2`
@@ -16,7 +16,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: ` postings |  professional×2 | oeff |  prolific |  hobby |  latex |  repositories ‖  publications | -prof | Keeper |  profession×2`
    - contexts: `try:⏎⟪   ⟫ data = json.load(urllib.urlopen(URL))⏎⟦ ⟧ except Exception as`, `try:⏎⟪       ⟫ testLoader … (test_case_name))⏎        driver.quit()⏎⟦   ⟧ finally:`, `try:⏎⟪       ⟫ parser.parse …  """)⏎        results = parser.finish()⏎⟦   ⟧ except:`, `try:⏎⟪       ⟫ main()⏎⟦   ⟧ except:`
 
-   → fires: "the indent before 'except' or 'finally' in Python, read back to the first indent inside its 'try:'", 0.85; writes: "unclear: unrelated words (postings, professional, hobby)", 0.1.
+   → fires: "the indent before 'except' or 'finally' in Python", 0.85; attends: "the first indent inside the matching 'try:'", 0.7; writes: "unclear: unrelated words (postings, professional, hobby)", 0.1.
 
 3. **Layer 13, Gated DeltaNet, + pole.**
    - gate·R (both poles): ` Jr×3 |  etc | too×2 |  ..., |  aka |  respectively |  which ‖  LLC |  namely |  who | we |  please`
@@ -26,7 +26,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `corp | corporation | gmbh | inc | incorporat | jr | llc | llp | ltd | pty`
    - contexts: `Copyright 2009-2015 Glencoe⟪ Software⟫⟦,⟧ Inc. All`, `Copyright (C) 2014, Dig⟪ium⟫⟦,⟧ Inc.`, `© 2015 Pix⟪ologic⟫⟦,⟧ Inc.`, `IBM Corp., Management Systems Design⟪ers⟫⟦,⟧ Science Applications International`
 
-   → fires: "the comma after a company's name, before 'Inc.' or the next company, read back to the name's last word (Glencoe Software | , Inc.)", 0.85; writes: "Inc, LLC, Ltd: the company suffix as the next word", 0.9.
+   → fires: "the comma after a company's name, before 'Inc.' or the next company", 0.85; attends: "the name's last word (Glencoe Software, Pix|ologic, Designers), calling for Inc", 0.75; writes: "Inc, LLC, Ltd: the company suffix as the next word", 0.9.
 
 4. **Layer 14, global attention, − pole.**
    - gate·R (both poles): `.P×2 | .F | .S | .M | .L | .A | .B | .T ‖ .H | .N | .R | .G | .C`
@@ -36,4 +36,4 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `local | tile`
    - contexts: `TestConfigData(unittest⟪.TestCase⟫):⏎    … .assertEqual(conf.get([]), conf)⏎       ⟦ self⟧.assertFalse(conf.get`, `CppDerivedTest(unittest⟪.TestCase⟫):⏎    … Hi")⏎        s.setObjectName(s)⏎       ⟦ self⟧.assertEqual(s.object`, `class TestCase(unittest⟪.TestCase⟫):⏎⏎    … ,2,3,4)⏎           ⟦ self⟧.assertEqual(s['`, `UnicodeCSVReader(unittest⟪.TestCase⟫):⏎    … ', 'b', 'c'])⏎           ⟦ self⟧.assertEqual(next(reader`
 
-   → fires: "'self' opening an assertion in a Python unittest, read back to 'unittest.TestCase' in its class line (self | .assertEqual)", 0.85; writes: "a dotted attribute to follow (.Constants, .Attribute, .Validate), not the .assert that comes", 0.45.
+   → fires: "'self' opening an assertion in a Python unittest (self | .assertEqual)", 0.85; attends: "'unittest.TestCase' in its class line, before '):'", 0.75; writes: "a dotted attribute to follow (.Constants, .Attribute, .Validate), not the .assert that comes", 0.45.

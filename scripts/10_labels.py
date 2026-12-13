@@ -140,7 +140,7 @@ SITE = {"neurons": "mlp", "attn": "attn", "query": "query"}  # the sides whose u
 LABELLER, SCORER = "claude-haiku-5-5", "claude-sonnet-5-5"
 PRICE = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}  # $/MTok, Haiku's batch prices
 PER_REQUEST = {"neurons": 10, "heads": 8, "attn": 10, "query": 5, "experts": 8}  # cards per request
-FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "attn": ("fires", "writes"),
+FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "attn": ("fires", "attends", "writes"),
           "query": ("key", "query", "writes"),
           "experts": ("fires", "routed", "writes")}
 KEYS = {"heads": ("layer", "head"), "experts": ("layer", "expert")}  # a unit's key, on the sides without poles
@@ -149,6 +149,7 @@ MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,00
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
 HUB = 0.03  # a raw read's token in this share of the layer's top 64s is a hub (§7)
 SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
+THROUGH = 0.1  # a query neuron an attention neuron's read goes through, on its card, at this mean share or more
 READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z": "in·R z",
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
@@ -166,7 +167,7 @@ ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's
     "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
 LEAD = re.compile(r"^(?:(?:fires|writes|attends|routed|key|query):\s*)?(?:(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|"
-                  r"(?:is )?routed (?:for|to|on)) )?", re.IGNORECASE)
+                  r"(?:is )?routed (?:for|to|on))(?::\s*|\s+))?", re.IGNORECASE)
 # The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for a neuron's input and
 # write sides and a head's OV read. A card shows one read a side: the one raters found most coherent at that depth,
 # blind to the lens (``checks/depth_reads.py``, two raters a model, 8-16 layers, findings §8); the write read is the
@@ -314,11 +315,13 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
 
 
 def cards_attn_layer(layer: int) -> int:
-    """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles), then per pole its
-    value read (two from the motor band), its write read, the tokens both sides share and the top contexts, as a
-    neuron's card; the reads are the plan's at this depth (``arch.attn_reads``). A pole on the DeltaNet gate's negative
-    lobe (its ``silu``) that is a faint shadow of its partner loses its value read, as a neuron's shadow loses its input
-    read."""
+    """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles: what it fires on),
+    then per pole its value read (two from the motor band: what it attends to), its write read, the tokens both sides
+    share and the top contexts, as a neuron's card; the reads are the plan's at this depth (``arch.attn_reads``). On a
+    DeltaNet layer whose query neurons have labels, a pole's card lists the query neurons its read goes through
+    (``driven_query_*``, over the firings its contexts show, so the card stays leak-free) with their key and query
+    labels. A pole on the DeltaNet gate's negative lobe (its ``silu``) that is a faint shadow of its partner loses its
+    value read, as a neuron's shadow loses its input read."""
     tok = tokenizer()
     cache = {}
 
@@ -336,9 +339,18 @@ def cards_attn_layer(layer: int) -> int:
     f = t.num_rows // 2
     hub = hubs(t, used)
     ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
-    rows = t.select(["act_top", "neg_lobe", ctx] + [b + "_ids" for b in used]).to_pylist()
+    qpath = neuron_table("labels", layer, site="query")
+    qlab = {(r["neuron"], r["pole"]): r for r in pq.read_table(qpath, columns=["neuron", "pole", "key", "query"]).to_pylist()} \
+        if "driven_query_neuron" in t.column_names and qpath.exists() else {}
+    through = [f"driven_query_{x}" for x in ("neuron", "pole", "share")] if qlab else []
+    rows = t.select(["act_top", "neg_lobe", ctx] + [b + "_ids" for b in used] + through).to_pylist()
     kind = kinds()[layer]
     quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="attn")
+
+    def read_through(r: dict) -> list[str]:  # the query neurons its read goes through, with their labels
+        got = [f"q{n} {'+' if p > 0 else '−'} ({s:.0%}): key “{qlab[n, p]['key']}”, query “{qlab[n, p]['query']}”"
+               for n, p, s in zip(*(r[x] for x in through)) if n >= 0 and abs(s) >= THROUGH and (n, p) in qlab]
+        return ["reads its memory through: " + "; ".join(got[:3])] if got else []
     with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0 = rows[n]
@@ -352,6 +364,7 @@ def cards_attn_layer(layer: int) -> int:
                 shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
                 for b in ([out] if shadow else [*values, out]):
                     lines.append(f"{READ[b]}: " + shown(r, b))
+                lines += [] if shadow or not qlab else read_through(r)
                 lines += [] if shadow else shared(stems(r0, gate).union(*(stems(r, b) for b in values)), stems(r, out))
                 lines += context_lines(r[ctx], r["act_top"] < quiet)
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")

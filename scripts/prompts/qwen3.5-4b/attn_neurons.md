@@ -9,7 +9,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `catastrophic | lost | recovery | suffer | 严重 | 崩溃 | 悲痛 | 遭受`
    - contexts: `Julia Gillard's father ''d⟪ied⟫⟦ of⟧ shame''`, `8.2 million people⟪ die⟫ annually⟦ of⟧ cancer`, `The mother⟪ dies⟫⟦ of⟧ grief`, `Mick ended up in intensive care,⟪ dying⟫⟦ of⟧ a disease`
 
-   → fires: "'of' after 'died' or 'dying' (died of cancer, dies of grief)", 0.9; writes: "suffering, loss and catastrophe (遭受, 损失)", 0.8.
+   → fires: "'of' after 'died' or 'dying' (died of cancer, dies of grief)", 0.9; attends: "the 'died' or 'dying' just before, read as death and disaster", 0.8; writes: "suffering, loss and catastrophe (遭受, 损失)", 0.8.
 
 2. **Layer 9, Gated DeltaNet, + pole.**
    - gate·R (both poles): ` someone | 不由 |  anyone | 队友 (teammate) | 对方 (the other party) ‖  oneself | 我们的 (our) |  comrades |  ourselves |  alike`
@@ -18,7 +18,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `himself | his | ihre | ils | leur | their | themselv | they | 他们`
    - contexts: `summer hair that needs help.⟪ her⟫⟦ hair⟧ is a little`, `recommendation at⟪ their⟫⟦ shop⟧ or ours.`, `Trio⟪ made⟫ an effort of his own⟦.⟧`, `Out⟪ she⟫ goes, her intent to shoot some old friends⟦.⟧`
 
-   → fires: "the noun after a third-person possessive (her hair, their shop), and sentence ends in text about 'he', 'she' or 'they'", 0.6; writes: "third-person pronouns and possessives: his, their, themselves (他们的)", 0.85.
+   → fires: "a noun or sentence end in text about other people (hair, shop)", 0.5; attends: "an earlier third-person pronoun or possessive (her, their, she)", 0.8; writes: "third-person pronouns and possessives: his, their, themselves (他们的)", 0.85.
 
 3. **Layer 23, global attention, + pole.**
    - gate·R (both poles): ` his×5 |  him |  lui | 把他的 | 给他的 (to his) ‖ 跟他 (with him) | 将他 |  ihm | 给他 | 让他 | 为他 | 和他 | 他的`
@@ -27,7 +27,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: ` himself |  his×4 |  him |  he | 他和 | 他自己 | 他与 | 他也 ‖ 他的作品 | 他没有 | 他的 | 他 (he) | 他在 | 他就是 | 他是`
    - contexts: `動作天王傑森史塔森⟪Jason⟫⟦ St⟧atham`, `star Sylvester Stallone are⟪ Jason⟫⟦ St⟧atham, Jet`, `Edward Norton, Seth Green,⟪ Jason⟫⟦ St⟧atham`, `路易斯(強納⟪森⟫萊⟦斯⟧梅葉`
 
-   → fires: "the start of a man's surname, read back to his first name (Jason St|atham)", 0.85; writes: "he, him, his (他)", 0.85.
+   → fires: "the start of a man's surname (Jason St|atham)", 0.85; attends: "his first name just before (Jason, 強納森 (Jonathan)), read as male", 0.85; writes: "he, him, his (他)", 0.85.
 
 4. **Layer 26, Gated DeltaNet, + pole.**
    - gate·R (both poles): ` children×3 |  kids |  women | 上当 | 小朋友 (children) ‖  people |  girls | 孩子的 |  students | 男孩 (boy) | 患儿 | 年轻人 (young people)`
@@ -36,4 +36,4 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: `青年 | 青年的 |  young×4 |  youth×3 | 青春 ‖ 年轻人 | 年轻 | 的青年 | 青春的 | 青少年 (teenagers) | 少年 |  youthful |  teens×2`
    - contexts: `An Orange City⟪ teen⟫ died Tuesday … ⟦The⟧ Daytona Beach News`, `14⟪ year⟫ old Brandon … and that⟦ the⟧ young man is`, `A young⟪ man⟫ was getting … As graduation approached,⟦ the⟧ young man awaited`, `his killing of the⟪ young⟫ Davis, … music coming from⟦ the⟧ vehicle`
 
-   → fires: "'the' in a story about a teenager, often just before 'young man' or 'girls'", 0.7; writes: "youth and young people (青年, young, teens)", 0.9.
+   → fires: "'the' just before a word for people (the | young man)", 0.6; attends: "an earlier mention of a young person (teen, 14 year old, young)", 0.9; writes: "youth and young people (青年, young, teens)", 0.9.

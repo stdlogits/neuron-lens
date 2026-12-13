@@ -9,7 +9,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `bet | casino | gambl | odds | wager | winning | 博彩 | 投注 | 赌`
    - contexts: `一家负责任并且被监管的⟪博彩⟫⟦公司⟧`, `bet⟪3⟫⟦6⟧5`, `peer-to-peer⟪ betting⟫. One person⟦ places⟧ the wager`, `时时⟦彩⟧技巧`
 
-   → fires: "gambling and betting sites (bet365, 博彩, wagers)", 0.9; writes: "gambling, betting and casinos (赌博, 博彩)", 0.9.
+   → fires: "gambling and betting sites (bet365, 博彩, wagers)", 0.9; attends: "an earlier gambling word (博彩 (gambling), betting, wager)", 0.85; writes: "gambling, betting and casinos (赌博, 博彩)", 0.9.
 
 2. **Layer 9, Gated DeltaNet, + pole.**
    - gate·R (both poles): `两侧 (both sides) | 左右 (left and right) | 一侧 (one side) | 分左右 | 另一方 (the other party) |  symmetric | 两边 |  opposite ‖ 两支 | 两边的 | 一方的 |  sides×2 | 两面 |  Both×3 |  halves`
@@ -18,7 +18,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `both | half | opposit | side | split | symmetric | symmetry | two | 一方 | 不对称 (asymmetric)`
    - contexts: `the classic dip⟪ole⟫ antenna has … In a simple dipole,⟦ one⟧ side of the`, `An⟪aph⟫ase: … pull the sister chromatids apart towards⟦ opposite⟧ ends of the`, `it back in the⟪ middle⟫ where it … the airflow capacity of⟦ each⟧ nostril`, `Zone (DM⟪Z⟫) is … the future.⏎⟦South⟧ and North Kore`
 
-   → fires: "one of a pair: one side, opposite ends, each of two", 0.85; writes: "both sides, halves, symmetry (两侧, 双方)", 0.85.
+   → fires: "one of a pair: one side, opposite ends, each of two", 0.85; attends: "the thing split in two (dip|ole, An|aph|ase, DMZ)", 0.55; writes: "both sides, halves, symmetry (两侧, 双方)", 0.85.
 
 3. **Layer 11, global attention, − pole.**
    - gate·R (both poles): `不容 (allow no) |  immediate |  tightly |  closes | same×2 | 自然的 ‖ 向下 (downward) | 牢牢 (firmly) | 严 |  heavily | gether`
@@ -26,7 +26,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: `紧密 (close-knit) | ximity | 密集 (dense) |  proximity |  close×6 | 重合 (coincide) ‖ 紧密结合 | 重叠 (overlap) | 凝聚 (cohere) | 密切 |  overlap |  tightly`
    - contexts: `or does man have⟪ Fre⟫ewill … Does God Elect or does man⟦ have⟧ Freewill`, `People need to develop⟪ free⟫ will so … People with a⟦ free⟧ will don't`, `a work of modern⟪ art⟫. The … can be seen today as part⟦ of⟧ a permanent collection`
 
-   → fires: "independence and free will, and being part of something", 0.5; writes: "closeness and overlap: close, proximity, 紧密", 0.8.
+   → fires: "words in 'free will' and 'part of' phrases (have, free, of)", 0.4; attends: "independence and free will (Freewill, free, 独立 (independent))", 0.7; writes: "closeness and overlap: close, proximity, 紧密", 0.8.
 
 4. **Layer 19, global attention, − pole.**
    - gate·R (both poles): `即逝 | 委员 | 分之 | 途 | chon | 辰 | 室 |  axial ‖ 并不多 |  rect | zik | eve`
@@ -35,4 +35,4 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: ` segments×3 |  sections×3 |  groups×5 |  regions ‖  blocks×3 |  tiers |  sectors |  zones |  clusters |  panels |  layers |  modules`
    - contexts: `of the⟪ colors⟫ is noticeable … (or lack thereof) of⟦ the⟧ colors is noticeable`, `Keto Burn Advanced⟪ Weight⟫ Loss Pills … Keto Burn⟦ Advanced⟧ Weight Loss Pills`, `def⟪ speed⟫(self):⏎        return self._⟦parent⟧.speed()`, `def⟪ distance⟫(self, … ):⏎        return self.get_query_set⟦().⟧distance(`
 
-   → fires: "just before a property word said again: colors, weight, speed, distance", 0.7; writes: "parts and groupings: segments, sections, tiers, groups", 0.85.
+   → fires: "the token before a property word recurs (the | colors, _parent | .speed)", 0.65; attends: "that word's earlier mention (colors, Weight, speed, distance)", 0.45; writes: "parts and groupings: segments, sections, tiers, groups", 0.85.

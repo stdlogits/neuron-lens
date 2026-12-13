@@ -9,7 +9,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `area | integral | 总面积 | 火烧 | 点火 | 焚烧 | 燃烧 | 积分 | 面积的`
    - contexts: `Lebesgue⟪ integral⟫ once again … about the Le⟦bes⟧gue integral`, `Integr⟪als⟫ are not … I'd generally thought of integr⟦als⟧ such as`, `可以尝试用拉格朗日中值定理解决，定⟦积分⟧只要求`, `The⟪ fire⟫ was⟦ burning⟧ bright`
 
-   → fires: "integrals and areas (Lebesgue integral, 定积分), and burning fire", 0.75; writes: "burning and areas: 燃烧, 积分, area, charge", 0.6.
+   → fires: "integrals and areas (Lebesgue integral, 定积分), and burning fire", 0.75; attends: "an earlier integral or fire (Lebesgue integral, integrals, the fire)", 0.8; writes: "burning and areas: 燃烧, 积分, area, charge", 0.6.
 
 2. **Layer 9, Gated DeltaNet, + pole.**
    - gate·R (both poles): `至少 (at least) | 足以 (enough to) | 足够 (enough) |  sufficient×2 | 小到 | 至少要 | 至少有 ‖  barely |  manageable | 区区 (a mere) | 足够的 |  enough | 起码 |  comfortably`
@@ -18,7 +18,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `approximat | averag | bare | comfortab | decent | moderat | reasonab | sufficient | ~ | 估计 (estimate) | 大约`
    - contexts: `Only the size of⟪ a⟫⟦ basketball⟧, Sputnik caught`, `can grow to be larger⟪ than⟫⟦ a⟧ foot in diameter`, `was the size of an⟪ entire⟫⟦ room⟧`, `it's about the size⟪ of⟫ your⟦ fist⟧`
 
-   → fires: "the thing a size is compared to: the size of a basketball, a fist", 0.85; writes: "rough amounts: about, roughly, at least (大约, 至少)", 0.8.
+   → fires: "the thing a size is compared to: the size of a basketball, a fist", 0.85; attends: "the comparison frame just before (size of, larger than, an entire)", 0.5; writes: "rough amounts: about, roughly, at least (大约, 至少)", 0.8.
 
 3. **Layer 11, global attention, − pole.**
    - gate·R (both poles): `不僅 (not only) | 清晰地 (clearly) | 不仅仅 | 清晰 |  clear×2 ‖ 不只是 (not just) | 这不仅 | 清晰的 | 不仅在 | 不仅是`
@@ -27,7 +27,7 @@ These are real poles of this model, not in your sample, each with part of its ca
    - shared by both sides: `but | however | nevertheles | nonetheles | still | though | 但 | 但仍然 (but still) | 但其实`
    - contexts: `interested in routes than⟪ races⟫. With … more interested in⟦ routes⟧ than races`, `nothing wrong with this for good habits⟪.⟫⟦ But⟧ for bad ones`, `While it⟪ shares⟫ many similarities … features of Silesian as a⟦ distinct⟧ language`, `for the sake of⟪ quantity⟫. … commitment to offering⟦ quality⟧ content`
 
-   → fires: "a word set against an earlier one (quality, not quantity; distinct, though it shares) and 'But'", 0.65; writes: "but, nevertheless, however (但)", 0.9.
+   → fires: "the favoured side of a contrast, and 'But' (quality, distinct, routes)", 0.6; attends: "the term it is set against (quantity, races, shares)", 0.65; writes: "but, nevertheless, however (但)", 0.9.
 
 4. **Layer 19, global attention, − pole.**
    - gate·R (both poles): ` espe | 早熟 | alur | eria |  blush | 由来 | andia | isper ‖ 信赖 | uhr |  Mirror | elho`
@@ -36,4 +36,4 @@ These are real poles of this model, not in your sample, each with part of its ca
    - out·R: ` removal×2 |  removing×6 | 删除 (delete) | 剥离 (strip) | 切除 (cut out) ‖ 移除 (remove) |  delete |  elimination | 切断 |  cut | 拆除 (demolish) | 丢弃 (discard) |  deletion`
    - contexts: `$⟪remove⟫_whitespace= … }⏎  if⟦($⟧remove_comments)`, `a⟪ Removal⟫ Order must be explained.⟦ A⟧ "Removal`, `⟪ delete⟫ = d … OnTermination', None)⏎⟦ if⟧ delete is not`, `ExpressVPN, but⟪ Disconnect⟫ is our … We particularly⟦ like⟧ Disconnect for a`
 
-   → fires: "just before a word for removing that came earlier: if delete, a 'Removal'", 0.8; writes: "removing and deleting (删除, 移除)", 0.9.
+   → fires: "the token before a removal word recurs (if | delete, A | Removal)", 0.75; attends: "an earlier word for removing (remove, delete, Removal, Disconnect)", 0.9; writes: "removing and deleting (删除, 移除)", 0.9.
