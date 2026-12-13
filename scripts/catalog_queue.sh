@@ -6,7 +6,7 @@
 # one runs.
 #
 # A model whose catalog is released (its home, 12_release.py's homes) keeps the
-# tables no lens touches (acts, drivers, edges, labels, lineage; the causal sample) and fetches them; its stages are the
+# tables no lens touches (acts, drivers, edges, labels, lineage; the documents and the causal sample) and fetches them; its stages are the
 # ones that read the lenses: 06's heads pass (--layers 0-0: the heads' statistics 08 reads, and the head tables), 17,
 # 08, the reads-at-firings check, 18 (tokens) and the steering check's score. A new model runs every stage: 06, 17, 07,
 # 08, the reads-at-firings check, 18, 16, the edges check (checks/edges_in_context.py: measure, then score) and the
@@ -86,7 +86,7 @@ from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundErro
 from neuron_lens import arch
 model, s = sys.argv[1:]
 keep = ("neurons/acts/", "neurons/drivers/", "neurons/edges/", "neurons/labels/", "neurons/lineage/", "heads/drivers.",
-        "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt")
+        "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt", "docs.parquet")
 if os.environ.get("APPEND"):  # what an append's passes read or extend: the attention neurons' plan and edges
     keep += ("attn_neurons/acts/", "attn_neurons/edges/")
 for repo, rev in (arch.homes(model)[1:],):
