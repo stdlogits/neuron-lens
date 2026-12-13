@@ -41,8 +41,11 @@ that both routes to the expert and drives the neuron there. ``--layers a-b`` tak
 the heads and experts with the group from layer 0 (the top lists take ``f · P · TOP · 8 · 2`` bytes a layer on the device: 270 MB
 for Qwen3.5-35B-A3B's 131,584 neurons, 10.8 GB for its 40 layers beside 67 GB of weights).
 
-    python scripts/07_drivers.py [--layers a-b] [--tokens N]
+    python scripts/07_drivers.py [--layers a-b] [--only query] [--tokens N]
 
+``--only query`` takes the query neurons alone, with no neuron, head, attention neuron or expert table (a released
+catalog gaining query neurons, ``catalog_queue.sh``'s ``APPEND=query``), in the eager attention the heads take, so its
+tables are the heads group's (bf16's rounding differs between attention kernels, enough to reorder near ties).
 ``--tokens N`` is a smoke test: the first N tokens of the sweep, writing their tables.
 """
 import argparse
@@ -186,6 +189,8 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--layers", default=None,
                     help="a-b: the neurons of these layers alone (default all), the heads with the group from layer 0")
+    ap.add_argument("--only", choices=["query"], default=None,
+                    help="query: the query neurons' drivers alone, with no neuron, head, attention neuron or expert table")
     ap.add_argument("--tokens", type=int, default=None, help="a smoke test over the sweep's first N tokens")
     args = ap.parse_args()
     dev = args.device
@@ -193,8 +198,9 @@ def main() -> None:
     D = len(docs)
     L = arch.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
-    layers, heads = list(range(lo, hi + 1)), lo == 0
-    _, model = arch.load_model(MODEL, dev, eager=heads)  # eager attention only when collecting heads
+    only = args.only == "query"
+    layers, heads = ([], False) if only else (list(range(lo, hi + 1)), lo == 0)
+    _, model = arch.load_model(MODEL, dev, eager=heads or only)  # eager attention when collecting heads (and their query neurons)
     cfg = model.config
     P, signs = arch.n_poles(MODEL), arch.signs(MODEL)
     f, H, d = experts.stack_width(model), arch.max_heads(MODEL), cfg.hidden_size
@@ -208,7 +214,7 @@ def main() -> None:
         gram = []
     al = {l: i for i, l in enumerate(attn_neurons.layers(MODEL))} if heads else {}  # attention neurons, with the heads
     fa = attn_neurons.width(MODEL)  # on the grid, each layer's first (attn_neurons.width)
-    ql = {l: i for i, l in enumerate(query_neurons.layers(MODEL))} if heads else {}  # query neurons, with the heads
+    ql = {l: i for i, l in enumerate(query_neurons.layers(MODEL))} if heads or only else {}  # query neurons, with the heads
     fq = query_neurons.width(MODEL)  # each side on the grid, the key sides then the query sides
     xl = {l: i for i, l in enumerate(l for l, m in enumerate(model.layers) if anatomy.parts(m).sparse)} if heads else {}
     E = model.layers[next(iter(xl))].mlp.experts.num_experts if xl else 0  # experts, with the heads
@@ -296,6 +302,7 @@ def main() -> None:
         for l, m in enumerate(model.layers):  # a DeltaNet's mixer keeps its input over the prefix
             if heads and anatomy.parts(m).deltanet:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_hook(delta_hook(l), with_kwargs=True)
+            if l in ql:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(query_hook(l), with_kwargs=True)
         cur["prefix"] = True
         prefix = model(input_ids=docs[:, :AT], use_cache=True).past_key_values
@@ -342,16 +349,6 @@ def main() -> None:
             put_drivers(cols, name, torch.cat([best_ids[key][nl[l], p] for p in range(P)]).cpu(),
                 torch.cat([best[key][nl[l], p] for p in range(P)]).cpu())  # times the pole's sign, as top_val
         write(cols, neuron_table("drivers", l))
-    if not heads:
-        print(f"{time.strftime('%H:%M:%S')} drivers of L{lo}-L{hi} written, {time.time() - t0:.0f}s", flush=True)
-        return
-    for l, i in al.items():
-        w = attn_neurons.width(MODEL, l)
-        cols = neuron_keys(l, w, site="attn")
-        for key, name in (("a_at", "drivers"), ("a_sum", "drivers_sum")):
-            put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
-                torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
-        write(cols, neuron_table("drivers", l, site="attn"))
     for l, i in ql.items():
         w = query_neurons.width(MODEL, l)
         cols = neuron_keys(l, w, site="query")
@@ -360,6 +357,17 @@ def main() -> None:
                 put_drivers(cols, f"{side}_{name}", torch.cat([best_ids[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu(),
                             torch.cat([best[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu())
         write(cols, neuron_table("drivers", l, site="query"))
+    if not heads:
+        what = "query neurons" if only else f"L{lo}-L{hi}"
+        print(f"{time.strftime('%H:%M:%S')} drivers of {what} written, {time.time() - t0:.0f}s", flush=True)
+        return
+    for l, i in al.items():
+        w = attn_neurons.width(MODEL, l)
+        cols = neuron_keys(l, w, site="attn")
+        for key, name in (("a_at", "drivers"), ("a_sum", "drivers_sum")):
+            put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
+                torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
+        write(cols, neuron_table("drivers", l, site="attn"))
     cols = head_keys()
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
         put_drivers(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())
