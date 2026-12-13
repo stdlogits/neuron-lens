@@ -47,7 +47,8 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import arch, layers as _layers
+from neuron_lens import arch
+from neuron_lens import layers as _layers
 from neuron_lens.rules import delta_parts
 
 
@@ -79,6 +80,24 @@ def rows(model_id: str, layer: int) -> torch.Tensor:
     + side · W + n``, the ``+`` pole and the key side first."""
     W, w = width(model_id), width(model_id, layer)
     return layer * 4 * W + (2 * W * torch.arange(2)).view(2, 1, 1) + (W * torch.arange(2)).view(1, 2, 1) + torch.arange(w)
+
+
+def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
+    """Layer ``layer``'s query neurons' rows, covectors at the mixer's input, fp32: ``k`` and ``q`` ``[n, d]``, each side's
+    projection row times its convolution's taps summed (a token held over the window, as the heads' QK reads take them,
+    ``arch.qk``) and the input norm's scale; ``k_lag``, ``q_lag`` ``[n]``, the lag of each side's largest tap (0 the
+    position itself), and ``k_tap``, ``q_tap``, that tap's share of the taps' summed size."""
+    geo = arch.layout(model_id)[layer]
+    r = arch.qk(model_id, geo, dev)
+    rep = geo.q_heads // geo.kv_heads
+    out = {"k": r["Wk"], "q": r["Wq"].view(geo.kv_heads, rep, geo.kd, -1)[:, 0].flatten(0, 1)}
+    taps = arch._delta_rows(model_id, geo, dev)["taps"]
+    n = width(model_id, layer)
+    for side, rows in (("q", taps[:n]), ("k", taps[n:2 * n])):
+        lag = rows.abs().argmax(-1)
+        out[f"{side}_lag"] = lag
+        out[f"{side}_tap"] = rows.abs().gather(1, lag[:, None])[:, 0] / rows.abs().sum(-1).clamp_min(1e-30)
+    return out
 
 
 def sided(table, name: str) -> torch.Tensor:

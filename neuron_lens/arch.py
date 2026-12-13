@@ -241,7 +241,8 @@ def _qkv(model_id: str, lay: Layer, dev) -> dict:
 def _delta_rows(model_id: str, lay: Layer, dev) -> dict:
     """A Gated DeltaNet's input rows in fp32, from the checkpoint: ``q``, ``k`` ``[Hk·dk, d]`` and ``v`` ``[Hv·dv, d]``,
     each times its channel's convolution summed over the taps (a token held over the convolution's window, the weight
-    reads' stand-in for the four positions a channel mixes), and ``b`` (β's rows) and ``a`` (the decay's), ``[Hv, d]``."""
+    reads' stand-in for the four positions a channel mixes), and ``b`` (β's rows) and ``a`` (the decay's), ``[Hv, d]``;
+    ``taps`` ``[2·Hk·dk + Hv·dv, K]``, each channel's convolution by lag (index 0 the channel's own position)."""
     p = anatomy.layer_parts(model_id, lay.index)
     la = anatomy.module(anatomy.skeleton(model_id)[1].layers[lay.index], p.mixer)
     m, fused = p.mixer, hasattr(la, "in_proj_qkv")  # Qwen3.5's fused projections, or Olmo Hybrid's separate ones
@@ -254,7 +255,7 @@ def _delta_rows(model_id: str, lay: Layer, dev) -> dict:
     qkv = w["qkv"] if fused else torch.cat([w["q"], w["k"], w["v"]])
     conv = torch.cat([w[f"conv_{s}"] for s in "qkv"]) if split else w["conv"]
     q, k, v = (qkv * conv.flatten(1).sum(1)[:, None]).split([la.key_dim, la.key_dim, la.value_dim])
-    return {"q": q, "k": k, "v": v, "b": w["b"], "a": w["a"]}
+    return {"q": q, "k": k, "v": v, "b": w["b"], "a": w["a"], "taps": conv.flatten(1).flip(-1)}
 
 
 def delta_gates(model_id: str, lay: Layer, dev="cpu") -> dict:
