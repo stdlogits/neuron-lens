@@ -80,12 +80,12 @@ def test_delta_kernels_match_reference(dk, dv, T):
     assert rel(got[0], want[0]) < 1e-2 and rel(got[1], want[1]) < 1e-2
 
 
-def delta_layer():
+def delta_layer(dk=32, dv=32):
     torch.manual_seed(0)
     cfg = Qwen3_5MoeTextConfig(
         vocab_size=50, hidden_size=64, num_hidden_layers=1, layer_types=["linear_attention"],
         num_attention_heads=2, num_key_value_heads=1, head_dim=32,
-        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=dk, linear_value_head_dim=dv,
         linear_conv_kernel_dim=4, initializer_range=0.2, num_experts=4, num_experts_per_tok=2,
         moe_intermediate_size=16, shared_expert_intermediate_size=16,
         rope_parameters={"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.25,
@@ -116,6 +116,36 @@ def test_delta_pattern_matches_cpu():
     for name in ("A", "c", "q0", "k0", "gate"):
         assert rel(getattr(got, name).cpu(), getattr(want, name)) < 1e-4, name
     assert rel(key, (A[..., P] / A.sum(-1).clamp_min(1e-30)).mean(-1)) < 1e-4
+
+
+@pytest.mark.parametrize("dk,dv", [(32, 32), (24, 48)])  # powers of two, and sizes the blocks mask (as Olmo Hybrid's 96, 192)
+def test_query_sides_match_loop(dk, dv):
+    """The query neurons' delta rule on CUDA (``kernels.delta_sides``) against the torch loop on the CPU, both in fp32:
+    every output ``query_neurons.sides`` gives with ``keep`` and ``final``, and 07's continuation of a prefix's state
+    against the whole documents."""
+    from neuron_lens import query_neurons
+    la = delta_layer(dk, dv)
+    with torch.no_grad():  # decays and write strengths away from their initialisations
+        la.A_log.copy_(torch.empty_like(la.A_log).uniform_(0.02, 0.5).log())
+        la.dt_bias.uniform_(-1, 1)
+    x, P = torch.randn(3, 70, 64), 40
+    prec = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.no_grad():
+            want = query_neurons.sides(la, x, keep=True, final=True)
+            pre = query_neurons.sides(la, x[:, :P], final=True)["state"]
+            la = la.cuda()
+            got = query_neurons.sides(la, x.cuda(), keep=True, final=True)
+            pre_c = query_neurons.sides(la, x[:, :P].cuda(), final=True)["state"]
+            cont = query_neurons.sides(la, x[:, P:].cuda(), state=pre_c)
+    finally:
+        torch.set_float32_matmul_precision(prec)
+    for name in ("key", "read", "o", "u", "gr"):
+        assert rel(got[name].cpu(), want[name]) < 1e-5, name
+    assert rel(got["state"][0].cpu(), want["state"][0]) < 1e-5 and rel(pre_c[0].cpu(), pre[0]) < 1e-5
+    for name in ("read", "o"):
+        assert rel(cont[name].cpu(), want[name][:, P:]) < 1e-5, name
 
 
 def test_moe_combine_matches_reference():

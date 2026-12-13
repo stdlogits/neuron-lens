@@ -187,9 +187,36 @@ def key_writes(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> torch.
     return un.k[b, t, n][:, None, None] * un.u[b][:, t].transpose(0, 1) * gate
 
 
+def _rule(k, q, v, beta, decay, gate, eps, s0=None, keep=False, final=False):
+    """The delta rule a position at a time in torch (``kernels.delta_sides`` on CUDA, this its reference): unit keys
+    ``k`` and scaled queries ``q`` ``[B, T, Hk, dk]``, values ``v`` ``[B, T, Hv, dv]``, ``beta`` and ``decay``
+    ``[B, T, Hv]``, the output norm's ``gate`` ``[B, T, Hv, dv]`` and ``eps``, the memory to start from ``s0``. Returns
+    the reads ``o``, the query side's size unsigned ``[B, T, Hk·dk]``, the pseudo-values and ``gr`` (with ``keep``) and
+    the last state."""
+    B, T, hk, dk = k.shape
+    hv, dv = v.shape[2:]
+    rep = hv // hk
+    qh, kh = q.repeat_interleave(rep, 2), k.repeat_interleave(rep, 2)
+    S = k.new_zeros(B, hv, dk, dv) if s0 is None else s0.float().clone()
+    o, read = k.new_empty(B, T, hv, dv), k.new_empty(B, T, hk * dk)
+    U, GR = (k.new_empty(B, T, hv, dv), k.new_empty(B, T, hv, dv)) if keep else (None, None)
+    for t in range(T):
+        S.mul_(decay[:, t, :, None, None])
+        u = (v[:, t] - torch.einsum("bvd,bvdj->bvj", kh[:, t], S)) * beta[:, t, :, None]
+        S.add_(kh[:, t, :, :, None] * u[:, :, None, :])
+        qS = qh[:, t, :, :, None] * S  # [B, Hv, dk, dv]: each query neuron's term in each channel of o
+        ot = qS.sum(2)
+        o[:, t] = ot
+        gr = gate[:, t] * torch.rsqrt(ot.pow(2).mean(-1, keepdim=True) + eps)
+        read[:, t] = (qS * gr[:, :, None, :]).pow(2).sum(-1).view(B, hk, rep, dk).sum(2).sqrt().view(B, -1)
+        if keep:
+            U[:, t], GR[:, t] = u, gr
+    return o, read, U, GR, S
+
+
 def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, final: bool = False) -> dict:
     """A DeltaNet mixer ``la``'s query neurons over documents ``x`` ``[B, T, d]`` (the mixer's input), the delta rule run
-    exactly one position at a time in fp32: ``key``, ``read`` ``[B, T, C]`` (the two sides' activations), ``beta``
+    exactly one position at a time in fp32 (``kernels.delta_sides`` on CUDA, ``_rule`` elsewhere): ``key``, ``read`` ``[B, T, C]`` (the two sides' activations), ``beta``
     (the key side's ``β̄``), ``qc`` (``q̂_c``, scaled), ``pre_k``,
     ``pre_q`` ``[B, T, C]`` (their convolutions' outputs before the SiLU) and ``o`` ``[B, T, Hv, dv]`` (the memory's
     read, before its norm and gate). With ``keep``, the parts that split a read over its writers: ``u`` (pseudo-values,
@@ -216,23 +243,9 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a.float()) + la.dt_bias.float())
     gate = w.norm.weight.float() * F.silu(F.linear(x, w.z.float()).reshape(B, T, hv, dv))
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
-    qh, kh = q.repeat_interleave(rep, 2), k.repeat_interleave(rep, 2)
-    decay = g.exp()
-    S = x.new_zeros(B, hv, dk, dv) if state is None else state[0].float().clone()
-    o, read = x.new_empty(B, T, hv, dv), x.new_empty(B, T, C)
-    U, GR = (x.new_empty(B, T, hv, dv), x.new_empty(B, T, hv, dv)) if keep else (None, None)
-    for t in range(T):
-        S.mul_(decay[:, t, :, None, None])
-        u = (v[:, t] - torch.einsum("bvd,bvdj->bvj", kh[:, t], S)) * beta[:, t, :, None]
-        S.add_(kh[:, t, :, :, None] * u[:, :, None, :])
-        qS = qh[:, t, :, :, None] * S  # [B, Hv, dk, dv]: each query neuron's term in each channel of o
-        ot = qS.sum(2)
-        o[:, t] = ot
-        gr = gate[:, t] * torch.rsqrt(ot.pow(2).mean(-1, keepdim=True) + eps)
-        read[:, t] = (qS * gr[:, :, None, :]).pow(2).sum(-1).view(B, hk, rep, dk).sum(2).sqrt().view(B, C)
-        if keep:
-            U[:, t], GR[:, t] = u, gr
-    read *= q.reshape(B, T, C).sign()
+    rule = _layers.kernels.delta_sides if x.is_cuda and _layers.kernels is not None else _rule
+    o, read, U, GR, S = rule(k, q, v, beta, g.exp(), gate, eps, None if state is None else state[0], keep, final)
+    read = read * q.reshape(B, T, C).sign()
     bk = beta.view(B, T, hk, rep).mean(-1).repeat_interleave(dk, -1)
     out = {"key": bk * k.reshape(B, T, C), "read": read, "beta": bk, "qc": q.reshape(B, T, C),
            "pre_k": c[..., C:2 * C], "pre_q": c[..., :C], "o": o}

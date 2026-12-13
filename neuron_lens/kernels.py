@@ -2,7 +2,8 @@
 rule, and the convolution with the L2 norms around it), the parts of DeltaNet's mixing matrix the catalog
 builds (its convolution, ``L`` and ``W``, and the inverse of ``L``), the sparse MLP's experts (the first
 product, gathering its rows, and the sum over each row's experts), the dense MLP's contraction (bf16 and
-stochastic-rounded FP8), and fused bf16 activation histograms.
+stochastic-rounded FP8), fused bf16 activation histograms, and the query neurons' delta rule a position at a time
+(``delta_sides``, with ``query_neurons._rule`` its reference).
 
 DeltaNet: ``delta_jvp`` and ``delta_vjp`` run
 ``layers._delta_core_jvp`` and ``layers._delta_core_vjp`` (the reference, and the path off CUDA).
@@ -591,6 +592,76 @@ def delta_vjp(m, go):
         *go.stride()[:3], *gdv.stride()[:3], *gks.stride()[:3], *gq.stride()[:3], *gcp.stride()[:3],
         m.s0, N, HV=hv, NT=NT, C=C, DK=DK, DV=DV, BK=BK, BV=BV, B=b, CB=CB, **launch)
     return gq, gk, gdv, gbp.sum(0), gcp.sum(0)
+
+
+# --------------------------------------------- the query neurons' delta rule, a position at a time (query_neurons.sides)
+
+SIDES = (32, 4)  # value features per program and num_warps: a [DK, 32] block of one value head's memory in registers
+
+
+@triton.jit
+def _sides(k, q, v, beta, decay, s0, gr, o, u, sT, rsq, T,
+           HV: tl.constexpr, REP: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+           INIT: tl.constexpr, READ: tl.constexpr, KEEP: tl.constexpr, FINAL: tl.constexpr):
+    """One value head's memory, a block of its value features, a position at a time (a memory's columns evolve apart):
+    without ``READ`` the read ``o`` (with ``KEEP`` the pseudo-values ``u``, with ``FINAL`` the last state ``sT``); with
+    ``READ`` the query side's square over the block, ``q_c² Σ_j S[c, j]² gr_j²``, added onto ``rsq`` ``[B, T, HK, DK]``,
+    which sums it over the key head's value heads and the blocks. Products are summed in fp32, no TF32."""
+    i_bh, i_v = tl.program_id(0), tl.program_id(1)
+    b, h = (i_bh // HV).to(tl.int64), i_bh % HV
+    HK: tl.constexpr = HV // REP
+    hk = h // REP
+    c, j = tl.arange(0, BK), i_v * BV + tl.arange(0, BV)
+    mc, mj = c < DK, j < DV
+    at = ((b * HV + h) * DK + c[:, None]) * DV + j[None, :]
+    if INIT:
+        S = tl.load(s0 + at, mask=mc[:, None] & mj[None, :], other=0.)
+    else:
+        S = tl.zeros([BK, BV], dtype=tl.float32)
+    for t in range(T):
+        kq, hv = (b * T + t) * HK + hk, (b * T + t) * HV + h
+        kk = tl.load(k + kq * DK + c, mask=mc, other=0.)
+        S = S * tl.load(decay + hv)
+        uu = (tl.load(v + hv * DV + j, mask=mj, other=0.) - tl.sum(kk[:, None] * S, 0)) * tl.load(beta + hv)
+        S += kk[:, None] * uu[None, :]
+        qq = tl.load(q + kq * DK + c, mask=mc, other=0.)
+        if READ:
+            x = S * tl.load(gr + hv * DV + j, mask=mj, other=0.)[None, :]
+            tl.atomic_add(rsq + kq * DK + c, qq * qq * tl.sum(x * x, 1), mask=mc)
+        else:
+            tl.store(o + hv * DV + j, tl.sum(qq[:, None] * S, 0), mask=mj)
+            if KEEP:
+                tl.store(u + hv * DV + j, uu, mask=mj)
+    if FINAL:
+        tl.store(sT + at, S, mask=mc[:, None] & mj[None, :])
+
+
+def delta_sides(k, q, v, beta, decay, gate, eps, s0=None, keep=False, final=False):
+    """``query_neurons._rule`` on CUDA: unit keys ``k`` and scaled queries ``q`` ``[B, T, Hk, dk]``, values ``v``
+    ``[B, T, Hv, dv]``, ``beta`` and ``decay`` ``[B, T, Hv]``, the output norm's ``gate`` ``[B, T, Hv, dv]`` and ``eps``,
+    the memory to start from ``s0`` ``[B, Hv, dk, dv]`` (zeros if None). Two passes over the positions, the state in
+    registers: the reads ``o`` (and pseudo-values, and the last state), then, the rms known, the query sides' sizes.
+    Returns ``o``, the query side's size unsigned ``[B, T, Hk·dk]``, ``u`` (with ``keep``), ``gr`` and the last state
+    (with ``final``); the sizes are summed by atomic adds, so they are exact to fp32's rounding but not bitwise
+    repeatable."""
+    k, q, v, beta, decay = (x.float().contiguous() for x in (k, q, v, beta, decay))
+    B, T, HK, DK = k.shape
+    HV, DV = v.shape[2:]
+    BV, nw = SIDES
+    BV = min(BV, triton.next_power_of_2(DV))
+    f32 = dict(device=v.device, dtype=torch.float32)
+    o = torch.empty(B, T, HV, DV, **f32)
+    u = torch.empty(B, T, HV, DV, **f32) if keep else o
+    sT = torch.empty(B, HV, DK, DV, **f32) if final else o
+    init = s0 is not None
+    s0 = s0.float().contiguous() if init else o
+    grid = (B * HV, triton.cdiv(DV, BV))
+    meta = dict(HV=HV, REP=HV // HK, DK=DK, DV=DV, BK=triton.next_power_of_2(DK), BV=BV, INIT=init, num_warps=nw)
+    _sides[grid](k, q, v, beta, decay, s0, o, o, u, sT, o, T, READ=False, KEEP=keep, FINAL=final, **meta)
+    gr = (gate * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps)).contiguous()
+    rsq = torch.zeros(B, T, HK, DK, **f32)
+    _sides[grid](k, q, v, beta, decay, s0, gr, o, o, o, rsq, T, READ=True, KEEP=False, FINAL=False, **meta)
+    return o, rsq.view(B, T, HK * DK).sqrt(), u if keep else None, gr, sT if final else None
 
 
 # ------------------------------------------------------------------------ sparse MLP (MoE)
