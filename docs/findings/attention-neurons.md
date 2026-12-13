@@ -198,7 +198,8 @@ value, 0.8B / 2B / 4B (the motor band from L14 in the 0.8B and 2B, from L20 in t
   reads as noise.
 
 **Limits.** One family and two lineages: the 0.8B is pruned from the 2B and the 4B from the 9B (§20), so the
-four models are the 2B's three and the 4B. A kurtosis ratio says that activity concentrates on the channels, not that each
+four models are the 2B's three and the 4B, and the 0.8B's and the 4B's attention neurons are the 2B's and the 9B's,
+index for index. A kurtosis ratio says that activity concentrates on the channels, not that each
 channel means one thing. The catalog's reads are of one model so far, the 2B, and its census tests a population, so a
 passing pole's top eight can read as noise and a failing pole's can read well. A DeltaNet's value row is a stand-in for a
 token held over the convolution's window, and what its value reads miss may be what the delta rule does to a value

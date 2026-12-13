@@ -11,12 +11,19 @@ qwen3-4b       ρ -0.76 to +0.21, |ρ| > 0.1 on 34/36 layers: +0.10 -0.76 +0.05 
 qwen3-8b       ρ -0.02 to +0.02, |ρ| > 0.1 on 0/36 layers: -0.00 +0.00 +0.01 -0.00 -0.00 +0.01 +0.00 -0.01 +0.00 -0.01 -0.01 +0.01 +0.00 -0.00 -0.00 +0.01 +0.00 +0.01 +0.01 +0.02 +0.01 -0.01 -0.01 +0.00 -0.02 -0.01 +0.02 -0.00 -0.00 -0.01 +0.00 -0.00 +0.00 -0.01 -0.01 +0.00
                near-silent L1:6922@0.50 L2:7415@0.50 L3:5143@0.50 L4:1079@0.49
 
-heads, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B: correlation over heads, median (min) over layers
-  q +0.94 (+0.71), k +0.97 (+0.71), v +0.93 (+0.09), o +0.93 (+0.57), q_norm +0.97 (+0.81), k_norm +0.99 (+0.92), o_shuffled -0.07 (-0.56)
+heads, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B: correlation over heads, of the per-head weight norms and of the mixer's tensors that don't touch the residual; median (min) over layers [heads shuffled]
+  full_attention (28 layers): q +0.94 (+0.71) [+0.01], k +0.97 (+0.71) [+0.05], v +0.93 (+0.09) [-0.06], o +0.93 (+0.57) [-0.05], k_norm +0.99 (+0.92) [-0.03], q_norm +0.97 (+0.81) [+0.01]
+  full_attention, pooled over layers (each layer's log norms centred): q +0.92 [+0.01] of 448, k +0.96 [+0.02] of 224, v +0.91 [-0.13] of 224, o +0.90 [-0.01] of 448
 
-map: coordinates, each of 1024 qwen3-0.6b embedding columns' best |r| among Qwen/Qwen3-1.7B's embed columns: q10/50/90 [0.179, 0.232, 0.393], second best (median) 0.078, distinct best 1008
-map: coordinates, each of 1024 qwen3-0.6b embedding columns' best |r| among Qwen/Qwen3-1.7B's unembed columns: q10/50/90 [0.179, 0.232, 0.393], second best (median) 0.078, distinct best 1008
+map: coordinates: each of 1024 qwen3-0.6b embedding columns' best |r| among Qwen/Qwen3-1.7B's embed columns: q10/50/90 [0.179, 0.232, 0.393], second best (median) 0.078, distinct best 1008
+map: coordinates: each of 1024 qwen3-0.6b embedding columns' best |r| among Qwen/Qwen3-1.7B's unembed columns: q10/50/90 [0.179, 0.232, 0.393], second best (median) 0.078, distinct best 1008
 map: B fitted on the even layers' q/k rows; held-out (odd) rows' cosine with their prediction, median 0.40 (by layer 0.05-0.51); the next head's rows 0.02; training layers 0.48
+
+channels, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B, through B fitted on the even layers' q/k rows (held-out rows only): share of heads whose best parent head (by span overlap) has the same index; share of rows (channels) whose best parent row among the layer's, and among its own head's, has the same index; median cosine with the same index's row against the best other's; mean span overlap with the same head against the best other
+  full_attention    q    (14 layers, 16 heads of 128): heads first 1.00 (min 0.88), rows first 0.719 (min 0.107), in head 0.785; cosine 0.40 against 0.26; span 0.31 against 0.24
+  full_attention    k    (14 layers, 8 heads of 128): heads first 1.00 (min 0.75), rows first 0.764 (min 0.146), in head 0.777; cosine 0.39 against 0.21; span 0.33 against 0.22
+  full_attention    v    (28 layers, 8 heads of 128): heads first 1.00 (min 0.62), rows first 0.095 (min 0.018), in head 0.112; cosine 0.04 against 0.14; span 0.30 against 0.20
+  full_attention    o    (28 layers, 16 heads of 128): heads first 1.00 (min 0.81), rows first 0.067 (min 0.023), in head 0.084; cosine 0.03 against 0.14; span 0.22 against 0.18
 
 neurons, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B (score: mean cosine of gate and up rows through B)
 layer  best  null99  above  distinct  assign  ρ idx~par.RMS  ρ idx~own RMS  ρ idx~par.idx  ρ pair RMS  pruned RMS  kept RMS  dead (parent)  dead→dead  live→dead  pruned dead  write overlap (random)

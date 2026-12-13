@@ -162,8 +162,10 @@ the depth away.
 
   | model | identified | weight match in a signal's top 4 | weights alone | near-silent, as a class |
   |---|---|---|---|---|
-  | 4B | 93.3% (93-100% by layer at L4-L33, 91% at L34, 68% at L35, 85% at L0) | 1.2% | 2.2% | 3.3% |
-  | 0.6B | 85.3% (67-94% by layer; under 80% at L0-L2 and L27) | 5.0% | 9.7% | none |
+  | Qwen3-4B | 93.3% (93-100% by layer at L4-L33, 91% at L34, 68% at L35, 85% at L0) | 1.2% | 2.2% | 3.3% |
+  | Qwen3-0.6B | 85.3% (67-94% by layer; under 80% at L0-L2 and L27) | 5.0% | 9.7% | none |
+  | Qwen3.5-4B (below) | 97.3% (94-100% by layer at L1-L30, 87% at L31, 78% at L0) | 1.2% | 1.5% | none |
+  | Qwen3.5-0.8B (below) | 89.5% (69-96% by layer; under 80% at L0-L1) | 4.1% | 6.4% | none |
 
   That is 96.5% of the 4B's firing neurons. Its near-silent neurons at L1-L3 match the 8B's as a class but not one by
   one: their weights have shrunk toward a shared direction (best and second-best scores within 0.005, even with up to 64
@@ -200,21 +202,56 @@ the depth away.
   0: weight decay only shrinks it, and a dead neuron stays dead. Within each copied pair the dead masks are identical
   neuron for neuron (24 at L8 and L20, 212 at L11 and L23, 35 at L17 and L29, ...), and no neuron died in one copy only:
   they died before the copy, and both copies inherited them. The 30B has none.
-- **Qwen3.5 repeats the pattern** (`checks/lineage.py --parts coords`, weights only). Its 0.8B and 2B share 24 layers, 8
-  attention heads and 16 DeltaNet value heads, and its 4B and 9B share 32 layers, 16 and 32. Each pair differs in width,
-  with residuals of 1,024 against 2,048 and 2,560 against 4,096. 953 of the 0.8B's 1,024 embedding columns match distinct
-  columns of the 2B's (median |r| 0.25, 0.10 for the second best). The 4B's tied matrix descends from the 9B's
-  unembedding: 2,493 of its 2,560 columns match distinct columns of the 9B's `lm_head` (median |r| 0.39, 0.07 for the
-  second best), against 1,711 distinct at a median of 0.06 among its input embedding. The bases pair the same way
-  (0.8B-Base: 954, 0.25). Qwen3.5's dense models to 9B are two lineages, the 2B's and the 9B's.
+- **Qwen3.5 repeats the pattern** (`checks/lineage.py`, every part; `coact` on an M5 Max's GPU, bf16, through
+  transformers' reference DeltaNet kernels). Its 0.8B and 2B share 24 layers and its 4B and 9B 32; three of every four
+  are Gated DeltaNets (16 key heads and 16 or 32 value heads, of 128 dimensions) and the fourth softmax attention (8 or
+  16 query heads and 2 or 4 key-value heads, of 256), each head's output gated elementwise. Each pair differs in width:
+  residuals of 1,024 against 2,048 and 2,560 against 4,096, MLPs of 3,584 neurons against 6,144 and 9,216 against
+  12,288. The map is fitted on both kinds of layer's q and k rows (a DeltaNet's are its key heads', which an L2 norm per
+  head keeps in their basis). None of the four models has near-silent neurons. Neuron index tracks activation in the
+  0.8B (ρ −0.61 to −0.16, |ρ| > 0.1 on all 24 layers) and the 4B (−0.69 to −0.09, 31 of 32), and the parent's activation
+  more closely than the model's own on 23 of the 0.8B's layers and 26 of the 4B's (to ρ −0.81 and −0.74); in the 2B and
+  9B ρ stays within ±0.02. 953 of the 0.8B's 1,024 embedding columns match distinct columns of the 2B's (median |r|
+  0.25, 0.10 for the second best). The 4B's tied matrix descends from the 9B's unembedding: 2,493 of its 2,560 columns
+  match distinct columns of the 9B's `lm_head` (median |r| 0.39, 0.07 for the second best), against 1,711 distinct at a
+  median of 0.06 among its input embedding. The bases pair the same way (0.8B-Base: 954, 0.25). The map predicts
+  held-out layers' rows at a median cosine of 0.54 for the 4B (0.14-0.70 by layer) and 0.26 for the 0.8B (0.14-0.53),
+  and the next head's at 0.03 and 0.02. Qwen3.5's dense models to 9B are two lineages, the 2B's and the 9B's.
+- **Qwen3.5's heads are the parent's, and so are their channels, in order.** Without the map: by layer, the correlation
+  over heads of each head's weight norms has medians of 0.91-0.98 by kind of row (q, k, v, the gate's rows, o; for
+  attention's 2 or 4 key-value heads, pooled over layers, 0.86-0.96), the DeltaNets' per-head decay parameters 0.98-1.00 (`A_log`, `dt_bias`), and channel for channel each q, k and v channel's
+  convolution 0.95-0.99, a DeltaNet's output norm's gains 0.85 (0.8B) and 0.93 (4B), attention's q_norm and k_norm
+  0.91-0.98; with heads or channels shuffled, within ±0.2. Through the map, on rows it wasn't fitted on (the odd layers'
+  q and k, every layer's v, gate and o): every head's best match among the parent's heads, by the overlap of their rows'
+  spans, has its own index, except three of the 4B's 32 at L0 (one v, two o). A channel's best match among all its
+  layer's parent rows of its kind has its own index for medians of 98.5-100% by kind in the 4B, and in the 0.8B for
+  90-99% of v, gate and o rows and 63-77% of q and k rows; the share falls where the map fits worst (the 4B's v and gate
+  rows at L0, 29-40%; its q and k at L25 and L29, 56-58%; the 0.8B's last layers). Qwen3's ungated heads, read the same
+  way, keep their q and k channels (0.6B: 72-76%) but not their v and o channels (7-10%), whose basis nothing in a head
+  fixes. With the same heads of the same size in both models, no channel was cut: each attention neuron (§31) and query
+  neuron (§34) of the 0.8B and the 4B is the same-index unit of the 2B and the 9B.
+- **Qwen3.5's neurons have parents, as Qwen3's do.** Through the map, the 4B's best score clears the null's 99% point
+  for 95-100% of neurons at L1-L31 and 82% at L0 (median best 0.13-0.61 by layer, null 0.09-0.17), and 94-100% of best
+  matches are distinct; matched pairs' activations correlate at ρ 0.85-0.95, and their write reads share 7-31% of their
+  top 16 tokens, random pairs at most 0.1% from L5. The 0.8B's matches are weaker, like its map: 81-98% clear the null
+  from L3 and 41-49% at L0-L2, pairs' activations correlate at ρ 0.72-0.85, and their write reads share 3-31%. A neuron's
+  index has no relation to its parent's (ρ −0.02 to +0.03). The pruned neurons' median RMS activation is 0.63-0.97 of
+  the kept ones' in the 4B and 0.55-0.92 in the 0.8B, lowest at the last layers. The activations cover 49k positions for
+  the 4B and 196k for the 0.8B, as for Qwen3's pairs; the identified shares are in the table above, against shuffled
+  neurons' 0.02% (4B) and 0.11% (0.8B) at most, and held out, the second round's maps recover 95-100% of the 4B's
+  anchor pairs and 77-99% of the 0.8B's. Pearson agrees with the weights for 98-99.6% of the 4B's neurons at L5-L24.
+  Every pair keeps its poles: 3 of the 0.8B's 86,016 have up rows pointing apart (cosine under −0.2), none of the 4B's.
+  Post-training keeps the indices (`checks/base_pair.py`: same-index gate, up and down rows of the 0.8B and its base,
+  and of the 2B and its base, at median cosines of 0.99 or more on every layer), so the bases share the lineage.
 
 **What this suggests.** This is what width pruning by activation leaves (Muralidharan et al. 2024, Minitron: rank each
-layer's neurons, heads and embedding channels by their activations on calibration data, keep the top ones, then distill):
-the heads stay in place; the residual narrows by channel (for the 4B, channels of the 8B's unembedding, which became its
-tied matrix); each MLP's neurons are ranked by activation and cut, near-silent ones first, and the kept ones stay in
-rank order. Both sides trained a long way after the cut, so scores are 0.3-0.6 rather than 1, and the parent may have been
-an earlier checkpoint. Qwen's technical report describes one pre-training recipe for every dense size and distillation
-from larger models in post-training; it doesn't mention pruning.
+layer's neurons, heads and embedding channels by their activations on calibration data, keep the top ones, then
+distill): the heads stay in place; the residual narrows by channel (for the 4B, channels of the 8B's unembedding, which
+became its tied matrix); each MLP's neurons are ranked by activation and cut, near-silent ones first, and the kept ones
+stay in rank order. Qwen3.5's pairs show the same, and a kept head keeps its channels in their order. Both sides trained
+a long way after the cut, so scores are 0.3-0.6 rather than 1, and the parent may have been an earlier checkpoint.
+Qwen's technical report describes one pre-training recipe for every dense size and distillation from larger models in
+post-training; it doesn't mention pruning.
 
 **What it confounds.**
 - **The size comparison (§19).** The five post-trained sizes are three lineages: the 1.7B's (0.6B and 1.7B, 28 layers),
@@ -222,9 +259,13 @@ from larger models in post-training; it doesn't mention pruning.
   also a step between lineages, and the 14B, which reads like the 8B, is the only check that it goes with depth.
 - **Width within a lineage (§19).** The 0.6B against the 1.7B and the 4B against the 8B set a cut-down, distilled model
   beside its parent, not two widths trained alike. The 4B's near-silent poles are the 8B's, inherited.
-- **Index ranges.** In these two models a range of neuron indices is a slice by activation rank, not a random sample. The
-  catalog's statistics cover every neuron and its steering check samples them at random, so its tables and §19's shares
-  stand; a pilot, plot or test over an index range in these models doesn't.
+- **Index ranges.** In the four pruned models (Qwen3's 4B and 0.6B, Qwen3.5's 4B and 0.8B) a range of neuron indices is
+  a slice by activation rank, not a random sample. The catalog's statistics cover every neuron and its steering check
+  samples them at random, so its tables and §19's shares stand; a pilot, plot or test over an index range in these
+  models doesn't.
+- **Units across Qwen3.5's sizes.** The 0.8B's and the 4B's attention and query neurons are the 2B's and the 9B's, index
+  for index, and most of their neurons have a parent there, so a unit compared across a pair (§31's four models) is
+  compared with its own ancestor, not with an independent one.
 - **Units across a mixture's layers.** In the copied blocks (the 30B's L6-L41, the 35B's L8-L31) a neuron or expert has
   index-mates in the other copies, related by descent though far drifted, so two units that read alike there may share
   an origin rather than converge.
@@ -235,10 +276,13 @@ positions of three slices (DCLM, Chinese web text, code), not chat. "Identified"
 layer, and its error rate is estimated from shuffled neurons only: a wrong parent that both writes and fires like the true
 one, such as a redundant neuron of the parent's, would pass. Where the signals don't agree, the weight match is a best
 guess, forced one to one. The 0.6B's parent's 444 near-silent L1 neurons were not clearly cut first (the assignment leaves
-out 52 of them). The key behind the 4B's order at L0, L2 and L8-L11 isn't recovered from the final weights. Compact
-outputs are `data/summary/lineage_<model>.*`. Each neuron's parent and status are in the catalog's `lineage` table
-(`lineage.py table`: each pruned model's neurons with their parent and each parent's with its child or `cut`, the bases
-the same), and neuron-lens.com links each neuron to its counterpart.
+out 52 of them). The key behind the 4B's order at L0, L2 and L8-L11 isn't recovered from the final weights. Qwen3.5's
+heads and channels are matched by their weights alone, without the map and through it on rows it wasn't fitted on, not
+by their activations; where the map fits worst, every head still matches its own index but not every channel does. The
+0.8B's map is the weakest here (0.26 on held-out layers), so its neurons' parents lean more on the activations.
+Compact outputs are `data/summary/lineage_<model>.*`. Each neuron's parent and status are in the catalog's `lineage`
+table (`lineage.py table`: each pruned model's neurons with their parent and each parent's with its child or `cut`, the
+bases the same), and neuron-lens.com links each Qwen3 neuron to its counterpart.
 
 ## Open questions
 

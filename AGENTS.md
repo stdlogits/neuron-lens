@@ -95,8 +95,9 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   lobe. Pythia's GELU gives one pole.
 - **Indices.** Neuron `n` is coordinate `n` of `down_proj`'s input. In a sparse layer neuron `e·I + i` is neuron `i` of
   expert `e` (the shared expert last), and its activation includes the routing weight. Qwen3-4B and 0.6B are pruned
-  from the 8B and 1.7B with neurons ordered by the parent's activation, so an index range there is a slice by rank
-  (`checks/lineage.py` maps each to its parent).
+  from the 8B and 1.7B, and Qwen3.5-4B and 0.8B from the 9B and 2B, with neurons ordered by the parent's activation, so
+  an index range there is a slice by rank (`checks/lineage.py` maps each to its parent; Qwen3.5's pruned models' attention
+  and query neurons keep their parent's indices).
 - **Attention neurons** (`attn_neurons.py`): in a layer whose mixer output is gated elementwise, unit `n = h · d_head
   + c` is coordinate `n` of the output projection's input, the gate applied, with poles by sign as a neuron's. The
   gate fixes a channel basis an ungated head lacks. Where gated layers differ in width (Olmicro), lists of units

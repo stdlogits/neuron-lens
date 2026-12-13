@@ -475,8 +475,10 @@ the 8B's unembedding), a linear map fitted on the heads takes the parent's resid
 99-100% of the 4B's neurons from L1 to L34 match a parent neuron that keeps their scale and promotes the same tokens.
 The neurons cut were the parent's least active. This is what width pruning by activation leaves, as in Minitron, so
 finding 19's five sizes are three lineages. Each neuron's parent is identified for 93% of the 4B's neurons and 85% of
-the 0.6B's; the catalog's `lineage` table holds them. Qwen3.5's 0.8B and 4B descend from its 2B and 9B the same way, by
-their residual coordinates ([§20](docs/findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
+the 0.6B's; the catalog's `lineage` table holds them. Qwen3.5's 0.8B and 4B descend from its 2B and 9B the same way:
+their heads keep the parent's heads and channels in order, so every attention and query neuron has its parent at the
+same index, and each neuron's parent is identified for 97% of the 4B's neurons and 90% of the 0.8B's
+([§20](docs/findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
 
 ### VII. End to end
 
