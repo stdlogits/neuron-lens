@@ -19,11 +19,11 @@ map: coordinates: each of 1024 qwen3-0.6b embedding columns' best |r| among Qwen
 map: coordinates: each of 1024 qwen3-0.6b embedding columns' best |r| among Qwen/Qwen3-1.7B's unembed columns: q10/50/90 [0.179, 0.232, 0.393], second best (median) 0.078, distinct best 1008
 map: B fitted on the even layers' q/k rows; held-out (odd) rows' cosine with their prediction, median 0.40 (by layer 0.05-0.51); the next head's rows 0.02; training layers 0.48
 
-channels, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B, through B fitted on the even layers' q/k rows (held-out rows only): share of heads whose best parent head (by span overlap) has the same index; share of rows (channels) whose best parent row among the layer's, and among its own head's, has the same index; median cosine with the same index's row against the best other's; mean span overlap with the same head against the best other
-  full_attention    q    (14 layers, 16 heads of 128): heads first 1.00 (min 0.88), rows first 0.719 (min 0.107), in head 0.785; cosine 0.40 against 0.26; span 0.31 against 0.24
-  full_attention    k    (14 layers, 8 heads of 128): heads first 1.00 (min 0.75), rows first 0.764 (min 0.146), in head 0.777; cosine 0.39 against 0.21; span 0.33 against 0.22
-  full_attention    v    (28 layers, 8 heads of 128): heads first 1.00 (min 0.62), rows first 0.095 (min 0.018), in head 0.112; cosine 0.04 against 0.14; span 0.30 against 0.20
-  full_attention    o    (28 layers, 16 heads of 128): heads first 1.00 (min 0.81), rows first 0.067 (min 0.023), in head 0.084; cosine 0.03 against 0.14; span 0.22 against 0.18
+channels, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B, each layer through B fitted on the other half of the layers' q/k rows: share of heads whose best parent head (by span overlap) has the same index; share of rows (channels) whose best parent row among the layer's, and among its own head's, has the same index; median cosine with the same index's row against the best other's; mean span overlap with the same head against the best other
+  full_attention    q    (28 layers, 16 heads of 128): heads first 1.00 (min 0.88), rows first 0.719 (min 0.107), in head 0.783; cosine 0.37 against 0.26; span 0.30 against 0.24
+  full_attention    k    (28 layers, 8 heads of 128): heads first 1.00 (min 0.75), rows first 0.764 (min 0.146), in head 0.777; cosine 0.38 against 0.21; span 0.33 against 0.22
+  full_attention    v    (28 layers, 8 heads of 128): heads first 1.00 (min 0.50), rows first 0.091 (min 0.018), in head 0.105; cosine 0.03 against 0.14; span 0.29 against 0.20
+  full_attention    o    (28 layers, 16 heads of 128): heads first 1.00 (min 0.81), rows first 0.059 (min 0.023), in head 0.081; cosine 0.03 against 0.13; span 0.22 against 0.18
 
 neurons, Qwen/Qwen3-0.6B against Qwen/Qwen3-1.7B (score: mean cosine of gate and up rows through B)
 layer  best  null99  above  distinct  assign  ρ idx~par.RMS  ρ idx~own RMS  ρ idx~par.idx  ρ pair RMS  pruned RMS  kept RMS  dead (parent)  dead→dead  live→dead  pruned dead  write overlap (random)

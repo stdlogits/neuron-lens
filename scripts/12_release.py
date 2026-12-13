@@ -150,14 +150,16 @@ TABLES = {"neurons": {"acts": "every pole's activation statistics and top firing
                            "firings": "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
                            "sources": "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
                            "edges": "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
-                           "labels": "every attention neuron pole's labels, by Claude Haiku 5.5"},
+                           "labels": "every attention neuron pole's labels, by Claude Haiku 5.5",
+                           "lineage": "every attention neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
           "query_neurons": {"acts": "every query neuron pole's key and query activation statistics and top firings",
                             "drivers": "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
                             "reads": "every query neuron pole's key and query rows read through both lenses",
                             "firings": "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
                             "sources": "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
                             "edges": "every query neuron pole's strongest direct weight edges into its key and its query",
-                            "labels": "every query neuron pole's labels, by Claude Haiku 5.5"},
+                            "labels": "every query neuron pole's labels, by Claude Haiku 5.5",
+                            "lineage": "every query neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
           "heads": {"acts": "every head's output statistics, top firings and attention patterns",
                     "drivers": "every head's 64 token drivers, as query and as key",
                     "reads": "every head's OV and QK circuits read per token",
@@ -1317,11 +1319,14 @@ def tables_table(fam: str, f: dict) -> str:
     out = "\n".join(rows)
     extra = []
     if fam in DELTANET:
-        extra.append("`attn-neurons-<table>`: a gated attention's output channels, attention neurons, with every neuron table "
-                     "but `lineage` (below)")
+        but = {s: "" if any(config_rows(x, f"{s}-neurons-lineage") for x in f.values()) else " but `lineage`"
+               for s in ("attn", "query")}
+        extra.append("`attn-neurons-<table>`: a gated attention's output channels, attention neurons, with every neuron table"
+                     f"{but['attn']} (below)")
         if any(config_rows(x, "query-neurons-acts") for x in f.values()):
             extra.append("`query-neurons-<table>`: a Gated DeltaNet's key and query channels, query neurons, with every "
-                         "neuron table but `lineage`, each with a key and a query column (below)")
+                         f"neuron table{but['query']}, each{' but `lineage`' if not but['query'] else ''} with a key and a query "
+                     "column (below)")
     if sparse(f):
         extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
                      "head's own, and `experts-shared` (below)")
@@ -1482,13 +1487,18 @@ def attn_neurons_text(fam: str, f: dict) -> str:
                   "attended to), the gate's R read against the exact drivers at the pole's own position and its S read "
                   "against the peak tokens, the write's R read against the tokens after the firings, at a 5% false discovery "
                   f"rate. Share of each band's poles, {name(m)} (§31):\n\n" + band_table(j["attn"]["bands"], cols, m))
+    lineage = any(config_rows(x, "attn-neurons-lineage") for x in f.values())
+    twins = "Every neuron table has" if lineage else "Every neuron table but `lineage` has"
+    lineage_doc = ("\n- **`lineage`:** a pruned model's attention neurons and their parents' (Sizes and lineage, below),\n"
+                   "  with the neurons' columns: each pole's counterpart is the same-index pole, and `parent_by` names its\n"
+                   "  rows that match their counterparts best (`value`, `gate`, `write`).") if lineage else ""
     return f"""
 ## Attention neurons
 
 Where a head's output is gated elementwise (Qwen3.5's gated attention and Gated DeltaNet), each output channel is a unit
 with a neuron's symmetry: its activation is the output projection's input, the gate applied, with a + and a − pole (§31).
 Heads are to attention neurons as experts are to neurons: the head holds what its channels share (its pattern, its QK
-reads, the gate's shared direction). Every neuron table but `lineage` has an attention-neuron twin,
+reads, the gate's shared direction). {twins} an attention-neuron twin,
 `<model>-attn-neurons-<table>`, keyed `layer`, `neuron`, `pole`, with `head` and `channel` beside them.
 
 - **`reads`:** `write_R`, `write_S`, the channel's column of the output projection on the pole's sign, read as a
@@ -1514,13 +1524,17 @@ reads, the gate's shared direction). Every neuron table but `lineage` has an att
   there (`src_tokens`) and the first 5 contexts with the looked-at token in ⟪ ⟫ (`src_contexts`).
 - **`edges`:** direct weight edges into the value (`v_in_*`) and the gate (`g_in_*`) from earlier poles and attention
   neurons (`*_in_attn_*`), and out of the write to later poles (`out_*`) and attention neurons' value and gate
-  (`v_out_attn_*`, `g_out_attn_*`), scored as neurons' edges are.{census}
+  (`v_out_attn_*`, `g_out_attn_*`), scored as neurons' edges are.{lineage_doc}{census}
 """
 
 
 def query_neurons_text(fam: str, f: dict) -> str:
     if fam not in DELTANET or not any(config_rows(x, "query-neurons-acts") for x in f.values()):
         return ""
+    lineage = ("- **`lineage`:** a pruned model's query neurons and their parents' (Sizes and lineage, below), with the\n"
+               "  neurons' columns, not sided (a slot is kept or cut whole): each pole's counterpart is the same-index pole,\n"
+               "  and `parent_by` names its rows that match their counterparts best (`key`, `query`).\n"
+               if any(config_rows(x, "query-neurons-lineage") for x in f.values()) else "")
     return """
 ## Query neurons
 
@@ -1563,7 +1577,7 @@ slot is filled by its context, so what it writes comes from its firings. Full-at
 - **`edges`:** direct weight edges into each side's row from earlier poles (`k_in_*`, `q_in_*`) and attention neurons
   (`*_in_attn_*`), scored as neurons' edges are; `neurons-edges` and `attn-neurons-edges` gain the reverse,
   `k_out_query_*` and `q_out_query_*`. A query neuron has no weight edges out: what it feeds is `sources`' `q_feeds_*`.
-"""
+""" + lineage
 
 
 def experts_text(f: dict) -> str:
@@ -1796,6 +1810,41 @@ at L0-L5 (§16). The exemplars say what fires a pole, and the optimised reads be
 {optimised}{heads}"""
 
 
+def qwen35_lineage_text() -> str:
+    """The Qwen3.5 catalog card's section on its pruned pairs (§20), its shares from ``checks/lineage.py``'s summaries."""
+    t = {m: json.loads((SUMMARY / f"lineage_qwen3.5-{m}.json").read_text())["table"] for m in ("4b", "0.8b")}
+
+    def shares(c: dict) -> list[str]:
+        n = sum(c[k] for k in ("identified", "supported", "provisional"))
+        return [f"{c[k] / n:.1%}" for k in ("identified", "supported", "provisional")]
+    a, b = (shares(t[m]["child"]) for m in ("4b", "0.8b"))
+    units = {m: {s: f"{x['units'][s]['status']['identified'] / x['units'][s]['units']:.1%}" for s in ("attn", "query")}
+             for m, x in t.items()}
+    return f"""
+## Sizes and lineage
+
+Qwen3.5-0.8B and Qwen3.5-4B are pruned from Qwen3.5-2B and Qwen3.5-9B (§20): their heads are the parents' one for one,
+each head's channels in their order, and each of their neurons comes from one of the parent's, the most active kept, in
+order of activation. The `lineage` table names each neuron's parent (`parent_layer`, `parent_neuron`, `parent_pole`),
+and in the 2B and the 9B each neuron's child, or none where it was cut (`child_*`); a base has its post-trained model's
+table, since post-training keeps the indices. A neuron with no such neuron has −1 and pole 0. `parent_status` says how sure
+the match is: `identified` when the weights' match is also the best of an independent signal (the correlation of the two
+neurons' activations over the same text, by Pearson or Spearman, or the tokens their writes' R-lens reads share;
+`parent_by` names those that agree), which happens by chance for under 0.2% of a layer; `supported` when it is in such a
+signal's top four; and `provisional` on the weights alone. Of the 4B's neurons {a[0]} are identified, {a[1]} supported
+and {a[2]} provisional; of the 0.8B's, {b[0]}, {b[1]} and {b[2]}. None of the four models has near-silent neurons.
+`child_status` adds `cut`.
+
+No attention neuron or query neuron was cut, so theirs have `lineage` tables too, each pole's counterpart the same-index
+pole. There `parent_by` names the unit's rows whose best match among all its layer's parent rows of the kind, through a
+map between the two residuals fitted on other layers, is the same index: an attention neuron's `value`, `gate` and
+`write`; a query neuron's `key` and `query`, its lineage not sided, since a slot is kept or cut whole. The status is
+`identified` where one of them is, `supported` where one has it in its top four, and `provisional` on the index alone.
+{units['4b']['attn']} of the 4B's attention neurons and {units['4b']['query']} of its query neurons are identified; of
+the 0.8B's, {units['0.8b']['attn']} and {units['0.8b']['query']}.
+"""
+
+
 def particulars_catalog(fam: str, f: dict) -> str:
     """The catalog card's section on what is particular to the family."""
     if fam == "qwen3":
@@ -1818,6 +1867,8 @@ and `near-silent` for the 4B's near-silent neurons at L1-L3, which match the 8B'
 one by one. Of the 4B's neurons 93.3% are identified (96.5% of those that fire), 1.2% supported, 2.2% provisional and
 3.3% near-silent; of the 0.6B's, 85.3%, 5.0%, 9.7% and none. `child_status` adds `cut`.
 """
+    if fam == "qwen3.5" and any(config_rows(x, "neurons-lineage") for x in f.values()):
+        return qwen35_lineage_text()
     if fam == "olmo-3":
         return """
 ## The post-training ladder

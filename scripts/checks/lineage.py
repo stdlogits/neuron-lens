@@ -262,7 +262,9 @@ def coords() -> tuple[list[str], dict]:
     return lines, out
 
 
-def residual_map() -> tuple[list[str], dict, torch.Tensor]:
+def residual_map() -> tuple[list[str], dict, torch.Tensor, dict]:
+    """``B`` fitted on every layer's q and k rows, and ``B_half`` on the even (0) and the odd (1) layers' alone, for
+    ``channels``' cross-fitting; reported: ``B_half[0]`` against the odd layers."""
     coord_lines, coords_ = coords()
     ra = {layer: qk_rows(MODEL, layer) for layer in range(L)}
     rb = {layer: qk_rows(PARENT, layer) for layer in range(L)}
@@ -274,7 +276,7 @@ def residual_map() -> tuple[list[str], dict, torch.Tensor]:
         per[layer] = {"same": float((pred * ra[layer]).sum(1).median()),
                       "next_head": float((pred * ra[layer].roll(LAY[layer].kd, 0)).sum(1).median())}
     held = [per[i]["same"] for i in test]
-    B_even = B
+    B_half = {0: B, 1: torch.linalg.pinv(torch.cat([rb[i] for i in test]), rtol=1e-4) @ torch.cat([ra[i] for i in test])}
     B = torch.linalg.pinv(torch.cat([rb[i] for i in range(L)]), rtol=1e-4) @ torch.cat([ra[i] for i in range(L)])
     lines = ["map: " + x for x in coord_lines]
     lines += [f"map: B fitted on the even layers' q/k rows; held-out (odd) rows' cosine with their prediction, median "
@@ -284,24 +286,26 @@ def residual_map() -> tuple[list[str], dict, torch.Tensor]:
     if len(kinds) > 1:
         lines.append("map: held-out layers by kind: " + ", ".join(
             f"{k} {np.median([per[i]['same'] for i in test if LAY[i].kind == k]):.2f}" for k in kinds))
-    return lines, {"coords": coords_, "qk": per}, B, B_even
+    return lines, {"coords": coords_, "qk": per}, B, B_half
 
 
-def channels(B: torch.Tensor) -> tuple[list[str], dict, dict]:
+def channels(B_half: dict) -> tuple[list[str], dict, dict]:
     """Whether heads were kept whole and in order, and their channels with them, so that the units of a layer's mixer
     (attention neurons, query neurons) correspond index for index. Each ``mixer_rows`` type of each layer, the model's
-    rows against the parent's through ``B`` fitted on the even layers' q and k rows, so the odd layers' q and k and
-    every v, gate and o are held out (o's columns are writes, taken through ``B`` as rows are, which holds where the map
-    selects coordinates): each head's best parent head by the overlap of their rows' spans (the mean squared cosine of
-    their principal angles, blind to the order within a head); each row's best parent row among the layer's, and among
-    its own head's; and its cosine with the same index's against the best other's."""
+    rows against the parent's through ``B_half`` fitted on the other half of the layers (cross-fitted: the even layers'
+    rows through the map fitted on the odd layers' q and k rows, and the reverse), so every row is held out (o's columns
+    are writes, taken through the map as rows are, which holds where it selects coordinates): each head's best parent
+    head by the overlap of their rows' spans (the mean squared cosine of their principal angles, blind to the order
+    within a head); each row's best parent row among the layer's, and among its own head's; its cosine with the same
+    index's against the best other's; and the same index's rank among the parent's rows (0 the best), which
+    ``unit_tables`` turns into each attention neuron's and query neuron's status."""
     rows, out = [], {}
     for layer in range(L):
         a, b = mixer_rows(MODEL, layer), mixer_rows(PARENT, layer)
         row, out[layer] = {"layer": layer, "kind": LAY[layer].kind}, {}
         for t in a:
             n = n_heads(layer, t)
-            A, P = unit(a[t]), unit(b[t] @ B)
+            A, P = unit(a[t]), unit(b[t] @ B_half[1 - layer % 2])
             C = A @ P.T
             N = len(C)
             c, idx = N // n, torch.arange(N)
@@ -315,23 +319,24 @@ def channels(B: torch.Tensor) -> tuple[list[str], dict, dict]:
             span = torch.einsum("idk,jdl->ijkl", Qa, Qp).pow(2).sum((2, 3)) / c  # [heads, parent heads]
             span_other = span.clone()
             span_other.diagonal().fill_(-1)
-            row[t] = {"held_out": not (t in ("q", "k") and layer % 2 == 0), "heads": n, "channels": c,
+            row[t] = {"heads": n, "channels": c,
                       "head_first": float((span.argmax(1) == torch.arange(n)).float().mean()),
                       "span_same": float(span.diagonal().mean()), "span_other": float(span_other.max(1).values.mean()),
                       "row_first": float((best == idx).float().mean()), "in_head_first": float(in_head.float().mean()),
                       "same": float(C.diagonal().median()), "other": float(other.median())}
-            out[layer][t] = {"best": best.int(), "same": C.diagonal().half(), "other": other.half(), "span": span.half()}
+            out[layer][t] = {"best": best.int(), "rank": (C > C.diagonal()[:, None]).sum(1).short(),
+                             "same": C.diagonal().half(), "other": other.half(), "span": span.half()}
         rows.append(row)
         print(f"channels L{layer:2d} {row['kind']}: " + "; ".join(
             f"{t} head {r['head_first']:.2f} row {r['row_first']:.3f} in head {r['in_head_first']:.3f} "
             f"cos {r['same']:.2f}/{r['other']:.2f}" for t, r in row.items() if isinstance(r, dict)), flush=True)
-    lines = [f"channels, {MODEL} against {PARENT}, through B fitted on the even layers' q/k rows (held-out rows only): "
+    lines = [f"channels, {MODEL} against {PARENT}, each layer through B fitted on the other half of the layers' q/k rows: "
              "share of heads whose best parent head (by span overlap) has the same index; share of rows (channels) whose "
              "best parent row among the layer's, and among its own head's, has the same index; median cosine with the "
              "same index's row against the best other's; mean span overlap with the same head against the best other"]
     for kind in dict.fromkeys(x.kind for x in LAY):
         for t in ("q", "k", "v", "gate", "o"):
-            rs = [r[t] for r in rows if r["kind"] == kind and t in r and r[t]["held_out"]]
+            rs = [r[t] for r in rows if r["kind"] == kind and t in r]
             if not rs:
                 continue
             med = lambda k: np.median([r[k] for r in rs])
@@ -650,7 +655,6 @@ def lineage_tables() -> tuple[list[str], dict]:
     same pole: a pair's up rows never point clearly apart (a swap of the poles needs ``up`` and ``down`` to flip
     together; the few negative cosines are within 0.2 of zero, against +0.2 to +0.4 for a typical pair)."""
     from neuron_lens.catalog import neuron_keys, write
-    import pyarrow as pa
     sv = torch.load(OUT)
     act = torch.load(COACT)["layers"]
     F, PF = CFG.intermediate_size, PCFG.intermediate_size
@@ -681,19 +685,8 @@ def lineage_tables() -> tuple[list[str], dict]:
             counts["child"][k] += int((status == k).sum())
             counts["parent"][k] += int((cstat == k).sum())
 
-        def ref(n, idx, stat, by_, own):
-            """A side's columns for ``n`` neurons, as two rows per neuron (+ poles, then − poles)."""
-            some = idx >= 0
-            lay = np.where(some, layer, -1)
-            pole = np.concatenate([np.where(some, 1, 0), np.where(some, -1, 0)])
-            return {f"{own}_layer": pa.array(np.tile(lay, 2), pa.int16()), f"{own}_neuron": pa.array(np.tile(idx, 2), pa.int16()),
-                    f"{own}_pole": pa.array(pole, pa.int8()), f"{own}_status": pa.array(list(stat) * 2, pa.string()),
-                    f"{own}_by": pa.array(list(by_) * 2, pa.list_(pa.string()))}
-
-        def empty(n, own):
-            return ref(n, np.full(n, -1), [""] * n, [[] for _ in range(n)], own)
-        kid = {**neuron_keys(layer, F), **ref(F, parent, status, by, "parent"), **empty(F, "child")}
-        mom = {**neuron_keys(layer, PF), **empty(PF, "parent"), **ref(PF, child, cstat, cby, "child")}
+        kid = {**neuron_keys(layer, F), **side_cols(layer, parent, status, by, "parent"), **side_cols(layer, None, None, None, "child", F)}
+        mom = {**neuron_keys(layer, PF), **side_cols(layer, None, None, None, "parent", PF), **side_cols(layer, child, cstat, cby, "child")}
         for model, cols in ((MODEL, kid), (MODEL + "-Base", kid), (PARENT, mom), (PARENT + "-Base", mom)):
             write(cols, neuron_table("lineage", layer, model))
         print(f"lineage L{layer:2d}: " + ", ".join(f"{k} {(status == k).sum()}" for k in STATUS[:4])
@@ -702,6 +695,88 @@ def lineage_tables() -> tuple[list[str], dict]:
     lines = [f"lineage tables, {MODEL} (and its base) and {PARENT} (and its base): " + ", ".join(
         f"{k} {v:,} ({v / n:.1%})" for k, v in counts["child"].items() if k != "cut") + "; of the parent's neurons "
         + ", ".join(f"{k} {v:,} ({v / pn:.1%})" for k, v in counts["parent"].items())]
+    if "channels" in sv:
+        more, counts["units"] = unit_tables(sv["channels"])
+        lines += more
+    return lines, counts
+
+
+def side_cols(layer: int, idx, stat, by, own: str, n: int | None = None) -> dict:
+    """A lineage table's columns for one side (``own``: ``parent`` or ``child``), two rows per unit (+ poles, then −
+    poles): ``idx`` the counterpart's index in ``layer`` (−1 for none), pole for pole, with its ``stat`` and ``by``; with
+    ``idx`` None, ``n`` units without that side (−1, pole 0, empty)."""
+    import pyarrow as pa
+    if idx is None:
+        idx, stat, by = np.full(n, -1), [""] * n, [[] for _ in range(n)]
+    some = idx >= 0
+    pole = np.concatenate([np.where(some, 1, 0), np.where(some, -1, 0)])
+    return {f"{own}_layer": pa.array(np.tile(np.where(some, layer, -1), 2), pa.int16()),
+            f"{own}_neuron": pa.array(np.tile(idx, 2), pa.int16()), f"{own}_pole": pa.array(pole, pa.int8()),
+            f"{own}_status": pa.array(list(stat) * 2, pa.string()), f"{own}_by": pa.array(list(by) * 2, pa.list_(pa.string()))}
+
+
+UNIT_ROWS = {"attn": ("value", "gate", "write"), "query": ("key", "query")}  # each unit's rows, as its tables name them
+
+
+def unit_ranks(layer: int, site: str, ch: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    """``({row: [units]}, flipped [units])``: each attention neuron's (``attn``) or query neuron's (``query``) rows, the
+    same index's rank among the parent's rows of the kind (``channels``; 0 the best match), and whether the unit's two
+    odd rows both point away from the parent's (an attention neuron's value row and write column, which can flip
+    together and swap its poles; a query neuron's key and query rows). An attention neuron ``n = h · d_head + c`` has
+    its gate row ``n``, its write column ``n`` and its value row: channel ``c`` of its key-value head in attention, row
+    ``n`` in a DeltaNet; a query neuron its key row and query row ``n``."""
+    if site == "query":
+        return {"key": ch["k"]["rank"], "query": ch["q"]["rank"]}, (ch["k"]["same"] < 0) & (ch["q"]["same"] < 0)
+    from neuron_lens import attn_neurons
+    lay = LAY[layer]
+    n = torch.arange(attn_neurons.width(MODEL, layer))
+    v = n if lay.deltanet else n // lay.head_dim // (lay.q_heads // lay.kv_heads) * lay.head_dim + n % lay.head_dim
+    return ({"value": ch["v"]["rank"][v], "gate": ch["gate"]["rank"][n], "write": ch["o"]["rank"][n]},
+            (ch["v"]["same"][v] < 0) & (ch["o"]["same"][n] < 0))
+
+
+def unit_tables(ch: dict) -> tuple[list[str], dict]:
+    """The attention neurons' and query neurons' ``lineage`` tables, beside the neurons' (``attn_neurons/lineage/``,
+    ``query_neurons/lineage/``; for the four models the neurons' are written for), where heads were kept whole with their
+    channels in order (``channels``): each unit's parent, or child, is the same-index unit, pole for pole, and none was
+    cut. The columns are the neurons' (a unit's slot or channel is kept or cut whole, so a query neuron's are not sided);
+    the status weighs its rows (``unit_ranks``): ``identified`` where one of them has the same index as its best match
+    among all its layer's parent rows of the kind (``by`` names them: ``value``, ``gate``, ``write``, or ``key``,
+    ``query``), ``supported`` where one has it in its top 4, ``provisional`` otherwise (the index alone, from the heads
+    and channels kept in order)."""
+    from neuron_lens import attn_neurons, query_neurons
+    from neuron_lens.catalog import neuron_keys, write
+    lines, counts = [], {}
+    for site, names in UNIT_ROWS.items():
+        width = (attn_neurons if site == "attn" else query_neurons).width
+        layers = [layer for layer in range(L) if width(MODEL, layer)]
+        if not layers:
+            continue
+        c = {"status": dict.fromkeys(STATUS[:3], 0), "by": dict.fromkeys(names, 0), "all": 0, "flipped": 0, "units": 0}
+        for layer in layers:
+            w = width(MODEL, layer)
+            ranks, flipped = unit_ranks(layer, site, ch[layer])
+            r = np.stack([x.numpy() for x in ranks.values()])  # [rows, units]
+            by = [[k for k, x in zip(names, r[:, i]) if x == 0] for i in range(w)]
+            status = np.where((r == 0).any(0), "identified", np.where((r < 4).any(0), "supported", "provisional")).astype(object)
+            idx = np.arange(w)
+            kid = side_cols(layer, idx, status, by, "parent") | side_cols(layer, None, None, None, "child", w)
+            mom = side_cols(layer, None, None, None, "parent", w) | side_cols(layer, idx, status, by, "child")
+            for model, cols in ((MODEL, kid), (MODEL + "-Base", kid), (PARENT, mom), (PARENT + "-Base", mom)):
+                write(neuron_keys(layer, w, model, site) | cols, neuron_table("lineage", layer, model, site))
+            c["flipped"] += int(flipped.sum())
+            for k in c["status"]:
+                c["status"][k] += int((status == k).sum())
+            for j, k in enumerate(names):
+                c["by"][k] += int((r[j] == 0).sum())
+            c["all"] += int((r == 0).all(0).sum())
+            c["units"] += w
+        counts[site] = c
+        u = c["units"]
+        lines.append(f"lineage tables, {'attention' if site == 'attn' else 'query'} neurons ({u:,} in {len(layers)} layers, "
+                     "each the same-index unit of the parent's): " + ", ".join(f"{k} {v:,} ({v / u:.1%})" for k, v in c["status"].items())
+                     + "; own index the best match of its " + ", ".join(f"{k} row {v / u:.1%}" for k, v in c["by"].items())
+                     + f", of every row {c['all'] / u:.1%}; with both odd rows pointing away (a pole swap) {c['flipped']}")
     return lines, counts
 
 
@@ -783,9 +858,10 @@ def main() -> None:
     saved = torch.load(OUT) if OUT.exists() else {}
     for part in args.parts.split(","):
         if part == "map":
-            lines, table[part], saved["B"], saved["B_even"] = residual_map()
+            lines, table[part], saved["B"], saved["B_half"] = residual_map()
+            saved.pop("B_even", None)
         elif part == "channels":
-            lines, table[part], saved["channels"] = channels(saved["B_even"])
+            lines, table[part], saved["channels"] = channels(saved["B_half"])
         elif part == "neurons":
             lines, table[part], saved["neurons"] = neurons(saved["B"])
         elif part == "certainty":

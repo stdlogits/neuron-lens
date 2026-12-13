@@ -20,12 +20,12 @@ map: coordinates: each of 2560 qwen3.5-4b embedding columns' best |r| among Qwen
 map: B fitted on the even layers' q/k rows; held-out (odd) rows' cosine with their prediction, median 0.54 (by layer 0.14-0.70); the next head's rows 0.03; training layers 0.60
 map: held-out layers by kind: linear_attention 0.47, full_attention 0.56
 
-channels, Qwen/Qwen3.5-4B against Qwen/Qwen3.5-9B, through B fitted on the even layers' q/k rows (held-out rows only): share of heads whose best parent head (by span overlap) has the same index; share of rows (channels) whose best parent row among the layer's, and among its own head's, has the same index; median cosine with the same index's row against the best other's; mean span overlap with the same head against the best other
-  linear_attention  q    (8 layers, 16 heads of 128): heads first 1.00 (min 1.00), rows first 0.987 (min 0.557), in head 0.988; cosine 0.48 against 0.13; span 0.26 against 0.10
-  linear_attention  k    (8 layers, 16 heads of 128): heads first 1.00 (min 1.00), rows first 0.985 (min 0.562), in head 0.985; cosine 0.46 against 0.15; span 0.25 against 0.10
-  linear_attention  v    (24 layers, 32 heads of 128): heads first 1.00 (min 0.97), rows first 0.989 (min 0.395), in head 0.995; cosine 0.45 against 0.13; span 0.24 against 0.08
-  linear_attention  gate (24 layers, 32 heads of 128): heads first 1.00 (min 1.00), rows first 0.988 (min 0.291), in head 0.991; cosine 0.47 against 0.18; span 0.23 against 0.09
-  linear_attention  o    (24 layers, 32 heads of 128): heads first 1.00 (min 0.94), rows first 0.994 (min 0.835), in head 0.997; cosine 0.46 against 0.12; span 0.25 against 0.08
+channels, Qwen/Qwen3.5-4B against Qwen/Qwen3.5-9B, each layer through B fitted on the other half of the layers' q/k rows: share of heads whose best parent head (by span overlap) has the same index; share of rows (channels) whose best parent row among the layer's, and among its own head's, has the same index; median cosine with the same index's row against the best other's; mean span overlap with the same head against the best other
+  linear_attention  q    (24 layers, 16 heads of 128): heads first 1.00 (min 0.81), rows first 0.983 (min 0.146), in head 0.984; cosine 0.48 against 0.14; span 0.27 against 0.11
+  linear_attention  k    (24 layers, 16 heads of 128): heads first 1.00 (min 0.69), rows first 0.984 (min 0.148), in head 0.985; cosine 0.46 against 0.15; span 0.26 against 0.11
+  linear_attention  v    (24 layers, 32 heads of 128): heads first 1.00 (min 0.91), rows first 0.990 (min 0.329), in head 0.995; cosine 0.45 against 0.12; span 0.25 against 0.08
+  linear_attention  gate (24 layers, 32 heads of 128): heads first 1.00 (min 1.00), rows first 0.988 (min 0.413), in head 0.991; cosine 0.47 against 0.18; span 0.23 against 0.08
+  linear_attention  o    (24 layers, 32 heads of 128): heads first 1.00 (min 0.94), rows first 0.994 (min 0.839), in head 0.997; cosine 0.47 against 0.12; span 0.26 against 0.08
   full_attention    q    (8 layers, 16 heads of 256): heads first 1.00 (min 1.00), rows first 0.986 (min 0.966), in head 0.987; cosine 0.54 against 0.31; span 0.41 against 0.25
   full_attention    k    (8 layers, 4 heads of 256): heads first 1.00 (min 1.00), rows first 0.991 (min 0.979), in head 0.992; cosine 0.63 against 0.15; span 0.54 against 0.31
   full_attention    v    (8 layers, 4 heads of 256): heads first 1.00 (min 1.00), rows first 1.000 (min 0.998), in head 1.000; cosine 0.66 against 0.17; span 0.48 against 0.24
@@ -208,3 +208,5 @@ L30   0.948    0.997                       0.003 (0.0000)   0.951       0.018   
 L31   0.868    0.995                       0.006 (0.0001)   0.873       0.030      0.097
 
 lineage tables, Qwen/Qwen3.5-4B (and its base) and Qwen/Qwen3.5-9B (and its base): identified 286,916 (97.3%), supported 3,498 (1.2%), provisional 4,498 (1.5%), near-silent 0 (0.0%); of the parent's neurons identified 286,916 (73.0%), supported 3,498 (0.9%), provisional 4,498 (1.1%), near-silent 0 (0.0%), cut 98,304 (25.0%)
+lineage tables, attention neurons (131,072 in 32 layers, each the same-index unit of the parent's): identified 129,901 (99.1%), supported 633 (0.5%), provisional 538 (0.4%); own index the best match of its value row 95.5%, gate row 95.1%, write row 97.9%, of every row 92.8%; with both odd rows pointing away (a pole swap) 4
+lineage tables, query neurons (49,152 in 24 layers, each the same-index unit of the parent's): identified 43,525 (88.6%), supported 1,160 (2.4%), provisional 4,467 (9.1%); own index the best match of its key row 86.5%, query row 86.1%, of every row 84.0%; with both odd rows pointing away (a pole swap) 53

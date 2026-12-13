@@ -164,3 +164,6 @@ row per pole.
   and the tuning curve within .01.
 - A query neuron's write is its slot's content, so its write reads come from its firings, not its weights, and its
   label cards show the write over the firings they show.
+- Qwen3.5's 0.8B and 4B are pruned from the 2B and the 9B with every key head kept, its channels in order (§20), so
+  their query neurons are the parents', index for index, and a query neuron compared across a pair is compared with its
+  own ancestor.
