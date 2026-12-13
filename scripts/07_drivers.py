@@ -1,4 +1,5 @@
-"""Exact token drivers of every neuron pole, attention neuron pole, attention head and expert, in real contexts (stage 7).
+"""Exact token drivers of every neuron pole, attention neuron pole, query neuron pole, attention head and expert, in real
+contexts (stage 7).
 
 Every kept token (``catalog.kept``) goes into 8 real documents (4 DCLM, 2 code, 2 chat: the first
 full-length ones of the activation slices) at position 24, in place of the token there, with the
@@ -15,6 +16,12 @@ continues from their cache.
   ``neuron_lens.attn_neurons``): the same two lists of their activations, the output projection's input, with the
   heads: at the token the channel's gate and query side (and the value it reads from itself), summed over the 16
   after also where later positions read the token's value.
+- **Query neurons** (``query_neurons/drivers/L<layer>.parquet``, a Gated DeltaNet's query and key channels,
+  ``neuron_lens.query_neurons``): the same two lists of each side's activation (``k_drivers``, ``k_drivers_sum``,
+  ``q_drivers``, ``q_drivers_sum``), with the heads. The delta rule runs exactly in fp32 from the memory and the
+  convolution's inputs each document's prefix left (``query_neurons.sides``): a key at the token, and summed over the
+  16 after also where the convolution carries it into later keys; a read at the token, of what the prefix and the
+  token wrote, and summed over the 16 after also where later positions read what the token wrote.
 - **Heads** (``heads/drivers.parquet``): the 64 tokens with the largest output norm
   ``|W_O^h z|`` at their own position, as the query (``drivers``), and the 64 that receive the most
   attention from the 16 positions after them, as the key (``keys``), the mean over those queries. A Gated DeltaNet's
@@ -34,15 +41,18 @@ that both routes to the expert and drives the neuron there. ``--layers a-b`` tak
 the heads and experts with the group from layer 0 (the top lists take ``f · P · TOP · 8 · 2`` bytes a layer on the device: 270 MB
 for Qwen3.5-35B-A3B's 131,584 neurons, 10.8 GB for its 40 layers beside 67 GB of weights).
 
-    python scripts/07_drivers.py [--layers a-b]
+    python scripts/07_drivers.py [--layers a-b] [--tokens N]
+
+``--tokens N`` is a smoke test: the first N tokens of the sweep, writing their tables.
 """
 import argparse
 import copy
 import time
 
 import torch
+import torch.nn.functional as F
 
-from neuron_lens import anatomy, arch, attn_neurons, experts
+from neuron_lens import anatomy, arch, attn_neurons, experts, query_neurons
 from neuron_lens.layers import delta_pattern_prefix, delta_pattern_suffix_key
 from neuron_lens.catalog import (
     MODEL,
@@ -176,6 +186,7 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--layers", default=None,
                     help="a-b: the neurons of these layers alone (default all), the heads with the group from layer 0")
+    ap.add_argument("--tokens", type=int, default=None, help="a smoke test over the sweep's first N tokens")
     args = ap.parse_args()
     dev = args.device
     docs = documents(dev)
@@ -197,11 +208,14 @@ def main() -> None:
         gram = []
     al = {l: i for i, l in enumerate(attn_neurons.layers(MODEL))} if heads else {}  # attention neurons, with the heads
     fa = attn_neurons.width(MODEL)  # on the grid, each layer's first (attn_neurons.width)
+    ql = {l: i for i, l in enumerate(query_neurons.layers(MODEL))} if heads else {}  # query neurons, with the heads
+    fq = query_neurons.width(MODEL)  # each side on the grid, the key sides then the query sides
     xl = {l: i for i, l in enumerate(l for l, m in enumerate(model.layers) if anatomy.parts(m).sparse)} if heads else {}
     E = model.layers[next(iter(xl))].mlp.experts.num_experts if xl else 0  # experts, with the heads
     best = {k: torch.full(shape, -torch.inf, device=dev) for k, shape in
             (("at", (len(layers), P, f, TOP)), ("sum", (len(layers), P, f, TOP)), ("h_out", (L, H, TOP)), ("h_key", (L, H, TOP)))
             + ((("a_at", (len(al), 2, fa, TOP)), ("a_sum", (len(al), 2, fa, TOP))) if al else ())
+            + ((("q_at", (len(ql), 2, 2 * fq, TOP)), ("q_sum", (len(ql), 2, 2 * fq, TOP))) if ql else ())
             + ((("x_out", (len(xl), E, TOP)), ("x_route", (len(xl), E, TOP))) if xl else ())}
     best_ids = {k: torch.zeros(v.shape, dtype=torch.int32, device=dev) for k, v in best.items()}
     cur, stash = {}, {}
@@ -212,7 +226,7 @@ def main() -> None:
         best[key][l] = v
 
     def drivers(l: int, reduced: dict, site: str = "mlp") -> None:
-        row, pre, sg = (nl[l], "", signs) if site == "mlp" else (al[l], "a_", (1, -1))
+        row, pre, sg = (nl[l], "", signs) if site == "mlp" else (al[l], "a_", (1, -1)) if site == "attn" else (ql[l], "q_", (1, -1))
         for key, v in reduced.items():
             for p, sign in enumerate(sg):
                 merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, cur["ids"])
@@ -253,6 +267,19 @@ def main() -> None:
         return hook
 
     prefix_dn = {}  # a DeltaNet layer's cached prefix state over the D documents
+    prefix_q = {}  # ... and where the prefix leaves its memory and convolution, for the query neurons
+
+    def query_hook(l: int):
+        def hook(m, a, kw):
+            x = a[0] if a else kw["hidden_states"]
+            if cur.get("prefix"):
+                prefix_q[l] = query_neurons.sides(m, x, final=True)["state"]
+                return
+            B, w = len(cur["ids"]), query_neurons.width(MODEL, l)
+            s = query_neurons.sides(m, x, state=tuple(z.repeat_interleave(B, 0) for z in prefix_q[l]))  # document-major
+            act = torch.cat([F.pad(s[k], (0, fq - w)) for k in ("key", "read")], -1)  # [D·B, 1 + AFTER, 2 fq]
+            drivers(l, pole_drivers(act.unflatten(0, (D, -1))), "query")
+        return hook
 
     def delta_hook(l: int):
         def hook(m, x, kw, out):
@@ -263,12 +290,13 @@ def main() -> None:
             key = delta_pattern_suffix_key(m, prefix_dn[l], x)
             head_stats(l, out[0] if isinstance(out, tuple) else out, key)
         return hook
-    order = token_order()
+    order = token_order()[:args.tokens]
     t0 = time.time()
     with torch.inference_mode():
         for l, m in enumerate(model.layers):  # a DeltaNet's mixer keeps its input over the prefix
             if heads and anatomy.parts(m).deltanet:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_hook(delta_hook(l), with_kwargs=True)
+                anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(query_hook(l), with_kwargs=True)
         cur["prefix"] = True
         prefix = model(input_ids=docs[:, :AT], use_cache=True).past_key_values
         cur["prefix"] = False
@@ -324,6 +352,14 @@ def main() -> None:
             put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
                 torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
         write(cols, neuron_table("drivers", l, site="attn"))
+    for l, i in ql.items():
+        w = query_neurons.width(MODEL, l)
+        cols = neuron_keys(l, w, site="query")
+        for s, side in enumerate("kq"):
+            for key, name in (("q_at", "drivers"), ("q_sum", "drivers_sum")):
+                put_drivers(cols, f"{side}_{name}", torch.cat([best_ids[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu(),
+                            torch.cat([best[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu())
+        write(cols, neuron_table("drivers", l, site="query"))
     cols = head_keys()
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
         put_drivers(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())

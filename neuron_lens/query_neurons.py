@@ -168,14 +168,18 @@ def key_writes(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> torch.
     return un.k[b, t, n][:, None, None] * un.u[b][:, t].transpose(0, 1) * gate
 
 
-def sides(la, x: torch.Tensor, keep: bool = False) -> dict:
+def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, final: bool = False) -> dict:
     """A DeltaNet mixer ``la``'s query neurons over documents ``x`` ``[B, T, d]`` (the mixer's input), the delta rule run
     exactly one position at a time in fp32: ``key``, ``read`` ``[B, T, C]`` (the two sides' activations), ``beta``
     (the key side's ``β̄``), ``qc`` (``q̂_c``, scaled), ``pre_k``,
     ``pre_q`` ``[B, T, C]`` (their convolutions' outputs before the SiLU) and ``o`` ``[B, T, Hv, dv]`` (the memory's
     read, before its norm and gate). With ``keep``, the parts that split a read over its writers: ``u`` (pseudo-values,
     ``[B, T, Hv, dv]``), ``gc`` (cumulative log decay, ``[B, T, Hv]``), ``k``, ``q`` (unit keys, scaled queries,
-    ``[B, T, Hk, dk]``), ``gr`` (each channel's gate over the rms, ``[B, T, Hv, dv]``) and ``vb`` (``β v``)."""
+    ``[B, T, Hk, dk]``), ``gr`` (each channel's gate over the rms, ``[B, T, Hv, dv]``) and ``vb`` (``β v``).
+
+    ``state``: where earlier positions left the documents, ``(S, tail)``, the memory ``[B, Hv, dk, dv]`` and the
+    convolution's last ``K − 1`` inputs ``[B, 2C + Hv·dv, K − 1]``, to continue them (``07_drivers.py``: one prefix,
+    many continuations); ``final`` adds ``state``, where these positions leave them."""
     w = delta_parts(la)
     hk, hv, dk, dv = la.num_k_heads, la.num_v_heads, la.head_k_dim, la.head_v_dim
     C, rep = hk * dk, hv // hk
@@ -183,7 +187,8 @@ def sides(la, x: torch.Tensor, keep: bool = False) -> dict:
     x = x.float()
     mixed = F.linear(x, w.qkv.float()).transpose(1, 2)
     cw = la.conv1d.weight.float()
-    c = F.conv1d(F.pad(mixed, (cw.shape[-1] - 1, 0)), cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
+    head = F.pad(mixed, (cw.shape[-1] - 1, 0)) if state is None else torch.cat([state[1].float(), mixed], -1)
+    c = F.conv1d(head, cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
     a = F.silu(c)
     q = F.normalize(a[..., :C].reshape(B, T, hk, dk), dim=-1, eps=1e-6) * dk ** -0.5
     k = F.normalize(a[..., C:2 * C].reshape(B, T, hk, dk), dim=-1, eps=1e-6)
@@ -194,7 +199,7 @@ def sides(la, x: torch.Tensor, keep: bool = False) -> dict:
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
     qh, kh = q.repeat_interleave(rep, 2), k.repeat_interleave(rep, 2)
     decay = g.exp()
-    S = x.new_zeros(B, hv, dk, dv)
+    S = x.new_zeros(B, hv, dk, dv) if state is None else state[0].float().clone()
     o, read = x.new_empty(B, T, hv, dv), x.new_empty(B, T, C)
     U, GR = (x.new_empty(B, T, hv, dv), x.new_empty(B, T, hv, dv)) if keep else (None, None)
     for t in range(T):
@@ -214,4 +219,6 @@ def sides(la, x: torch.Tensor, keep: bool = False) -> dict:
            "pre_k": c[..., C:2 * C], "pre_q": c[..., :C], "o": o}
     if keep:
         out |= {"u": U, "gc": g.cumsum(1), "k": k, "q": q, "gr": GR, "vb": v * beta[..., None]}
+    if final:
+        out["state"] = (S, head[..., head.shape[-1] - cw.shape[-1] + 1:])
     return out
