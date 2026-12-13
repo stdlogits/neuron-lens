@@ -22,3 +22,5 @@ For each pole:
 One line per pole (two per card), nothing else: five fields separated by tabs: the pole's id, L and the layer, n and the neuron, then + or − (the − pole of layer 12, neuron 345 is L12 n345 −); where it fires (≤12 words); that label's confidence (0-1); what it writes (≤12 words); that label's confidence (0-1). For example:
 
 L12 n345 −	numbers and digits in code	0.6	numbers and lists of numbers	0.7
+
+Separate the fields with tabs, as in that line, not in the worked examples' layout.

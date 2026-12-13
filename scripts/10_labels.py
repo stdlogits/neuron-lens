@@ -167,6 +167,16 @@ ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's
     "query": re.compile(rf"^(?:L|layer )(\d+),? ?(?:q|query neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
+
+
+def fielded(fields: tuple) -> re.Pattern:
+    """The worked examples' layout, which a reply sometimes copies for its output lines: ``key: "…", 0.7; query: "…", 0.6;
+    writes: "…", 0.5.`` (or with ``|`` between), each field named, after the unit's id."""
+    part = lambda k: rf"\b{k}[^:]*:\s*\"?(.+?)\"?\s*[,|]\s*((?:0|1)?\.\d+|[01])"
+    return re.compile(r"\s*[;|]\s*".join(part(k) for k in fields) + r"\s*\.?\s*$", re.IGNORECASE)
+
+
+FIELDED = {side: fielded(f) for side, f in FIELDS.items()}
 LEAD = re.compile(r"^(?:(?:fires|writes|attends|routed|key|query):\s*)?(?:(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|"
                   r"(?:is )?routed (?:for|to|on))(?::\s*|\s+))?", re.IGNORECASE)
 # The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for a neuron's input and
@@ -585,6 +595,8 @@ def parse(side: str, text: str, part: list):
             parts = CONF.split("\t".join(cells[1:]))
             if len(parts) == 1 + 2 * len(fields) and not parts[-1].strip():
                 cells = cells[:1] + [x.strip() for x in parts[:-1]]
+        if len(cells) != 1 + 2 * len(fields) and (f := FIELDED[side].search(line)):
+            cells = [line[:f.start()].strip(" \t|:`").lstrip("-→• ")] + [x.strip() for x in f.groups()]
         m = ID[side].match(cells[0])
         if len(cells) != 1 + 2 * len(fields):
             continue

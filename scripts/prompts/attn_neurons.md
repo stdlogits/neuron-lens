@@ -28,3 +28,5 @@ For each pole:
 One line per pole (two per card), nothing else: seven fields separated by tabs: the pole's id, L and the layer, a and the attention neuron, then + or − (the − pole of layer 12, attention neuron 345 is L12 a345 −); where it fires (≤12 words); that label's confidence (0-1); what it attends to (≤12 words); its confidence (0-1); what it writes (≤12 words); its confidence (0-1). For example:
 
 L12 a345 −	modal verbs before a purpose clause	0.6	the verb whose purpose follows	0.5	so that, in order to	0.7
+
+Separate the fields with tabs, as in that line, not in the worked examples' layout.

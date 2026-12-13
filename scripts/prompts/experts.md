@@ -22,3 +22,5 @@ You are describing the experts of {model} from evidence cards. In each of its sp
 One line per expert, nothing else: seven fields separated by tabs: the expert's id, L and the layer, e and the expert (layer 12, expert 37 is L12e37); where it fires (≤12 words); that label's confidence (0-1); what it is routed for (≤12 words); its confidence (0-1); what it writes (≤12 words); its confidence (0-1). For example:
 
 L12e37	Python keywords after indentation	0.6	code, mostly Python	0.8	passes on the current token	0.5
+
+Separate the fields with tabs, as in that line, not in the worked examples' layout.

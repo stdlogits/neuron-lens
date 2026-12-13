@@ -29,3 +29,5 @@ For each pole, two columns:
 One line per pole (two per card), nothing else: seven fields separated by tabs: the pole's id, L and the layer, q and the query neuron, then + or − (the − pole of layer 12, query neuron 345 is L12 q345 −); where its key writes (≤12 words); that label's confidence (0-1); where its query reads (≤12 words); that label's confidence (0-1); what reading the slot writes (≤12 words); that label's confidence (0-1). For example:
 
 L12 q345 −	modal verbs (will, would, can)	0.7	the verb after a modal, a few tokens on	0.6	will, would, 'll	0.6
+
+Separate the fields with tabs, as in that line, not in the worked examples' layout.
