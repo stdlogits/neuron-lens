@@ -14,6 +14,7 @@ For each pole:
 ## How to read a card
 
 - **Look for the theme, not the exact tokens.** It is often an overarching idea, writing style, tone, or format.
+- **"(only the layer's hub tokens)"** means the read held only tokens that most of the layer's reads share, so it says nothing of its own: weigh the pole's other evidence.
 
 {examples}
 
