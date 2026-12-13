@@ -18,7 +18,7 @@ For each pole, two columns:
 ## How to read a card
 
 - **Look for the theme, not the exact tokens.** It is often an overarching idea, writing style, tone, or format.
-- **"(only the layer's hub tokens)"** means the read held only tokens that most of the layer's reads share, so it says nothing of its own: weigh the pole's other evidence.
+- **"(only the layer's hub tokens)"** means the read held only tokens that recur across many of the layer's reads, so it says nothing of its own: weigh the pole's other evidence.
 - **Key and query are two halves of one lookup.** The key often fires on a word and the query on what follows it later (a modal and the verb it governs, an opening bracket and its close, a name and its later mention); a context's ⟪ ⟫ shows which earlier token the read found.
 - **Writes needn't echo the reads.** A slot often holds the other side of a pair (read at she, writing his; at your, writing myself): label each from its own evidence.
 - **A write read can be fragments.** Then say "unclear" with a low confidence rather than guess.
