@@ -30,8 +30,9 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
     of record, reading plans, depth bands), `neurons.py` (poles' read and write directions), `metric.py` (the
     residual's metric), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the model),
     `olmicro.py` (Olmicro's modelling, rebuilt for current transformers and registered on import);
-  - reading: `readout.py`, `heads.py`, `attn_neurons.py` (a gated attention's channels as units), `lenses.py` (fits,
-    released lenses, lens specs for the checks);
+  - reading: `readout.py`, `heads.py`, `attn_neurons.py` (a gated attention's channels as units), `query_neurons.py`
+    (a Gated DeltaNet's key and query channels as units, the delta rule run exactly and its reads split over writers),
+    `lenses.py` (fits, released lenses, lens specs for the checks);
   - data: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.catalog` browses it),
     `firings.py`, `sources.py`, `stats.py`, `known.py`, `media.py`, `media_sets.py`, `paths.py`.
 - `scripts/NN_*.py`, the pipeline: `01`-`05` build corpora, fit and export lenses, count tokens; the catalog runs `06`
@@ -103,6 +104,15 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   holds what its channels share (pattern, QK reads, the gate's shared direction), and every table a neuron has, an
   attention neuron has under `attn_neurons/`, with the stages' `--site attn` or `--parts attn`. Lists of heads driving
   a unit gain `driven_attn_*` twins.
+- **Query neurons** (`query_neurons.py`, findings §34): in a Gated DeltaNet layer, unit `n = h · d_k + c` is key head
+  `h`'s channel `c`, a memory slot its key writes (`β̄ k̂_c`) and its query reads (`q̂_c` times the slot's size). Its poles
+  are by sign, each with a key column and a query column (a `−` read mostly retrieves the `+` key's content negated), so
+  every table is a row per pole with every column twice, `k_*` and `q_*`, under `query_neurons/`, with `--site query` or
+  `--parts query`. Its read rows are fixed; its write is the slot's content, filled in context, so its write reads come
+  from firings (`17`), each read split exactly over the positions that wrote its slot (`q_src_*`) and the attention
+  neurons it feeds (`q_feeds_*`; attention neurons gain `driven_query_*`). It has no weight edges out. A list of query
+  neuron poles numbers them `layer · 2W + n` (`+ W` for the `−` pole); sided rows, the key and query of each pole, are
+  `query_neurons.rows`. Full-attention layers have none; their QK is read through the head.
 - **Experts** are units as heads are: every table a head has, an expert has under `experts/` (06 and 07 collect them
   with the heads, `17 --parts experts`, `16 --site experts`, `10 --side experts`). Its activation is its output's norm,
   its router read is the margin over the experts' mean row (the mean routes nothing and is most of each row), and its

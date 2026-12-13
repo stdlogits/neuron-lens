@@ -37,6 +37,20 @@ attention neurons as experts are to neurons: the head keeps what its channels sh
 gate's shared direction), the attention neuron what is its own, and the catalog lists each as it lists a neuron. An
 expert is listed as a head is (Sparse MLPs in the catalog).
 
+**Query neurons.** A Gated DeltaNet layer keeps, per key head, a memory `S` of `d_k` rows, one *slot* per key channel
+(`neuron_lens/query_neurons.py`). At each token the key's channel `c` writes slot `c` with the write strength `β`, and
+the query's channel `c` reads it: the layer's readout is `Σ_c q̂_c S[c, :]`, gated and normed, and an attention neuron
+`(v, j)` splits exactly over its key head's slots. Rotating `q̂` and `k̂` together leaves the layer unchanged, but each
+channel passes its own convolution and SiLU before its head's L2 norm, so the channels are a basis the model can use,
+and does (findings §34). Each pair is a unit, a *query neuron*, `n = h · d_k + c`, with two sides: its key, `β̄ k̂_c`
+(`β̄` the write strength over the value heads the key head serves), and its query, `q̂_c ‖S[c, :] ⊙ gate‖ / rms` signed by
+`q̂_c` (its part of the readout's size). Each side takes both signs; a read of either sign mostly retrieves what the `+`
+key side wrote, so the `−` pole reads the `+` pole's content negated, as a neuron's `−` pole writes its `+` pole's write
+negated, and a query neuron has two poles, each with a key column and a query column. Its read rows are fixed, as a
+neuron's; its write, the slot's content, is filled by the context (fast weights), so what it writes comes from its
+firings. Key heads hold query neurons, whose reads feed the value heads' attention neurons, which feed the MLP neurons.
+Softmax heads have no such unit: their QK is read through the head (findings §10).
+
 **Tokens.** Each kept token's embedding and unembedding rows, read end to end (Reading tokens; §28).
 
 **Scale.** An R-lens read is scale-free (the final RMSNorm removes the norm), and the catalog's S-lens
@@ -312,6 +326,18 @@ A DeltaNet channel's value row is its own row of the fused projection with the c
 token held over the window), and its gate row is `z`'s. `06_activations.py --site attn` gives an attention neuron a
 neuron's statistics (`attn_neurons/acts`), and `07_drivers.py` its exact drivers.
 
+## Reading query neurons
+
+`08_reads.py --parts query` reads each side's row of the mixer's input projection on the pole's sign, at the layer's
+input (`query_neurons/reads/L<layer>.parquet`): through the R-lens at `L − 1`'s output as a vector `(S # Q⁻¹) r` (from
+L1) and through the S-lens there, as an attention neuron's value row. A row is the projection's times the convolution's
+taps summed, a token held over the window, as the heads' QK reads take them; the largest tap's sign differs from the
+sum's in 0-6% of channels (Olmicro-275M, Qwen3.5-2B). `k_lag`, `q_lag` give the largest tap's lag (keys mostly look one
+token back, queries at their own token) and `k_tap`, `q_tap` its share of the taps. The two lenses hit rows nearly
+independently (§34), so the card shows both. `06_activations.py --site query` runs the delta rule exactly beside the
+model and collects both sides as neurons are collected (`query_neurons/acts`), and `07_drivers.py` gives each side's
+exact drivers, the delta rule continued from the memory and convolution state each document's prefix left.
+
 ## Reading tokens
 
 `18_tokens.py` reads each kept token's two rows end to end (`tokens/reads.parquet`, §28). The S-lens's `out` target at
@@ -333,7 +359,9 @@ the comparisons stay in `checks/token_rows.py`.
   alone. Per head, the same for the output norm `‖W_O^h z‖`, plus attention patterns (sink, previous,
   self); induction and duplicate-token scores from 64 random sequences said twice (what its firings write is
   `heads/firings`' `attn_R`, from `17_firings.py`). Per attention neuron (Qwen3.5: `--site attn`, a pass of its own),
-  the neurons' statistics of its activation, the output projection's input. `cur_mode`, `next_mode` (neurons) and `cur_mode`, `src_mode`
+  the neurons' statistics of its activation, the output projection's input. Per query neuron (`--site query`, a pass of
+  its own), the same statistics of each side, `k_*` and `q_*`, with `top_gate` holding the key's `β̄` or the query's
+  `q̂_c` at each top firing. `cur_mode`, `next_mode` (neurons) and `cur_mode`, `src_mode`
   (heads): the share of top firings on the most common peak (or query) token, before the most common next
   token, or attending most to the most common token.
 - **Firing reads** (`17_firings.py`, the `firings` table). Per pole, the mean over its top firings of the residual
@@ -341,7 +369,11 @@ the comparisons stay in `checks/token_rows.py`.
   logit), each with a `_z` variant across the layer's poles that fired (a pole with no firing has −1, NaN and an empty preview). Each firing is scaled by its own residual's RMS. They average over every top firing, so they stay off the label cards.
   An attention neuron's (`--parts attn`, `attn_neurons/firings`) are the residual entering its layer's mixer (`before`,
   what its gate reads), the layer's whole attention output (`attn`) and `pred`; it reads its value at every position
-  its head attends to, so there is no one source position to read, as a head's `src`.
+  its head attends to, so there is no one source position to read, as a head's `src`. A query neuron's (`--parts
+  query`, `query_neurons/firings`) are, per side, `before`, `attn` and `pred` as an attention neuron's, and `write`, what
+  the side writes: a read's part of the mixer's output, and a key's term in every later read of its slot in the
+  document, each through the output projection (summed over a document the two agree); the query side adds `src`, the
+  residual at each read's top writer.
 - **What a pole does to what it reads** (`parallel`, `orthogonal`, in the `firings` table). Under RelP's rules a firing's
   activation is exactly linear in the residual, `a = c · x` with `c = ½ (φ(g) / g) k (u r_gate + g r_up)` (`k` the norm's scale,
   `g`, `u` the gate and up values there), so the neuron's contribution is the rank-one map `x → w (c · x)`. `parallel = c · w` is
@@ -372,6 +404,16 @@ the comparisons stay in `checks/token_rows.py`.
   Each is a rank-one read of the residual entering the layer, so `sources.AttnSources` splits a document's firings
   together in one pass over the layers upstream, eight documents at a time (nearly every document holds some
   attention neuron's top firing).
+- **Query neuron sources** (`17_firings.py --parts query`, `query_neurons/sources`). The memory's columns are
+  pseudo-values (`U = L⁻¹ diag(β) V`, which `layers.py` already uses), so the slot at `t` is `S_t = Σ_{r≤t} Γ_tr k̂_r u_rᵀ`
+  and a read splits exactly over the positions that wrote it, `q̂_{t,c} Γ_tr k̂_{r,c} u_r`, each writer's share its part
+  along the whole (summing to 1). The split is diagonal in the channel: no pairs of query-side and key-side features, as
+  a softmax head's bilinear score has. Per side, each input is its channel of the convolution with SiLU's ratio, the
+  head's norm and the side's other factor held, linear in the residual at the window's positions, split as an
+  attention neuron's value is (`k_*`, `q_*`). The query side adds its top writer (`q_src_*`, as an attention neuron's
+  looked-at position) and the attention neurons its read feeds (`q_feeds_*`); the attention neurons' sources gain the
+  reverse, `driven_query_*`, the split of each firing over its key head's query neurons. Each side's write over the
+  first 5 top firings (`*_write_*`) is what a label card may show.
 - **Attention neurons as sources.** In a model with attention neurons, every list of heads driving a unit (the
   neurons', the heads' per channel and the attention neurons' per channel) has a twin, `driven_attn_*`: the same
   parts kept by attention neuron, each in the pole its activation's sign gives. Which units fire with a unit
@@ -379,7 +421,7 @@ the comparisons stay in `checks/token_rows.py`.
 - **Drivers** (`07_drivers.py`): every kept token at position 24 of 8 documents (4 web, 2 code, 2 chat),
   before the documents' own next 16 tokens. Per pole, the 64 tokens with the largest mean activation at
   the token and summed over the 16 after; per head, the largest output norm at the token (`drivers`) and
-  the most attention received from the 16 after (`keys`). Each document's prefix before the position is run once and its cache copied for every token, 12 minutes against 27 for
+  the most attention received from the 16 after (`keys`); per query neuron pole, each side's activation, as a pole's. Each document's prefix before the position is run once and its cache copied for every token, 12 minutes against 27 for
   Qwen3-8B and 24 against 53 for Gemma 4 on an H100 (the top 8 of the 64 tokens match a run without it 98.6-98.8% of the time).
 - **Reads at firings** (`checks/reads_at_firings.py`, after `07` and `08`; a check, not a table): how often each read names
   what is counted around a unit, as a z on a list of tokens against mismatched pairs, the share of each layer's units at a 5%
@@ -422,6 +464,12 @@ neurons, `out_*` and `{v,g}_out_attn_*`), and the neurons' tables gain `in_attn_
 poles read one value row with opposite signs and share its gate row, so an edge into an attention neuron is an edge into
 the unit: a value edge names the pole it pushes, and a gate edge has pole 0 (it opens both, or closes both).
 
+`16_edges.py --site query` adds query neurons, rank one on each side at the mixer's input: the key row and the query
+row, each signed by pole as a value row is (`query_neurons/edges/L<layer>.parquet`: `{k,q}_in_*` from earlier MLP
+poles, `{k,q}_in_attn_*` from earlier attention neurons), and the neurons' and attention neurons' tables gain
+`{k,q}_out_query_*`. A query neuron's write is its context's, so it has no weight edges out; what it feeds is its
+sources' `q_feeds_*`.
+
 ## Labels
 
 `10_labels.py` writes an evidence card per neuron (both poles) or per head and has Claude Haiku 5.5 label each through
@@ -431,7 +479,9 @@ depth (24 tokens each, without strengths), the tokens the two share, and its fir
 attention patterns, the plan's OV read, its QK read, its drivers and contexts. Nothing else goes on a card, and the prompt
 says what each part is without saying how to weigh it: the labeller is left to read the evidence itself. One prompt
 serves every model, with the model's worked examples (`scripts/prompts/<model>/`). Labels are soft: weighted, with a
-confidence.
+confidence. A query neuron's card shows each pole's two columns: the key (its row's S and R reads, the lag its
+convolution mostly looks back, what its writes become, its top contexts) and the query (the same, with what its reads
+write, and its top contexts with each read's top writer marked); it is labelled `key`, `query` and `writes`.
 
 **Cards stay leak-free.** Scoring uses a unit's top documents past the first 5 (`N_CONTEXTS`), so nothing on a card may
 summarize them: no peak-token counts or agreement shares over all top documents, no ablation in top contexts. Scoring

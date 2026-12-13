@@ -178,12 +178,21 @@ projection). The catalog reads each as it reads a neuron, through its value row 
 row (read at its own position) and its write; Qwen3.5-2B has 98,304 attention-neuron poles beside its 294,912 neuron
 poles (finding 31). `L3 a165 +` fires in gambling text, and its value, gate and write all read gambling.
 
+**Query neurons.** A Gated DeltaNet layer keeps a memory per key head, one slot per key channel: the key's channel writes
+the slot and the query's channel reads it back later. Each channel passes its own convolution and SiLU, so the channels
+are a basis the model uses, and each (key head, channel) pair is a unit, a *query neuron*, written `L7 q440 +`, with a
+key column (where its slot is written) and a query column (where it is read) on each of its two poles (finding 34).
+Olmicro-275M's `L7 q440` writes its slot just after a modal verb (*will*, *would*) and reads it at a later modal. A
+query neuron's write is whatever its slot holds, so what it writes comes from its firings, through an exact split of
+each read over the positions that wrote the slot.
+
 **Tokens.** Every S-lens's map from the embeddings to the penultimate layer, where the R-lens ends, is its model's token
 map up to the last block. Each kept token's embedding row is read forward through it (what the token leads the model to
 say) and its unembedding row back (which input tokens make the model say it): in Qwen3-1.7B, ` Paris` → France, 巴黎,
 French, Jean, and ` king` ← kingdom, lord, throne, royal (finding 28).
 
-Neurons, attention neurons and heads get the same tables, one row per pole or per head: `reads` (weight-only lens
+Neurons, attention neurons, query neurons and heads get the same tables, one row per pole or per head (a query
+neuron's with every column twice, `k_*` and `q_*`): `reads` (weight-only lens
 reads), `acts` (activation statistics and top firings), `drivers` (exact token drivers), `firings` (what the residual
 holds, what the layer writes and what the model predicts where a unit fires), `sources` (what drives a unit when it
 fires, and what fires with it), `edges` (the strongest direct weight edges) and `labels` (Claude Haiku 5.5's labels in
@@ -493,7 +502,7 @@ pole, under the whole-model lens, the share of input reads naming the exact driv
 (0.04 to 0.11 at L0-L3). A vector set against the S-lens's footprints goes through the S-lens's polar factor the same
 way ([§29](docs/findings/metric.md#29-the-residuals-metric)).
 
-### IX. Attention neurons
+### IX. Attention neurons and query neurons
 
 **31. A gate makes a head's channels units.** An ungated head's value space has no preferred basis; a gate on each
 output channel leaves only permutations and scales, so each channel is a unit with a neuron's symmetry. Qwen3.5 uses
@@ -504,6 +513,16 @@ at L0-L3), and its write promotes what follows from L15. The heads' own weight r
 beat chance. A gated attention layer's channels look far back and a DeltaNet layer's near, and the gated layers go from
 an earlier copy of the current token to an earlier copy of the next, which late channels write
 ([§31](docs/findings/attention-neurons.md#31-a-gate-makes-a-heads-channels-units)).
+
+**34. A Gated DeltaNet's key and query channels are units.** Rotating a DeltaNet head's keys and queries together
+leaves it unchanged, but each channel passes its own convolution and SiLU, and the model uses that basis: a key sits on
+5-16 of its 128 channels against 42-45 after a rotation, and a position's readout on 3-13 query neurons against 20-34.
+Blind raters, two Gemini and two Claude models, prefer native query neurons to rotated ones in both Olmicro models
+(AUC .67), though only about one in seven is rated clean; the clean ones write at an opener and read at its closer or
+echo (an aside's parentheses, a modal and a later modal). The S-lens and R-lens reads of a side's row cover rows nearly
+independently. A read splits exactly over the positions that wrote its slot, and a read of either sign mostly
+retrieves what the `+` key side wrote, so each pole has a key column and a query column
+([§34](docs/findings/query-neurons.md#34-a-gated-deltanets-key-and-query-channels-are-units)).
 
 ### X. Experiments built on the catalog
 
@@ -643,14 +662,14 @@ Qwen3-8B's unless marked; Gemma 4's lens fits take about 1.5× as long.
 | `05_act_corpus.py` | the activation corpora: web (held out from the lens), Chinese, Python, chat | minutes |
 | `03_token_counts.py` | token counts over the activation corpora, which set the kept tokens | minutes |
 | `04_export_rlens.py` | export a whole-model R-lens fit to a Drowse home | minutes |
-| `06_activations.py` | one pass for every neuron and head (`--site attn`: attention neurons): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
-| `17_firings.py` | one pass over every unit's top firings (`--parts neurons,heads,attn,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
-| `07_drivers.py` | every kept token swept through 8 real documents: neuron, head and attention-neuron drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
+| `06_activations.py` | one pass for every neuron and head (`--site attn`: attention neurons; `--site query`: query neurons): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
+| `17_firings.py` | one pass over every unit's top firings (`--parts neurons,heads,attn,query,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
+| `07_drivers.py` | every kept token swept through 8 real documents: neuron, head, attention-neuron and query-neuron drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
 | `08_reads.py` | weight-only reads of every unit through both lenses | 5-7 min on an H100, ~10 min per side on a Mac |
 | `checks/reads_at_firings.py` | each read scored against the tokens around a unit's firings (findings §8) | |
-| `16_edges.py` | every unit's strongest direct weight edges (`--site attn`, `--site experts`) | minutes |
+| `16_edges.py` | every unit's strongest direct weight edges (`--site attn`, `--site query`, `--site experts`) | minutes |
 | `18_tokens.py` | every kept token's embedding and unembedding rows read end to end (`tokens/reads`) | |
-| `10_labels.py` | a label for every pole, head and attention neuron by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its attention neurons (Batch API) |
+| `10_labels.py` | a label for every pole, head, attention neuron and query neuron by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its attention neurons (Batch API) |
 | `13_media_activations.py` | Gemma 4: every pole's activation over the labelled images and sounds; its exemplars | 25-40 min per modality on an H100, and 220 GB of RAM for the images |
 | `14_media_tables.py` | Gemma 4: the per-layer image and audio tables | ~15 min on an H100 |
 | `15_media_optimised.py` | Gemma 4: the optimised patches and sounds | ~25 min per modality on an H100 |
