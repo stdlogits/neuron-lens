@@ -362,7 +362,7 @@ def query_reads(layers: list[int], dev) -> None:
     mixer's input (layer ``L − 1``'s output), as an attention neuron's value row."""
     if torch.device(dev).type == "cuda":
         torch.set_float32_matmul_precision("high")
-    keep, unembed, gamma, null, emb = readout(dev)
+    keep, unembed, gamma, _, emb = readout(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     signs = (1, -1)
     for layer in layers:
@@ -375,19 +375,18 @@ def query_reads(layers: list[int], dev) -> None:
         for side in "kq":
             c = r[side]
             dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]  # a zero row (taps summing to zero)
-            out = lambda x, ids, val: put_live(cols, x, ids, val, dead)  # noqa: E731
             name = f"{side}_read"
             if layer:
                 rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=signs, k=TOP,
                                  kz=TOP, softcap=CAP, centre=CENTRE)
-                out(f"{name}_R", keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs))
-                out(f"{name}_R_z", keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs))
+                put_live(cols, f"{name}_R", keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs), dead)
+                put_live(cols, f"{name}_R_z", keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs), dead)
             else:
                 empty(cols, f"{name}_R", 2 * f)
             cs = c @ K_in if K_in is not None else c
             st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, TOP)
             for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
-                out(x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]))
+                put_live(cols, x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]), dead)
             cols[f"{side}_lag"] = pa.array(torch.cat([r[f"{side}_lag"]] * 2).to(torch.int8).cpu().numpy())
             cols[f"{side}_tap"] = pa.array(torch.cat([r[f"{side}_tap"]] * 2).cpu().numpy())
         unit = {s: r[s] / metric.cov_norm(r[s], s2).clamp_min(1e-30) for s in "kq"}
