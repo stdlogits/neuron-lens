@@ -15,9 +15,10 @@
 # --parts query, 07's heads group, 08's query part, 16 --site query), a sparse model its experts (06's and 07's heads
 # groups, 17 --parts experts, 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is
 # made here. APPEND=query adds query neurons to a released catalog and runs nothing else: 06 --site query, 17 --parts
-# query, 17 --parts attn again (attention neurons' sources gain driven_query), 07's heads group (query neurons' drivers
-# ride it), 08 --parts query and 16 --site query (neurons' and attention neurons' edges gain the query columns), with
-# the released attention-neuron acts and edges fetched beside the tables it keeps.
+# query, 17 --parts attn_query (attention neurons' sources gain driven_query, the rest of each table as released), 07's
+# heads group (query neurons' drivers ride it), 08 --parts query and 16 --site query (neurons' and attention neurons'
+# edges gain the query columns), with the released attention-neuron acts, sources and edges fetched beside the tables
+# it keeps.
 # A sparse model runs 06, 07 and 17's neurons in layer groups of a quarter of its layers (17's of FIRINGS_LAYERS layers,
 # if set): 17's sources hold a firing's candidate sources in host memory until its pole's last top firing is in
 # (sources.Held), which at Qwen3.5-35B-A3B's size is gigabytes a layer. 17 and the edges check keep OFFLOAD (default 24)
@@ -87,8 +88,8 @@ from neuron_lens import arch
 model, s = sys.argv[1:]
 keep = ("neurons/acts/", "neurons/drivers/", "neurons/edges/", "neurons/labels/", "neurons/lineage/", "heads/drivers.",
         "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt", "docs.parquet")
-if os.environ.get("APPEND"):  # what an append's passes read or extend: the attention neurons' plan and edges
-    keep += ("attn_neurons/acts/", "attn_neurons/edges/")
+if os.environ.get("APPEND"):  # what an append's passes read or extend: the attention neurons' plan, sources and edges
+    keep += ("attn_neurons/acts/", "attn_neurons/sources/", "attn_neurons/edges/")
 for repo, rev in (arch.homes(model)[1:],):
     try:
         files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev) if f.startswith(f"{s}/")]
@@ -182,7 +183,7 @@ for i in "${!specs[@]}"; do
         up "acts_query_$s" "$m" --tables acts
         run "firings_query_$s" "$m" python scripts/17_firings.py --parts query --batch-docs "$FIRINGS_BATCH" \
             --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || continue
-        run "firings_attn_$s" "$m" python scripts/17_firings.py --parts attn --batch-docs "$FIRINGS_BATCH" \
+        run "firings_attn_query_$s" "$m" python scripts/17_firings.py --parts attn_query \
             --source-batch "${SOURCE_BATCH:-8}" "${attn_offload[@]}" || continue
         up "firings_query_$s" "$m" --tables firings,sources
         run "drivers_heads_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 &&

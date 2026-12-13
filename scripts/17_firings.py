@@ -107,7 +107,9 @@ In a model with attention neurons, every ``driven`` list of heads (the neurons',
 has an attention neuron twin, ``driven_attn_layer``, ``driven_attn_neuron``, ``driven_attn_pole``, ``driven_attn_share``
 (per channel in the head tables): the same parts kept by attention neuron, each in the pole its activation's sign gives.
 A DeltaNet layer's attention neurons' sources add ``driven_query_layer``, ``driven_query_neuron``, ``driven_query_pole``,
-``driven_query_share``: each firing split exactly over the query neurons it read through (``AttnSources``).
+``driven_query_share``: each firing split exactly over the query neurons it read through (``AttnSources``). ``--parts
+attn_query`` computes those columns alone into the sources tables already here, the rest of each table as it is (a
+released catalog gaining query neurons, ``catalog_queue.sh``'s ``APPEND=query``).
 
 The neurons' pass saves every ``--save-minutes`` and resumes there; the checkpoints go with the tables.
 
@@ -348,6 +350,38 @@ def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what:
                   f"{tokens / max(1e-6, time.perf_counter() - t0):.0f} tokens/s", flush=True)
     for h in hooks:
         h.remove()
+
+
+def attn_query(args, layers: list[int], docs: list[torch.Tensor]) -> None:
+    """``attn_neurons/sources``' ``driven_query_*`` alone, into the tables here: each DeltaNet layer's attention neuron
+    firings that ``--parts attn`` splits into sources, split exactly over the query neurons they read through
+    (``AttnSources.read_through``), without the sources or the firings; every other column as it is. A full attention's
+    layers get the columns empty, as ``--parts attn`` leaves them."""
+    if args.device == "cuda":
+        torch.set_float32_matmul_precision("high")
+    stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
+    src = AttnSources(stack, args.device, sum(len(d) for d in docs), layers)
+    t0 = time.perf_counter()
+    src.read_through(docs, args.source_batch)
+    print(f"{time.strftime('%H:%M:%S')} attention neurons: {int(src.count.sum())} firings read through in "
+          f"{time.perf_counter() - t0:.0f}s", flush=True)
+    remove_fp32(stack)
+    del stack
+    src.stack = src.flow = None
+    for l in layers:
+        here = pa.array(attn_neurons.grid_rows(MODEL, l).numpy())
+        new = {k: v.take(here) for k, v in src.read_through_columns(l).items()}
+        if args.docs is not None:
+            print(f"L{l}: {int((src.count[l * src.per_layer:(l + 1) * src.per_layer] > 0).sum())} attention neuron poles read "
+                  f"through in {args.docs} documents")
+            continue
+        path = neuron_table("sources", l, site="attn")
+        old = pq.read_table(path)
+        cols = {k: old.column(k) for k in old.column_names if not k.startswith("driven_query_")}
+        at = next((i for i, k in enumerate(cols) if k.startswith("src_")), len(cols))  # where --parts attn puts them
+        items = list(cols.items())
+        write(dict(items[:at] + list(new.items()) + items[at:]), path)
+        print(f"{time.strftime('%H:%M:%S')} attn_neurons/sources L{l}: driven_query", flush=True)
 
 
 def attn_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
@@ -756,7 +790,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources), query (query neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
+    ap.add_argument("--parts", default="neurons,heads", help="neurons (firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), attn (attention neurons' firings and sources), attn_query (their sources' driven_query alone, into the tables here), query (query neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
@@ -805,6 +839,8 @@ def main() -> None:
         expert_firings(args, docs)
     if "attn" in parts:
         attn_firings(args, [l for l in attn_neurons.layers(MODEL) if lo <= l <= hi], docs)
+    if "attn_query" in parts:
+        attn_query(args, [l for l in attn_neurons.layers(MODEL) if lo <= l <= hi], docs)
     if "query" in parts:
         query_firings(args, [l for l in query_neurons.layers(MODEL) if lo <= l <= hi], docs)
     if args.docs is not None:

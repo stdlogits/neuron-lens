@@ -160,17 +160,21 @@ def writer_shares(un: Unrolled, b: int, t: torch.Tensor, coef: torch.Tensor, par
     return (coef * y).sum(1) / part.pow(2).sum((1, 2)).clamp_min(1e-30)[:, None]
 
 
-def attn_split(un: Unrolled, b: int, t: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
-    """``[F, d_k]``: attention neurons ``a`` ``[F]`` (``v · dv + j``) at positions ``t`` of document ``b``, each split
-    exactly over its key head's query neurons, ``q̂_{t,c} S_t[c, j] gate_j``; the terms sum to its activation."""
-    dv = un.u.shape[-1]
+def attn_split(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+    """``[F, d_k]``: attention neurons ``a`` ``[F]`` (``v · dv + j``) at positions ``t`` of document ``b`` (one, or one per
+    firing ``[F]``), each split exactly over its key head's query neurons, ``q̂_{t,c} S_t[c, j] gate_j``; the terms sum to
+    its activation."""
+    dv, T = un.u.shape[-1], un.gc.shape[-1]
     v, j = a // dv, a % dv
     h = v // un.rep
-    gam = _decay(un, b, t, v)  # [F, T]
-    T = gam.shape[-1]
-    kh = un.k[b].view(T, -1, un.dk)[:, h].transpose(0, 1)  # [F, T, dk]
+    b = torch.as_tensor(b, device=t.device).expand_as(t)
+    G = un.gc[b, v]  # [F, T]
+    late = torch.arange(T, device=t.device)[None] > t[:, None]
+    gam = (G.gather(1, t[:, None]) - G).masked_fill(late, float("-inf")).exp()  # Γ_tr
+    c = (h * un.dk)[:, None, None] + torch.arange(un.dk, device=t.device)  # [F, 1, dk]: the key head's channels
+    kh = un.k[b[:, None, None], torch.arange(T, device=t.device)[None, :, None], c]  # [F, T, dk]
     S = torch.einsum("fr,frc->fc", gam * un.u[b, v, :, j], kh)
-    return un.q[b, t].view(len(t), -1, un.dk)[torch.arange(len(t), device=t.device), h] * S * un.gate[b, t, v, j][:, None]
+    return un.q[b[:, None], t[:, None], c[:, 0]] * S * un.gate[b, t, v, j][:, None]
 
 
 def key_writes(un: Unrolled, b: int, t: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
