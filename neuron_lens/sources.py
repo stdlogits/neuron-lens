@@ -1781,7 +1781,7 @@ class QuerySources(AttnSources):
     to (``feeds_*``: each attention neuron's share of the part's squared norm, in the pole the part pushes it toward).
     At every top firing of either side, its write (``write``, a sum per row on the scale of the residual entering the
     layer), through the output projection, exactly: a read's part, and a key's term in every later read of its slot in the
-    document (``query_neurons.key_writes``)."""
+    document (``query_neurons.key_writes``); ``wcard``, the same over the first ``N_CONTEXTS``, which a card may show."""
     channels = ("x",)
     what = "query neuron"
 
@@ -1805,6 +1805,7 @@ class QuerySources(AttnSources):
         self.feeds = defaultdict(list)  # per layer: (rows, attention neuron pole ids, shares)
         d = self.flow.all_heads.shape[0]
         self.write = {l: torch.zeros(4 * QW, d) for l in layers}  # per layer and row, the writes' sum
+        self.wcard = {l: torch.zeros(4 * QW, d) for l in layers}  # ... over the first N_CONTEXTS firings, the cards'
         self.docs, self.buf, self.wbuf = None, [], []
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
 
@@ -1865,20 +1866,23 @@ class QuerySources(AttnSources):
         k = ~q
         if k.any():
             vec[k] = query_neurons.key_writes(prep, bi, t[k], n[k]).flatten(1) @ Wo.T
-        self.wbuf.append((m, j, vec / rms[:, None]))
+        self.wbuf.append((m, j, vec / rms[:, None], rank < N_CONTEXTS))
         return at, sh
 
     def flush(self) -> None:
         super().flush()
-        for m, j, v in self.wbuf:
-            self.write[m].index_add_(0, j.cpu(), v.cpu())
+        for m, j, v, card in self.wbuf:
+            j, v, card = j.cpu(), v.cpu(), card.cpu()
+            self.write[m].index_add_(0, j, v)
+            self.wcard[m].index_add_(0, j[card], v[card])
         self.wbuf = []
 
-    def table(self, layer: int) -> dict:
-        """A layer's rows, a pole each: per side the sources' columns (``columns``; ``k_*``, ``q_*``), and the query side's
-        top writers (``q_src_*``, as an attention neuron's looked-at position) and feeds (``q_feeds_*``)."""
+    def table(self, layer: int, extra: dict | None = None) -> dict:
+        """A layer's rows, a pole each: per side the sources' columns (``columns``; ``k_*``, ``q_*``) and ``extra``'s (columns
+        over the layer's rows of the grid), and the query side's top writers (``q_src_*``, as an attention neuron's
+        looked-at position) and feeds (``q_feeds_*``)."""
         lo = layer * self.per_layer
-        cols = self.columns([layer])
+        cols = self.columns([layer]) | (extra or {})
         ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
         pole_list(cols, "feeds", ids, values, "share", self.W, P=2)
         R = query_neurons.rows(MODEL, layer) - lo  # [2, 2, n]: the layer's rows
@@ -1891,6 +1895,7 @@ class QuerySources(AttnSources):
         return out | self.looked_columns(column(t, "q_top_doc").long(), column(t, "q_top_pos").long(),
                                          self.src_pos[rq].long(), self.src_share[rq], prefix="q_")
 
-    def means(self, layer: int, count: torch.Tensor) -> torch.Tensor:
-        """``[4W, d]``: the layer's mean writes, ``count`` ``[4W]`` each row's firings."""
-        return self.write[layer] / count.clamp_min(1)[:, None]
+    def means(self, layer: int, count: torch.Tensor, card: bool = False) -> torch.Tensor:
+        """``[4W, d]``: the layer's mean writes (``card``: over the first ``N_CONTEXTS`` firings), ``count`` ``[4W]`` each
+        row's firings."""
+        return (self.wcard if card else self.write)[layer] / count.clamp_min(1)[:, None]

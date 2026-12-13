@@ -60,12 +60,14 @@ def silent_floor(act_top, layer: int, model: str = MODEL, site: str = "mlp") -> 
     Olmicro), the sublayer writes at the norm's scale whatever its units' size, so a pole is measured against its layer's
     median pole: ``SILENT`` times that median, when it is under 1. Olmicro's DeltaNet attention neurons run 20-50 times
     smaller than Qwen3.5's (a layer's median ``act_top`` 0.01-0.08, its global attention layers' 0.3-0.5), and the fixed
-    floor called 57-77% of them silent; in Gemma 4's and OLMo 3's catalogs the rule moves 0-22 poles of 352k-737k."""
+    floor called 57-77% of them silent; in Gemma 4's and OLMo 3's catalogs the rule moves 0-22 poles of 352k-737k. A query
+    neuron's sides have scales of their own (a key's is a unit channel times ``β̄``, a read's ``q̂`` times its slot's
+    size), so each side's floor is relative to its layer's median (``act_top`` the side's)."""
     import numpy as np
 
     from neuron_lens.anatomy import layer_parts
     p = layer_parts(model, layer)
-    if (p.post1 if site == "attn" else p.post2) is None:
+    if site != "query" and (p.post1 if site == "attn" else p.post2) is None:
         return SILENT
     return SILENT * min(1.0, float(np.nanmedian(np.asarray(act_top, dtype=float))))
 

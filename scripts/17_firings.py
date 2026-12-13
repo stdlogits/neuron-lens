@@ -91,7 +91,8 @@ positions), the shares and lists an attention neuron's channels have, and ``with
 side, what it read: the writer with the largest exact share (``q_src_pos``, ``q_src_share``, ``q_src_tokens``,
 ``q_src_contexts``, as an attention neuron's looked-at position), and over its first ``N_CONTEXTS`` the attention neurons
 the read goes to (``q_feeds_layer``, ``q_feeds_neuron``, ``q_feeds_pole``, ``q_feeds_share``: each one's share of the
-part's squared norm, in the pole the part pushes it toward). Per layer in ``data/summary/query_sources_<model>.json``,
+part's squared norm, in the pole the part pushes it toward). Each side's write over those firings (``k_write_*``,
+``q_write_*``, as the firings table's ``write_*``), which a card may show. Per layer in ``data/summary/query_sources_<model>.json``,
 with ``looked``: the share of reads whose top writer is the read's own position or 1-3 back, and the top writer's mean
 share.
 
@@ -465,20 +466,24 @@ def query_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     summary = {M: v for M, v in src.summary().items() if M in layers}
     for M in sorted(summary):
         print(f"L{M}: {summary[M]}", flush=True)
-    if args.docs is not None:
-        for l in layers:
+    rd = readout(dev)
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    for l in layers:  # the sources, with each side's write over the firings the cards show
+        n = src.count[l * 4 * QW:(l + 1) * 4 * QW]
+        extra = {}
+        read_means(extra, "write", src.means(l, n, card=True)[n > 0].to(dev), n > 0, J_w[l], K_w[l], rd)
+        if args.docs is None:
+            write(src.table(l, extra), neuron_table("sources", l, site="query"))
+        else:
             print(f"L{l}: {int((acc.count[l] > 0).sum())} query neuron sides with a firing in {args.docs} documents")
-            src.table(l)
+            src.table(l, extra)
+    if args.docs is not None:
         return
-    for l in layers:
-        write(src.table(l), neuron_table("sources", l, site="query"))
     p = SUMMARY / f"query_sources_{STEM}.json"
     prev = json.loads(p.read_text()) if p.exists() else {}
     prev |= {str(k): v for k, v in summary.items()}
     p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
-    rd = readout(dev)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
-    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     for l in layers:
         t0 = time.perf_counter()
         cnt, scnt = acc.count[l].cpu(), acc.src_count[l].cpu()

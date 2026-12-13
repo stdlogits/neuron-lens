@@ -578,6 +578,13 @@ def attn_reads(p: Plan, layer: int) -> dict[str, list[str]]:
             "gate": ["gate_S" if s else "gate_R"]}
 
 
+def query_reads(p: Plan, layer: int) -> dict[str, list[str]]:
+    """A query neuron card's input reads at ``layer``: each side's row through the S-lens and, from L1, the R-lens. The
+    two hit rows nearly independently at every depth (Olmicro's and Qwen3.5's, the share both hit the product of their
+    rates), so a card shows both; late, R reads the query side best."""
+    return {s: [f"{s}_read_S"] + ([f"{s}_read_R"] if layer else []) for s in "kq"}
+
+
 def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     """The model's depth bands, ``{role: (first, last)}``, cut from its reading plan at the edges where a card's read or
     its line changes: sensory while the input read is the S-lens's, association while the R-lens's carries the
