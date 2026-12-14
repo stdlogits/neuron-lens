@@ -19,7 +19,8 @@ automatically, read a direction from the weights without running the model, or r
   [Qwen3.5](https://huggingface.co/stdlogits/rs-lenses-qwen3.5),
   [Gemma 4](https://huggingface.co/stdlogits/rs-lenses-gemma-4),
   [OLMo 3](https://huggingface.co/stdlogits/rs-lenses-olmo-3),
-  [Olmicro](https://huggingface.co/stdlogits/rs-lenses-olmicro) and
+  [Olmicro](https://huggingface.co/stdlogits/rs-lenses-olmicro),
+  [Olmo Hybrid](https://huggingface.co/stdlogits/rs-lenses-olmo-hybrid) and
   [Pythia](https://huggingface.co/stdlogits/rs-lenses-pythia). Each model's R-lens, S-lens and residual scale; for
   Gemma 4, its S-lens fitted on images and on sound too.
 - **Catalog:** a dataset per family, `stdlogits/neuron-lens-<family>`:
@@ -27,10 +28,11 @@ automatically, read a direction from the weights without running the model, or r
   [Qwen3.5](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5),
   [Gemma 4](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4),
   [OLMo 3](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3),
-  [Olmicro](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro) and
+  [Olmicro](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro),
+  [Olmo Hybrid](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-hybrid) and
   [Pythia](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia). Every neuron's and head's reads, activation
   statistics and token drivers; what the residual holds where each unit fires, what drives it and how units are wired;
-  every kept token read end to end; Qwen3.5's and Olmicro's attention neurons; the experts of the 30B-A3B and 35B-A3B; and labels in words.
+  every kept token read end to end; the attention neurons and query neurons of Qwen3.5, Olmicro and Olmo Hybrid; the experts of the 30B-A3B and 35B-A3B; and labels in words.
 - Qwen3's two repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the
   old names point to every family's. Each repo holds its current release only; the 2.x release is no longer hosted.
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
@@ -40,10 +42,10 @@ automatically, read a direction from the weights without running the model, or r
 | family | models in this release | labels |
 |---|---|---|
 | Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases; 30B-A3B | every pole and head of the post-trained models; each base takes its sibling's; none for the 30B-A3B |
-| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | every pole, head and attention neuron of the post-trained models; each base takes its sibling's; none for the 35B-A3B |
+| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | every pole, head, attention neuron and query neuron of the post-trained models; each base takes its sibling's; none for the 35B-A3B |
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
-| Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every pole, head and attention neuron |
+| Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every pole, head, attention neuron and query neuron |
 | Olmo Hybrid | 7B: the base ([Olmo-Hybrid-7B](https://huggingface.co/allenai/Olmo-Hybrid-7B)), Instruct-SFT, Instruct-DPO, Think-SFT | Instruct-DPO's, which the others take |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
@@ -51,9 +53,9 @@ The labels are Claude Haiku 5.5's.
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
-33); Qwen3.5's gated output channels are catalogued as units (finding 31); every kept token has its own reads (finding
-28); and labels cover Qwen3.5, Gemma 4's IT and OLMo 3 too, with bases and checkpoints taking their sibling's where
-post-training keeps the neurons (finding 32).
+33); gated attention's output channels and a Gated DeltaNet's key channels are catalogued as units (findings 31 and
+34); every kept token has its own reads (finding 28); and labels cover Qwen3.5, Gemma 4's IT and OLMo 3 too, with bases
+and checkpoints taking their sibling's where post-training keeps the neurons (finding 32).
 
 By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree), with Claude.
 [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) raised the question of what MLPs add beyond

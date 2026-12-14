@@ -58,11 +58,13 @@ the pipeline doesn't read yet (below).
   linearizations over the same 1,000 documents of 128 tokens for every family: no training objective, about 3 hours
   per lens for an 8B model on one H100. A unit's read row reaches the R-lens through the residual's metric, which ships
   beside the lenses as `scale.pt` ([§29](findings/metric.md#29-the-residuals-metric)).
-- **Labels.** Claude Haiku 5.5 labels what each pole fires on and what it writes, and what each head fires on, attends
-  to and writes, each with a confidence, from the evidence the explorer shows beside the label. It labels every pole,
-  head and attention neuron of Qwen3 0.6B to 14B, Qwen3.5 0.8B to 9B, both Gemma 4 12B models, OLMo 3 7B Instruct and Olmicro's five sizes.
-  Post-training keeps the neurons of Qwen3, Qwen3.5 and OLMo 3 but not Gemma 4's, so Qwen3's and Qwen3.5's bases and
-  OLMo 3's other checkpoints take their labelled sibling's labels (the `labelled_on` column says whose), while each
+- **Labels.** Claude Haiku 5.5 labels what each pole fires on and what it writes; what each head and attention neuron
+  fires on, attends to and writes; and where each query neuron pole's key writes its slot, where its query reads it and
+  what it writes, each with a confidence, from the evidence the explorer shows beside the label. It labels every pole,
+  head, attention neuron and query neuron of Qwen3 0.6B to 14B, Qwen3.5 0.8B to 9B, both Gemma 4 12B models, OLMo 3 7B
+  Instruct, Olmicro's five sizes and Olmo Hybrid 7B Instruct DPO. Post-training keeps the neurons of Qwen3, Qwen3.5 and
+  OLMo 3 but not Gemma 4's, so Qwen3's and Qwen3.5's bases and OLMo 3's other checkpoints take their labelled sibling's
+  labels (the `labelled_on` column says whose), as Olmo Hybrid's other checkpoints take the Instruct DPO's, while each
   Gemma has its own ([§32](findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)). Pythia and the two mixtures of experts (Qwen3-30B-A3B, Qwen3.5-35B-A3B) are unlabelled.
 - **Which read to trust where.** No read works at every depth. Each model's reading plan names the most coherent read at
   each depth, which cuts its layers into bands (sensory, association, workspace, motor;
