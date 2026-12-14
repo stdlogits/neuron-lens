@@ -1,0 +1,5 @@
+query neuron edges, Qwen/Qwen3.5-35B-A3B: share of query neuron poles with an edge, median top |cos|
+  mlp_to_key       0.96   0.132
+  mlp_to_query     0.96   0.133
+  attn_to_key      0.95   0.149
+  attn_to_query    0.95   0.159

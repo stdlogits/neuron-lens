@@ -91,20 +91,20 @@ layers:
 | Olmicro-275M | early | .67 / .50 | .16 / .11 | .73 / .57 | .78 / .59 |
 | | middle | .55 / .36 | .19 / .12 | .63 / .41 | .67 / .44 |
 | | late | .51 / .32 | .31 / .32 | .65 / .53 | .64 / .45 |
-| Olmicro-2.7B | early | .59 / .33 | .24 / .18 | .69 / .43 | .69 / .45 |
-| | middle | .41 / .25 | .24 / .13 | .55 / .34 | .57 / .37 |
-| | late | .41 / .26 | .37 / .33 | .63 / .48 | .63 / .45 |
-| Qwen3.5-2B | early | .27 / .20 | .20 / .16 | .40 / .31 | .63 / .44 |
-| | middle | .16 / .11 | .15 / .08 | .28 / .18 | .50 / .33 |
-| | late | .27 / .21 | .27 / .29 | .45 / .42 | .59 / .45 |
+| Olmicro-2.7B | early | .56 / .32 | .23 / .17 | .66 / .42 | .69 / .45 |
+| | middle | .39 / .25 | .23 / .13 | .53 / .34 | .57 / .37 |
+| | late | .40 / .26 | .36 / .33 | .61 / .48 | .63 / .45 |
+| Qwen3.5-2B | early | .27 / .19 | .20 / .16 | .40 / .31 | .63 / .44 |
+| | middle | .15 / .11 | .14 / .08 | .27 / .18 | .50 / .33 |
+| | late | .26 / .21 | .26 / .29 | .45 / .42 | .59 / .45 |
 
 - **S and R hit rows nearly independently:** in every third of every model, the share both cover is the product of
   their rates to within .03. So the two lenses add rather than overlap, and a query neuron's card shows both. Late, R
   is the better read of the query side.
-- **Olmicro's rows read better through the S-lens** at every depth (keys .41-.67 against Qwen3.5's .16-.27), while the
+- **Olmicro's rows read better through the S-lens** at every depth (keys .39-.67 against Qwen3.5's .15-.27), while the
   tuning curve covers both families about equally: the difference is in the lens, whose mid-depth fade (§7) Qwen3.5's
-  shows and Olmicro's doesn't. In Olmicro S and R together reach the tuning curve's coverage; in Qwen3.5 they fall short
-  by .14-.23 on keys, and the exact drivers carry the rest.
+  shows and Olmicro's doesn't. In Olmicro S and R together come within .05 of the tuning curve's coverage; in Qwen3.5
+  they fall short by .14-.23 on keys, and the exact drivers carry the rest.
 - **By eye the R-lens glosses a class.** Olmicro-2.7B L20 q983's key fires at place names (*The USA⟦ spends⟧*): S reads
   *rural / African / economies*, R reads *where / 's / whose*, what follows.
 
@@ -159,9 +159,8 @@ row per pole.
   differs from the sum's in 0-6% of channels (Olmicro-275M, Qwen3.5-2B), and the largest tap holds 61-85% of the taps'
   absolute sum, so a row's two poles can sit at two lags.
 - The lens coverage test favours the tuning curve, which conditions on the token the test asks about. The census reads
-  each row with the convolution's taps summed, as the catalog does; the Olmicro-2.7B and Qwen3.5-2B rows of its table
-  read each row signed by its largest tap instead, which on Olmicro-275M gives S coverage up to .03 higher and leaves R
-  and the tuning curve within .01.
+  each row with the convolution's taps summed, as the catalog does; signing each row by its largest tap instead gives
+  S coverage up to .03 higher and leaves R and the tuning curve within .01.
 - A query neuron's write is its slot's content, so its write reads come from its firings, not its weights, and its
   label cards show the write over the firings they show.
 - Qwen3.5's 0.8B and 4B are pruned from the 2B and the 9B with every key head kept, its channels in order (§20), so

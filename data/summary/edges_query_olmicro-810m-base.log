@@ -1,0 +1,5 @@
+query neuron edges, allenai/olmicro-810m-base: share of query neuron poles with an edge, median top |cos|
+  mlp_to_key       0.63   0.180
+  mlp_to_query     0.68   0.181
+  attn_to_key      0.55   0.174
+  attn_to_query    0.65   0.177
