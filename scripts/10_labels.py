@@ -171,8 +171,8 @@ ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's
 
 def fielded(fields: tuple) -> re.Pattern:
     """The worked examples' layout, which a reply sometimes copies for its output lines: ``key: "…", 0.7; query: "…", 0.6;
-    writes: "…", 0.5.`` (or with ``|`` between), each field named, after the unit's id."""
-    part = lambda k: rf"\b{k}[^:]*:\s*\"?(.+?)\"?\s*[,|]\s*((?:0|1)?\.\d+|[01])"
+    writes: "…", 0.5.`` (or with ``|`` between, or no comma before a confidence), each field named, after the unit's id."""
+    part = lambda k: rf"\b{k}[^:]*:\s*\"?(.+?)\"?\s*[,|]?\s+((?:0|1)?\.\d+|[01])"
     return re.compile(r"\s*[;|]\s*".join(part(k) for k in fields) + r"\s*\.?\s*$", re.IGNORECASE)
 
 

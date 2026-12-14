@@ -1449,8 +1449,9 @@ fewer) and `writes` (what its write pushes the model toward when amplified), eac
 {label_check_text(poles)}{blind}
 """)
     for side, unit, fields in (
-            ("attn_neurons", "attention neuron pole", ("`fires` (where the pole fires) and `writes` (what its write "
-                                                       "pushes the model toward)")),
+            ("attn_neurons", "attention neuron pole", ("`fires` (what opens its gate at its own token), `attends` (what "
+                                                       "it picks up from the positions its head reads) and `writes` (what "
+                                                       "its write pushes the model toward)")),
             ("query_neurons", "query neuron pole", ("`key` (where the pole's key writes its slot), `query` (where its "
                                                     "query reads the slot) and `writes` (what reading the slot writes)")),
             ("heads", "head", ("`fires` (where the head's output is large), `attends` (what it attends to there) and "
