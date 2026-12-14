@@ -81,11 +81,18 @@ heads for $427 (Qwen3-8B $34, Gemma 4 12B $70). A pole's card shows the one inpu
 reading plan names for its depth (§8), 24 tokens each in two rank tiers without strengths, the tokens both share, and its
 first 5 top contexts: no rates, strengths or notes on the reads. A pole that is a faint shadow of its neuron's other pole
 (§7) loses its input read. An attention neuron's card shows its gate read, then for each pole its value read, its write
-read and its first 5 contexts with the token it read most marked. A head's card shows its attention pattern scores, the
-plan's OV read with its copying score, its QK·S read, its drivers as query and key, and its first 5 contexts. One prompt
+read and its first 5 contexts with the token it read most marked, and its labels say what opens its gate at its own
+token (`fires`), what it picks up from the positions its head reads (`attends`) and what it writes. A query neuron's card
+(§34) shows for each pole its key's and its query's reads, what the slot's content writes at their firings, and the
+first 5 contexts of each, the query's marking the position whose key wrote most of what it read; its labels say where
+the key writes its slot (`key`), where the query reads it (`query`) and what it writes. A head's card shows its
+attention pattern scores, the plan's OV read with its copying score, its QK·S read, its drivers as query and key, and its first 5 contexts. One prompt
 a side says what each part of a card is and leaves the weighing to the labeller, with the model's worked examples
 (`scripts/prompts/`); confidence is how clearly the card shows one theme. The labeller refuses some requests outright,
-more often for some models' cards than others'; resent card by card, all but 0.02% of poles get a label. Bases and OLMo 3's other checkpoints take their sibling's labels (§32).
+more often for some models' cards than others'; resent card by card, all but 0.02% of poles get a label (0.15% of
+attention-neuron poles). Olmicro's five sizes and Olmo Hybrid 7B Instruct DPO are labelled the same way with their
+attention neurons, and the labelled models with a Gated DeltaNet with their query neurons. Bases and OLMo 3's other checkpoints
+take their sibling's labels (§32), and Olmo Hybrid's other checkpoints its Instruct DPO's.
 
 **Checked blind** (`checks/relabel_check.py --poles all`, `10_labels.py check`). Claude Sonnet 5.5 sees a firing label and
 8 contexts, 4 of the pole's held-out top firings (ranks 6-24, off every card) and 4 of another firing pole of its layer,
@@ -123,9 +130,15 @@ guide and a description of the model), those labels are scored on the same conte
   the read ("quoted dialogue endings and punctuation after a first-person clause"), the earlier label the contexts
   ("Python test and module names"). A line in the prompt saying that firing shows in the contexts and the reads can name
   something else scored 0.83 on the same poles (that pole: "Python and code identifiers").
-- **Attention neurons** (the same test against another attention neuron of the layer): 0.75 [0.70, 0.80] in
-  Qwen3.5-0.8B, 0.76 in the 2B, 0.74 in the 4B and 0.71 in the 9B (another's label 0.48-0.52), lowest in the association
-  band (0.65-0.70).
+- **Attention neurons** (the same test against another attention neuron of the layer, the scorer shown its `fires` and
+  `attends` labels): 0.73 [0.68, 0.78] in Qwen3.5-0.8B, 0.75 in the 2B, 0.71 in the 4B and 0.75 in the 9B (another's
+  label 0.51-0.53), 0.68-0.84 by band with no band lowest in every model. Labels from an earlier prompt that asked for
+  `fires` and `writes` alone, whose `fires` took in what the neuron reads at other positions, score the same on the same
+  contexts: the split labels lead by 0.2, 0.1, −4.4 [−9.6, 0.5] and 4.1 [−0.6, 8.7] points.
+- **Query neurons** (not checked blind): their `key` and `query` labels say *unclear* for 0-6% of poles at every depth,
+  their `writes` for 31-76% in the sensory band and 19-54% in the motor band (Olmicro, Qwen3.5 and Olmo Hybrid). A
+  query neuron's write is what earlier tokens left in its slot, read at its firings (§34), and early slots mostly return
+  fragments.
 - **Heads** (20 random heads a band, the same test against another head's firings): firing labels 0.61-0.77 a model
   (another head's labels 0.47-0.57), write labels 0.49-0.71 when a judge picks one of four from what the head's firings
   promote in context (AUROC against the other three: 1 when it picks the head's own, 1/3 otherwise; chance 0.5). The card

@@ -4,9 +4,12 @@ Blind, on ``PER_MODEL`` random firing poles with at least ``HELD_OUT`` firings, 
 labels: a scorer (Claude Sonnet) sees a pole's ``fires`` label and 8 contexts, 4 of its held-out firings (ranks 6-24, off
 every card) and 4 of another such pole of its layer, shuffled, ending at the marked token, and gives each the probability
 that it is the described pole's. AUROC per pole for each label on the same contexts: the pole's own (this machine's
-catalog) and the label of a third pole of the layer as a control. Scores saved with an ``old`` arm (the 2.x release's
-labels, no longer hosted) still summarize. ``--side attn`` tests a gated attention's attention neurons
-(``attn_neurons/``) the same way.
+catalog) and the label of a third pole of the layer as a control. ``--earlier`` scores an earlier labelling's parsed
+labels (``10_labels.py``'s ``data/labels/<model>/<side>/`` JSON lines, kept under another name) as an ``old`` arm on the
+same contexts; scores saved with one (the 2.x release's labels, no longer hosted) still summarize. ``--side attn`` tests
+a gated attention's attention neurons (``attn_neurons/``) the same way, from its ``fires`` label with its ``attends``
+where it has one (what it reads at other positions is part of where it fires; an earlier labelling folded it into
+``fires``).
 
 - ``--poles flipped``: the poles on SiLU's negative lobe (``acts``' ``neg_lobe`` past a half), whose first labels were
   written from their ``â ± b̂`` reads and which ``10_labels.py cards --flipped`` labelled again from the up-row reads
@@ -16,6 +19,7 @@ labels, no longer hosted) still summarize. ``--side attn`` tests a gated attenti
 
     python scripts/checks/relabel_check.py --poles all     # after 10_labels.py shards
     python scripts/checks/relabel_check.py --side attn     # Qwen3.5's attention neurons
+    python scripts/checks/relabel_check.py --side attn --earlier data/labels/qwen3.5-9b/attn_neurons/labels_two_fields
 """
 import argparse
 import importlib.util
@@ -62,12 +66,23 @@ def label_table(layer: int, path) -> dict:
     return {(r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()}
 
 
+def earlier_table(layer: int, folder: Path) -> dict:
+    """An earlier labelling's parsed labels of a layer, by (neuron, pole)."""
+    path = folder / f"L{layer:02d}.jsonl"
+    return {(r["neuron"], r["pole"]): r for r in map(json.loads, path.read_text().splitlines())} if path.exists() else {}
+
+
+def described(unit: str, desc: dict) -> str:
+    return f"The {unit} fires: {desc['fires']}" + (f"\nIt attends to: {desc['attends']}" if desc.get("attends") else "")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--poles", choices=("flipped", "all"), default="all")
     ap.add_argument("--side", choices=("neurons", "attn"), default="neurons", help="MLP neurons or attention neurons")
     ap.add_argument("--summary-only", action="store_true", help="re-summarize the saved per-pole scores, no batch")
     ap.add_argument("--batch", default=None, help="resume this submitted batch (the same poles and contexts) instead of sending one")
+    ap.add_argument("--earlier", type=Path, default=None, help="an earlier labelling's parsed labels, scored as the old arm")
     args = ap.parse_args()
     stem, site = labels.NAME, labels.SITE[args.side]
     if args.side == "attn" and args.poles == "flipped":
@@ -85,6 +100,7 @@ def main() -> None:
     rng = random.Random(1109)
     picks = rng.sample(pool, min(PER_MODEL, len(pool)))
     new = {l: label_table(l, neuron_table("labels", l, site=site)) for l in sorted({l for l, _ in picks})}
+    old = {l: earlier_table(l, args.earlier) for l in new} if args.earlier else {}
     tok, docs = tokenizer(), documents()
     reqs, meta = [], {}
     for l, r in picks:
@@ -98,13 +114,15 @@ def main() -> None:
         text = "\n".join(f"{i + 1}. {c}" for i, (c, _) in enumerate(ctx))
         key = (r["neuron"], r["pole"])
         arms = {"new": new[l][key], "control": new[l][third["neuron"], third["pole"]]}
+        if key in old.get(l, {}):
+            arms["old"] = old[l][key]
         for arm, desc in arms.items():
             if not desc["fires"]:  # a pole the labeller refused: no label to score
                 continue
             reqs.append({"custom_id": f"{arm}_{pid}", "params": {
                 "model": labels.SCORER, "max_tokens": 2000, "system": SYSTEM.format(u=UNIT[args.side]),
-                "messages": [{"role": "user", "content": f"The {UNIT[args.side]} fires: {desc['fires']}\n\nContexts:\n{text}"}]}})
-        meta[pid] = {"layer": l, "truth": [t for _, t in ctx], "conf": {"new": arms["new"]["fires_conf"]}}
+                "messages": [{"role": "user", "content": f"{described(UNIT[args.side], desc)}\n\nContexts:\n{text}"}]}})
+        meta[pid] = {"layer": l, "truth": [t for _, t in ctx], "conf": {a: arms[a]["fires_conf"] for a in ("new", "old") if a in arms}}
     c = labels.client()
     batch = c.messages.batches.retrieve(args.batch) if args.batch else c.messages.batches.create(requests=reqs)
     print(f"check batch {batch.id}: {len(reqs)} requests", flush=True)
@@ -120,7 +138,7 @@ def main() -> None:
     per = {}
     for pid, mt in meta.items():
         per[pid] = {"layer": mt["layer"], "conf": mt["conf"]}
-        for arm in ("new", "control"):
+        for arm in ("new", "old", "control"):
             p = (got.get(f"{arm}_{pid}") or {}).get("p")
             if isinstance(p, list) and len(p) == len(mt["truth"]):
                 per[pid][arm] = labels.auroc([float(x) for x in p], mt["truth"])
