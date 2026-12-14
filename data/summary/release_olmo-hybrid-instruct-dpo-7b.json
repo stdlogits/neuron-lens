@@ -110,6 +110,48 @@
    276480
   ],
   [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-acts",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/acts/*.parquet",
+   "every query neuron pole's key and query activation statistics and top firings",
+   138240
+  ],
+  [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-drivers",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/drivers/*.parquet",
+   "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
+   138240
+  ],
+  [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-reads",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/reads/*.parquet",
+   "every query neuron pole's key and query rows read through both lenses",
+   138240
+  ],
+  [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-firings",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/firings/*.parquet",
+   "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
+   138240
+  ],
+  [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-sources",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/sources/*.parquet",
+   "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
+   138240
+  ],
+  [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-edges",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/edges/*.parquet",
+   "every query neuron pole's strongest direct weight edges into its key and its query",
+   138240
+  ],
+  [
+   "olmo-hybrid-instruct-dpo-7b-query-neurons-labels",
+   "olmo-hybrid-instruct-dpo-7b/query_neurons/labels/*.parquet",
+   "every query neuron pole's labels, by Claude Haiku 5.5",
+   138240
+  ],
+  [
    "olmo-hybrid-instruct-dpo-7b-heads-acts",
    "olmo-hybrid-instruct-dpo-7b/heads/acts.parquet",
    "every head's output statistics, top firings and attention patterns",

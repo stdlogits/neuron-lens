@@ -90,6 +90,48 @@
    221184
   ],
   [
+   "olmicro-2.7b-base-query-neurons-acts",
+   "olmicro-2.7b-base/query_neurons/acts/*.parquet",
+   "every query neuron pole's key and query activation statistics and top firings",
+   98304
+  ],
+  [
+   "olmicro-2.7b-base-query-neurons-drivers",
+   "olmicro-2.7b-base/query_neurons/drivers/*.parquet",
+   "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
+   98304
+  ],
+  [
+   "olmicro-2.7b-base-query-neurons-reads",
+   "olmicro-2.7b-base/query_neurons/reads/*.parquet",
+   "every query neuron pole's key and query rows read through both lenses",
+   98304
+  ],
+  [
+   "olmicro-2.7b-base-query-neurons-firings",
+   "olmicro-2.7b-base/query_neurons/firings/*.parquet",
+   "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
+   98304
+  ],
+  [
+   "olmicro-2.7b-base-query-neurons-sources",
+   "olmicro-2.7b-base/query_neurons/sources/*.parquet",
+   "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
+   98304
+  ],
+  [
+   "olmicro-2.7b-base-query-neurons-edges",
+   "olmicro-2.7b-base/query_neurons/edges/*.parquet",
+   "every query neuron pole's strongest direct weight edges into its key and its query",
+   98304
+  ],
+  [
+   "olmicro-2.7b-base-query-neurons-labels",
+   "olmicro-2.7b-base/query_neurons/labels/*.parquet",
+   "every query neuron pole's labels, by Claude Haiku 5.5",
+   98304
+  ],
+  [
    "olmicro-2.7b-base-heads-acts",
    "olmicro-2.7b-base/heads/acts.parquet",
    "every head's output statistics, top firings and attention patterns",

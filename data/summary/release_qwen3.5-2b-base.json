@@ -73,6 +73,12 @@
    282624
   ],
   [
+   "qwen3.5-2b-base-neurons-lineage",
+   "qwen3.5-2b-base/neurons/lineage/*.parquet",
+   "every pole's parent in the model it was pruned from, or its child in the model pruned from it",
+   294912
+  ],
+  [
    "qwen3.5-2b-base-attn-neurons-acts",
    "qwen3.5-2b-base/attn_neurons/acts/*.parquet",
    "every attention neuron pole's activation statistics, gate and top firings",
@@ -113,6 +119,60 @@
    "qwen3.5-2b-base/attn_neurons/labels/*.parquet",
    "every attention neuron pole's labels, by Claude Haiku 5.5",
    98304
+  ],
+  [
+   "qwen3.5-2b-base-attn-neurons-lineage",
+   "qwen3.5-2b-base/attn_neurons/lineage/*.parquet",
+   "every attention neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to",
+   98304
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-acts",
+   "qwen3.5-2b-base/query_neurons/acts/*.parquet",
+   "every query neuron pole's key and query activation statistics and top firings",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-drivers",
+   "qwen3.5-2b-base/query_neurons/drivers/*.parquet",
+   "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-reads",
+   "qwen3.5-2b-base/query_neurons/reads/*.parquet",
+   "every query neuron pole's key and query rows read through both lenses",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-firings",
+   "qwen3.5-2b-base/query_neurons/firings/*.parquet",
+   "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-sources",
+   "qwen3.5-2b-base/query_neurons/sources/*.parquet",
+   "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-edges",
+   "qwen3.5-2b-base/query_neurons/edges/*.parquet",
+   "every query neuron pole's strongest direct weight edges into its key and its query",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-labels",
+   "qwen3.5-2b-base/query_neurons/labels/*.parquet",
+   "every query neuron pole's labels, by Claude Haiku 5.5",
+   73728
+  ],
+  [
+   "qwen3.5-2b-base-query-neurons-lineage",
+   "qwen3.5-2b-base/query_neurons/lineage/*.parquet",
+   "every query neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to",
+   73728
   ],
   [
    "qwen3.5-2b-base-heads-acts",
