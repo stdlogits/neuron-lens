@@ -799,13 +799,16 @@ def label_check_text(models: list[str], side: str = "neurons") -> str:
         cells = [name(m), f"{x['new'][0]:.2f} [{x['new'][1]:.2f}, {x['new'][2]:.2f}]", f"{x['control'][0]:.2f}"]
         cells += [f"{x['old'][0]:.2f}" if "old" in x else "–"] * old + [bands]
         lines.append("| " + " | ".join(cells) + " |")
-    unit = "pole" if side == "neurons" else "attention-neuron pole"
-    head = ["model", "label", "another pole's label"] + ["2.x label"] * old + ["label by band: sensory / association / workspace / motor"]
+    unit, shown = ("pole", "`fires` label") if side == "neurons" else ("attention-neuron pole", "`fires` and `attends` labels")
+    earlier = ("2.x label", "the 2.x release's label, written from a card and prompt that said more (the firing rate, notes on the "
+                            "reads, a depth guide), where one exists") if side == "neurons" else \
+              ("earlier label", "the label of an earlier prompt that asked for `fires` and `writes` alone, whose `fires` took in "
+                                "what the neuron reads at other positions")
+    head = ["model", "label", "another pole's label"] + [earlier[0]] * old + ["label by band: sensory / association / workspace / motor"]
     return (f"\nChecked blind by Claude Sonnet 5.5 on {' or '.join(map(str, sorted(n)))} random firing {unit}s a model: given a "
-            f"pole's `fires` label and 8 contexts, 4 of its held-out top firings (ranks 6-24, off every card) and 4 of another "
+            f"pole's {shown} and 8 contexts, 4 of its held-out top firings (ranks 6-24, off every card) and 4 of another "
             f"firing pole of its layer, the scorer's AUROC per pole, for the label and for another pole's label on the same "
-            f"contexts" + (", and for the 2.x release's label, written from a card and prompt that said more (the firing rate, notes on the "
-            f"reads, a depth guide), where one exists (findings §13)" if old else "")
+            f"contexts" + (f", and for {earlier[1]} (findings §13)" if old else "")
             + ":\n\n| " + " | ".join(head) + " |\n|" + "---|" * len(head) + "\n" + "\n".join(lines) + "\n")
 
 
