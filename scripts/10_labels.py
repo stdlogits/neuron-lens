@@ -589,6 +589,8 @@ def parse(side: str, text: str, part: list):
     fields, got = FIELDS[side], {}
     for line in text.splitlines():  # the id, then each field's label and confidence, tab-separated
         cells = [c.strip() for c in line.strip().strip("`").split("\t")]
+        if len(cells) == 1 and " | " in line:  # a table's pipes for tabs (a label's own | has no spaces: Sizz|ille)
+            cells = [c.strip() for c in line.strip().strip("`|").split(" | ")]
         if len(cells) == 2 + 2 * len(fields):  # the id split over two fields (L3, h8)
             cells = [" ".join(cells[:2])] + cells[2:]
         elif len(cells) != 1 + 2 * len(fields) and len(cells) > 1:  # other separators beside the labels' confidences
