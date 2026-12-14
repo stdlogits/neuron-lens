@@ -834,24 +834,6 @@ def shards(args) -> None:
     print(f"{time.strftime('%H:%M:%S')} {side}/labels written" + (f", {len(missing)} without a label" if missing else ""))
 
 
-OLMO_3 = tuple(f"allenai/Olmo-3-{s}" for s in ("1025-7B", "7B-Instruct-SFT", "7B-Instruct-DPO", "7B-Think-SFT", "7B-Think-DPO",
-                                                "7B-Think"))
-
-
-OLMO_HYBRID = tuple(f"allenai/Olmo-Hybrid-{s}7B" for s in ("", "Instruct-SFT-", "Think-SFT-"))
-
-
-def sibling(model_id: str) -> str | None:
-    """The labelled model whose labels this one takes (``inherit``): a base model's post-trained sibling, for OLMo
-    3's base and the other checkpoints of its two post-training lines the Instruct, and for Olmo Hybrid's the Instruct
-    DPO. Gemma 4 12B's base has none: its IT's neurons don't track it (findings §32), so each is labelled on its own."""
-    if model_id in OLMO_3:
-        return "allenai/Olmo-3-7B-Instruct"
-    if model_id in OLMO_HYBRID:
-        return "allenai/Olmo-Hybrid-Instruct-DPO-7B"
-    return model_id.removesuffix("-Base") if model_id.endswith("-Base") else None
-
-
 def units(path: Path, keys) -> pa.Table:
     """A table's key columns: from this machine's catalog, else from the model's home on the Hub."""
     if path.exists():
@@ -871,7 +853,7 @@ def inherit(args) -> None:
     ``labelled_on`` names the sibling.
     The sibling's tables must be in its local catalog (its ``shards``); this model's unit lists are read from its local
     catalog, else from its home on the Hub (the key columns alone)."""
-    sib = sibling(MODEL)
+    sib = arch.sibling(MODEL)
     if sib is None:
         raise SystemExit(f"{MODEL} has no post-trained sibling to inherit labels from")
     side = args.side

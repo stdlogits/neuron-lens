@@ -78,8 +78,10 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   exact drivers describe the input side better; write reads say what a pole does on average before the motor band and
   what one firing does late. `arch.PLANS` holds each model's reading plan (which input, write and head reads a label
   card shows at each depth), and its edges cut the depth bands every summary uses (`python -m neuron_lens.arch`
-  rewrites `data/summary/depth.json` after a change). A base model and its post-trained model share one plan. The plan is a
-  prior: a description weighs a unit's reads, contexts and drivers together.
+  rewrites `data/summary/depth.json` after a change). A model that carries another's labels takes its plan too
+  (`arch.sibling`: a base its post-trained model's, OLMo 3's and Olmo Hybrid's other checkpoints their labelled one's),
+  and a summary cut before that is cut again (`checks/reads_at_firings.py --summary-only`). The plan is a prior: a
+  description weighs a unit's reads, contexts and drivers together.
 - **The lenses of record** are fitted on DCLM-shuffled by `02_fit.py` (the R-lens with `--layers <n − 1>`) with a
   scale fit beside them; split-half agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the
   released ones (`arch.fits`). Replacing a lens means refitting, exporting to a new home under `data/lenses/`,

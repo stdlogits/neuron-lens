@@ -561,12 +561,31 @@ PLANS = {
 ROLES = ("sensory", "association", "workspace", "motor")
 
 
-def plan(model_id: str) -> Plan | None:
-    """The model's reading plan: its own, else its family name's without ``-base``. Qwen3's and Qwen3.5's bases share
-    their post-trained model's (§19, §32: the same neurons, close reads); Gemma 4 12B's base and IT each have their own,
-    since the IT's neurons aren't its base's (§32)."""
+OLMO_3 = tuple(f"allenai/Olmo-3-{s}" for s in ("1025-7B", "7B-Instruct-SFT", "7B-Instruct-DPO", "7B-Think-SFT", "7B-Think-DPO",
+                                                "7B-Think"))
+OLMO_HYBRID = tuple(f"allenai/Olmo-Hybrid-{s}7B" for s in ("", "Instruct-SFT-", "Think-SFT-"))
+
+
+def sibling(model_id: str) -> str | None:
+    """The labelled model whose labels this one carries (``10_labels.py inherit``) and whose reading plan it takes
+    (``plan``): a base model's post-trained sibling, for OLMo 3's base and the other checkpoints of its two
+    post-training lines the Instruct, and for Olmo Hybrid's the Instruct DPO. Gemma 4 12B's base has none: its IT's
+    neurons don't track it (findings §32), so each is labelled and planned on its own."""
     s = stem(model_id)
-    return PLANS.get(s) or PLANS.get(s.removesuffix("-base"))
+    if s in map(stem, OLMO_3):
+        return "allenai/Olmo-3-7B-Instruct"
+    if s in map(stem, OLMO_HYBRID):
+        return "allenai/Olmo-Hybrid-Instruct-DPO-7B"
+    return model_id.removesuffix("-Base") if model_id.endswith("-Base") else None
+
+
+def plan(model_id: str) -> Plan | None:
+    """The model's reading plan: its own, else that of the model whose labels it carries (``sibling``; a stem without
+    ``-base``, for a stem given). Qwen3's and Qwen3.5's bases share their post-trained model's (§19, §32: the same
+    neurons, close reads), as OLMo 3's and Olmo Hybrid's other checkpoints share their labelled one's, whose labels
+    they carry; Gemma 4 12B's base and IT each have their own, since the IT's neurons aren't its base's (§32)."""
+    s, sib = stem(model_id), sibling(model_id)
+    return PLANS.get(s) or (PLANS.get(stem(sib)) if sib else None) or PLANS.get(s.removesuffix("-base"))
 
 
 def attn_reads(p: Plan, layer: int) -> dict[str, list[str]]:
@@ -590,8 +609,8 @@ def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     its line changes: sensory while the input read is the S-lens's, association while the R-lens's carries the
     association line, workspace after, and motor from where writes often name the next word. Motor holds where it
     starts first (Qwen3-1.7B's association line runs to L18 and its next-word writes from L16: no workspace band); a
-    model without an S-lens input read (Gemma 4 12B's base) has no sensory band. A model without a plan (Pythia, OLMo 3's
-    other checkpoints, Qwen3.5's other sizes so far) gets quarters, named by their layers."""
+    model without an S-lens input read (Gemma 4 12B's base) has no sensory band. A model without a plan (Pythia, the
+    mixtures of experts) gets quarters, named by their layers."""
     p = plan(model_id)
     if p is None:
         n = text_config(model_id).num_hidden_layers
@@ -613,10 +632,12 @@ def bands(model_id: str) -> list[tuple[int, int]]:
 
 def write_depth(path=None) -> None:
     """Every plan and its bands as JSON (``data/summary/depth.json``), for what reads them outside Python: the site's
-    catalog build and its words for each band. Rerun after changing ``PLANS``: ``python -m neuron_lens.arch``."""
-    out = {m: {"plan": dataclasses.asdict(p),
+    catalog build and its words for each band. A checkpoint that takes its sibling's plan has an entry of its own (a base
+    named ``-base`` finds its post-trained model's by its name). Rerun after changing ``PLANS``: ``python -m neuron_lens.arch``."""
+    models = dict.fromkeys([*PLANS, *map(stem, OLMO_3 + OLMO_HYBRID)])  # and the checkpoints that take a sibling's
+    out = {m: {"plan": dataclasses.asdict(plan(m)),
                "bands": [{"role": r, "first": a, "last": b} for r, (a, b) in depth_bands(m).items()]}
-           for m, p in PLANS.items()}
+           for m in models}
     path = path or SUMMARY / "depth.json"
     path.write_text(json.dumps(out, indent=1) + "\n")
     print(f"{path}: " + "; ".join(f"{m} " + " ".join(f"{b['role']} L{b['first']}-{b['last']}" for b in v["bands"])
