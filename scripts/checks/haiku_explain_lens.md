@@ -77,7 +77,7 @@ For a pole whose reads support no theme, still give your best guess, with low co
 
 Exactly one JSON object per pole (two per card), one per line (JSON Lines), nothing else:
 
-{"id": "<the pole's id from its ### line, e.g. L12 n345 −>", "fires": {"label": "<≤12 words>", "confidence": <0-1>}, "writes": {"label": "<≤12 words>", "confidence": <0-1>}, "note": "<≤25 words: what each label rests on>"}
+{"id": "<the pole's id from its ### line, e.g. L12 mlp345 −>", "fires": {"label": "<≤12 words>", "confidence": <0-1>}, "writes": {"label": "<≤12 words>", "confidence": <0-1>}, "note": "<≤25 words: what each label rests on>"}
 
 Rules:
 - Both labels will be tested blind. "Fires" is tested against real text where the pole fires and

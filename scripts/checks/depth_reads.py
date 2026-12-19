@@ -7,16 +7,16 @@ least ``catalog.silent_floor``) and aren't a faint shadow of their partner. Per 
 card shows them (the first 24 tokens, raw reads without the layer's hub tokens, variants merged), the input reads
 shuffled and named I1..., the write reads O1..., per site (``READS``):
 
-- neurons (``--site mlp``): ``read_S``, ``read_S_z``, ``read_R``, ``read_R_z`` in, ``write_R``, ``write_R_z``,
+- MLP neurons (``--site mlp``): ``read_S``, ``read_S_z``, ``read_R``, ``read_R_z`` in, ``write_R``, ``write_R_z``,
   ``write_S``, ``write_S_z`` out;
-- attention neurons (``--site attn``, findings §31): ``value_S``, ``value_R``, ``gate_S``, ``gate_R`` in (the gate's own
+- OV neurons (``--site ov``, findings §31): ``value_S``, ``value_R``, ``gate_S``, ``gate_R`` in (the gate's own
   part, the same list on both poles of a channel), ``write_R``, ``write_S`` out. The value and the gate read different
-  positions (the attended ones and the unit's own), so each is read apart, as a neuron's ``â ± b̂`` is the extreme
+  positions (the attended ones and the unit's own), so each is read apart, as an MLP neuron's ``â ± b̂`` is the extreme
   direction of two reads of one vector; the raw reads alone, since the question is which lens and which side.
 
 Poles are shuffled too and named P001..., so a rater sees neither the layer nor the lens.
-``data/checks/depth_reads/<model>/<round>/deck.md`` is the rater's file (attention neurons':
-``<model>/attn_neurons/<round>/``); the answers, ``key.json``, are kept apart under ``data/summary/depth_reads/`` at the
+``data/checks/depth_reads/<model>/<round>/deck.md`` is the rater's file (OV neurons':
+``<model>/ov_neurons/<round>/``); the answers, ``key.json``, are kept apart under ``data/summary/depth_reads/`` at the
 same path, where the ratings go too. ``--layers`` picks the layers instead (a later round, at the depths where the first
 one left the choice open), ``--round`` names the round (``r1`` by default).
 
@@ -27,11 +27,11 @@ input lists, whether that theme agrees with where the contexts show the pole fir
 
 ``score``: per sampled layer and read, over every round, the mean coherence and agreement over raters and poles, the
 raters' agreement with each other, and the census beside them, into ``data/summary/depth_reads_<model>.{json,log}``
-(attention neurons': ``depth_reads_attn_<model>``). These are readings of a sample (8 poles a layer), a qualitative
+(OV neurons': ``depth_reads_ov_<model>``). These are readings of a sample (8 poles a layer), a qualitative
 check on the census, not a measurement of every pole.
 
-    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py deck [--site attn] [--layers 3,6,8 --round r2]
-    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py score [--site attn]
+    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py deck [--site ov] [--layers 3,6,8 --round r2]
+    NEURON_LENS_MODEL=... python scripts/checks/depth_reads.py score [--site ov]
 """
 import argparse
 import collections
@@ -54,9 +54,8 @@ L = arch.text_config(MODEL).num_hidden_layers
 N_LAYERS, PER_LAYER, SHOW = 8, 8, 24
 READS = {  # site -> (input reads, write reads)
     "mlp": (("read_S", "read_S_z", "read_R", "read_R_z"), ("write_R", "write_R_z", "write_S", "write_S_z")),
-    "attn": (("value_S", "value_R", "gate_S", "gate_R"), ("write_R", "write_S")),
+    "ov": (("value_S", "value_R", "gate_S", "gate_R"), ("write_R", "write_S")),
 }
-CENSUS = {"mlp": "neurons", "attn": "attn"}  # the site's part of reads_at_firings_<model>.json
 WORDS = {2: "two", 4: "four"}
 
 
@@ -173,7 +172,7 @@ def score(args) -> None:
             raters[p.stem.removeprefix("ratings_")] += [r | {"pole": f"{rd.name}/{r.get('pole')}"}
                                                         for r in map(json.loads, filter(str.strip, p.read_text().splitlines()))]
     key["layers"] = sorted(key["layers"])
-    census = {r["layer"]: r for r in json.loads((SUMMARY / f"reads_at_firings_{STEM}.json").read_text())[CENSUS[args.site]]["layers"]}
+    census = {r["layer"]: r for r in json.loads((SUMMARY / f"reads_at_firings_{STEM}.json").read_text())[args.site]["layers"]}
     coh, agr = collections.defaultdict(list), collections.defaultdict(list)  # (layer, read) -> values
     per_rater = collections.defaultdict(dict)  # rater -> (pole, slot) -> coherence
     for name, rows in raters.items():
@@ -200,7 +199,7 @@ def score(args) -> None:
                 pairs.append({"raters": [a, b], "lists": len(both), "pearson": statistics.correlation(x, y),
                               "exact": sum(u == v for u, v in zip(x, y)) / len(both)})
     out = {"model": MODEL, "site": args.site, "raters": names, "agreement": pairs, "layers": []}
-    unit = "neurons" if args.site == "mlp" else "attention neurons"
+    unit = "MLP neurons" if args.site == "mlp" else "OV neurons"
     log = [f"depth_reads, {unit}, {MODEL}: raters {', '.join(names)}; per layer, each read's mean coherence (0-2) and, for input "
            "reads, agreement with the contexts (0-1), over raters and poles; the census (reads_at_firings net shares of firing "
            "poles) beside", ""]
@@ -228,7 +227,7 @@ def score(args) -> None:
         out["layers"].append(row)
         log.append(f"L{layer:<5}" + "  ".join(f"{x:>15}" for x in cells_in) + " | " + "  ".join(f"{x:>10}" for x in cells_out)
                    + " | " + " ".join(f"{row['census'][k]:.2f}" for k in tested))
-    stem = f"depth_reads_{STEM}" if args.site == "mlp" else f"depth_reads_attn_{STEM}"
+    stem = f"depth_reads_{STEM}" if args.site == "mlp" else f"depth_reads_ov_{STEM}"
     (SUMMARY / f"{stem}.json").write_text(json.dumps(out, indent=1))
     (SUMMARY / f"{stem}.log").write_text("\n".join(log) + "\n")
     print("\n".join(log))
@@ -237,7 +236,7 @@ def score(args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("deck", "score"))
-    ap.add_argument("--site", default="mlp", choices=tuple(READS), help="attn: a gated attention's neurons")
+    ap.add_argument("--site", default="mlp", choices=tuple(READS), help="mlp: MLP neurons; ov: a gated mixer's OV neurons")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--layers", default=None, help="deck: these layers (comma-separated), not N_LAYERS spread over the depth")
     ap.add_argument("--round", default="r1", help="deck: the round's name, its folder under the model's")

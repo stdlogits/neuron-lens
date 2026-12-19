@@ -7,7 +7,7 @@ layers and heads. Each layer is read through ``anatomy`` (Qwen3.5's checkpoints 
 ``model.language_model.``, its norms are zero-centred, its attention's q_proj holds the gate's rows, and three of every
 four of its layers are Gated DeltaNets, whose q, k and v share one projection):
 
-- ``order``: every local catalog's neurons, per layer: Spearman ρ between a neuron's index and its RMS activation over
+- ``order``: every local catalog's MLP neurons, per layer: Spearman ρ between a neuron's index and its RMS activation over
   the activation corpus (``acts``' ``std`` and ``mean``), and the near-silent neurons (both poles' ``act_top`` under
   0.05, as §2 and §19 count them) with their mean position in the layer. Indices a model was trained with from a
   random start are exchangeable: ρ ≈ 0, near-silent neurons at a mean position of 0.5.
@@ -22,12 +22,12 @@ four of its layers are Gated DeltaNets, whose q, k and v share one projection):
   the model's row): least squares on the even layers' q and k rows (times the input norm's gain, unit length; a
   DeltaNet's are its key heads', without the convolution), which act on the normed residual and keep their
   head-internal basis (q_norm and k_norm, or a DeltaNet's L2 norm per head); tested on the odd layers' rows, against
-  the next head's rows. The neurons part uses ``B`` refitted on every layer's rows.
-- ``channels``: whether heads were kept whole and in order, and their channels with them, so that attention neurons and
-  query neurons correspond index for index. Through ``B`` fitted on the even layers, on rows it wasn't fitted on: each
+  the next head's rows. The ``mlp`` part uses ``B`` refitted on every layer's rows.
+- ``channels``: whether heads were kept whole and in order, and their channels with them, so that OV neurons and
+  QK neurons correspond index for index. Through ``B`` fitted on the even layers, on rows it wasn't fitted on: each
   head's best parent head by the overlap of their rows' spans, and each row's (channel's) best parent row among its
   layer's and its head's, for q, k, v, the output gate's rows and o's columns.
-- ``neurons``: each neuron's score against each parent neuron of its layer, the mean cosine of its gate and up rows
+- ``mlp``: each MLP neuron's score against each parent MLP neuron of its layer, the mean cosine of its gate and up rows
   with the parent's mapped through ``B`` (rows times the MLP's input norm's gain). Per layer: the best match's
   score against a null (the best score against the parent's layer half the depth away), the share of distinct best
   matches, a one-to-one assignment (Hungarian); ρ between the model's index and its match's RMS activation and index,
@@ -35,13 +35,13 @@ four of its layers are Gated DeltaNets, whose q, k and v share one projection):
   (the pruned ones); where the near-silent neurons map; and the overlap of matched pairs' write reads (``write_R`` top
   16, each model through its own lens) against random pairs.
 - ``coact`` (a GPU, or Apple silicon's ``mps``): both models over the same documents (the first ``--docs`` full
-  256-token rows of the dclm, zh and code activation slices, a third each); each neuron's activations (``down_proj``'s
+  256-token rows of the dclm, zh and code activation slices, a third each); each MLP neuron's activations (``down_proj``'s
   input, from position 1: position 0 holds the sink's huge values) correlated with every parent neuron's of its layer,
   by Pearson's r and by Spearman's ρ. Per neuron and statistic: its top parents, the margin of the best over the
   second, whether the match is mutual (each the other's best), each parent's best neuron, and a null (the best and the
   margin in a parent layer half a group of ``--group`` layers away). No catalog or residual map: it runs where the
   models are, and writes ``data/checks/lineage_coact_<model>.pt``.
-- ``certainty``: the weight match (``neurons``'s score) against three independent signals: the two activation
+- ``certainty``: the weight match (``mlp``'s score) against three independent signals: the two activation
   correlations (``coact``) and the overlap of the write reads (``write_R``'s 64 tokens of both poles, each model through
   its own lens; a match needs 4 shared tokens and a unique best). A parent is *identified* when a signal's best is the
   weight match (chance, against shuffled neurons, is reported beside it); *supported* when the weight match is in a
@@ -53,7 +53,7 @@ four of its layers are Gated DeltaNets, whose q, k and v share one projection):
   (round 1 or 2), supported, or weights only.
 - ``table``: the catalog's ``lineage`` tables, for the model and its parent and both bases (``lineage_tables``).
 
-    NEURON_LENS_MODEL=Qwen/Qwen3.5-4B python scripts/checks/lineage.py [--parts order,heads,map,channels,neurons,certainty,refine,table]
+    NEURON_LENS_MODEL=Qwen/Qwen3.5-4B python scripts/checks/lineage.py [--parts order,heads,map,channels,mlp,certainty,refine,table]
     NEURON_LENS_MODEL=Qwen/Qwen3.5-4B python scripts/checks/lineage.py --parts coact --device mps --docs 192
     NEURON_LENS_MODEL=Qwen/Qwen3.5-0.8B python scripts/checks/lineage.py --parts coact --device mps --docs 768
 
@@ -72,7 +72,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.stats import spearmanr
 
 from neuron_lens import anatomy, arch
-from neuron_lens.catalog import MODEL, catalog_dir, neuron_table
+from neuron_lens.catalog import MODEL, SITES, catalog_dir, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.weights import tensors
 
@@ -123,10 +123,10 @@ def acts(model: str, layer: int) -> dict:
 def order() -> tuple[list[str], dict]:
     out = {}
     for d in sorted((DATA / "catalog").iterdir()):
-        if not (d / "neurons" / "acts").is_dir():
+        if not (d / SITES["mlp"] / "acts").is_dir():
             continue
         rows = []
-        for layer in range(len(list((d / "neurons" / "acts").glob("L*.parquet")))):
+        for layer in range(len(list((d / SITES["mlp"] / "acts").glob("L*.parquet")))):
             a = acts(d.name, layer)  # catalog_dir takes the folder's name as well as a Hub id
             n = len(a["rms"])
             rows.append({"rho": rho(np.arange(n), a["rms"]), "dead": int(a["dead"].sum()),
@@ -146,9 +146,9 @@ def order() -> tuple[list[str], dict]:
 def mixer_rows(repo: str, layer: int, scaled: bool = True) -> dict[str, torch.Tensor]:
     """A layer's mixer weights by unit, in fp32: the rows that read the normed residual (``scaled``: times the input
     norm's gain),
-    ``q`` and ``k`` (by key head and channel; a DeltaNet's query neurons), ``v`` (by value head and channel) and the
+    ``q`` and ``k`` (by key head and channel; a DeltaNet's QK neurons), ``v`` (by value head and channel) and the
     elementwise ``gate`` on each head's output (a gated attention's q_proj rows, a DeltaNet's z; these and v are
-    attention neurons' reads), and ``o``, the output projection's columns (attention neurons' writes, by head and
+    OV neurons' reads), and ``o``, the output projection's columns (OV neurons' writes, by head and
     channel), each ``[units, width]``. A DeltaNet's rows are its projections' own, without the convolution."""
     lay, p = LAY[layer], anatomy.layer_parts(repo, layer)
     m = p.mixer
@@ -291,14 +291,14 @@ def residual_map() -> tuple[list[str], dict, torch.Tensor, dict]:
 
 def channels(B_half: dict) -> tuple[list[str], dict, dict]:
     """Whether heads were kept whole and in order, and their channels with them, so that the units of a layer's mixer
-    (attention neurons, query neurons) correspond index for index. Each ``mixer_rows`` type of each layer, the model's
+    (OV neurons, QK neurons) correspond index for index. Each ``mixer_rows`` type of each layer, the model's
     rows against the parent's through ``B_half`` fitted on the other half of the layers (cross-fitted: the even layers'
     rows through the map fitted on the odd layers' q and k rows, and the reverse), so every row is held out (o's columns
     are writes, taken through the map as rows are, which holds where it selects coordinates): each head's best parent
     head by the overlap of their rows' spans (the mean squared cosine of their principal angles, blind to the order
     within a head); each row's best parent row among the layer's, and among its own head's; its cosine with the same
     index's against the best other's; and the same index's rank among the parent's rows (0 the best), which
-    ``unit_tables`` turns into each attention neuron's and query neuron's status."""
+    ``unit_tables`` turns into each OV neuron's and QK neuron's status."""
     rows, out = [], {}
     for layer in range(L):
         a, b = mixer_rows(MODEL, layer), mixer_rows(PARENT, layer)
@@ -362,7 +362,7 @@ def write_ids(model: str, layer: int) -> list[list[int]]:
     return pq.read_table(neuron_table("reads", layer, model), columns=["write_R_ids"]).column(0).to_pylist()
 
 
-def neurons(B: torch.Tensor) -> tuple[list[str], dict, dict]:
+def mlp(B: torch.Tensor) -> tuple[list[str], dict, dict]:
     rng = np.random.default_rng(SEED)
     rows, corr = [], {}
     mapped = {}
@@ -413,11 +413,11 @@ def neurons(B: torch.Tensor) -> tuple[list[str], dict, dict]:
         rows.append(row)
         corr[layer] = {"assign": torch.from_numpy(assign), "assign_score": torch.from_numpy(score),
                        "best": arg, "best_score": best}
-        print(f"neurons L{layer:2d}: best {row['best']:.2f} (null 99% {thr:.2f}, above {row['above_null']:.2f}), "
+        print(f"MLP neurons L{layer:2d}: best {row['best']:.2f} (null 99% {thr:.2f}, above {row['above_null']:.2f}), "
               f"distinct {row['distinct']:.2f}; ρ index~parent RMS {row['rho_parent_rms']:+.2f}, ~parent index "
               f"{row['rho_parent_index']:+.2f}; pair RMS {row['rho_pair_rms']:+.2f}; write overlap {row['write_overlap']:.3f} "
               f"(random {row['write_overlap_random']:.3f}) ({time.perf_counter() - t0:.0f}s)", flush=True)
-    lines = [f"neurons, {MODEL} against {PARENT} (score: mean cosine of gate and up rows through B)",
+    lines = [f"MLP neurons, {MODEL} against {PARENT} (score: mean cosine of gate and up rows through B)",
              "layer  best  null99  above  distinct  assign  ρ idx~par.RMS  ρ idx~own RMS  ρ idx~par.idx  ρ pair RMS  "
              "pruned RMS  kept RMS  dead (parent)  dead→dead  live→dead  pruned dead  write overlap (random)"]
     for r in rows:
@@ -542,7 +542,7 @@ def certainty(B: torch.Tensor) -> tuple[list[str], dict, dict]:
                       "w_score": wtop.values[:, 0].half(), "w_margin": (wtop.values[:, 0] - wtop.values[:, 1]).half()}
         print(f"certainty L{layer:2d}: identified {row['identified']:.3f} (chance {row['chance_any']:.4f}), supported "
               f"{row['supported']:.3f}; " + "; ".join(f"{k} agree {row[k]['agree']:.3f}" for k in signals_cache), flush=True)
-    lines = act["lines"] + [f"certainty, {MODEL} against {PARENT}: the weight match (neurons) against three independent "
+    lines = act["lines"] + [f"certainty, {MODEL} against {PARENT}: the weight match (mlp) against three independent "
                             "signals, the activation correlations (coact: Pearson, Spearman) and the write reads' shared "
                             "tokens; identified = a signal's best is the weight match, supported = the weight match is in a "
                             "signal's top 4; chance = the same against shuffled neurons",
@@ -715,40 +715,40 @@ def side_cols(layer: int, idx, stat, by, own: str, n: int | None = None) -> dict
             f"{own}_status": pa.array(list(stat) * 2, pa.string()), f"{own}_by": pa.array(list(by) * 2, pa.list_(pa.string()))}
 
 
-UNIT_ROWS = {"attn": ("value", "gate", "write"), "query": ("key", "query")}  # each unit's rows, as its tables name them
+UNIT_ROWS = {"ov": ("value", "gate", "write"), "qk": ("key", "query")}  # each unit's rows, as its tables name them
 
 
 def unit_ranks(layer: int, site: str, ch: dict) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-    """``({row: [units]}, flipped [units])``: each attention neuron's (``attn``) or query neuron's (``query``) rows, the
+    """``({row: [units]}, flipped [units])``: each OV neuron's (``ov``) or QK neuron's (``qk``) rows, the
     same index's rank among the parent's rows of the kind (``channels``; 0 the best match), and whether the unit's two
-    odd rows both point away from the parent's (an attention neuron's value row and write column, which can flip
-    together and swap its poles; a query neuron's key and query rows). An attention neuron ``n = h · d_head + c`` has
+    odd rows both point away from the parent's (an OV neuron's value row and write column, which can flip
+    together and swap its poles; a QK neuron's key and query rows). An OV neuron ``n = h · d_head + c`` has
     its gate row ``n``, its write column ``n`` and its value row: channel ``c`` of its key-value head in attention, row
-    ``n`` in a DeltaNet; a query neuron its key row and query row ``n``."""
-    if site == "query":
+    ``n`` in a DeltaNet; a QK neuron its key row and query row ``n``."""
+    if site == "qk":
         return {"key": ch["k"]["rank"], "query": ch["q"]["rank"]}, (ch["k"]["same"] < 0) & (ch["q"]["same"] < 0)
-    from neuron_lens import attn_neurons
+    from neuron_lens import ov_neurons
     lay = LAY[layer]
-    n = torch.arange(attn_neurons.width(MODEL, layer))
+    n = torch.arange(ov_neurons.width(MODEL, layer))
     v = n if lay.deltanet else n // lay.head_dim // (lay.q_heads // lay.kv_heads) * lay.head_dim + n % lay.head_dim
     return ({"value": ch["v"]["rank"][v], "gate": ch["gate"]["rank"][n], "write": ch["o"]["rank"][n]},
             (ch["v"]["same"][v] < 0) & (ch["o"]["same"][n] < 0))
 
 
 def unit_tables(ch: dict) -> tuple[list[str], dict]:
-    """The attention neurons' and query neurons' ``lineage`` tables, beside the neurons' (``attn_neurons/lineage/``,
-    ``query_neurons/lineage/``; for the four models the neurons' are written for), where heads were kept whole with their
+    """The OV neurons' and QK neurons' ``lineage`` tables, beside the MLP neurons' (``ov_neurons/lineage/``,
+    ``qk_neurons/lineage/``; for the four models the MLP neurons' are written for), where heads were kept whole with their
     channels in order (``channels``): each unit's parent, or child, is the same-index unit, pole for pole, and none was
-    cut. The columns are the neurons' (a unit's slot or channel is kept or cut whole, so a query neuron's are not sided);
+    cut. The columns are the MLP neurons' (a unit's slot or channel is kept or cut whole, so a QK neuron's are not sided);
     the status weighs its rows (``unit_ranks``): ``identified`` where one of them has the same index as its best match
     among all its layer's parent rows of the kind (``by`` names them: ``value``, ``gate``, ``write``, or ``key``,
     ``query``), ``supported`` where one has it in its top 4, ``provisional`` otherwise (the index alone, from the heads
     and channels kept in order)."""
-    from neuron_lens import attn_neurons, query_neurons
+    from neuron_lens import ov_neurons, qk_neurons
     from neuron_lens.catalog import neuron_keys, write
     lines, counts = [], {}
     for site, names in UNIT_ROWS.items():
-        width = (attn_neurons if site == "attn" else query_neurons).width
+        width = (ov_neurons if site == "ov" else qk_neurons).width
         layers = [layer for layer in range(L) if width(MODEL, layer)]
         if not layers:
             continue
@@ -773,7 +773,7 @@ def unit_tables(ch: dict) -> tuple[list[str], dict]:
             c["units"] += w
         counts[site] = c
         u = c["units"]
-        lines.append(f"lineage tables, {'attention' if site == 'attn' else 'query'} neurons ({u:,} in {len(layers)} layers, "
+        lines.append(f"lineage tables, {site.upper()} neurons ({u:,} in {len(layers)} layers, "
                      "each the same-index unit of the parent's): " + ", ".join(f"{k} {v:,} ({v / u:.1%})" for k, v in c["status"].items())
                      + "; own index the best match of its " + ", ".join(f"{k} row {v / u:.1%}" for k, v in c["by"].items())
                      + f", of every row {c['all'] / u:.1%}; with both odd rows pointing away (a pole swap) {c['flipped']}")
@@ -839,7 +839,7 @@ def coact(dev: str, n_docs: int, group: int) -> tuple[list[str], dict, dict]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="order,heads,map,channels,neurons")
+    ap.add_argument("--parts", default="order,heads,map,channels,mlp")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--docs", type=int, default=192)
     ap.add_argument("--group", type=int, default=12)
@@ -862,8 +862,8 @@ def main() -> None:
             saved.pop("B_even", None)
         elif part == "channels":
             lines, table[part], saved["channels"] = channels(saved["B_half"])
-        elif part == "neurons":
-            lines, table[part], saved["neurons"] = neurons(saved["B"])
+        elif part == "mlp":
+            lines, table[part], saved[part] = mlp(saved["B"])
         elif part == "certainty":
             lines, table[part], saved["certainty"] = certainty(saved["B"])
         elif part == "refine":
@@ -876,7 +876,7 @@ def main() -> None:
         OUT.parent.mkdir(parents=True, exist_ok=True)
         torch.save(saved, OUT)
         path.write_text(json.dumps(table, ensure_ascii=False))
-        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("order", "coords", "heads", "map", "channels", "neurons", "certainty", "refine", "table")
+        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("order", "coords", "heads", "map", "channels", "mlp", "certainty", "refine", "table")
                            if f"{p}_log" in table)
         (SUMMARY / f"lineage_{STEM}.log").write_text(text + "\n")
         print("\n".join(lines), flush=True)

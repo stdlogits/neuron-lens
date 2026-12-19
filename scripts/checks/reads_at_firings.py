@@ -4,25 +4,25 @@
 Each test scores a read on a list of tokens as a mean z, against mismatched pairs: another unit of the layer scored on this
 unit's tokens. A unit's p-value on a test is the share of its layer's mismatched pairs that score as high; the summary gives
 the share of each layer's units that pass at a false discovery rate of 5% (Benjamini-Hochberg over the layer's units for
-neurons, over all heads for heads) and the share past the 99% point of mismatched pairs net of theirs. These are population
+MLP and OV neurons, over all heads for heads) and the share past the 99% point of mismatched pairs net of theirs. These are population
 results about the reads, not verdicts on units: a firing is one context summarized by a token, and the targets are narrow
 (the token under a firing, the token after it), so a read that misses them isn't wrong (§8), and the catalog keeps no
 per-unit score. Units with fewer than 3 usable tokens, and near-silent poles (``acts``' ``act_top`` under 0.05), are not
 scored.
 
-**Neurons**, after ``07_drivers.py`` and ``08_reads.py``, z of each token across the layer's poles:
+**MLP neurons**, after ``07_drivers.py`` and ``08_reads.py``, z of each token across the layer's poles:
 
 - ``read_S``: the read direction's S-lens read names the peak tokens of the top firings (``06_activations.py``: the strongest
   position in each of the pole's top documents);
 - ``read_R``: its R-lens read (from the MLP input) names the pole's exact drivers (``07_drivers.py``, token swaps). An R-lens read
   reads forward, so it isn't scored on the token under a firing;
 - ``write_R``: the write's R-lens read promotes the tokens that follow the firings;
-- ``write_S``: the write's S-lens read names the peak tokens (early neurons write back what they detect);
+- ``write_S``: the write's S-lens read names the peak tokens (early MLP neurons write back what they detect);
 - ``write_orth_R``, ``write_orth_S``: the same of the write orthogonal to its neuron's gate and up rows (§6);
 - the shares of near-silent poles, and of poles with a third of their top firings on one peak token or before one token
   (``acts``' ``cur_mode``, ``next_mode``).
 
-**Attention neurons** (a gated attention's channels, ``neuron_lens.attn_neurons``), after ``07_drivers.py --site attn``
+**OV neurons** (a gated mixer's output channels, ``neuron_lens.ov_neurons``), after ``07_drivers.py``
 (with the heads) and ``08_reads.py``'s, the directions as ``08_reads.py`` reads them, z across the layer's poles:
 
 - ``value_S``, ``value_R``: the value row on the pole's sign, through the S-lens at the attention's input (L0: the
@@ -35,7 +35,7 @@ scored.
   the gate reads; ``gate_R``: its R-lens read names the pole's exact drivers at their own position (``drivers``);
 - ``write_R``, ``write_S``: the column through the R-lens from the MLP input promotes the tokens that follow the
   firings, and against the S-lens's footprints there names the peak tokens;
-- the shares of near-silent poles and of token and next-token detectors, as the neurons'.
+- the shares of near-silent poles and of token and next-token detectors, as the MLP neurons'.
 
 **Heads**, each read's per-token z from ``08_reads.py`` (``data/heads/<model>-token-z.pt``), at the token the
 firing attends to most (past the sink):
@@ -55,12 +55,12 @@ Per layer and band into ``data/summary/reads_at_firings_<model>.{log,json}``. Ea
 uncorrected p) go to ``data/checks/reads_at_firings-<model>.pt``, unreleased, for the checks that count a subgroup of units
 (``library_crosscheck.py``'s coverage).
 
-Gemma 4 12B (``NEURON_LENS_MODEL=google/gemma-4-12B``): the released lenses; each neuron's write as
-the residual sees it and its read rows times the pre-feedforward norm (``neuron_lens/neurons.py``);
+Gemma 4 12B (``NEURON_LENS_MODEL=google/gemma-4-12B``): the released lenses; each MLP neuron's write as
+the residual sees it and its read rows times the pre-feedforward norm (``neuron_lens/mlp_neurons.py``);
 embeddings × √d; each head's ``W_O`` times the post-attention norm weight, keys as values on the full
 layers, and the values through ``v_norm``'s averaged true derivative, as ``08_reads.py`` reads them.
 
-    python scripts/checks/reads_at_firings.py [--parts neurons,attn,heads]
+    python scripts/checks/reads_at_firings.py [--parts mlp,ov,heads]
     python scripts/checks/reads_at_firings.py --summary-only    # the saved census cut again by the model's bands
 
 A census usually runs before its model has a reading plan, so it is cut into quarters; ``--summary-only`` cuts the saved
@@ -73,7 +73,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, attn_neurons, experts, metric
+from neuron_lens import arch, experts, metric, ov_neurons
 from neuron_lens.catalog import (
     MODEL,
     acts_path,
@@ -90,7 +90,7 @@ from neuron_lens.catalog import (
 )
 from neuron_lens.heads import norm_derivative
 from neuron_lens.heads import weights as head_weights
-from neuron_lens.neurons import orthogonal_write, poles
+from neuron_lens.mlp_neurons import orthogonal_write, poles
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.readout import rms_norm_columns, transport
 from neuron_lens.stats import bh, null_p
@@ -109,8 +109,9 @@ CHUNK = 2048
 BANDS = tuple(arch.bands(MODEL))
 SIGNS, CENTRE = arch.signs(MODEL), arch.centred(MODEL)  # the poles; a LayerNorm's centring  # Qwen3-8B's five, else quarters
 TESTS = ("read_R", "read_S", "write_R", "write_S", "write_orth_R", "write_orth_S")
-ATTN_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S", "value_R_looked", "value_S_looked",
-              "write_R_looked")
+OV_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S", "value_R_looked", "value_S_looked",
+            "write_R_looked")
+PARTS = ("mlp", "ov", "heads")  # each part's key in the summary and the units file
 HEAD_TESTS = ("ov_R", "ov_copy", "ov_S", "qk_S")
 PATTERN = {"prev": 0.5, "self": 0.5, "induction": 0.3, "duplicate": 0.3}
 
@@ -189,7 +190,7 @@ def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
 def score(stats: dict, row: dict, silent: torch.Tensor, unit_q: dict, rows: torch.Tensor | None = None,
           n_rows: int = 0) -> None:
     """Each test's share passing at the FDR, and past the null's 99% point net of the mismatched pairs, into ``row``;
-    each pole's q-value into ``unit_q``, at its ``rows`` of ``n_rows`` (attention neurons: the grid's, 1 where none)."""
+    each pole's q-value into ``unit_q``, at its ``rows`` of ``n_rows`` (OV neurons: the grid's, 1 where none)."""
     for test, (m, n) in stats.items():
         ok = ~m.isnan() & ~silent
         q = torch.ones(len(m))
@@ -208,17 +209,17 @@ def detectors(layer: int, fr: dict) -> dict:
 
 
 def summary(part: str, per: list[dict]) -> tuple[list[str], dict]:
-    """A part's log lines and band shares from its per-layer rows, cut by the model's current bands. A neuron or
-    attention neuron band's share is the mean over its layers; a head band's is over its heads, each layer's share
-    weighed by the heads it has."""
+    """A part's (``mlp``, ``ov``, ``heads``) log lines and band shares from its per-layer rows, cut by the model's current
+    bands. An MLP or OV neuron band's share is the mean over its layers; a head band's is over its heads, each layer's
+    share weighed by the heads it has."""
     L = arch.text_config(MODEL).num_hidden_layers
-    if part == "neurons":
+    if part == "mlp":
         bands = band_rows(per, L)
-        return band_lines("neurons", len(SIGNS) * experts.width(MODEL) * L, bands, TESTS), bands
-    if part == "attn":
+        return band_lines("MLP neurons", len(SIGNS) * experts.width(MODEL) * L, bands, TESTS), bands
+    if part == "ov":
         bands = band_rows(per, L)
-        poles = sum(2 * attn_neurons.width(MODEL, r["layer"]) for r in per)
-        return band_lines("attention neurons", poles, bands, tuple(t for t in ATTN_TESTS if any(t in r for r in per))), bands
+        poles = sum(2 * ov_neurons.width(MODEL, r["layer"]) for r in per)
+        return band_lines("OV neurons", poles, bands, tuple(t for t in OV_TESTS if any(t in r for r in per))), bands
     n = arch.head_grid(MODEL).sum(1).tolist()
     keys = [k for k in per[0] if k != "layer"]
     bands = {}
@@ -245,7 +246,7 @@ def band_lines(what: str, n: int, bands: dict, tests: tuple[str, ...]) -> list[s
     return lines
 
 
-def neurons(dev) -> tuple[list[str], dict]:
+def mlp(dev) -> tuple[list[str], dict]:
     cfg = arch.text_config(MODEL)
     L, f = cfg.num_hidden_layers, experts.width(MODEL)  # a sparse layer's experts' neurons, then its shared expert's
     kidx = kept_index()
@@ -290,31 +291,31 @@ def neurons(dev) -> tuple[list[str], dict]:
         row = detectors(layer, fr)
         score(stats, row, silent, unit_q)
         per.append(row)
-        print(f"{time.strftime('%H:%M:%S')} neurons L{layer}: " + " ".join(f"{k} {row[k]:.2f}" for k in
+        print(f"{time.strftime('%H:%M:%S')} MLP neurons L{layer}: " + " ".join(f"{k} {row[k]:.2f}" for k in
               ("silent", *TESTS)) + f" in {time.perf_counter() - t0:.0f}s", flush=True)
-    lines, bands = summary("neurons", per)
+    lines, bands = summary("mlp", per)
     return lines, {"layers": per, "bands": bands}, {"q": {t: torch.stack(v) for t, v in unit_q.items()}}
 
 
-def attn(dev) -> tuple[list[str], dict]:
-    """The attention neurons' tests, by gated layer (bands over those layers)."""
+def ov(dev) -> tuple[list[str], dict]:
+    """The OV neurons' tests, by gated layer (bands over those layers)."""
     kidx = kept_index()
     unembed, gamma, emb = vocab(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     flat, start = flat_tokens()
     g = torch.Generator().manual_seed(0)
-    layers = attn_neurons.layers(MODEL)
-    per, unit_q, W = [], {}, attn_neurons.width(MODEL)
+    layers = ov_neurons.layers(MODEL)
+    per, unit_q, W = [], {}, ov_neurons.width(MODEL)
     for layer in layers:
         t0 = time.perf_counter()
-        f = attn_neurons.width(MODEL, layer)
-        fr = firings(neuron_table, layer, flat, start, kidx, site="attn")
-        drv = pq.read_table(neuron_table("drivers", layer, site="attn"), columns=["drivers_ids", "drivers_sum_ids"])
+        f = ov_neurons.width(MODEL, layer)
+        fr = firings(neuron_table, layer, flat, start, kidx, site="ov")
+        drv = pq.read_table(neuron_table("drivers", layer, site="ov"), columns=["drivers_ids", "drivers_sum_ids"])
         k_drv, k_sum = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in
                         (column(drv, "drivers_ids").long(), column(drv, "drivers_sum_ids").long()))
         perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(2)])
-        u = attn_neurons.units(MODEL, layer, dev)  # as 08_reads.py
+        u = ov_neurons.units(MODEL, layer, dev)  # as 08_reads.py
         wd, s2 = u["write"], u["s2"]
         poled = lambda x: half(torch.cat([x, -x]))  # noqa: E731  # both poles' rows of a signed direction
         both = lambda x: half(torch.cat([x, x]))  # noqa: E731  # the gate, open on both poles
@@ -328,7 +329,7 @@ def attn(dev) -> tuple[list[str], dict]:
                  "gate_S": mean_z(both(sg), emb, fr["cur"], fr["ok_cur"], perm),
                  "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm),
                  "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
-        src = neuron_table("sources", layer, site="attn")
+        src = neuron_table("sources", layer, site="ov")
         looked = src.exists()
         if looked:  # the token each top firing looked at
             sp = column(pq.read_table(src, columns=["src_pos"]), "src_pos").long()
@@ -347,12 +348,12 @@ def attn(dev) -> tuple[list[str], dict]:
                 stats["value_R_looked"] = mean_z(poled(rv), unembed, k_look, ok_look, perm)
         del u, wd, r, K, sw, sv, sg
         row = detectors(layer, fr)
-        score(stats, row, fr["silent"], unit_q, attn_neurons.grid_rows(MODEL, layer), 2 * W)
+        score(stats, row, fr["silent"], unit_q, ov_neurons.grid_rows(MODEL, layer), 2 * W)
         per.append(row)
-        print(f"{time.strftime('%H:%M:%S')} attention neurons L{layer}: " + " ".join(
-            f"{k} {row[k]:.2f}" for k in ("silent", *ATTN_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
+        print(f"{time.strftime('%H:%M:%S')} OV neurons L{layer}: " + " ".join(
+            f"{k} {row[k]:.2f}" for k in ("silent", *OV_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
             flush=True)
-    lines, bands = summary("attn", per)
+    lines, bands = summary("ov", per)
     q = {t: torch.stack(v) for t, v in unit_q.items() if len(v) == len(layers)}  # [layers, 2W]: rows on the grid
     q |= {t: torch.stack([torch.ones(2 * W)] + v) for t, v in unit_q.items() if len(v) == len(layers) - 1}  # no R at L0
     return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
@@ -431,7 +432,8 @@ def heads(saved: dict, dev) -> tuple[list[str], dict]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="neurons,attn,heads", help="attn: a gated attention's neurons, where the model has them")
+    ap.add_argument("--parts", default="mlp,ov,heads", help="mlp: MLP neurons; ov: a gated mixer's OV neurons, where the "
+                    "model has them; heads")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
     ap.add_argument("--summary-only", action="store_true", help="cut the saved census again by the model's current bands")
     args = ap.parse_args()
@@ -439,10 +441,10 @@ def main() -> None:
     path = SUMMARY / f"reads_at_firings_{STEM}.json"
     if args.summary_only:
         table = json.loads(path.read_text())
-        for part in ("neurons", "attn", "heads"):
+        for part in PARTS:
             if part in parts and part in table:
                 table[f"{part}_log"], table[part]["bands"] = summary(part, table[part]["layers"])
-        text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("neurons", "attn", "heads") if f"{p}_log" in table)
+        text = "\n\n".join("\n".join(table[f"{k}_log"]) for k in PARTS if f"{k}_log" in table)
         print(text)
         (SUMMARY / f"reads_at_firings_{STEM}.log").write_text(text + "\n")
         path.write_text(json.dumps(table))
@@ -450,14 +452,14 @@ def main() -> None:
     units_path = UNITS
     units = torch.load(units_path, weights_only=False) if units_path.exists() else {}
     table = json.loads(path.read_text()) if path.exists() else {}
-    if not attn_neurons.layers(MODEL):
-        parts.discard("attn")
-    for part, fn in (("neurons", neurons), ("attn", attn), ("heads", lambda dev: heads(
+    if not ov_neurons.layers(MODEL):
+        parts.discard("ov")
+    for part, fn in (("mlp", mlp), ("ov", ov), ("heads", lambda dev: heads(
             torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True), dev))):  # heads need 06's state
         if part in parts:
             lines, table[part], units[part] = fn(args.device)
             table[f"{part}_log"] = lines
-    text = "\n\n".join("\n".join(table[f"{p}_log"]) for p in ("neurons", "attn", "heads") if f"{p}_log" in table)
+    text = "\n\n".join("\n".join(table[f"{k}_log"]) for k in PARTS if f"{k}_log" in table)
     print(text)
     (SUMMARY / f"reads_at_firings_{STEM}.log").write_text(text + "\n")
     path.write_text(json.dumps(table))

@@ -1,10 +1,10 @@
 """The catalog: parquet tables under ``data/catalog/<model>/``, laid out as the release.
 
-- ``neurons/<table>/L<layer>.parquet``: a row per (neuron, pole), neurons in order with pole ``+``
+- ``mlp_neurons/<table>/L<layer>.parquet``: a row per (MLP neuron, pole), neurons in order with pole ``+``
   first, then ``−``, with ``layer``, ``neuron`` and ``pole`` in front;
-- ``attn_neurons/<table>/L<layer>.parquet``: the same for a gated attention's neurons (``neuron_lens.attn_neurons``),
+- ``ov_neurons/<table>/L<layer>.parquet``: the same for a gated mixer's OV neurons (``neuron_lens.ov_neurons``),
   with ``head`` and ``channel`` after the keys, in the layers whose mixer output is gated;
-- ``query_neurons/<table>/L<layer>.parquet``: the same for a Gated DeltaNet's query neurons (``neuron_lens.query_neurons``),
+- ``qk_neurons/<table>/L<layer>.parquet``: the same for a Gated DeltaNet's QK neurons (``neuron_lens.qk_neurons``),
   with ``head`` and ``channel`` after the keys, each table's columns twice, ``k_*`` for the key side (where the slot is
   written) and ``q_*`` for the query side (where it is read);
 - ``heads/<table>.parquet``: a row per query head, with ``layer``, ``head`` and ``kv_head`` in front;
@@ -12,7 +12,7 @@
   ``expert`` in front.
 
 Tables, each from one pipeline stage: ``acts`` (``06_activations.py``), ``drivers``
-(``07_drivers.py``), ``reads`` (``08_reads.py``), ``labels`` (``10_labels.py``), and for neurons
+(``07_drivers.py``), ``reads`` (``08_reads.py``), ``labels`` (``10_labels.py``), and for neurons of each kind
 ``firings`` (``17_firings.py``), ``edges`` (``16_edges.py``) and ``sources`` (the same stage). Token reads cover the kept tokens (``kept``) and
 list ``TOP`` of them: ``*_ids`` (the model's token ids), ``*_val`` (their scores) and ``*_str`` (the top
 8 decoded, `` | ``-joined). A list with fewer entries than ``TOP`` is padded with ``−1`` and NaN.
@@ -25,8 +25,8 @@ stage reads it from here.
     python -m neuron_lens.catalog expert 12 37            # layer, expert (a sparse model's)
     python -m neuron_lens.catalog search 'Bible|圣经' [--column write_R_str] [--layers 8-20]
 
-``--site attn`` shows and searches attention neurons instead (``show 3 517 +`` is layer 3's attention neuron 517),
-``--site query`` query neurons (``show 7 440 +``).
+``--site ov`` shows and searches OV neurons instead (``show 3 517 +`` is layer 3's OV neuron 517),
+``--site qk`` QK neurons (``show 7 440 +``).
 """
 import argparse
 import functools
@@ -55,19 +55,19 @@ SILENT = 0.05  # act_top under this: near-silent (§2, §8, §13), at the scale 
 
 def silent_floor(act_top, layer: int, model: str = MODEL, site: str = "mlp") -> float:
     """The ``act_top`` under which a pole of ``layer`` is near-silent (§2). Where the sublayer's write adds to the residual
-    as it is (pre-norm), that is ``SILENT``: Qwen3-8B's near-silent L1 neurons (§2) are silent at the residual's scale.
+    as it is (pre-norm), that is ``SILENT``: Qwen3-8B's near-silent L1 MLP neurons (§2) are silent at the residual's scale.
     Where a norm takes the sublayer's output first (``anatomy``'s sandwich and outputs-only layouts: Gemma 4, OLMo,
     Olmicro), the sublayer writes at the norm's scale whatever its units' size, so a pole is measured against its layer's
-    median pole: ``SILENT`` times that median, when it is under 1. Olmicro's DeltaNet attention neurons run 20-50 times
+    median pole: ``SILENT`` times that median, when it is under 1. Olmicro's DeltaNet OV neurons run 20-50 times
     smaller than Qwen3.5's (a layer's median ``act_top`` 0.01-0.08, its global attention layers' 0.3-0.5), and the fixed
-    floor called 57-77% of them silent; in Gemma 4's and OLMo 3's catalogs the rule moves 0-22 poles of 352k-737k. A query
+    floor called 57-77% of them silent; in Gemma 4's and OLMo 3's catalogs the rule moves 0-22 poles of 352k-737k. A QK
     neuron's sides have scales of their own (a key's is a unit channel times ``β̄``, a read's ``q̂`` times its slot's
     size), so each side's floor is relative to its layer's median (``act_top`` the side's)."""
     import numpy as np
 
     from neuron_lens.anatomy import layer_parts
     p = layer_parts(model, layer)
-    if site != "query" and (p.post1 if site == "attn" else p.post2) is None:
+    if site != "qk" and (p.post1 if site == "ov" else p.post2) is None:
         return SILENT
     return SILENT * min(1.0, float(np.nanmedian(np.asarray(act_top, dtype=float))))
 
@@ -127,7 +127,8 @@ def corpus_doc_tokens(model: str = MODEL, seq_len: int = 256) -> list[list[int]]
     return out
 
 
-SITES = {"mlp": "neurons", "attn": "attn_neurons", "query": "query_neurons"}  # a unit site's directory
+SITES = {"mlp": "mlp_neurons", "ov": "ov_neurons", "qk": "qk_neurons"}  # a unit site's directory
+UNIT = {"mlp": "mlp", "ov": "ov", "qk": "qk"}  # a unit site's mark before its index, as the site's addresses (``L3 ov517``)
 
 
 def neuron_table(table: str, layer: int, model: str = MODEL, site: str = "mlp"):
@@ -136,7 +137,7 @@ def neuron_table(table: str, layer: int, model: str = MODEL, site: str = "mlp"):
 
 def lobe_signs(layer: int, model: str = MODEL) -> torch.Tensor:
     """``[2f]``: +1 for the poles whose top firings ride SiLU's positive side, −1 for those on its
-    negative lobe (``acts``' ``neg_lobe`` past a half), which read the up row alone (``neurons.read_rows``, findings §7)."""
+    negative lobe (``acts``' ``neg_lobe`` past a half), which read the up row alone (``mlp_neurons.read_rows``, findings §7)."""
     t = pq.read_table(neuron_table("acts", layer, model), columns=["neg_lobe"])
     return 1 - 2 * (torch.from_numpy(t.column(0).to_numpy().copy()) > 0.5).float()
 
@@ -157,8 +158,8 @@ def expert_keys(layers: list[int], n_experts: int) -> dict:
 
 
 def neuron_type(f: int) -> pa.DataType:
-    """The type of a neuron index column (``neuron``, ``<name>_neuron``): int16, or int32 where a layer has 2¹⁵ neurons
-    or more (a sparse layer's experts side by side: Qwen3.5-35B-A3B's 131,584)."""
+    """The type of a neuron index column (``neuron``, ``<name>_neuron``): int16, or int32 where a layer has 2¹⁵ units
+    or more (a sparse layer's experts' MLP neurons side by side: Qwen3.5-35B-A3B's 131,584)."""
     return pa.int16() if f < 2**15 else pa.int32()
 
 
@@ -225,22 +226,22 @@ def put(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
 
 def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp") -> dict:
     """The key columns of a neuron table: ``+`` poles of neurons ``0..f-1``, then ``−`` poles (an ungated MLP's
-    neurons have the ``+`` pole only: ``arch.n_poles``). A sparse layer's neuron ``e · I + i`` is neuron ``i`` of expert
-    ``e``, and its shared expert's come after its experts' (``neuron_lens.experts``). An attention neuron's table
-    (``site`` ``attn``) adds its ``head`` and ``channel`` (``n = head · d_head + channel``), as a query neuron's
-    (``query``: its key head and channel)."""
+    neurons have the ``+`` pole only: ``arch.n_poles``). A sparse layer's MLP neuron ``e · I + i`` is neuron ``i`` of
+    expert ``e``, and its shared expert's come after its experts' (``neuron_lens.experts``). An OV neuron's table
+    (``site`` ``ov``) adds its ``head`` and ``channel`` (``n = head · d_head + channel``), as a QK neuron's
+    (``qk``: its key head and channel)."""
     s = site_signs(model, site)
     out = {"layer": pa.array([layer] * len(s) * f, pa.int16()), "neuron": pa.array(list(range(f)) * len(s), neuron_type(f)),
            "pole": pa.array([x for x in s for _ in range(f)], pa.int8())}
     if site != "mlp":
-        from neuron_lens import attn_neurons, query_neurons
-        h, c = (attn_neurons if site == "attn" else query_neurons).head_channel(model, layer)
+        from neuron_lens import ov_neurons, qk_neurons
+        h, c = (ov_neurons if site == "ov" else qk_neurons).head_channel(model, layer)
         out |= {"head": pa.array(h.repeat(len(s)).numpy(), pa.int16()), "channel": pa.array(c.repeat(len(s)).numpy(), pa.int16())}
     return out
 
 
 def site_signs(model: str = MODEL, site: str = "mlp") -> tuple[int, ...]:
-    """A site's poles: the MLP's (``arch.signs``), or both signs for attention neurons and query neurons, whose
+    """A site's poles: the MLP's (``arch.signs``), or both signs for OV neurons and QK neurons, whose
     activations are signed."""
     from neuron_lens.arch import signs
     return signs(model) if site == "mlp" else (1, -1)
@@ -360,10 +361,12 @@ def head_entry(layer: int, head: int, model: str = MODEL) -> dict:
     return {k: v[0] for k, v in t.slice(row, 1).to_pydict().items()}
 
 
-def edge_list(e: dict, side: str, k: int = 6, value: str = "push") -> str:
-    """A pole's first ``k`` related poles on one side (``in``, ``out``, ``driven``, ``with``) as ``L12 n7934 − 1.23``."""
-    rows = zip(*(e[f"{side}_{c}"] for c in ("layer", "neuron", "pole", value)))
-    return " | ".join(f"L{l} n{n} {'+' if p > 0 else '−'} {v:.2f}" for l, n, p, v in list(rows)[:k] if l >= 0)
+def edge_list(e: dict, name: str, k: int = 6, value: str = "push") -> str:
+    """A unit's first ``k`` related poles in one list (``in_mlp``, ``out_ov``, ``driven_mlp``, ``with_mlp``: a relation and
+    the listed poles' kind) as ``L12 mlp7934 − 1.23``."""
+    rows = zip(*(e[f"{name}_{c}"] for c in ("layer", "neuron", "pole", value)))
+    mark = UNIT[name.rsplit("_", 1)[1]]
+    return " | ".join(f"L{l} {mark}{n} {'+' if p > 0 else '−'} {v:.2f}" for l, n, p, v in list(rows)[:k] if l >= 0)
 
 
 def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push", mark: str = "h") -> str:
@@ -379,7 +382,7 @@ def show(e: dict) -> None:
     for k, v in e.items():
         if k.endswith(("_ids", "_val")) or k.startswith(skip_prefix):
             continue
-        if k == "contexts" and "src_contexts" in e:  # an attention neuron's: the same contexts, the looked-at token marked
+        if k == "contexts" and "src_contexts" in e:  # an OV neuron's: the same contexts, the looked-at token marked
             continue
         if k in ("contexts", "src_contexts"):
             for c in str(v).split(" ‖ "):
@@ -391,8 +394,9 @@ def show(e: dict) -> None:
                               ("o_in", "push", "o in edges"), ("r_in", "push", "r in edges"),
                               ("driven", "share", "driven by"), ("o_driven", "share", "o driven by"),
                               ("r_driven", "share", "r driven by"), ("with", "lift", "fires with")):
-        if f"{side}_layer" in e:
-            print(f"  {name:14s} {edge_list(e, side, value=value)}")
+        for kind in UNIT:
+            if f"{side}_{kind}_layer" in e:
+                print(f"  {f'{name} ({kind})':14s} {edge_list(e, f'{side}_{kind}', value=value)}")
     for side, value, name in (("in_head", "push", "in head edges"), ("v_out_head", "push", "v out heads"),
                               ("q_out_head", "push", "q out heads"), ("k_out_head", "push", "k out heads"),
                               ("v_in_head", "push", "v in heads"), ("q_in_head", "push", "q in heads"),
@@ -414,9 +418,10 @@ def main() -> None:
     ap.add_argument("--layers", default=None, help="a-b or a,b,c")
     ap.add_argument("--column", default="write_R_str")
     ap.add_argument("--limit", type=int, default=40)
-    ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="attn: a gated attention's neurons; query: a DeltaNet's query neurons")
+    ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="mlp: MLP neurons; ov: a gated mixer's OV neurons; "
+                    "qk: a DeltaNet's QK neurons")
     args = ap.parse_args()
-    unit = {"mlp": "n", "attn": "a", "query": "q"}[args.site]
+    unit = UNIT[args.site]
     if args.what == "show":
         layer, neuron = int(args.args[0]), int(args.args[1])
         for pole in site_signs(MODEL, args.site) if len(args.args) < 3 else [1 if args.args[2] == "+" else -1]:

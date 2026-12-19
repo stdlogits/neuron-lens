@@ -95,7 +95,7 @@ were junk while its write reads were fine.
     4B L29-L31 by 0.01-0.03, 8B L30 by 0.11, and the 1.7B above); in Qwen3.5-2B it is within 0.01 of `σ ⊙ w` or ahead
     late, and in OLMo 3 and Gemma 4 ahead.
   - The catalog takes `S # Q⁻¹` (`metric.read_metric`) for every read row sent through the R-lens: `read_R`, an
-    attention neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`, and
+    OV neuron's `value_R` and `gate_R`, a head's `gate_R`, `beta_R` and `decay_R`, an expert's `router_R`, and
     `qk_self_R`'s query, the unembedding's covectors pulled back. For that query it separates duplicate-token heads as
     well or a little better under the penultimate lens: AUROC 0.73 against 0.68 with `σ ⊙ w`'s on Qwen3-8B, 0.96-0.97
     against 0.93-0.94 on Pythia 1B and 1.4B, 0.95 both ways on Pythia 410M.

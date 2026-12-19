@@ -2,7 +2,7 @@
 of ``10_labels.py`` as extra arms (findings §13).
 
 Only the ``cards`` stage is new: these poles (``data/summary/haiku_blind_poles.json``: both poles of
-50 random neurons over 24 layers) instead of a fresh sample, and two more card kinds:
+50 random MLP neurons over 24 layers) instead of a fresh sample, and two more card kinds:
 - ``v8``: ``10_labels.py``'s card without its activation and context lines;
 - ``v8both``: the card as labelled.
 
@@ -10,7 +10,7 @@ Only the ``cards`` stage is new: these poles (``data/summary/haiku_blind_poles.j
 summary names moved (``lens_blind_qwen3-8b-haiku.*``) so ``lens_blind.py``'s files are untouched.
 Arms (card, explainer): ``h_lens`` and ``h_both``: ``lens_blind.py``'s cards and explainer brief
 (``lens_blind_explain.md``), Haiku; ``h_v8`` and ``h_v8both``: the new cards with
-``haiku_explain_lens.md`` and ``scripts/prompts/qwen3-8b/neurons.md``, Haiku; ``s_both``: ``lens_blind.py``'s
+``haiku_explain_lens.md`` and ``scripts/prompts/qwen3-8b/mlp_neurons.md``, Haiku; ``s_both``: ``lens_blind.py``'s
 both card, Sonnet. Explainers, scorers and judges ran as Claude Code subagents with
 ``lens_blind.py``'s briefs.
 
@@ -68,7 +68,7 @@ def cards(args) -> None:
         t = load_layer(layer)
         f = t.num_rows // 2
         built = {}
-        with open(labels.OUT["neurons"] / "cards" / f"L{layer:02d}.jsonl", encoding="utf-8") as fh:
+        with open(labels.OUT["mlp"] / "cards" / f"L{layer:02d}.jsonl", encoding="utf-8") as fh:
             for line in fh:
                 o = json.loads(line)
                 if any(o["unit"] == p["neuron"] for p in ps):

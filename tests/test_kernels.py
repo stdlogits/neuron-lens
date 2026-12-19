@@ -119,11 +119,11 @@ def test_delta_pattern_matches_cpu():
 
 
 @pytest.mark.parametrize("dk,dv", [(32, 32), (24, 48)])  # powers of two, and sizes the blocks mask (as Olmo Hybrid's 96, 192)
-def test_query_sides_match_loop(dk, dv):
-    """The query neurons' delta rule on CUDA (``kernels.delta_sides``) against the torch loop on the CPU, both in fp32:
-    every output ``query_neurons.sides`` gives with ``keep`` and ``final``, and 07's continuation of a prefix's state
+def test_qk_sides_match_loop(dk, dv):
+    """The QK neurons' delta rule on CUDA (``kernels.delta_sides``) against the torch loop on the CPU, both in fp32:
+    every output ``qk_neurons.sides`` gives with ``keep`` and ``final``, and 07's continuation of a prefix's state
     against the whole documents."""
-    from neuron_lens import query_neurons
+    from neuron_lens import qk_neurons
     la = delta_layer(dk, dv)
     with torch.no_grad():  # decays and write strengths away from their initialisations
         la.A_log.copy_(torch.empty_like(la.A_log).uniform_(0.02, 0.5).log())
@@ -133,12 +133,12 @@ def test_query_sides_match_loop(dk, dv):
     torch.set_float32_matmul_precision("highest")
     try:
         with torch.no_grad():
-            want = query_neurons.sides(la, x, keep=True, final=True)
-            pre = query_neurons.sides(la, x[:, :P], final=True)["state"]
+            want = qk_neurons.sides(la, x, keep=True, final=True)
+            pre = qk_neurons.sides(la, x[:, :P], final=True)["state"]
             la = la.cuda()
-            got = query_neurons.sides(la, x.cuda(), keep=True, final=True)
-            pre_c = query_neurons.sides(la, x[:, :P].cuda(), final=True)["state"]
-            cont = query_neurons.sides(la, x[:, P:].cuda(), state=pre_c)
+            got = qk_neurons.sides(la, x.cuda(), keep=True, final=True)
+            pre_c = qk_neurons.sides(la, x[:, :P].cuda(), final=True)["state"]
+            cont = qk_neurons.sides(la, x[:, P:].cuda(), state=pre_c)
     finally:
         torch.set_float32_matmul_precision(prec)
     for name in ("key", "read", "o", "u", "gr"):

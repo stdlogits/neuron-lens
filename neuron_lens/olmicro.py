@@ -9,7 +9,7 @@ Hybrid parts, its Gated DeltaNet and its MLP unchanged, with what Olmicro change
 - **embeddings** enter the residual times ``embed_scale`` and through an RMSNorm, ``embed_norm``: a function of the token
   alone, so each token's residual input is a fixed row (``anatomy.embed``, ``arch.embed_rows``);
 - **attention** has per-head q/k norms, no RoPE, and an output gate ``σ(W_g x)`` from its own projection, ``attn_gate``
-  (Qwen3.5's comes from ``q_proj``'s rows): every layer, attention or DeltaNet, has attention neurons.
+  (Qwen3.5's comes from ``q_proj``'s rows): every layer, attention or DeltaNet, has OV neurons.
 
 The checkpoint keeps the DeltaNet's convolution as three, ``q_conv1d``, ``k_conv1d`` and ``v_conv1d``; loading concatenates
 them into Olmo Hybrid's one depthwise ``conv1d`` (the same map: channels don't mix), as transformers does for Olmo Hybrid,

@@ -241,7 +241,7 @@ class Accumulator:
 class HeadAccumulator:
     """Running sums ``[Hl, d]`` per head site (``before``, ``src``, ``attn``, ``pred``) and layer, on CPU;
     ``hooks`` adds to them during a forward pass over the unique documents that hold head firings. The rows may be
-    attention neurons' poles instead of heads (``sites`` without ``src``: an attention neuron reads every position its
+    OV neurons' poles instead of heads (``sites`` without ``src``: an OV neuron reads every position its
     head attends to, no one source).
 
     - ``before``: the residual entering the layer's mixer at the query position ``pos``, scaled by ``1 / rms(before)``;

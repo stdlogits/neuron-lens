@@ -1,40 +1,42 @@
-"""Label every unit (neuron poles, attention heads, attention neurons' poles, query neurons' poles, a sparse model's
+"""Label every unit (MLP neurons' poles, attention heads, OV neurons' poles, QK neurons' poles, a sparse model's
 experts) with Claude Haiku 5.5 from its lens reads and top contexts: the catalog's ``labels`` tables (pipeline stage 10).
 
-**Neurons** (``--side neurons``): the evidence card per neuron (both poles) shows, for each pole, one input read and one
-write read of ``neurons/reads``, the ones its model's reading plan (``arch.PLANS``) picks for the neuron's layer: the read
-raters found most coherent there, blind to the lens (``checks/depth_reads.py``; the write read is the R-lens's at every
-depth, which also predicts steering, §3). Each shows its first 24 tokens in rank tiers (1-8 ‖ 9-24), variants merged
-(``release×9``, runs of line breaks as ``⏎``), the layer's hub tokens (in 3%+ of its raw top 64s) dropped from raw reads;
-then the tokens both sides share and ``neurons/acts``' first 5 top contexts. A pole that is a faint shadow of the other
-(§7) loses its input read. Nothing else: no strengths, rates or notes on the reads, which the labeller weighs itself; a
-label's confidence is how clearly the card shows one theme. The prompt is shared by every model
-(``scripts/prompts/neurons.md``), with the model's name and its worked examples (``scripts/prompts/<model>/neurons.md``).
+**MLP neurons** (``--side mlp``): the evidence card per MLP neuron (both poles) shows, for each pole, one input read and
+one write read of ``mlp_neurons/reads``, the ones its model's reading plan (``arch.PLANS``) picks for the neuron's
+layer: the read raters found most coherent there, blind to the lens (``checks/depth_reads.py``; the write read is the
+R-lens's at every depth, which also predicts steering, §3). Each shows its first 24 tokens in rank tiers (1-8 ‖ 9-24),
+variants merged (``release×9``, runs of line breaks as ``⏎``), the layer's hub tokens (in 3%+ of its raw top 64s)
+dropped from raw reads; then the tokens both sides share and ``mlp_neurons/acts``' first 5 top contexts. A pole that is
+a faint shadow of the other (§7) loses its input read. Nothing else: no strengths, rates or notes on the reads, which the
+labeller weighs itself; a label's confidence is how clearly the card shows one theme. The prompt is shared by every model
+(``scripts/prompts/mlp_neurons.md``), with the model's name and its worked examples
+(``scripts/prompts/<model>/mlp_neurons.md``).
 Labels: ``fires`` and ``writes``, each with a confidence, one tab-separated line a pole. Thinking is off by default.
-The 3.0 run labelled twelve models' neurons, attention neurons and heads for $427 at batch prices, thinking off
-(Qwen3-8B: 44,244 requests of 10 neurons, $34), checked blind by ``checks/relabel_check.py`` and ``check`` (findings §13).
+The 3.0 run labelled twelve models' MLP neurons, OV neurons and heads for $427 at batch prices, thinking off
+(Qwen3-8B: 44,244 requests of 10 MLP neurons, $34), checked blind by ``checks/relabel_check.py`` and ``check`` (findings
+§13).
 
-**Attention neurons** (``--side attn``, a model with gated attention: Qwen3.5; findings §31): the card per channel
+**OV neurons** (``--side ov``, a model with gated attention: Qwen3.5; findings §31): the card per channel
 shows the channel's gate read once (it is the same for both poles), then for each pole its value read (both value reads
-from the motor band: ``arch.attn_reads``, rated blind as the neurons' plans were, §31), its write read (as a neuron's),
-the tokens both sides share and its first 5 top contexts, with the token the channel read most marked. A pole on a
-Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its value read, as a neuron's shadow
-loses its input read. Labels: ``fires`` and ``writes``, as a neuron pole's, into ``attn_neurons/labels``. The prompt is
-``scripts/prompts/attn_neurons.md`` with the model's worked examples.
+from the motor band: ``arch.ov_reads``, rated blind as the MLP neurons' plans were, §31), its write read (as an MLP
+neuron's), the tokens both sides share and its first 5 top contexts, with the token the channel read most marked. A
+pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its value read, as an MLP
+neuron's shadow loses its input read. Labels: ``fires``, ``attends`` and ``writes``, into ``ov_neurons/labels``. The
+prompt is ``scripts/prompts/ov_neurons.md`` with the model's worked examples.
 
-**Query neurons** (``--side query``, a model with Gated DeltaNet layers: Qwen3.5, Olmo Hybrid, Olmicro): the card per
-query neuron shows, for each pole, its two columns: the key (where the slot is written: its row's S and R reads,
-``arch.query_reads``, the lag its convolution mostly looks back, what its writes become when the slot is read, and its
-first 5 top contexts) and the query (where the slot is read: the same reads, what its reads write, and its first 5 top
-contexts with the token that wrote most of what it read marked). The writes are ``query_neurons/sources``' ``write_R``,
-over the firings the card shows. Labels: ``key``, ``query`` and ``writes`` (what reading the slot writes), into
-``query_neurons/labels``. The prompt is ``scripts/prompts/query_neurons.md`` with the model's worked examples.
+**QK neurons** (``--side qk``, a model with Gated DeltaNet layers: Qwen3.5, Olmo Hybrid, Olmicro): the card per
+QK neuron shows, for each pole, its two columns: the key side (where the slot is written: its row's S and R reads,
+``arch.qk_reads``, the lag its convolution mostly looks back, what its writes become when the slot is read, and its
+first 5 top contexts) and the query side (where the slot is read: the same reads, what its reads write, and its first 5
+top contexts with the token that wrote most of what it read marked). The writes are ``qk_neurons/sources``'
+``write_R``, over the firings the card shows. Labels: ``key``, ``query`` and ``writes`` (what reading the slot writes),
+into ``qk_neurons/labels``. The prompt is ``scripts/prompts/qk_neurons.md`` with the model's worked examples.
 
 **Heads** (``--side heads``): the card per head shows its attention pattern scores, one OV read (what it copies and
 suppresses, with its copying score: through the S-lens early, the R-lens after, as its model's plan says; §10), its QK·S
 read, its exact drivers as the query and as the key, each list to 24 tokens, and its first 5 top contexts with the query
 in ``⟦ ⟧`` and the attended token in ``⟪ ⟫``; in a model with two kinds of attention layer, the heading names the
-layer's. Labels: ``fires``, ``attends`` and ``writes``. Like the neuron cards, nothing on a card summarizes the held-out
+layer's. Labels: ``fires``, ``attends`` and ``writes``. Like the neurons' cards, nothing on a card summarizes the held-out
 top firings (ranks 6-24): no token counts or tests over them, and no in-context output read. ``check`` tests the labels
 blind on ``CHECK_PER_BAND`` random heads a band:
 - **firing:** a scorer (Claude Sonnet) sees a head's ``fires`` and ``attends`` labels and 8
@@ -46,10 +48,10 @@ blind on ``CHECK_PER_BAND`` random heads a band:
   its band (chance 25%).
 
 **Experts** (``--side experts``, a sparse model's): the card per expert shows its router read (``experts/reads``'
-``router_*``, the router's margin over the experts' mean, by the plan's input side as a neuron's input read), its mean
+``router_*``, the router's margin over the experts' mean, by the plan's input side as an MLP neuron's input read), its mean
 map's OV read (``ov_*``, by the plan's head side, with its copying score and what it suppresses), its drivers of output
 and of routing (``experts/drivers``), each list to 24 tokens, and its first 5 top contexts; an expert the router never
-chooses says so and shows its weight reads alone. The plan's choices were rated on neurons and heads; an expert's card
+chooses says so and shows its weight reads alone. The plan's choices were rated on MLP neurons and heads; an expert's card
 borrows them until experts' reads are rated. Labels: ``fires``, ``routed`` and ``writes``, into ``experts/labels``.
 ``check --side experts`` tests them as the heads' are, among experts with 4 held-out firings: the firing test with
 ``fires`` and ``routed``, the writes judge with ``experts/firings``' ``out_R_z`` (what the expert's own output promotes
@@ -59,7 +61,7 @@ The prompts are ``scripts/prompts/<side>.md``, with the model's name and its wor
 (``scripts/prompts/<model>/<side>.md``, where it has them) filled in. Stages (under ``data/labels/<model>/<side>/``;
 nothing is sent to the API without an explicit stage):
 
-- ``cards``: ``cards/L<layer>.jsonl``, one card per neuron or head; ``--flipped``, only the neurons with a pole on SiLU's
+- ``cards``: ``cards/L<layer>.jsonl``, one card per neuron or head; ``--flipped``, only the MLP neurons with a pole on SiLU's
   negative lobe (``acts``' ``neg_lobe`` past a half), whose input reads turned round when those poles began to be read
   the right way (findings §7), for relabelling just those: ``shards`` lands the new labels on the table already there;
 - ``pilot``: one batch of ``--n`` random requests; measures tokens (thinking included, with ``--thinking on``) and the parse
@@ -72,12 +74,12 @@ nothing is sent to the API without an explicit stage):
 - ``status``, ``collect`` (labels to ``labels/L<layer>.jsonl``), ``retry`` (failed or unparsed
   requests: as they were the first time, card by card once a request has failed twice or the API refused it, so a
   card the API refuses costs only its own labels);
-- ``shards``: the ``labels`` table, ``neurons/labels/L<layer>.parquet``, ``heads/labels.parquet`` or
+- ``shards``: the ``labels`` table, ``<kind>_neurons/labels/L<layer>.parquet``, ``heads/labels.parquet`` or
   ``experts/labels.parquet``; a unit
   left without a label gets empty labels and NaN confidences; ``labelled_on`` names the model whose
   cards were labelled, the model itself;
 - ``inherit`` (a base model, or one of OLMo 3's checkpoints; no API): its labelled sibling's labels tables row for row,
-  ``labelled_on`` the sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's neurons track the
+  ``labelled_on`` the sibling (post-training keeps the units and how they fire: Qwen3-1.7B-Base's MLP neurons track the
   1.7B's at r 0.81-0.98 by layer, where a pruned model's track its parent's at 0.2-0.4, so the pruned models are
   labelled on their own cards);
 - ``check`` (``--side heads`` or ``experts``): the blind check, into
@@ -106,7 +108,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
-from neuron_lens import arch, attn_neurons, query_neurons
+from neuron_lens import arch, ov_neurons, qk_neurons
 from neuron_lens.catalog import (  # noqa: F401  (SILENT: the checks read it through this module)
     HELD_OUT,
     MODEL,
@@ -132,16 +134,16 @@ from neuron_lens.paths import DATA, ROOT, SUMMARY
 
 NAME = arch.stem(MODEL)
 LAYERS = arch.text_config(MODEL).num_hidden_layers
-FOLDER = {"neurons": "neurons", "heads": "heads", "attn": "attn_neurons", "query": "query_neurons", "experts": "experts"}  # a side's folder in labels/ and prompts/
+FOLDER = {"mlp": "mlp_neurons", "heads": "heads", "ov": "ov_neurons", "qk": "qk_neurons", "experts": "experts"}  # a side's folder in labels/ and prompts/
 OUT = {side: DATA / "labels" / NAME / d for side, d in FOLDER.items()}
 TEMPLATE = {side: ROOT / "scripts" / "prompts" / f"{d}.md" for side, d in FOLDER.items()}  # shared by every model
 PROMPT = {side: ROOT / "scripts" / "prompts" / NAME / f"{d}.md" for side, d in FOLDER.items()}  # the model's own
-SITE = {"neurons": "mlp", "attn": "attn", "query": "query"}  # the sides whose units have poles, and their catalog site
+SITE = {"mlp": "mlp", "ov": "ov", "qk": "qk"}  # the sides whose units have poles, and their catalog site
 LABELLER, SCORER = "claude-haiku-5-5", "claude-sonnet-5-5"
 PRICE = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}  # $/MTok, Haiku's batch prices
-PER_REQUEST = {"neurons": 10, "heads": 8, "attn": 10, "query": 5, "experts": 8}  # cards per request
-FIELDS = {"neurons": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "attn": ("fires", "attends", "writes"),
-          "query": ("key", "query", "writes"),
+PER_REQUEST = {"mlp": 10, "heads": 8, "ov": 10, "qk": 5, "experts": 8}  # cards per request
+FIELDS = {"mlp": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "ov": ("fires", "attends", "writes"),
+          "qk": ("key", "query", "writes"),
           "experts": ("fires", "routed", "writes")}
 KEYS = {"heads": ("layer", "head"), "experts": ("layer", "expert")}  # a unit's key, on the sides without poles
 MAX_TOKENS = 12000
@@ -149,7 +151,7 @@ MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,00
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
 HUB = 0.03  # a raw read's token in this share of the layer's top 64s is a hub (§7)
 SHOW = 24  # tokens a read shows: rank tiers 1-8 ‖ 9-24
-THROUGH = 0.1  # a query neuron an attention neuron's read goes through, on its card, at this mean share or more (a
+THROUGH = 0.1  # a QK neuron an OV neuron's read goes through, on its card, at this mean share or more (a
 # negative share pushed against the firing)
 READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z": "in·R z",
         "write_S": "out·S", "write_S_z": "out·S z", "write_R": "out·R", "write_R_z": "out·R z",
@@ -160,11 +162,11 @@ READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z":
 # a confidence and the separators around it, for a line whose fields aren't all tab-separated ("label, 0.4", "label | 0.5")
 CONF = re.compile(r"\s*(?:\t|\||,)\s*((?:0|1)?\.\d+|[01])\s*(?:\t|\||$)\s*")
 KIND_ = r"(?: \([^)]*\))?"  # the layer's kind, which a card's heading names where a model mixes kinds
-ID = {  # a unit's id, as the prompt asks (L12 n345 −) or in the card header's words (layer 12, neuron 345 (kind) −)
-    "neurons": re.compile(rf"^(?:L|layer )(\d+),? ?(?:n|neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+ID = {  # a unit's id, as the prompt asks (L12 mlp345 −) or in the card header's words (layer 12, MLP neuron 345 (kind) −)
+    "mlp": re.compile(rf"^(?:L|layer )(\d+),? ?(?:mlp|MLP neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "heads": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[hH]|(?:attention )?head )(\d+){KIND_}(?:\s.*)?$"),
-    "attn": re.compile(rf"^(?:L|layer )(\d+),? ?(?:a|attention neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
-    "query": re.compile(rf"^(?:L|layer )(\d+),? ?(?:q|query neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+    "ov": re.compile(rf"^(?:L|layer )(\d+),? ?(?:ov|OV neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+    "qk": re.compile(rf"^(?:L|layer )(\d+),? ?(?:qk|QK neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
 
@@ -179,8 +181,8 @@ def fielded(fields: tuple) -> re.Pattern:
 FIELDED = {side: fielded(f) for side, f in FIELDS.items()}
 LEAD = re.compile(r"^(?:(?:fires|writes|attends|routed|key|query):\s*)?(?:(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|"
                   r"(?:is )?routed (?:for|to|on))(?::\s*|\s+))?", re.IGNORECASE)
-# The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for a neuron's input and
-# write sides and a head's OV read. A card shows one read a side: the one raters found most coherent at that depth,
+# The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for an MLP neuron's input
+# and write sides and a head's OV read. A card shows one read a side: the one raters found most coherent at that depth,
 # blind to the lens (``checks/depth_reads.py``, two raters a model, 8-16 layers, findings §8); the write read is the
 # R-lens's everywhere, which also predicts steering (§3, §19). A gated head's (Qwen3.5) weight reads average its gate
 # out and name what it does at its firings barely above chance at every depth (§31): its card shows OV·R throughout.
@@ -210,7 +212,7 @@ def at_depth(side: str, layer: int) -> str:
     return next(read for last, read in PLAN[side] if layer <= last)
 
 
-# An expert's card reads its router as a neuron's input is read and its mean map as a head's OV map, by the same depths
+# An expert's card reads its router as an MLP neuron's input is read and its mean map as a head's OV map, by the same depths
 # (``arch.PLANS``), until experts' reads get a rating of their own.
 ROUTER = {"read_S": "router_S", "read_S_z": "router_S_z", "read_R": "router_R", "read_R_z": "router_R_z"}
 
@@ -301,16 +303,16 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
 
     reads = [at_depth("in", layer), at_depth("out", layer)]
     t = load_layer(layer)
-    f = t.num_rows // 2  # rows: the + poles of neurons 0..f-1, then the − poles
+    f = t.num_rows // 2  # rows: the + poles of MLP neurons 0..f-1, then the − poles
     hub = hubs(t, reads)
     rows = t.select(["act_top", "contexts"] + [b + "_ids" for b in reads]).to_pylist()
     lobe = t.column("neg_lobe").to_pylist()
     quiet = silent_floor(t.column("act_top").to_pylist(), layer)
-    with open(OUT["neurons"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
+    with open(OUT["mlp"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             if flipped and lobe[n] <= 0.5 and lobe[f + n] <= 0.5:
                 continue
-            lines = [f"## layer {layer}, neuron {n}"]
+            lines = [f"## layer {layer}, MLP neuron {n}"]
             for pole, r, partner, on_lobe in ((1, rows[n], rows[f + n], lobe[n]), (-1, rows[f + n], rows[n], lobe[f + n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 # a faint shadow of the other pole (§7): its input read would name what that pole fires on
@@ -325,14 +327,14 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
     return layer
 
 
-def cards_attn_layer(layer: int) -> int:
-    """A layer's attention-neuron cards: per channel, its gate read once (it is shared by both poles: what it fires on),
+def cards_ov_layer(layer: int) -> int:
+    """A layer's OV neuron cards: per channel, its gate read once (it is shared by both poles: what it fires on),
     then per pole its value read (two from the motor band: what it attends to), its write read, the tokens both sides
-    share and the top contexts, as a neuron's card; the reads are the plan's at this depth (``arch.attn_reads``). On a
-    DeltaNet layer whose query neurons have labels, a pole's card lists the query neurons its read goes through
-    (``driven_query_*``, over the firings its contexts show, so the card stays leak-free) with their key and query
+    share and the top contexts, as an MLP neuron's card; the reads are the plan's at this depth (``arch.ov_reads``). On
+    a DeltaNet layer whose QK neurons have labels, a pole's card lists the QK neurons its read goes through
+    (``driven_qk_*``, over the firings its contexts show, so the card stays leak-free) with their key and query
     labels. A pole on the DeltaNet gate's negative lobe (its ``silu``) that is a faint shadow of its partner loses its
-    value read, as a neuron's shadow loses its input read."""
+    value read, as an MLP neuron's shadow loses its input read."""
     tok = tokenizer()
     cache = {}
 
@@ -343,33 +345,33 @@ def cards_attn_layer(layer: int) -> int:
         return cache[i]
 
     out = at_depth("out", layer)
-    reads = arch.attn_reads(PLAN["plan"], layer)
+    reads = arch.ov_reads(PLAN["plan"], layer)
     values, gate = reads["value"], reads["gate"][0]
     used = [*values, gate, out]
-    t = load_layer(layer, site="attn")
+    t = load_layer(layer, site="ov")
     f = t.num_rows // 2
     hub = hubs(t, used)
     ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
-    qpath = neuron_table("labels", layer, site="query")
+    qpath = neuron_table("labels", layer, site="qk")
     qlab = {(r["neuron"], r["pole"]): r for r in pq.read_table(qpath, columns=["neuron", "pole", "key", "query"]).to_pylist()} \
-        if "driven_query_neuron" in t.column_names and qpath.exists() else {}
-    through = [f"driven_query_{x}" for x in ("neuron", "pole", "share")] if qlab else []
+        if "driven_qk_neuron" in t.column_names and qpath.exists() else {}
+    through = [f"driven_qk_{x}" for x in ("neuron", "pole", "share")] if qlab else []
     rows = t.select(["act_top", "neg_lobe", ctx] + [b + "_ids" for b in used] + through).to_pylist()
     kind = kinds()[layer]
-    quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="attn")
+    quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="ov")
 
-    def read_through(r: dict) -> list[str]:  # the query neurons its read goes through, with their labels
-        got = [f"q{n} {'+' if p > 0 else '−'} ({s:.0%}): key “{qlab[n, p]['key']}”, query “{qlab[n, p]['query']}”"
+    def read_through(r: dict) -> list[str]:  # the QK neurons its read goes through, with their labels
+        got = [f"qk{n} {'+' if p > 0 else '−'} ({s:.0%}): key “{qlab[n, p]['key']}”, query “{qlab[n, p]['query']}”"
                for n, p, s in zip(*(r[x] for x in through)) if n >= 0 and s >= THROUGH and (n, p) in qlab]
         return ["reads its memory through: " + "; ".join(got[:3])] if got else []
-    with open(OUT["attn"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
+    with open(OUT["ov"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0 = rows[n]
             toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
             stems = lambda r, b: {stem(x) for x in toks(r, b)} - {""}
             shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
                 else "(empty: the channel's value row is zero)"
-            lines = [f"## layer {layer}, attention neuron {n}{kind}", f"{READ[gate]} (both poles): " + shown(r0, gate)]
+            lines = [f"## layer {layer}, OV neuron {n}{kind}", f"{READ[gate]} (both poles): " + shown(r0, gate)]
             for pole, r, partner in ((1, rows[n], rows[f + n]), (-1, rows[f + n], rows[n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
@@ -382,8 +384,8 @@ def cards_attn_layer(layer: int) -> int:
     return layer
 
 
-def cards_query_layer(layer: int) -> int:
-    """A layer's query-neuron cards: per pole its key column (the key row's reads, ``arch.query_reads``, its largest tap's
+def cards_qk_layer(layer: int) -> int:
+    """A layer's QK neuron cards: per pole its key column (the key row's reads, ``arch.qk_reads``, its largest tap's
     lag, what its writes become, its top contexts) and its query column (the same, with what its reads write and its top
     contexts marked with the token that wrote most of what each read took). A side under its layer's silence floor says
     so in place of its contexts."""
@@ -396,21 +398,21 @@ def cards_query_layer(layer: int) -> int:
             cache[i] = t if t.strip() else repr(t)
         return cache[i]
 
-    reads = arch.query_reads(PLAN["plan"], layer)
+    reads = arch.qk_reads(PLAN["plan"], layer)
     used = [*reads["k"], *reads["q"], "k_write_R", "q_write_R"]
-    t = load_layer(layer, site="query")
+    t = load_layer(layer, site="qk")
     f = t.num_rows // 2
     hub = hubs(t, used)
     ctx = {"k": "k_contexts", "q": "q_src_contexts"}
     rows = t.select(["k_act_top", "q_act_top", "k_lag", "q_lag", *ctx.values()] + [b + "_ids" for b in used]).to_pylist()
-    quiet = {s: silent_floor(t.column(f"{s}_act_top").to_pylist(), layer, site="query") for s in "kq"}
+    quiet = {s: silent_floor(t.column(f"{s}_act_top").to_pylist(), layer, site="qk") for s in "kq"}
     what = {"k": "key, where the slot is written", "q": "query, where the slot is read"}
     toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
     shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
         else "(empty)"
-    with open(OUT["query"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
+    with open(OUT["qk"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
-            lines = [f"## layer {layer}, query neuron {n}"]
+            lines = [f"## layer {layer}, QK neuron {n}"]
             for pole, r in ((1, rows[n]), (-1, rows[f + n])):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 for s in "kq":
@@ -424,7 +426,7 @@ def cards_query_layer(layer: int) -> int:
 
 def unit_layers(side: str) -> list[int]:
     """The layers a side with poles has units in."""
-    return {"neurons": list(range(LAYERS)), "attn": attn_neurons.layers(MODEL), "query": query_neurons.layers(MODEL)}[side]
+    return {"mlp": list(range(LAYERS)), "ov": ov_neurons.layers(MODEL), "qk": qk_neurons.layers(MODEL)}[side]
 
 
 def head_cards() -> None:
@@ -468,7 +470,7 @@ def head_cards() -> None:
 
 
 def expert_cards() -> None:
-    """A sparse model's expert cards: its router read (as a neuron's input read at its depth), its mean map's OV read
+    """A sparse model's expert cards: its router read (as an MLP neuron's input read at its depth), its mean map's OV read
     (as a head's), its drivers of output and of routing, and its first top contexts."""
     tok = tokenizer()
     cache = {}
@@ -514,7 +516,7 @@ def cards(args) -> None:
         expert_cards()
         return
     (OUT[args.side] / "cards").mkdir(parents=True, exist_ok=True)
-    work = {"neurons": partial(cards_layer, flipped=args.flipped), "attn": cards_attn_layer, "query": cards_query_layer}[args.side]
+    work = {"mlp": partial(cards_layer, flipped=args.flipped), "ov": cards_ov_layer, "qk": cards_qk_layer}[args.side]
     layers = unit_layers(args.side)
     with Pool(args.workers) as pool:
         for layer in pool.imap_unordered(work, layers):
@@ -567,9 +569,9 @@ def part_of(allc: dict, cid: str) -> list:
 def request(side: str, cid: str, part: list, system: str, thinking: str) -> dict:
     extra = {} if thinking == "on" else {"thinking": {"type": "disabled"}}  # allowed at effort high or below
     n = len(part)
-    what = {"neurons": f"{n} neuron{'s' * (n > 1)}, {2 * n} poles", "heads": f"{n} head{'s' * (n > 1)}",
-            "attn": f"{n} attention neuron{'s' * (n > 1)}, {2 * n} poles",
-            "query": f"{n} query neuron{'s' * (n > 1)}, {2 * n} poles", "experts": f"{n} expert{'s' * (n > 1)}"}[side]
+    what = {"mlp": f"{n} MLP neuron{'s' * (n > 1)}, {2 * n} poles", "heads": f"{n} head{'s' * (n > 1)}",
+            "ov": f"{n} OV neuron{'s' * (n > 1)}, {2 * n} poles",
+            "qk": f"{n} QK neuron{'s' * (n > 1)}, {2 * n} poles", "experts": f"{n} expert{'s' * (n > 1)}"}[side]
     return {"custom_id": cid, "params": {
         "model": LABELLER, "max_tokens": MAX_TOKENS, "output_config": {"effort": "low"}, **extra,
         "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
@@ -848,7 +850,7 @@ def units(path: Path, keys) -> pa.Table:
 
 def inherit(args) -> None:
     """A model's labels tables, its labelled sibling's row for row: post-training keeps every neuron's and head's index,
-    and a neuron's activations track its sibling's (Pearson r by layer, median over neurons: 0.81-0.98 for Qwen3's 1.7B
+    and an MLP neuron's activations track its sibling's (Pearson r by layer, median over neurons: 0.81-0.98 for Qwen3's 1.7B
     and 8B bases, 0.90-0.98 for Qwen3.5's 2B base, 0.56-0.93 for OLMo 3's base against its Instruct, 0.75-0.98 for the
     Think line's checkpoints and 0.96-1.00 for the Instruct line's: findings §32), so the sibling's labels describe it.
     Olmo Hybrid's checkpoints take its Instruct DPO's unmeasured, on OLMo 3's and Qwen3.5's numbers.
@@ -1072,15 +1074,16 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("cards", "pilot", "submit", "status", "collect", "retry", "shards", "inherit", "check"))
     ap.add_argument("--summary-only", action="store_true", help="check: re-summarize the saved check, no batch")
-    ap.add_argument("--side", choices=tuple(FOLDER), default="neurons")
+    ap.add_argument("--side", choices=tuple(FOLDER), default="mlp")
     ap.add_argument("--thinking", choices=("on", "off"), default="off")
     ap.add_argument("--n", type=int, default=60, help="pilot requests")
     ap.add_argument("--cap", type=float, default=90.0, help="most the projected full run may cost, dollars")
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--flipped", action="store_true", help="cards: only the neurons with a pole on SiLU's negative lobe")
+    ap.add_argument("--flipped", action="store_true", help="cards: only the MLP neurons with a pole on SiLU's negative lobe")
     args = ap.parse_args()
     if args.what == "check" and args.side not in CHECKED:
-        raise SystemExit("check tests --side heads or --side experts (the neurons' labels: scripts/checks/relabel_check.py)")
+        raise SystemExit("check tests --side heads or --side experts (the MLP and OV neurons' labels: "
+                         "scripts/checks/relabel_check.py)")
     OUT[args.side].mkdir(parents=True, exist_ok=True)
     {"cards": cards, "pilot": pilot, "submit": submit, "status": status, "collect": collect,
      "retry": retry, "shards": shards, "inherit": inherit, "check": check}[args.what](args)

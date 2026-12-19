@@ -6,7 +6,7 @@ Drawn by `scripts/11_figures.py`. Figures 1-16 are Qwen/Qwen3-8B's: 1 and 2 are 
 
 ![What attention heads and MLP neurons do](01_anatomy.png)
 
-One layer acting on five positions of "she heard the owl and". At "and", an attention head's QK circuit weighs the earlier positions (arc widths) and its OV circuit copies what it reads from "she" into the current position. In the MLP, the same neuron sits at every position; it reads the stream along one direction, its activation `silu(gate)·up` takes either sign (the `+` and `−` poles), and it adds its write `W_down[:, n]`, scaled by that activation, back to the stream. Here it fires only at "owl" (L8 n344 +, which writes owl, nocturnal and bedtime words). Below each unit: what the catalog records for every head and every neuron pole.
+One layer acting on five positions of "she heard the owl and". At "and", an attention head's QK circuit weighs the earlier positions (arc widths) and its OV circuit copies what it reads from "she" into the current position. In the MLP, the same neuron sits at every position; it reads the stream along one direction, its activation `silu(gate)·up` takes either sign (the `+` and `−` poles), and it adds its write `W_down[:, n]`, scaled by that activation, back to the stream. Here it fires only at "owl" (L8 mlp344 +, which writes owl, nocturnal and bedtime words). Below each unit: what the catalog records for every head and every neuron pole.
 
 ## 2. The lenses: reading a neuron forward to the output and back to the input
 

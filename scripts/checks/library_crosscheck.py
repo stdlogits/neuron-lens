@@ -71,7 +71,7 @@ def coverage(lib: dict) -> tuple[list[str], dict]:
     share from each layer's base rate."""
     caught = {(r[0], r[1], r[2]) for r in lib["rows"]}  # (layer, neuron, sign) of every published row
     per = []  # (poles, poles caught, write-legible, write-legible caught) per layer
-    q = torch.load(UNITS, weights_only=False)["neurons"]["q"]["write_R"]  # [L, 2f], the catalog's row order
+    q = torch.load(UNITS, weights_only=False)["mlp"]["q"]["write_R"]  # [L, 2f], the catalog's row order
     for layer in range(36):
         t = pq.read_table(neuron_table("reads", layer), columns=["neuron", "pole"]).to_pydict()
         hit = torch.tensor([(layer, n, s) in caught for n, s in zip(t["neuron"], t["pole"])])

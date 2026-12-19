@@ -1,6 +1,6 @@
 {
  "model": "allenai/Olmo-3-7B-Instruct",
- "side": "neurons",
+ "side": "mlp",
  "batch": "msgbatch_011HPV9QxiAHynPmuRU4yGuX",
  "scorer": "claude-sonnet-5-5",
  "poles_from": "all",

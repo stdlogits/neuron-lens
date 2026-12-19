@@ -160,7 +160,7 @@ def main():
         report["poles"].append({"layer": L, "neuron": n, "rank_other": r_other[i], "rank_train": r_train[i],
                                 "top_categories": top_cat, "top_clip_category": kept_cat[top_clip],
                                 "synth_activation_over_top_real": synth_vs_real})
-        print(f"L{L} n{n}: own-clip rank {r_other[i]:.2f} (other prompt); top real categories {', '.join(top_cat)}; "
+        print(f"L{L} mlp{n}: own-clip rank {r_other[i]:.2f} (other prompt); top real categories {', '.join(top_cat)}; "
               f"synthesised fires {synth_vs_real:.1f}x its top real clip", flush=True)
     for h in hooks:
         h.remove()

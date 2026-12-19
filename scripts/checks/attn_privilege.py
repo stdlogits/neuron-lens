@@ -3,7 +3,7 @@ output projection's input (the heads' outputs side by side, a gate applied) in t
 after a random rotation within each head. An ungated head's value space has no preferred basis (``W_V → A W_V``,
 ``W_O → W_O A⁻¹`` leaves it unchanged), so its channels should sit at the rotation's level; an elementwise gate
 leaves only permutations and per-channel scales, which is what makes a gated attention's channels units
-(``neuron_lens.attn_neurons``).
+(``neuron_lens.ov_neurons``).
 
 - ``out``: the output projection's input (gated attention: after the gate; a Gated DeltaNet: after its output norm and
   ``silu(z)``);
@@ -26,7 +26,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import anatomy, arch, attn_neurons
+from neuron_lens import anatomy, arch, ov_neurons
 from neuron_lens.catalog import MODEL
 from neuron_lens.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
@@ -115,8 +115,8 @@ def main() -> None:
         if attention_gate:
             stats[l, "pre"] = Moments(lay.q_heads, lay.head_dim, gen)
             gates[l] = Gate(lay.q_heads, lay.head_dim)
-            hooks.append(attn_neurons.gate_module(layer, lay).register_forward_hook(
-                lambda m, a, out, l=l, lay=lay: pending.__setitem__(l, attn_neurons.gate_of(out, lay)[0, SKIP:].float())))
+            hooks.append(ov_neurons.gate_module(layer, lay).register_forward_hook(
+                lambda m, a, out, l=l, lay=lay: pending.__setitem__(l, ov_neurons.gate_of(out, lay)[0, SKIP:].float())))
 
         def pre_out(m, a, l=l, gated=attention_gate):
             z = a[0][0, SKIP:].float()

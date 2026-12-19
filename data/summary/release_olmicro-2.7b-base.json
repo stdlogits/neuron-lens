@@ -2,133 +2,133 @@
  "model": "allenai/olmicro-2.7b-base",
  "dir": "olmicro-2.7b-base",
  "layers": 30,
- "neurons": 12288,
+ "mlp_neurons": 12288,
  "heads": 16,
  "configs": [
   [
-   "olmicro-2.7b-base-neurons-acts",
-   "olmicro-2.7b-base/neurons/acts/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-acts",
+   "olmicro-2.7b-base/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    737280
   ],
   [
-   "olmicro-2.7b-base-neurons-drivers",
-   "olmicro-2.7b-base/neurons/drivers/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-drivers",
+   "olmicro-2.7b-base/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    737280
   ],
   [
-   "olmicro-2.7b-base-neurons-reads",
-   "olmicro-2.7b-base/neurons/reads/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-reads",
+   "olmicro-2.7b-base/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    737280
   ],
   [
-   "olmicro-2.7b-base-neurons-labels",
-   "olmicro-2.7b-base/neurons/labels/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-labels",
+   "olmicro-2.7b-base/mlp_neurons/labels/*.parquet",
    "every pole's labels, by Claude Haiku 5.5",
    737280
   ],
   [
-   "olmicro-2.7b-base-neurons-edges",
-   "olmicro-2.7b-base/neurons/edges/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-edges",
+   "olmicro-2.7b-base/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    737280
   ],
   [
-   "olmicro-2.7b-base-neurons-firings",
-   "olmicro-2.7b-base/neurons/firings/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-firings",
+   "olmicro-2.7b-base/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    737280
   ],
   [
-   "olmicro-2.7b-base-neurons-sources",
-   "olmicro-2.7b-base/neurons/sources/*.parquet",
+   "olmicro-2.7b-base-mlp-neurons-sources",
+   "olmicro-2.7b-base/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    712704
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-acts",
-   "olmicro-2.7b-base/attn_neurons/acts/*.parquet",
-   "every attention neuron pole's activation statistics, gate and top firings",
+   "olmicro-2.7b-base-ov-neurons-acts",
+   "olmicro-2.7b-base/ov_neurons/acts/*.parquet",
+   "every OV neuron pole's activation statistics, gate and top firings",
    221184
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-drivers",
-   "olmicro-2.7b-base/attn_neurons/drivers/*.parquet",
-   "every attention neuron pole's 64 token drivers in real contexts",
+   "olmicro-2.7b-base-ov-neurons-drivers",
+   "olmicro-2.7b-base/ov_neurons/drivers/*.parquet",
+   "every OV neuron pole's 64 token drivers in real contexts",
    221184
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-reads",
-   "olmicro-2.7b-base/attn_neurons/reads/*.parquet",
-   "every attention neuron pole's value, gate and write read through both lenses",
+   "olmicro-2.7b-base-ov-neurons-reads",
+   "olmicro-2.7b-base/ov_neurons/reads/*.parquet",
+   "every OV neuron pole's value, gate and write read through both lenses",
    221184
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-firings",
-   "olmicro-2.7b-base/attn_neurons/firings/*.parquet",
-   "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
+   "olmicro-2.7b-base-ov-neurons-firings",
+   "olmicro-2.7b-base/ov_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes and what the model predicts at every OV neuron pole's top firings",
    221184
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-sources",
-   "olmicro-2.7b-base/attn_neurons/sources/*.parquet",
-   "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
+   "olmicro-2.7b-base-ov-neurons-sources",
+   "olmicro-2.7b-base/ov_neurons/sources/*.parquet",
+   "what drives every OV neuron pole's value and gate when it fires, and the poles that fire with it",
    221184
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-edges",
-   "olmicro-2.7b-base/attn_neurons/edges/*.parquet",
-   "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
+   "olmicro-2.7b-base-ov-neurons-edges",
+   "olmicro-2.7b-base/ov_neurons/edges/*.parquet",
+   "every OV neuron pole's strongest direct weight edges into its value and gate and out of its write",
    221184
   ],
   [
-   "olmicro-2.7b-base-attn-neurons-labels",
-   "olmicro-2.7b-base/attn_neurons/labels/*.parquet",
-   "every attention neuron pole's labels, by Claude Haiku 5.5",
+   "olmicro-2.7b-base-ov-neurons-labels",
+   "olmicro-2.7b-base/ov_neurons/labels/*.parquet",
+   "every OV neuron pole's labels, by Claude Haiku 5.5",
    221184
   ],
   [
-   "olmicro-2.7b-base-query-neurons-acts",
-   "olmicro-2.7b-base/query_neurons/acts/*.parquet",
-   "every query neuron pole's key and query activation statistics and top firings",
+   "olmicro-2.7b-base-qk-neurons-acts",
+   "olmicro-2.7b-base/qk_neurons/acts/*.parquet",
+   "every QK neuron pole's key and query activation statistics and top firings",
    98304
   ],
   [
-   "olmicro-2.7b-base-query-neurons-drivers",
-   "olmicro-2.7b-base/query_neurons/drivers/*.parquet",
-   "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
+   "olmicro-2.7b-base-qk-neurons-drivers",
+   "olmicro-2.7b-base/qk_neurons/drivers/*.parquet",
+   "every QK neuron pole's 64 token drivers of its key and of its query, in real contexts",
    98304
   ],
   [
-   "olmicro-2.7b-base-query-neurons-reads",
-   "olmicro-2.7b-base/query_neurons/reads/*.parquet",
-   "every query neuron pole's key and query rows read through both lenses",
+   "olmicro-2.7b-base-qk-neurons-reads",
+   "olmicro-2.7b-base/qk_neurons/reads/*.parquet",
+   "every QK neuron pole's key and query rows read through both lenses",
    98304
   ],
   [
-   "olmicro-2.7b-base-query-neurons-firings",
-   "olmicro-2.7b-base/query_neurons/firings/*.parquet",
-   "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
+   "olmicro-2.7b-base-qk-neurons-firings",
+   "olmicro-2.7b-base/qk_neurons/firings/*.parquet",
+   "what the residual holds, what the slot's reads write and what the model predicts at every QK neuron pole's top key and query firings",
    98304
   ],
   [
-   "olmicro-2.7b-base-query-neurons-sources",
-   "olmicro-2.7b-base/query_neurons/sources/*.parquet",
-   "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
+   "olmicro-2.7b-base-qk-neurons-sources",
+   "olmicro-2.7b-base/qk_neurons/sources/*.parquet",
+   "what drives every QK neuron pole's key and query when they fire, what each read retrieves and from where, and the OV neurons it feeds",
    98304
   ],
   [
-   "olmicro-2.7b-base-query-neurons-edges",
-   "olmicro-2.7b-base/query_neurons/edges/*.parquet",
-   "every query neuron pole's strongest direct weight edges into its key and its query",
+   "olmicro-2.7b-base-qk-neurons-edges",
+   "olmicro-2.7b-base/qk_neurons/edges/*.parquet",
+   "every QK neuron pole's strongest direct weight edges into its key and its query",
    98304
   ],
   [
-   "olmicro-2.7b-base-query-neurons-labels",
-   "olmicro-2.7b-base/query_neurons/labels/*.parquet",
-   "every query neuron pole's labels, by Claude Haiku 5.5",
+   "olmicro-2.7b-base-qk-neurons-labels",
+   "olmicro-2.7b-base/qk_neurons/labels/*.parquet",
+   "every QK neuron pole's labels, by Claude Haiku 5.5",
    98304
   ],
   [

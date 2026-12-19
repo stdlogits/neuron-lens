@@ -33,7 +33,7 @@ the pole's typical activation added at positions 16+ of 16 neutral DCLM document
 log-probs) against its mean first-order effect, its mean removed effect and its lens read. The
 controls (``… ctrl``) score each pole's steering against the next random pole of its layer's values.
 
-The lens read is §3's: ``W_U (γ ⊙ norm(J_L w))`` for the pole's write ``±w`` (``neurons.directions``),
+The lens read is §3's: ``W_U (γ ⊙ norm(J_L w))`` for the pole's write ``±w`` (``mlp_neurons.directions``),
 ``J_L`` the R-lens of record's ``out`` target (``arch.fits``: the local fit, else the released lens;
 the logit lens at the last layer). Layer and band values are medians over the scored poles.
 
@@ -63,7 +63,7 @@ from transformers import AutoModelForCausalLM
 from causal_lens import CAUSAL, random_neurons
 from neuron_lens import arch
 from neuron_lens.catalog import MODEL, column, documents, kept, neuron_table
-from neuron_lens.neurons import directions
+from neuron_lens.mlp_neurons import directions
 from neuron_lens.paths import SUMMARY
 from neuron_lens.readout import rms_norm_columns, transport
 from neuron_lens.stats import pearson

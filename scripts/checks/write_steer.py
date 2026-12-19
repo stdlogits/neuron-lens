@@ -84,7 +84,7 @@ def main():
         reads[kind] = keep[logits.topk(args.top, dim=1).indices.cpu()]  # vocabulary ids
     overlap = np.mean([len(set(reads["R"][i].tolist()) & set(reads["logit"][i].tolist())) / args.top for i in range(P)])
     print(f"reads done: R vs logit-lens top-{args.top} overlap {overlap:.2f}", flush=True)
-    samples = {f"L{L}.n{n}{'+' if s > 0 else '-'}": [tok.decode([int(t)]) for t in reads["R"][i][:8]]
+    samples = {f"L{L}.mlp{n}{'+' if s > 0 else '-'}": [tok.decode([int(t)]) for t in reads["R"][i][:8]]
                for i, (L, n, s) in enumerate(poles[::16])}
 
     # Contexts.

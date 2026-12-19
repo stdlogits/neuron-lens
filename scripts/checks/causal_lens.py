@@ -1,6 +1,6 @@
-"""Causal checks of write-side lens reads: does a lens predict what a neuron's pole does?
+"""Causal checks of write-side lens reads: does a lens predict what an MLP neuron's pole does?
 
-``measure`` (GPU) runs, for a sample of neurons per layer and both poles, with no lens:
+``measure`` (GPU) runs, for a sample of MLP neurons per layer and both poles, with no lens:
 
 - **steering:** ``s·α·W_down[:, n]`` added to layer ``L``'s MLP output at every valid position
   (``[16, T)``, as the lenses) of neutral contexts (the first full-length documents of the DCLM
@@ -312,7 +312,7 @@ def overlap(a: torch.Tensor, b: torch.Tensor, k: int = 10) -> torch.Tensor:
 def score(args) -> None:
     from neuron_lens.lenses import load_lens
     from neuron_lens.readout import rms_norm_columns, transport
-    from neuron_lens.neurons import directions
+    from neuron_lens.mlp_neurons import directions
     from neuron_lens.weights import tensors
 
     saved = torch.load(CAUSAL / f"{arch.stem(args.model)}-causal.pt", weights_only=False)
@@ -402,7 +402,7 @@ def score(args) -> None:
         for s in specs:
             a, b = named_r.get((pole, "steer 4x", s)), named_r.get((pole, "ablate win", s))
             cells.append(f"{s} {a[0]:.2f} ({a[1]:.1f})" + (f" | {b[0]:.2f} ({b[1]:.1f})" if b else " | —"))
-        lines.append(f"  L{l} n{n} {'+' if sign > 0 else '−'} [{named[pole]}]  " + "   ".join(cells))
+        lines.append(f"  L{l} mlp{n} {'+' if sign > 0 else '−'} [{named[pole]}]  " + "   ".join(cells))
     text = "\n".join(lines)
     print(text)
     stem = f"causal_lens_{args.tag + '_' if args.tag else ''}{arch.stem(args.model)}"

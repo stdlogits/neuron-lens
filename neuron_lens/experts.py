@@ -2,7 +2,7 @@
 stages (``06``, ``07``, ``17``) collect them, and their rows and writes, without the dense matrices a stage would build
 for a dense MLP.
 
-A sparse layer's neurons are its experts' side by side, then its shared expert's (``neurons.n_neurons``): neuron
+A sparse layer's neurons are its experts' side by side, then its shared expert's (``mlp_neurons.n_neurons``): neuron
 ``e · I + i`` is neuron ``i`` of expert ``e`` (``I`` an expert's width), ``E · I + j`` the shared expert's ``j``. A neuron's
 activation is the coefficient of its write in the MLP's output, so that the output is ``Σ_n a_n w_n``, as for a dense
 MLP's neurons:
@@ -196,10 +196,10 @@ def sparse(layer) -> bool:
 
 
 def width(model_id: str) -> int:
-    """The MLP neurons a layer has, the same at every layer (``neurons.n_neurons``); the catalog's pole ids
+    """The MLP neurons a layer has, the same at every layer (``mlp_neurons.n_neurons``); the catalog's pole ids
     (``layer · P·f + row``) need that, and a model whose layers differ (dense layers between sparse ones) is refused."""
     from neuron_lens.arch import text_config
-    from neuron_lens.neurons import n_neurons
+    from neuron_lens.mlp_neurons import n_neurons
     f = {n_neurons(model_id, l) for l in range(text_config(model_id).num_hidden_layers)}
     if len(f) != 1:
         raise NotImplementedError(f"{model_id}: layers of {sorted(f)} neurons; the catalog needs one width")

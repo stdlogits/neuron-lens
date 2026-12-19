@@ -68,9 +68,9 @@ THIRDS = ((0, 11), (12, 23), (24, 35))
 
 
 def parse(pid: str) -> tuple[int, int, int]:
-    """``"L8 n344 +"`` (``lens_blind.pole_id``) as ``(8, 344, 1)``."""
+    """``"L8 mlp344 +"`` (``lens_blind.pole_id``) as ``(8, 344, 1)``."""
     l, n, s = pid.split()
-    return int(l[1:]), int(n[1:]), 1 if s == "+" else -1
+    return int(l[1:]), int(n.removeprefix("mlp")), 1 if s == "+" else -1
 
 
 def make(args) -> None:

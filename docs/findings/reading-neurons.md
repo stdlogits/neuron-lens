@@ -1,8 +1,8 @@
-# Reading a neuron from its weights
+# Reading an MLP neuron from its weights
 
 One of the [findings](README.md), whose index lists every section by number and defines the terms used here.
 
-Whether a lens read says what a neuron does: the write side against steering and firings (§3-§6), the input side
+Whether a lens read says what an MLP neuron does: the write side against steering and firings (§3-§6), the input side
 against the tokens that drive it (§7), and which read to trust at each depth (§8).
 
 ### §3. A write's lens read predicts what steering it does
@@ -37,7 +37,7 @@ random neuron's read from the same layer. Medians over the random picks (64 pole
   steering effect (r past 0.20, the 99th percentile of mismatched pairs pooled over layers), against 0-3% of mismatched
   pairs. L1-L3 are lower (37-63% of the poles that fire pass; median r 0.09 at L1 and 0.14 at L2) because their poles
   barely fire, so their doses are tiny.
-- **Named concept poles show the R-lens's largest leads:** L8 n5315 − ("nature") at r 0.57 against 0.14 for the J-lens
+- **Named concept poles show the R-lens's largest leads:** L8 mlp5315 − ("nature") at r 0.57 against 0.14 for the J-lens
   (at 4×); steering it raises ` trees`, ` vegetation`, ` gardens` and 植物, while the J-lens reads its write as brackets.
   Named poles are otherwise no more readable than random ones.
 - **Ablation where a pole fires** (zeroing the neuron at its peak in its first 8 top documents) agrees far less before L21
@@ -125,7 +125,7 @@ same layer and sign.
 ![Writes predict the next token late; reads name the firing token early](../figures/10_side_agreement.png)
 
 - **Late poles fire on the token before a word their write promotes:** "is⟦ once⟧" → *again* (L30
-  n1034 +), "⟦arist⟧" → *-ocracy* (L28 n8868 −). Prediction rises from L20 and peaks at L28-L31, where
+  n1034 +), "⟦arist⟧" → *-ocracy* (L28 mlp8868 −). Prediction rises from L20 and peaks at L28-L31, where
   5-6% of poles have more than a third of their top firings followed by a token they promote (control
   under 0.1%).
 - **Suppression starts at L32 and overtakes prediction at L34.** This is the pattern Gurnee et al.
@@ -160,12 +160,13 @@ orthogonal to its input.
 
 **Setup** (`checks/write_parts.py`; Qwen3-8B, MPS, fp32). Weights, 512 random neurons a layer: the cosine of a neuron's
 write with its gate and up rows, and the top 12 of the R-lens read of the write, orthogonal to the read direction `â ± b̂`
-or to the whole gate-up plane (`neurons.orthogonal_write`). Census, §3's random picks, 16 neurons a layer at even layers
-L4-L34, both poles (511 live poles): the pole's write added at positions 16+ of 16 documents at 1× `act_top` (§3's
-protocol), split into the part along `â ± b̂` and the rest; and removing the same parts of real firings (8 top firings, 8
-positions after each). Blind Sonnet ratings of two token lists per pole (same concept, related but distinct, different, or
-unclear for lack of a theme), with shuffled pairs mixed in; the second rater judged the orthogonal-to-read-direction list
-and the orthogonal-to-plane list for the same poles together. Pairs, keys and ratings are in `data/summary/write_parts/`.
+or to the whole gate-up plane (`mlp_neurons.orthogonal_write`). Census, §3's random picks, 16 neurons a layer at even
+layers L4-L34, both poles (511 live poles): the pole's write added at positions 16+ of 16 documents at 1× `act_top`
+(§3's protocol), split into the part along `â ± b̂` and the rest; and removing the same parts of real firings (8 top
+firings, 8 positions after each). Blind Sonnet ratings of two token lists per pole (same concept, related but distinct,
+different, or unclear for lack of a theme), with shuffled pairs mixed in; the second rater judged the
+orthogonal-to-read-direction list and the orthogonal-to-plane list for the same poles together. Pairs, keys and ratings
+are in `data/summary/write_parts/`.
 
 | layer | `cos(w, up)` | `\|cos(w, gate)\|` | the write's top 12 kept when orthogonalized to the plane: Euclidean / in the metric |
 |---|---|---|---|
@@ -190,17 +191,17 @@ and the orthogonal-to-plane list for the same poles together. Pairs, keys and ra
   orthogonal to the plane (rater 2), 18/8/14/104 and 10/21/6/59; shuffled pairs 0/3/6/51 and 0/0/16/44. The move to a
   related concept from L22 replicates; before it the part is as often unrelated as the same concept, and rarely related.
   Removing either part of real firings is too noisy for this: 83% of those lists are unclear.
-- **Which kind of related.** Some late pairs are concept shifts (L22 n1988 +: faced, confronted → trying, navigating);
-  others are collocates of a next word (L30 n165 +: dismantle → apart). `L21 n1180 −` reads *women* and writes women, wives
+- **Which kind of related.** Some late pairs are concept shifts (L22 mlp1988 +: faced, confronted → trying, navigating);
+  others are collocates of a next word (L30 mlp165 +: dismantle → apart). `L21 mlp1180 −` reads *women* and writes women, wives
   and husbands; with what it reads removed, its write reads parenting, childbirth and family education (育儿, 生育, 家庭教育).
 - **In the residual's metric** (§29). The measurements above split the write in the raw basis, removing the parts along
   the gate and up rows themselves. The catalog's `write_orth_*` remove the rows as vectors, `s² ⊙ a` and `s² ⊙ b`
-  (`neurons.orthogonal_write`): still a write neither row reads, with a different part taken out. The cosines move by 0.02
-  at most, but the rest of the write keeps less of what the whole write's R-lens read names through L22 (the last column,
-  over every `+` pole), and the two splits agree from L26. The massive-activation coordinates, where `s²` reaches 10⁵× its
-  median, don't cause it: clipping `s²` at its 99th percentile changes the kept share by 0.02 at most. In the census,
-  `write_orth_R` passes for 29% of L28-L35's poles (§8; under the whole-model lens, 23% with this split and 25% with the
-  Euclidean one). The steering and blind ratings were not rerun with the metric's split.
+  (`mlp_neurons.orthogonal_write`): still a write neither row reads, with a different part taken out. The cosines move
+  by 0.02 at most, but the rest of the write keeps less of what the whole write's R-lens read names through L22 (the
+  last column, over every `+` pole), and the two splits agree from L26. The massive-activation coordinates, where `s²`
+  reaches 10⁵× its median, don't cause it: clipping `s²` at its 99th percentile changes the kept share by 0.02 at most.
+  In the census, `write_orth_R` passes for 29% of L28-L35's poles (§8; under the whole-model lens, 23% with this split
+  and 25% with the Euclidean one). The steering and blind ratings were not rerun with the metric's split.
 
 **How much a pole amplifies** (`parallel`, `orthogonal` in the `firings` table, `17_firings.py`; design.md): the factor a
 firing adds along what its neuron reads, and what it adds off that direction, on the same scale. Medians over poles that
@@ -241,11 +242,11 @@ depth.
 
 | pole | exact drivers |
 |---|---|
-| L0 n1208 − | 阔, 开阔, 开拓, 广阔, 宽阔 ("wide", "open up") |
-| L0 n11206 − | 出生, 出行, 出入, 出门, 出土 (words starting with 出) |
-| L1 n7735 + | 少年, 少女, 少量, 少许, 少数 (words with 少) |
-| L1 n11672 − | 德国, german, Germany, German, Germans |
-| L2 n6890 + | Whitney, Courtney, Chelsea, Kendall, Shelby, Lindsay |
+| L0 mlp1208 − | 阔, 开阔, 开拓, 广阔, 宽阔 ("wide", "open up") |
+| L0 mlp11206 − | 出生, 出行, 出入, 出门, 出土 (words starting with 出) |
+| L1 mlp7735 + | 少年, 少女, 少量, 少许, 少数 (words with 少) |
+| L1 mlp11672 − | 德国, german, Germany, German, Germans |
+| L2 mlp6890 + | Whitney, Courtney, Chelsea, Kendall, Shelby, Lindsay |
 
 **The S-lens names them from the weights, through L8.** Share of each read's top 10 among the pole's 20 exact drivers
 (control 0.003 or less; `checks/side_agreement.py`):
@@ -279,16 +280,16 @@ depth.
   (L9-L20), against 66% in the sensory band, 27% in association and 19% in motor (`checks/driver_reach.py`; Gemma 4: 10% in
   its workspace band, 48% in association, 31% in motor), so a low share in this stretch says little about either.
 - **Past L8, raw S-lens reads are swamped by hub tokens** (rare CJK, spam-cluster and code pieces shared by most poles).
-  `read_S_z` recovers concepts (L10 n9952 +: glaciers, terrain, 公里 "km", Mountains; L30 n2310 +, a "green" neuron: 繁殖
+  `read_S_z` recovers concepts (L10 mlp9952 +: glaciers, terrain, 公里 "km", Mountains; L30 mlp2310 +, a "green" neuron: 繁殖
   "breeding", Lawn, rooting) but gives up the literal peak token, so both columns are kept.
-- **Read and write often name one concept** from the middle on: L8 n1931 + reads 圣经 (Bible), 基督教, 信仰 (faith) and
-  writes 圣经, 基督徒, Bible; L20 n2281 − reads else, 否则 (otherwise) and writes else, otherwise; L32 n2407 + reads 斗争
+- **Read and write often name one concept** from the middle on: L8 mlp1931 + reads 圣经 (Bible), 基督教, 信仰 (faith) and
+  writes 圣经, 基督徒, Bible; L20 mlp2281 − reads else, 否则 (otherwise) and writes else, otherwise; L32 mlp2407 + reads 斗争
   (struggle), fight and writes fight, fighting, 战斗.
 
 **Early neurons write back what they detect.** `write_S` reads a write through the S-lens to the layer's output: which
 input token would put the write there (through the lens's polar factor, §29). It shares 1.73 tokens of 10 with the pole's
 exact drivers at L0 (control 0.002), 0.20-0.44 at L1-L4, 0.11-0.27 at L5-L8 and 0.01-0.03 at L11-L18, then 0.10-0.19 again
-at L21-L25 (control 0.003; the Euclidean read 0.02-0.04 there). L0 n1649 −, which fires on `ain`, writes `ain | ains |
+at L21-L25 (control 0.003; the Euclidean read 0.02-0.04 there). L0 mlp1649 −, which fires on `ain`, writes `ain | ains |
 AIN | aine | strain`, where its R-lens write read is `... | ..." | the`. MLP0-MLP8 in effect act as an extended embedding.
 
 **On SiLU's negative lobe a pole reads its up row** (`checks/lobe_reads.py`). At L1-L3, 49-78% of top firings ride SiLU's
@@ -297,7 +298,7 @@ negative lobe (the gate below zero; 14% at L4, 2% or less from L5). SiLU is near
 `â ± b̂` points the wrong way. For active poles with `neg_lobe` (`acts`) past a half, the rank of a pole's most frequent
 firing token in its S-lens read, among the kept tokens (50 is chance), is 16-48 at Qwen3-8B's L0-L4 and 40-61 at Gemma 4's
 L0-L10 with `â ± b̂`, 52-84 and 39-60 with its negative, and 71-81 and 63-82 with the up row alone, `∓b̂`, which the
-catalog uses (`neurons.read_rows`); ordinary poles reach 69-95 and 75-95 with `â ± b̂`. The edges agree (§12): with
+catalog uses (`mlp_neurons.read_rows`); ordinary poles reach 69-95 and 75-95 with `â ± b̂`. The edges agree (§12): with
 `â ± b̂`, an edge's push ranks the upstream neurons' contributions at Spearman −0.27, −0.61 and 0.52 at L1-L3, and with the
 up row at 0.80, 0.77 and 0.80 (0.86-0.91 from L4).
 - **The reads stay hard to interpret by eye.** In `read_S_z` at Qwen3-8B's L1-L4 a firing token is in the top 64 for 9-19%
@@ -305,7 +306,7 @@ up row at 0.80, 0.77 and 0.80 (0.86-0.91 from L4).
   a firing token in their top 16. L0 is the exception (71% with the negative of `â ± b̂`, 20% with the up row).
 - **Many are faint shadows of the neuron's other pole,** with the same up row and a shut gate: their `act_top` is a median
   0.24 of the other pole's in Qwen3-8B (0.70 in Gemma 4; 1.05 and 1.03 for ordinary poles), though about a quarter are the
-  larger pole. L0 n3228 is one: its − pole is a clean 十 neuron (`act_top` 7.9; pushed at that size it raises what follows
+  larger pole. L0 mlp3228 is one: its − pole is a clean 十 neuron (`act_top` 7.9; pushed at that size it raises what follows
   a number, `-year`, `-month`, 月份), and its + pole (0.31) fires on byte fragments sharing 十's bytes, its up row reading
   十. A shadow's label card leaves out its input read.
 
@@ -373,10 +374,10 @@ Shares of poles passing at 5% FDR, band means over layers; net of chance in brac
   against 31% for the whole write (§6).
 - **The token after a firing is a narrow target for a write.** A write read that misses it can still predict the pole's
   steering effect, as 95-100% do from L5 (§3), and before L21 a pole's firings don't predict each other (§4).
-- **The token under a firing is a narrow target for a read.** An R-lens read reads forward: L30 n7004 + fires on ` play`
-  and reads *role*, and L30 n2003 + fires on ` is` and ` way`, before ` too`, and reads *too*. And the token is rarely what
+- **The token under a firing is a narrow target for a read.** An R-lens read reads forward: L30 mlp7004 + fires on ` play`
+  and reads *role*, and L30 mlp2003 + fires on ` is` and ` way`, before ` too`, and reads *too*. And the token is rarely what
   drives the firing: the embedding's direct share of an activation is under 0.5% from L7, the rest coming through heads
-  and earlier neurons (§12). L16 n101 + peaks on ` alone` and commas and reads *group, 团队, 小组*; L31 n1492 + fires on
+  and earlier neurons (§12). L16 mlp101 + peaks on ` alone` and commas and reads *group, 团队, 小组*; L31 mlp1492 + fires on
   spaces and commas and reads *用电, 电阻, electric*.
 - **Exact drivers are a token-level target too.** They swap one token at one position of 8 documents, and in the workspace
   band the strongest swap reaches a median 11% of a typical firing (§7). A concept carried by the surrounding text has no single
@@ -398,8 +399,8 @@ list's coherence (0-2) and, for input reads, whether it agrees with the pole's f
 Pearson 0.83-0.90 over 1,024 lists a model, the same score for 76-87%, and 0.76 and 69% on Gemma 4 12B IT, whose lists
 carry fewer clear themes (§32). A model's reading plan takes the most coherent read at each depth: the S-lens input read
 in the first layers, the R-lens input read after, and the R-lens write read everywhere, which also predicts steering
-(§3, §19). The label cards show the plan's reads (§13). Qwen3.5's attention neurons, rated the same way, switch lenses
-where its neurons do in the 0.8B, 2B and 9B, and three layers earlier in the 4B (§31).
+(§3, §19). The label cards show the plan's reads (§13). Qwen3.5's OV neurons, rated the same way, switch lenses
+where its MLP neurons do in the 0.8B, 2B and 9B, and three layers earlier in the 4B (§31).
 - **Coherent is not the same as matching the contexts.** Gemma 4's R-lens input read rates 1.0-1.9 at L0-L18 but agrees
   with the contexts for 0-38% of poles there. Its themes are each pole's own (another pole of the layer shares under 1% of
   its first 24 tokens): British spellings or Spanish names on poles that fire on punctuation and possessives. A read can

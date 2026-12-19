@@ -137,7 +137,7 @@ def main() -> None:
         def f(m, x):
             x[0][:, 0].index_fill_(1, idx, 0)
         return f
-    lines += ["", f"formation: per condition, medians over the {len(firsts)} first tokens of L6 n{'/n'.join(map(str, SINK_NEURONS))} "
+    lines += ["", f"formation: per condition, medians over the {len(firsts)} first tokens of L6 mlp{'/mlp'.join(map(str, SINK_NEURONS))} "
               f"at position 0 and dim {SINK_DIM} after L6, share of first tokens with a sink (|dim| > {SINK_CUT}), "
               f"attention on position 0 at L{'/'.join(map(str, LAYERS))}, NLL of token 1 (predicted at position 0) / "
               f"token 2 / tokens 3+",

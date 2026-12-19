@@ -3,7 +3,7 @@
 ``measure`` (Qwen3-8B, MPS, fp32): §3's random neurons (``causal_lens.random_neurons``), 16 a layer at even layers L4-L34, both
 poles. Steering by §3's protocol at 1× (the vector at positions 16+ of 16 documents, ``alpha`` the pole's ``act_top``) with the whole
 write, the part along the read direction ``â ± b̂``, the part orthogonal to it, and the part orthogonal to the whole gate-up plane
-(``neurons.orthogonal_write``). And removing the firing's whole contribution or either first two parts at up to 8 top firings (clean − removed
+(``mlp_neurons.orthogonal_write``). And removing the firing's whole contribution or either first two parts at up to 8 top firings (clean − removed
 log-probs, summed over the firing and the next 8 positions). Appends a JSON line per pole to
 ``data/summary/write_parts/<model>.jsonl``; resumes by skipping poles written.
 
@@ -32,7 +32,7 @@ from causal_lens import random_neurons  # noqa: E402
 from neuron_lens import arch  # noqa: E402
 from neuron_lens.catalog import MODEL, column, documents, kept, neuron_table, vocab  # noqa: E402
 from neuron_lens import metric  # noqa: E402
-from neuron_lens.neurons import directions, orthogonal_write  # noqa: E402
+from neuron_lens.mlp_neurons import directions, orthogonal_write  # noqa: E402
 from neuron_lens.paths import DATA, SUMMARY  # noqa: E402
 from neuron_lens.readout import rms_norm_columns  # noqa: E402
 from neuron_lens.stats import pearson  # noqa: E402

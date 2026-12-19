@@ -12,7 +12,7 @@ through the last block's averaged map).
   (``NEURON_LENS_FITS=composite,<S fit>`` for the stages, the spec ``composite`` for ``causal_lens.py``'s lenses), so the
   catalog's tests score it as they score the two lenses (``08_reads.py``, ``reads_at_firings.py``, ``causal_lens.py
   score``), each under a data directory of its own (``NEURON_LENS_DATA``).
-- ``han --roots <a>,<b>``: the share of Han characters in the top 16 of each R read in two catalogs' ``neurons/reads``
+- ``han --roots <a>,<b>``: the share of Han characters in the top 16 of each R read in two catalogs' ``mlp_neurons/reads``
   tables (each root a data directory), by layer, against their share of the kept tokens.
 
 ``--whole`` names the whole-model R-lens, a fit (``data/fits/<stem>.pt``; ``02_fit.py --layers <n>``), which
@@ -20,7 +20,7 @@ through the last block's averaged map).
 ``data/summary/lens_ends_<model>.{json,log}`` (each part its own keys).
 
     python scripts/checks/lens_ends.py distance --whole <stem>
-    NEURON_LENS_DATA=<dir> NEURON_LENS_FITS=composite,home python scripts/checks/lens_ends.py run scripts/08_reads.py --parts neurons
+    NEURON_LENS_DATA=<dir> NEURON_LENS_FITS=composite,home python scripts/checks/lens_ends.py run scripts/08_reads.py --parts mlp
     python scripts/checks/lens_ends.py han --roots <whole-lens data dir>,<penultimate data dir>
 """
 import argparse
@@ -35,7 +35,7 @@ import pyarrow.parquet as pq
 import torch
 
 from neuron_lens import arch, lenses
-from neuron_lens.catalog import MODEL, kept, tokenizer
+from neuron_lens.catalog import MODEL, SITES, kept, tokenizer
 from neuron_lens.paths import SUMMARY
 
 STEM = arch.stem(MODEL)
@@ -95,7 +95,7 @@ def han(roots: list[str]) -> tuple[list[str], dict]:
         for k in READS:
             rows = []
             for layer in range(N):
-                path = Path(root) / "catalog" / STEM / "neurons" / "reads" / f"L{layer:02d}.parquet"
+                path = Path(root) / "catalog" / STEM / SITES["mlp"] / "reads" / f"L{layer:02d}.parquet"
                 ids = np.array(pq.read_table(path, columns=[f"{k}_ids"]).column(0).to_pylist())[:, :K]
                 rows.append(round(float((is_han[ids.clip(0)] & (ids >= 0)).sum() / (ids >= 0).sum()), 3))
             out[f"{root} {k}"] = rows

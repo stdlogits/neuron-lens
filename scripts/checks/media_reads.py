@@ -308,7 +308,7 @@ def figure(out, px, au, poles, k=12):
         L, n, s = poles[i]
         ax[row, 0].imshow(as_patch(px[i]).numpy())
         ax[row, 0].set_axis_off()
-        ax[row, 0].set_title(f"L{L} n{n} {'+' if s > 0 else '−'}  img AUROC {v['image_lens_fill']['auroc'][i]:.2f}", fontsize=8)
+        ax[row, 0].set_title(f"L{L} mlp{n} {'+' if s > 0 else '−'}  img AUROC {v['image_lens_fill']['auroc'][i]:.2f}", fontsize=8)
         spec = np.abs(np.fft.rfft(au[i].numpy()))
         ax[row, 1].plot(freqs, spec / spec.max(), lw=0.7)
         ax[row, 1].set_xlim(0, 8000)

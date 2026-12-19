@@ -3,7 +3,7 @@
  "dir": "olmo-3-7b-think-sft",
  "layers": 32,
  "d_model": 4096,
- "neurons": 11008,
+ "mlp_neurons": 11008,
  "heads": 32,
  "scale": {
   "docs": 1000,
@@ -30,44 +30,44 @@
  },
  "configs": [
   [
-   "olmo-3-7b-think-sft-neurons-acts",
-   "olmo-3-7b-think-sft/neurons/acts/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-acts",
+   "olmo-3-7b-think-sft/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    704512
   ],
   [
-   "olmo-3-7b-think-sft-neurons-drivers",
-   "olmo-3-7b-think-sft/neurons/drivers/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-drivers",
+   "olmo-3-7b-think-sft/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    704512
   ],
   [
-   "olmo-3-7b-think-sft-neurons-reads",
-   "olmo-3-7b-think-sft/neurons/reads/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-reads",
+   "olmo-3-7b-think-sft/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    704512
   ],
   [
-   "olmo-3-7b-think-sft-neurons-labels",
-   "olmo-3-7b-think-sft/neurons/labels/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-labels",
+   "olmo-3-7b-think-sft/mlp_neurons/labels/*.parquet",
    "every pole's labels, by Claude Haiku 5.5",
    704512
   ],
   [
-   "olmo-3-7b-think-sft-neurons-edges",
-   "olmo-3-7b-think-sft/neurons/edges/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-edges",
+   "olmo-3-7b-think-sft/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    704512
   ],
   [
-   "olmo-3-7b-think-sft-neurons-firings",
-   "olmo-3-7b-think-sft/neurons/firings/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-firings",
+   "olmo-3-7b-think-sft/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    704512
   ],
   [
-   "olmo-3-7b-think-sft-neurons-sources",
-   "olmo-3-7b-think-sft/neurons/sources/*.parquet",
+   "olmo-3-7b-think-sft-mlp-neurons-sources",
+   "olmo-3-7b-think-sft/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    682496
   ],

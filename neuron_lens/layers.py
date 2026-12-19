@@ -517,7 +517,7 @@ class DeltaPattern(NamedTuple):
     gate: torch.Tensor | None  # [B, T, Hv, dv]: what multiplies o on its way to the output projection, the output
     # norm's scale and rsqrt times silu(z); None from ``delta_pattern(..., need_gate=False)``
     u: torch.Tensor | None = None  # [B, Hv, T, dv]: the pseudo-values U = L⁻¹ diag(β) V, what each position writes
-    # (``delta_pattern(..., need_u=True)``; neuron_lens.query_neurons)
+    # (``delta_pattern(..., need_u=True)``; neuron_lens.qk_neurons)
     gc: torch.Tensor | None = None  # [B, Hv, T]: the cumulative log decay, with ``u``
 
 

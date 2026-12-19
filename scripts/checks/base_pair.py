@@ -1,5 +1,5 @@
 """A model against the sibling whose labels it would take, unit by unit (findings §32): a base against its post-trained
-sibling, or one of OLMo 3's checkpoints against its Instruct. Whether training keeps what each neuron is decides whether
+sibling, or one of OLMo 3's checkpoints against its Instruct. Whether training keeps what each MLP neuron is decides whether
 the model can take its sibling's labels (``10_labels.py inherit``). Training keeps the indices, so the pair is neuron n
 against neuron n; BASE is the model that would inherit, POST the labelled one.
 
@@ -8,7 +8,7 @@ against neuron n; BASE is the model that would inherit, POST the labelled one.
   for 256 random base neurons a layer, their r against every post-trained neuron of the layer: whether the same index is
   the best match, and the runner-up's r. One streaming pass of sums.
 - ``weights``: per layer, for each matrix (the MLP's gate, up and down, attention's q and o where the layer has them)
-  the cosine of each unit's vector between the models (a neuron's read rows and write column, a channel's query row
+  the cosine of each unit's vector between the models (an MLP neuron's read rows and write column, a channel's query row
   and output column), the relative change ``|ΔW| / |W_base|`` and the norm ratio ``|W_post| / |W_base|`` (Frobenius);
   and a layer's scalar parameters (Gemma 4's ``layer_scalar``) side by side. Weights only.
 - ``docs``: per layer, the share of each post-trained pole's top documents (``acts``'s ``top_doc``, which index the
@@ -175,7 +175,7 @@ def pole_pages(layer: int, base: str, post: str, dp: list[set], db: list[set], r
     p, b = (pq.read_table(neuron_table("acts", layer, m), columns=cols).to_pylist() for m in (post, base))
     out = []
     for i in rng.sample([i for i in range(len(p)) if p[i]["rate"] > 1e-4 and b[i]["rate"] > 1e-4], 6):
-        out += [f"### n{p[i]['neuron']} {'+' if p[i]['pole'] > 0 else '−'} (rate {b[i]['rate']:.1e} and {p[i]['rate']:.1e}; "
+        out += [f"### mlp{p[i]['neuron']} {'+' if p[i]['pole'] > 0 else '−'} (rate {b[i]['rate']:.1e} and {p[i]['rate']:.1e}; "
                 f"docs {len(dp[i] & db[i]) / max(len(dp[i]), 1):.2f})", ""]
         for m, r in ((base, b[i]), (post, p[i])):
             out.append(f"- **{arch.stem(m)}** peak: `{r['peak_tokens']}`")

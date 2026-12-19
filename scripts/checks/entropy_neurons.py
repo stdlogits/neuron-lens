@@ -169,7 +169,7 @@ def main() -> None:
         out.append(r)
         poles = "  ".join(f"{p} n {v['n']:5d}: H {v['dH']:+.3f} / {v['dH_frozen']:+.3f}, NLL {v['dNLL']:+.3f}, "
                           f"logRMS {v['dlogRMS']:+.3f}" for p, v in r["poles"].items())
-        lines.append(f"  L{l} n{n:<5d} {kind:6s} score {r['score']:6.0f} null {r['null_share']:.2f} |w| {r['w_norm']:.2f}  |ΔH| "
+        lines.append(f"  L{l} mlp{n:<5d} {kind:6s} score {r['score']:6.0f} null {r['null_share']:.2f} |w| {r['w_norm']:.2f}  |ΔH| "
                      f"{r['abs_dH_total']:.4f} / {r['abs_dH_frozen']:.4f} (direct {r['direct_share']:.2f})  "
                      f"r(act,ΔH) {r['corr_act_dH']:+.2f}  freq r {r['freq_r']:+.2f}  {poles}")
         print(lines[-1], flush=True)

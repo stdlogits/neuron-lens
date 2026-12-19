@@ -2,8 +2,8 @@
 
 One of the [findings](README.md), whose index lists every section by number and defines the terms used here.
 
-Neurons that act through the residual's geometry rather than its vocabulary (§9), attention heads read as neurons are
-(§10, §11), and what feeds a unit when it fires (§12).
+MLP neurons that act through the residual's geometry rather than its vocabulary (§9), attention heads read as MLP
+neurons are (§10, §11), and what feeds a unit when it fires (§12).
 
 ### §9. Attention sinks, the output's temperature and entropy neurons
 
@@ -24,7 +24,7 @@ at the first position and write 95-96% of their squared norm onto dimension 2276
 residual's norm from 44 to 12,091 (the three Muyu He reported, here with their poles). Later
 layers' heads attend to that position by default. The trigger is layer 0's MLP output at position 0:
 
-| at position 0 | L6 n5723 | first tokens with a sink | attention on position 0 at L9 / L21 / L33 | loss on token 2 / tokens 3+ |
+| at position 0 | L6 mlp5723 | first tokens with a sink | attention on position 0 at L9 / L21 / L33 | loss on token 2 / tokens 3+ |
 |---|---|---|---|---|
 | clean | 5,664 | 100% | 0.63 / 0.49 / 0.77 | 2.95 / 2.40 |
 | L0's MLP zeroed | 39 | 38% | 0.03 / 0.04 / 0.03 | 8.02 / 2.74 |
@@ -51,11 +51,11 @@ it away.
 
 **Entropy neurons.** Stolfo et al. (2024) found last-layer neurons that act through the final norm's
 scale. Freezing the scale at its clean value separates that path from the direct one.
-- **L35 n9510 + raises entropy where the next token is hard to guess.** It is always on (median 268)
+- **L35 mlp9510 + raises entropy where the next token is hard to guess.** It is always on (median 268)
   and fires hard at 3.5% of positions: hashes, IDs and version numbers ("jsessionid=⟦0⟧000"). There
   it raises the final RMS by 9% and the entropy by 0.19 nats, though its direct effect alone would
   lower it by 0.21; it lowers the loss by 0.07 (the hedge pays).
-- **L35 n9346 + does the opposite** on near-determined continuations ("Esch⟦ich⟧ia",
+- **L35 mlp9346 + does the opposite** on near-determined continuations ("Esch⟦ich⟧ia",
   `codecs⟦.char⟧map`): the largest L35 write (98% in the null space) cuts the final RMS by 31% and
   entropy by 1.58 nats, all through the scale (frozen: −0.02).
 - **At L32-L33 no candidate acts mainly through the scale** (8 per layer by null-space write at typical
@@ -220,7 +220,7 @@ the sink.
 
 ### §12. What feeds a unit: edges and sources
 
-What feeds a neuron? The residual stream is a sum: what a neuron writes reaches every later layer's MLP
+What feeds an MLP neuron? The residual stream is a sum: what a neuron writes reaches every later layer's MLP
 input unchanged, so the direct path from one pole to a later one is a number from the weights. This
 section builds those edges for Qwen3-8B and asks how much of what drives a pole when it fires they name.
 
@@ -241,8 +241,8 @@ section builds those edges for Qwen3-8B and asks how much of what drives a pole 
 **The wiring is real.** Against the layer before alone, the median pole's strongest |cos| is 0.12
 (0.10-0.15 across depth), against 0.063 for the same writes under a random rotation. 92% of poles have an
 in-edge above the floor (L0's have none to have), half of them strongest from the layer before. A
-concept pole is wired from its concept: L14 n1561 + (animals, pets, livestock) has in-edges from L12
-n7934 − (dogs, pets, veterinary), L9 n11117 + (pet words), L11 n9841 − (animals, birds, bees) and L10
+concept pole is wired from its concept: L14 mlp1561 + (animals, pets, livestock) has in-edges from L12
+n7934 − (dogs, pets, veterinary), L9 mlp11117 + (pet words), L11 mlp9841 − (animals, birds, bees) and L10
 n10730 + (animal and rodent nouns).
 
 Shares of the activation at the pole's top firings (medians over poles of each pole's mean):
@@ -269,15 +269,15 @@ over every upstream neuron, in the pole it is in, between its push and its contr
   the weights can know (the same gap as between global weights and attribution graphs over transcoder
   features; Ameisen et al. 2025).
 - **In context the sources read as one concept.** `explain 14 1561 +` gives the animal pole's sources
-  at its five top firings: L12 n7934 − (11%), then animal, veterinary, pet and young-animal poles from
-  L4-L13 (L12 n7182 −, L11 n2301 −, L13 n12072 +, L10 n11987 +, L4 n12138 + "vet", L10 n4140 − cats),
+  at its five top firings: L12 mlp7934 − (11%), then animal, veterinary, pet and young-animal poles from
+  L4-L13 (L12 mlp7182 −, L11 mlp2301 −, L13 mlp12072 +, L10 mlp11987 +, L4 mlp12138 + "vet", L10 mlp4140 − cats),
   topical copy heads (L12h18, L14h7, L14h6: +11.5%) and two heads that suppress topical nouns (L14h5,
-  L12h8: −9%). Three of its ten largest neuron sources are among its 16 strongest in-edges (L12 n7934 −,
-  L12 n7182 −, L11 n2301 −).
+  L12h8: −9%). Three of its ten largest neuron sources are among its 16 strongest in-edges (L12 mlp7934 −,
+  L12 mlp7182 −, L11 mlp2301 −).
 - **Early poles read their up row.** At L1-L3 most top firings ride SiLU's negative lobe, where `â ± b̂` points the wrong
   way (§7): with it, ρ is −0.27, −0.61 and 0.52 there; with the up row for those poles, 0.80, 0.77 and 0.80.
 - **Early hubs.** A few L0-L1 neurons sit in most early in-lists: the 1% most-listed sources hold 59% of
-  the in-list entries at L0-L8 (8-18% later), and L0 n11466 − (甩, "fling") is in 26% of L1-L8 poles'
+  the in-list entries at L0-L8 (8-18% later), and L0 mlp11466 − (甩, "fling") is in 26% of L1-L8 poles'
   lists. Shared lists show as recall's control at L1-L2 (0.04-0.05).
 - **Driven by differs from wired to and fires with** (every pole, its top 16 of each at its first 5 firings;
   `checks/relations.py`). A pole's top 16 driven-by sources are a median of 31-38% in its top 16 in-edges or fires-with

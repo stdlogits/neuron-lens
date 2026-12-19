@@ -3,72 +3,72 @@
  "dir": "gemma-4-12b",
  "layers": 48,
  "d_model": 3840,
- "neurons": 15360,
+ "mlp_neurons": 15360,
  "heads": 16,
  "configs": [
   [
-   "gemma-4-12b-neurons-acts",
-   "gemma-4-12b/neurons/acts/*.parquet",
+   "gemma-4-12b-mlp-neurons-acts",
+   "gemma-4-12b/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-drivers",
-   "gemma-4-12b/neurons/drivers/*.parquet",
+   "gemma-4-12b-mlp-neurons-drivers",
+   "gemma-4-12b/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-reads",
-   "gemma-4-12b/neurons/reads/*.parquet",
+   "gemma-4-12b-mlp-neurons-reads",
+   "gemma-4-12b/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-labels",
-   "gemma-4-12b/neurons/labels/*.parquet",
+   "gemma-4-12b-mlp-neurons-labels",
+   "gemma-4-12b/mlp_neurons/labels/*.parquet",
    "every pole's labels, by Claude Haiku 5.5",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-edges",
-   "gemma-4-12b/neurons/edges/*.parquet",
+   "gemma-4-12b-mlp-neurons-edges",
+   "gemma-4-12b/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-firings",
-   "gemma-4-12b/neurons/firings/*.parquet",
+   "gemma-4-12b-mlp-neurons-firings",
+   "gemma-4-12b/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-sources",
-   "gemma-4-12b/neurons/sources/*.parquet",
+   "gemma-4-12b-mlp-neurons-sources",
+   "gemma-4-12b/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    1443840
   ],
   [
-   "gemma-4-12b-neurons-image",
-   "gemma-4-12b/neurons/image/*.parquet",
+   "gemma-4-12b-mlp-neurons-image",
+   "gemma-4-12b/mlp_neurons/image/*.parquet",
    "every pole's image read and write, the images that drive it, and its cross-modal ranks",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-audio",
-   "gemma-4-12b/neurons/audio/*.parquet",
+   "gemma-4-12b-mlp-neurons-audio",
+   "gemma-4-12b/mlp_neurons/audio/*.parquet",
    "every pole's audio read and write, the sounds that drive it, and its cross-modal ranks",
    1474560
   ],
   [
-   "gemma-4-12b-neurons-image-optimised",
-   "gemma-4-12b/neurons/image_optimised.parquet",
+   "gemma-4-12b-mlp-neurons-image-optimised",
+   "gemma-4-12b/mlp_neurons/image_optimised.parquet",
    "the patch that most raises each of the best-labelled poles",
    1728
   ],
   [
-   "gemma-4-12b-neurons-audio-optimised",
-   "gemma-4-12b/neurons/audio_optimised.parquet",
+   "gemma-4-12b-mlp-neurons-audio-optimised",
+   "gemma-4-12b/mlp_neurons/audio_optimised.parquet",
    "the 40 ms of sound that most raises each of the best-labelled poles",
    1728
   ],

@@ -78,7 +78,7 @@ OUT = DATA / "blind" / NAME
 
 
 def pole_id(l: int, n: int, s: int) -> str:
-    return f"L{l} n{n} {'+' if s > 0 else '−'}"
+    return f"L{l} mlp{n} {'+' if s > 0 else '−'}"
 
 
 def auroc(p: list[float], truth: list[int]) -> float:

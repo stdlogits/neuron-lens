@@ -1,4 +1,4 @@
-"""Summarize the catalog's neuron activation tables (``06_activations.py``) by layer.
+"""Summarize the catalog's MLP neuron activation tables (``06_activations.py``) by layer.
 
 Per layer, over its poles: the median typical high activation (``act_top``) and the largest;
 the share of poles that never fired in the corpus (no top document), that fire rarely
@@ -15,7 +15,7 @@ import argparse
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.catalog import MODEL, catalog_dir
+from neuron_lens.catalog import MODEL, SITES, catalog_dir
 from neuron_lens.paths import SUMMARY
 
 
@@ -23,7 +23,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--top", type=int, default=12)
     args = ap.parse_args()
-    files = sorted((catalog_dir() / "neurons" / "acts").glob("L*.parquet"))
+    files = sorted((catalog_dir() / SITES["mlp"] / "acts").glob("L*.parquet"))
     lines, big, sel = [], [], {}
     slices = None
     lines.append("layer  act_top med  max      never  rare   quiet  first  selective by slice")
@@ -55,11 +55,11 @@ def main() -> None:
             big.append((mx[row].item(), layer, row % f, 1 if row < f else -1, t["peak_tokens"][row]))
     lines.append("\nlargest activations (act_max, pole, peak tokens)")
     for v, layer, n, p, peaks in sorted(big, reverse=True)[:args.top]:
-        lines.append(f"  {v:8.1f}  L{layer} n{n} {'+' if p > 0 else '−'}  {peaks}")
+        lines.append(f"  {v:8.1f}  L{layer} mlp{n} {'+' if p > 0 else '−'}  {peaks}")
     for s in slices or []:
         lines.append(f"\nmost {s}-selective poles (rate there / max elsewhere, rate there, peak tokens)")
         for score, layer, n, p, r, peaks in sorted(sel.get(s, []), reverse=True)[:args.top]:
-            lines.append(f"  {score:8.0f}  L{layer} n{n} {'+' if p > 0 else '−'}  {r:.3f}  {peaks}")
+            lines.append(f"  {score:8.0f}  L{layer} mlp{n} {'+' if p > 0 else '−'}  {r:.3f}  {peaks}")
     text = "\n".join(lines)
     print(text)
     (SUMMARY / f"act_summary_{MODEL.split('/')[-1].lower()}.log").write_text(text + "\n")

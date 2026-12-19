@@ -49,7 +49,7 @@ def tensors(repo: str, names: list[str], revision: str | None = None) -> dict[st
 
 
 def down_proj(layer: int) -> str:
-    """Neuron ``n`` of layer ``L`` writes column ``n`` of this matrix (Qwen/Llama naming)."""
+    """MLP neuron ``n`` of layer ``L`` writes column ``n`` of this matrix (Qwen/Llama naming)."""
     return f"model.layers.{layer}.mlp.down_proj.weight"
 
 

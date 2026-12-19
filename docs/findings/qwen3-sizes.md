@@ -208,15 +208,16 @@ the depth away.
   16 query heads and 2 or 4 key-value heads, of 256), each head's output gated elementwise. Each pair differs in width:
   residuals of 1,024 against 2,048 and 2,560 against 4,096, MLPs of 3,584 neurons against 6,144 and 9,216 against
   12,288. The map is fitted on both kinds of layer's q and k rows (a DeltaNet's are its key heads', which an L2 norm per
-  head keeps in their basis). None of the four models has near-silent neurons. Neuron index tracks activation in the
-  0.8B (ρ −0.61 to −0.16, |ρ| > 0.1 on all 24 layers) and the 4B (−0.69 to −0.09, 31 of 32), and the parent's activation
-  more closely than the model's own on 23 of the 0.8B's layers and 26 of the 4B's (to ρ −0.81 and −0.74); in the 2B and
-  9B ρ stays within ±0.02. 953 of the 0.8B's 1,024 embedding columns match distinct columns of the 2B's (median |r|
-  0.25, 0.10 for the second best). The 4B's tied matrix descends from the 9B's unembedding: 2,493 of its 2,560 columns
-  match distinct columns of the 9B's `lm_head` (median |r| 0.39, 0.07 for the second best), against 1,711 distinct at a
-  median of 0.06 among its input embedding. The bases pair the same way (0.8B-Base: 954, 0.25). The map predicts
-  held-out layers' rows at a median cosine of 0.54 for the 4B (0.14-0.70 by layer) and 0.26 for the 0.8B (0.14-0.53),
-  and the next head's at 0.03 and 0.02. Qwen3.5's dense models to 9B are two lineages, the 2B's and the 9B's.
+  head keeps in their basis). None of the four models has near-silent MLP neurons. MLP neuron index tracks activation in
+  the 0.8B (ρ −0.61 to −0.16, |ρ| > 0.1 on all 24 layers) and the 4B (−0.69 to −0.09, 31 of 32), and the parent's
+  activation more closely than the model's own on 23 of the 0.8B's layers and 26 of the 4B's (to ρ −0.81 and −0.74); in
+  the 2B and 9B ρ stays within ±0.02. 953 of the 0.8B's 1,024 embedding columns match distinct columns of the 2B's
+  (median |r| 0.25, 0.10 for the second best). The 4B's tied matrix descends from the 9B's unembedding: 2,493 of its
+  2,560 columns match distinct columns of the 9B's `lm_head` (median |r| 0.39, 0.07 for the second best), against 1,711
+  distinct at a median of 0.06 among its input embedding. The bases pair the same way (0.8B-Base: 954, 0.25). The map
+  predicts held-out layers' rows at a median cosine of 0.54 for the 4B (0.14-0.70 by layer) and 0.26 for the 0.8B
+  (0.14-0.53), and the next head's at 0.03 and 0.02. Qwen3.5's dense models to 9B are two lineages, the 2B's and the
+  9B's.
 - **Qwen3.5's heads are the parent's, and so are their channels, in order.** Without the map: by layer, the correlation
   over heads of each head's weight norms has medians of 0.91-0.98 by kind of row (q, k, v, the gate's rows, o; for
   attention's 2 or 4 key-value heads, pooled over layers, 0.86-0.96), the DeltaNets' per-head decay parameters 0.98-1.00 (`A_log`, `dt_bias`), and channel for channel each q, k and v channel's
@@ -230,27 +231,28 @@ the depth away.
   and gate rows at L0, 15-41%; its q and k at L25, L26 and L29, 55-59%; the 0.8B's L0, 46-51% of q, k and v, and its last
   four layers, 28-78%). Qwen3's ungated heads, read the same way, keep their q and k channels (0.6B: 72-76%) but not
   their v and o channels (6-9%), whose basis nothing in a head fixes. With the same heads of the same size in both
-  models, no channel was cut: each attention neuron (§31) and query neuron (§34) of the 0.8B and the 4B is the
-  same-index unit of the 2B and the 9B, pole for pole. A unit counts as identified when one of its rows has its own
-  index as its best match (an attention neuron's value row, gate row or write column; a query neuron's key or query
-  row): 99.1% of the 4B's attention neurons and 88.6% of its query neurons, 95.8% and 77.0% of the 0.8B's, each lowest
-  where the map fits worst (the 4B's query neurons at L0, 22%, and 62-82% at six of L24-L30; the 0.8B's at L20-L22,
-  45-51%). Where both rows that carry a unit's sign (value and write, key and query) point away from their
-  counterparts', the poles could have swapped; that holds for 4 of the 4B's attention neurons and 28 of the 0.8B's, and
-  for 0.1% and 0.7% of their query neurons, and all but 4 of these units are matched on the index alone.
-- **Qwen3.5's neurons have parents, as Qwen3's do.** Through the map, the 4B's best score clears the null's 99% point
-  for 95-100% of neurons at L1-L31 and 82% at L0 (median best 0.13-0.61 by layer, null 0.09-0.17), and 94-100% of best
-  matches are distinct; matched pairs' activations correlate at ρ 0.85-0.95, and their write reads share 7-31% of their
-  top 16 tokens, random pairs at most 0.1% from L5. The 0.8B's matches are weaker, like its map: 81-98% clear the null
-  from L3 and 41-49% at L0-L2, pairs' activations correlate at ρ 0.72-0.85, and their write reads share 3-31%. A neuron's
-  index has no relation to its parent's (ρ −0.02 to +0.03). The pruned neurons' median RMS activation is 0.63-0.97 of
-  the kept ones' in the 4B and 0.55-0.92 in the 0.8B, lowest at the last layers. The activations cover 49k positions for
-  the 4B and 196k for the 0.8B, as for Qwen3's pairs; the identified shares are in the table above, against shuffled
-  neurons' 0.02% (4B) and 0.11% (0.8B) at most, and held out, the second round's maps recover 95-100% of the 4B's
-  anchor pairs and 77-99% of the 0.8B's. Pearson agrees with the weights for 98-99.6% of the 4B's neurons at L5-L24.
-  Every pair keeps its poles: 3 of the 0.8B's 86,016 have up rows pointing apart (cosine under −0.2), none of the 4B's.
-  Post-training keeps the indices (`checks/base_pair.py`: same-index gate, up and down rows of the 0.8B and its base,
-  and of the 2B and its base, at median cosines of 0.99 or more on every layer), so the bases share the lineage.
+  models, no channel was cut: each OV neuron (§31) and QK neuron (§34) of the 0.8B and the 4B is the same-index unit of
+  the 2B and the 9B, pole for pole. A unit counts as identified when one of its rows has its own index as its best match
+  (an OV neuron's value row, gate row or write column; a QK neuron's key or query row): 99.1% of the 4B's OV neurons and
+  88.6% of its QK neurons, 95.8% and 77.0% of the 0.8B's, each lowest where the map fits worst (the 4B's QK neurons at
+  L0, 22%, and 62-82% at six of L24-L30; the 0.8B's at L20-L22, 45-51%). Where both rows that carry a unit's sign (value
+  and write, key and query) point away from their counterparts', the poles could have swapped; that holds for 4 of the
+  4B's OV neurons and 28 of the 0.8B's, and for 0.1% and 0.7% of their QK neurons, and all but 4 of these units are
+  matched on the index alone.
+- **Qwen3.5's MLP neurons have parents, as Qwen3's do.** Through the map, the 4B's best score clears the null's 99%
+  point for 95-100% of neurons at L1-L31 and 82% at L0 (median best 0.13-0.61 by layer, null 0.09-0.17), and 94-100% of
+  best matches are distinct; matched pairs' activations correlate at ρ 0.85-0.95, and their write reads share 7-31% of
+  their top 16 tokens, random pairs at most 0.1% from L5. The 0.8B's matches are weaker, like its map: 81-98% clear the
+  null from L3 and 41-49% at L0-L2, pairs' activations correlate at ρ 0.72-0.85, and their write reads share 3-31%. A
+  neuron's index has no relation to its parent's (ρ −0.02 to +0.03). The pruned neurons' median RMS activation is
+  0.63-0.97 of the kept ones' in the 4B and 0.55-0.92 in the 0.8B, lowest at the last layers. The activations cover 49k
+  positions for the 4B and 196k for the 0.8B, as for Qwen3's pairs; the identified shares are in the table above,
+  against shuffled neurons' 0.02% (4B) and 0.11% (0.8B) at most, and held out, the second round's maps recover 95-100%
+  of the 4B's anchor pairs and 77-99% of the 0.8B's. Pearson agrees with the weights for 98-99.6% of the 4B's neurons at
+  L5-L24. Every pair keeps its poles: 3 of the 0.8B's 86,016 have up rows pointing apart (cosine under −0.2), none of
+  the 4B's. Post-training keeps the indices (`checks/base_pair.py`: same-index gate, up and down rows of the 0.8B and
+  its base, and of the 2B and its base, at median cosines of 0.99 or more on every layer), so the bases share the
+  lineage.
 
 **What this suggests.** This is what width pruning by activation leaves (Muralidharan et al. 2024, Minitron: rank each
 layer's neurons, heads and embedding channels by their activations on calibration data, keep the top ones, then
@@ -271,8 +273,8 @@ post-training; it doesn't mention pruning.
   a slice by activation rank, not a random sample. The catalog's statistics cover every neuron and its steering check
   samples them at random, so its tables and §19's shares stand; a pilot, plot or test over an index range in these
   models doesn't.
-- **Units across Qwen3.5's sizes.** The 0.8B's and the 4B's attention and query neurons are the 2B's and the 9B's, index
-  for index, and most of their neurons have a parent there, so a unit compared across a pair (§31's four models) is
+- **Units across Qwen3.5's sizes.** The 0.8B's and the 4B's OV and QK neurons are the 2B's and the 9B's, index for
+  index, and most of their MLP neurons have a parent there, so a unit compared across a pair (§31's four models) is
   compared with its own ancestor, not with an independent one.
 - **Units across a mixture's layers.** In the copied blocks (the 30B's L6-L41, the 35B's L8-L31) a neuron or expert has
   index-mates in the other copies, related by descent though far drifted, so two units that read alike there may share
@@ -287,12 +289,12 @@ guess, forced one to one. The 0.6B's parent's 444 near-silent L1 neurons were no
 out 52 of them). The key behind the 4B's order at L0, L2 and L8-L11 isn't recovered from the final weights. Qwen3.5's
 heads and channels are matched by their weights alone, without the map and through it on rows it wasn't fitted on, not
 by their activations; where the map fits worst, not every channel (nor, at the 4B's L0, every head) matches its own
-index through it, and an attention or query neuron there is matched on the index alone. The
-0.8B's map is the weakest here (0.26 on held-out layers), so its neurons' parents lean more on the activations.
-Compact outputs are `data/summary/lineage_<model>.*`. Each neuron's parent and status are in the catalog's `lineage`
+index through it, and an OV or QK neuron there is matched on the index alone. The
+0.8B's map is the weakest here (0.26 on held-out layers), so its MLP neurons' parents lean more on the activations.
+Compact outputs are `data/summary/lineage_<model>.*`. Each MLP neuron's parent and status are in the catalog's `lineage`
 table (`lineage.py table`: each pruned model's neurons with their parent and each parent's with its child or `cut`, the
-bases the same), and each of Qwen3.5's attention and query neurons' in its twin under `attn_neurons/` and
-`query_neurons/`; neuron-lens.com links each Qwen3 neuron to its counterpart.
+bases the same), and each of Qwen3.5's OV and QK neurons' in its twin under `ov_neurons/` and
+`qk_neurons/`; neuron-lens.com links each Qwen3 neuron to its counterpart.
 
 ## Open questions
 

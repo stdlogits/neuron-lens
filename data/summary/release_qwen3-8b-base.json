@@ -3,7 +3,7 @@
  "dir": "qwen3-8b-base",
  "layers": 36,
  "d_model": 4096,
- "neurons": 12288,
+ "mlp_neurons": 12288,
  "heads": 32,
  "lenses": {
   "text": {
@@ -26,50 +26,50 @@
  },
  "configs": [
   [
-   "qwen3-8b-base-neurons-acts",
-   "qwen3-8b-base/neurons/acts/*.parquet",
+   "qwen3-8b-base-mlp-neurons-acts",
+   "qwen3-8b-base/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    884736
   ],
   [
-   "qwen3-8b-base-neurons-drivers",
-   "qwen3-8b-base/neurons/drivers/*.parquet",
+   "qwen3-8b-base-mlp-neurons-drivers",
+   "qwen3-8b-base/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    884736
   ],
   [
-   "qwen3-8b-base-neurons-reads",
-   "qwen3-8b-base/neurons/reads/*.parquet",
+   "qwen3-8b-base-mlp-neurons-reads",
+   "qwen3-8b-base/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    884736
   ],
   [
-   "qwen3-8b-base-neurons-labels",
-   "qwen3-8b-base/neurons/labels/*.parquet",
+   "qwen3-8b-base-mlp-neurons-labels",
+   "qwen3-8b-base/mlp_neurons/labels/*.parquet",
    "every pole's labels, by Claude Haiku 5.5",
    884736
   ],
   [
-   "qwen3-8b-base-neurons-edges",
-   "qwen3-8b-base/neurons/edges/*.parquet",
+   "qwen3-8b-base-mlp-neurons-edges",
+   "qwen3-8b-base/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    884736
   ],
   [
-   "qwen3-8b-base-neurons-firings",
-   "qwen3-8b-base/neurons/firings/*.parquet",
+   "qwen3-8b-base-mlp-neurons-firings",
+   "qwen3-8b-base/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    884736
   ],
   [
-   "qwen3-8b-base-neurons-sources",
-   "qwen3-8b-base/neurons/sources/*.parquet",
+   "qwen3-8b-base-mlp-neurons-sources",
+   "qwen3-8b-base/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    860160
   ],
   [
-   "qwen3-8b-base-neurons-lineage",
-   "qwen3-8b-base/neurons/lineage/*.parquet",
+   "qwen3-8b-base-mlp-neurons-lineage",
+   "qwen3-8b-base/mlp_neurons/lineage/*.parquet",
    "every pole's parent in the model it was pruned from, or its child in the model pruned from it",
    884736
   ],

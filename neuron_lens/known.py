@@ -1,8 +1,8 @@
-"""Named neurons: an earlier experiment's steering-verified ones, and outside labels to cross-check.
+"""Named MLP neurons: an earlier experiment's steering-verified ones, and outside labels to cross-check.
 
 ``KNOWN`` is ground truth from an earlier persona-steering experiment on Qwen3-8B (not public):
 concept neurons whose push makes Qwen3-8B take that persona. ``EXTERNAL`` lists outside labels of
-Qwen3-8B neurons, collected from the public sources listed in ``SOURCES`` and checked against their
+Qwen3-8B MLP neurons, collected from the public sources listed in ``SOURCES`` and checked against their
 files where available (the library's local copy, Sauers' and Sudarsh's JSON). Each method
 has its own biases (one prompt, a speaker frame, strong doses, attribution heuristics), so a
 label is one reading to weigh against our reads, activations and causal checks, not ground truth.

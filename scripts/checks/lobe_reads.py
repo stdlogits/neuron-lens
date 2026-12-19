@@ -3,7 +3,7 @@
 For the active poles with ``neg_lobe`` past a half, three weight-only directions through the S-lens: ``â ± b̂``, its
 negative, and the up row alone, ``∓b̂``. Two scores against the tokens a pole actually fires on (``acts``' ``peak_tokens``):
 the percentile of its most frequent one among the kept tokens (50 is chance), and whether any of them is in the
-read's top 64, raw and z-scored across the layer's poles (every other pole as in ``neurons.read_rows``).
+read's top 64, raw and z-scored across the layer's poles (every other pole as in ``mlp_neurons.read_rows``).
 
     python scripts/checks/lobe_reads.py --layers 0,1,2,3,4 [--device mps]
 """
@@ -16,7 +16,7 @@ import torch
 
 from neuron_lens import arch
 from neuron_lens.catalog import MODEL, TOP, kept, neuron_table, tokenizer
-from neuron_lens.neurons import directions
+from neuron_lens.mlp_neurons import directions
 from neuron_lens.readout import s_tops
 from neuron_lens.weights import tensors
 

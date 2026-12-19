@@ -1,6 +1,6 @@
 {
  "model": "Qwen/Qwen3-8B",
- "side": "neurons",
+ "side": "mlp",
  "batch": "msgbatch_01P675DSjxzt2cVfhRHraz7K",
  "scorer": "claude-sonnet-5-5",
  "poles_from": "all",

@@ -119,7 +119,7 @@ def cards(poles: list[tuple[int, int, int]], causal: dict) -> list[str]:
     labels = outside_labels()
     n_layers = arch.text_config(MODEL).num_hidden_layers
     tables, shares, out = {}, {}, []
-    layer_shares = json.loads((SUMMARY / f"reads_at_firings_{arch.stem(MODEL)}.json").read_text())["neurons"]["layers"]
+    layer_shares = json.loads((SUMMARY / f"reads_at_firings_{arch.stem(MODEL)}.json").read_text())["mlp"]["layers"]
     for l, n, s in poles:
         if l not in tables:
             tables[l] = load_layer(l)

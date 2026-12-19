@@ -6,7 +6,7 @@ text side, three ways, each as the rank of that label among all the modality's l
 1. **text firing** (causal): the neuron's activation over a label's tokens when the model reads
    ``"Here is an example: {label}."``, one prompt per label;
 2. **S-lens text read** (weights): ``u = c · K_L`` (the text S-lens, ``mid`` target), ``c`` the pole's read covector as
-   the catalog's ``read_S`` takes it (``neurons.poles``), scored on each label's tokens (the mean of their centred
+   the catalog's ``read_S`` takes it (``mlp_neurons.poles``), scored on each label's tokens (the mean of their centred
    embeddings). The recorded run (findings §17) normalized the gate and up rows in the raw basis and read every pole as
    ``â ± b̂``: within a median cosine of 0.995-1.000 of the catalog's covector by layer, except on the negative-lobe poles
    (0.1-15% of a layer's, most at L4-L8), which the catalog reads by the up row alone (median cosine −0.6 to −0.8);
@@ -34,7 +34,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import arch
 from neuron_lens.catalog import lobe_signs
-from neuron_lens.neurons import poles
+from neuron_lens.mlp_neurons import poles
 from neuron_lens.paths import DATA, FITS
 from neuron_lens.transport import Accumulator, decoder_stack
 
@@ -173,7 +173,7 @@ def main():
         rep["all_three"] = len(allthree)
         rep["examples"] = [res["who"][i] for i in allthree[:60].tolist()]
         print(f"  all three ≥0.95: {len(allthree)} neuron poles; e.g. "
-              + "; ".join(f"L{w[0]} n{w[1]}{'+' if w[2] > 0 else '-'} {w[3]}" for w in rep["examples"][:12]), flush=True)
+              + "; ".join(f"L{w[0]} mlp{w[1]}{'+' if w[2] > 0 else '-'} {w[3]}" for w in rep["examples"][:12]), flush=True)
         report[modality] = rep
         per_pole[modality] = {w[:3]: {"label": w[3], **{k: float(cat[k][i]) for k in ("fire", "s_read", "r_write")}}
                               for i, w in enumerate(res["who"])}
@@ -191,7 +191,7 @@ def main():
                          "poles": [(L_, n_, s_, im[(L_, n_, s_)]["label"], au[(L_, n_, s_)]["label"]) for L_, n_, s_ in hit]}
             print(f"text + image + audio ({name.replace('_', ' ')}): {len(hit)} of the {len(both)} poles scored in both pass "
                   f"in both (independent lists would share {p_im * p_au * len(both):.1f}); e.g. "
-                  + "; ".join(f"L{a} n{b}{'+' if c > 0 else '-'} image {d!r} / audio {e!r}"
+                  + "; ".join(f"L{a} mlp{b}{'+' if c > 0 else '-'} image {d!r} / audio {e!r}"
                               for a, b, c, d, e in tri[name]["poles"][:15]), flush=True)
         report["text_image_audio"] = {k: v | {"poles": v["poles"][:200]} for k, v in tri.items()}
     torch.save(per_pole, Path(args.media) / "crossmodal_poles.pt")

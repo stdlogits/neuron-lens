@@ -28,7 +28,7 @@ import torch
 
 from neuron_lens import arch
 from neuron_lens.catalog import MODEL, TOP, catalog_dir, kept, put, tokenizer, write
-from neuron_lens.neurons import softcap
+from neuron_lens.mlp_neurons import softcap
 from neuron_lens.readout import layer_reads, s_tops
 from neuron_lens.weights import tensors
 

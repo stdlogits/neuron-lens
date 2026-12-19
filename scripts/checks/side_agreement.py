@@ -1,4 +1,4 @@
-"""Do a pole's weight-only reads match where it fires? Every pole of the catalog, no model (findings §5, §7).
+"""Do a pole's weight-only reads match where it fires? Every MLP neuron pole of the catalog, no model (findings §5, §7).
 
 Each pole's top firings are the catalog's (``acts``: the strongest position in each of its top
 documents, ``06_activations.py``), those with a positive value; at each, the peak token and the token

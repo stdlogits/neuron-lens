@@ -2,8 +2,8 @@
 rule, and the convolution with the L2 norms around it), the parts of DeltaNet's mixing matrix the catalog
 builds (its convolution, ``L`` and ``W``, and the inverse of ``L``), the sparse MLP's experts (the first
 product, gathering its rows, and the sum over each row's experts), the dense MLP's contraction (bf16 and
-stochastic-rounded FP8), fused bf16 activation histograms, and the query neurons' delta rule a position at a time
-(``delta_sides``, with ``query_neurons._rule`` its reference).
+stochastic-rounded FP8), fused bf16 activation histograms, and the QK neurons' delta rule a position at a time
+(``delta_sides``, with ``qk_neurons._rule`` its reference).
 
 DeltaNet: ``delta_jvp`` and ``delta_vjp`` run
 ``layers._delta_core_jvp`` and ``layers._delta_core_vjp`` (the reference, and the path off CUDA).
@@ -594,7 +594,7 @@ def delta_vjp(m, go):
     return gq, gk, gdv, gbp.sum(0), gcp.sum(0)
 
 
-# --------------------------------------------- the query neurons' delta rule, a position at a time (query_neurons.sides)
+# --------------------------------------------- the QK neurons' delta rule, a position at a time (qk_neurons.sides)
 
 SIDES = (32, 4)  # value features per program and num_warps: a [DK, 32] block of one value head's memory in registers
 
@@ -637,7 +637,7 @@ def _sides(k, q, v, beta, decay, s0, gr, o, u, sT, rsq, T,
 
 
 def delta_sides(k, q, v, beta, decay, gate, eps, s0=None, keep=False, final=False):
-    """``query_neurons._rule`` on CUDA: unit keys ``k`` and scaled queries ``q`` ``[B, T, Hk, dk]``, values ``v``
+    """``qk_neurons._rule`` on CUDA: unit keys ``k`` and scaled queries ``q`` ``[B, T, Hk, dk]``, values ``v``
     ``[B, T, Hv, dv]``, ``beta`` and ``decay`` ``[B, T, Hv]``, the output norm's ``gate`` ``[B, T, Hv, dv]`` and ``eps``,
     the memory to start from ``s0`` ``[B, Hv, dk, dv]`` (zeros if None). Two passes over the positions, the state in
     registers: the reads ``o`` (and pseudo-values, and the last state), then, the rms known, the query sides' sizes.

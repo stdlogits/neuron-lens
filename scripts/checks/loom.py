@@ -387,7 +387,7 @@ def acts_rows(poles) -> dict:
 
 @torch.no_grad()
 def read(args) -> None:
-    from neuron_lens.neurons import directions
+    from neuron_lens.mlp_neurons import directions
     dev = device()
     r = Reader(dev)
     maps = lens_maps()
@@ -439,7 +439,7 @@ def steer(args) -> None:
     so every phrase token is read from a pushed position; the change in each phrase token's log-prob against the same
     sequence unsteered, averaged over the contexts. Scored phrases: the
     pole's own chains in every arm, and the chains of ``--others`` other sampled poles of its layer."""
-    from neuron_lens.neurons import directions
+    from neuron_lens.mlp_neurons import directions
     dev = device()
     lm, stack = arch.load_model(MODEL, dev, eager=False)
     tok = tokenizer(MODEL)

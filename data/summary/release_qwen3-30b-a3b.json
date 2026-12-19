@@ -3,7 +3,7 @@
  "dir": "qwen3-30b-a3b",
  "layers": 48,
  "d_model": 2048,
- "neurons": 98304,
+ "mlp_neurons": 98304,
  "heads": 32,
  "scale": {
   "docs": 1000,
@@ -28,38 +28,38 @@
  "expert_width": 768,
  "configs": [
   [
-   "qwen3-30b-a3b-neurons-acts",
-   "qwen3-30b-a3b/neurons/acts/*.parquet",
+   "qwen3-30b-a3b-mlp-neurons-acts",
+   "qwen3-30b-a3b/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    9437184
   ],
   [
-   "qwen3-30b-a3b-neurons-drivers",
-   "qwen3-30b-a3b/neurons/drivers/*.parquet",
+   "qwen3-30b-a3b-mlp-neurons-drivers",
+   "qwen3-30b-a3b/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    9437184
   ],
   [
-   "qwen3-30b-a3b-neurons-reads",
-   "qwen3-30b-a3b/neurons/reads/*.parquet",
+   "qwen3-30b-a3b-mlp-neurons-reads",
+   "qwen3-30b-a3b/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    9437184
   ],
   [
-   "qwen3-30b-a3b-neurons-edges",
-   "qwen3-30b-a3b/neurons/edges/*.parquet",
+   "qwen3-30b-a3b-mlp-neurons-edges",
+   "qwen3-30b-a3b/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    9437184
   ],
   [
-   "qwen3-30b-a3b-neurons-firings",
-   "qwen3-30b-a3b/neurons/firings/*.parquet",
+   "qwen3-30b-a3b-mlp-neurons-firings",
+   "qwen3-30b-a3b/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    9437184
   ],
   [
-   "qwen3-30b-a3b-neurons-sources",
-   "qwen3-30b-a3b/neurons/sources/*.parquet",
+   "qwen3-30b-a3b-mlp-neurons-sources",
+   "qwen3-30b-a3b/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    9240576
   ],

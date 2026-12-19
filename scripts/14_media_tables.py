@@ -1,7 +1,7 @@
-"""Gemma 4 12B's image and audio tables: every neuron pole read through the media lenses, beside the
-real images and sounds that drive it (the media counterpart of ``neurons/reads`` and ``neurons/acts``).
+"""Gemma 4 12B's image and audio tables: every MLP neuron pole read through the media lenses, beside the
+real images and sounds that drive it (the media counterpart of ``mlp_neurons/reads`` and ``mlp_neurons/acts``).
 
-Per modality (``image``, ``audio``), one table per layer, ``neurons/<modality>/L<layer>.parquet``, a
+Per modality (``image``, ``audio``), one table per layer, ``mlp_neurons/<modality>/L<layer>.parquet``, a
 row per pole with ``layer``, ``neuron``, ``pole`` in front, and no forward pass:
 
 - ``read_S_basis``: the pole's read direction ``â ± b̂`` (gate and up rows times the pre-feedforward
@@ -48,7 +48,7 @@ from huggingface_hub import hf_hub_download
 
 from neuron_lens import arch
 from neuron_lens.catalog import MODEL, TOP, catalog_dir, kept, lobe_signs, neuron_keys, put, vocab, write
-from neuron_lens.neurons import poles, softcap
+from neuron_lens.mlp_neurons import poles, softcap
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.readout import layer_reads
 from neuron_lens.weights import tensors
@@ -131,7 +131,7 @@ def summarize(base=None) -> None:
         per = labels.str.split(" | ", regex=False).explode().value_counts()
         out[m] = {"documents": len(labels), "labels": len(per), "labels_scored": int((per >= 8).sum()), "bands": {}}
         for lo, hi in arch.bands(MODEL):
-            t = pd.concat([pd.read_parquet(f"{base}/neurons/{m}/L{layer:02d}.parquet", columns=["sig", "stable", "auroc_heldout", *ranks])
+            t = pd.concat([pd.read_parquet(f"{base}/mlp_neurons/{m}/L{layer:02d}.parquet", columns=["sig", "stable", "auroc_heldout", *ranks])
                            for layer in range(lo, hi + 1)])
             scored = t[ranks[0]].notna()
             out[m]["bands"][f"L{lo}-L{hi}"] = {"reliable": float((t["sig"] & t["stable"]).mean()),
@@ -204,7 +204,7 @@ def main() -> None:
             for key, col in (("fire", "text_fire_rank"), ("s_read", "text_read_rank"), ("r_write", "text_write_rank")):
                 cols[col] = pa.array([xm.get((layer, n, p), {}).get(key, float("nan")) for p in (1, -1) for n in range(f)],
                                      pa.float32())
-            write(cols, catalog_dir() / "neurons" / modality / f"L{layer:02d}.parquet")
+            write(cols, catalog_dir() / "mlp_neurons" / modality / f"L{layer:02d}.parquet")
             print(f"{time.strftime('%H:%M:%S')} {modality} L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
         print(f"{modality}: done in {time.perf_counter() - t_mod:.0f}s; write_R e.g. {v[int(keep[r['ids'][1][0, 0]])]!r}", flush=True)
     if args.layers is None and args.modality == "image,audio":

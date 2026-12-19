@@ -3,7 +3,7 @@
  "dir": "pythia-1.4b",
  "layers": 24,
  "d_model": 2048,
- "neurons": 8192,
+ "mlp_neurons": 8192,
  "heads": 16,
  "lenses": {
   "text": {
@@ -26,38 +26,38 @@
  },
  "configs": [
   [
-   "pythia-1.4b-neurons-acts",
-   "pythia-1.4b/neurons/acts/*.parquet",
+   "pythia-1.4b-mlp-neurons-acts",
+   "pythia-1.4b/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    196608
   ],
   [
-   "pythia-1.4b-neurons-drivers",
-   "pythia-1.4b/neurons/drivers/*.parquet",
+   "pythia-1.4b-mlp-neurons-drivers",
+   "pythia-1.4b/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    196608
   ],
   [
-   "pythia-1.4b-neurons-reads",
-   "pythia-1.4b/neurons/reads/*.parquet",
+   "pythia-1.4b-mlp-neurons-reads",
+   "pythia-1.4b/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    196608
   ],
   [
-   "pythia-1.4b-neurons-edges",
-   "pythia-1.4b/neurons/edges/*.parquet",
+   "pythia-1.4b-mlp-neurons-edges",
+   "pythia-1.4b/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    196608
   ],
   [
-   "pythia-1.4b-neurons-firings",
-   "pythia-1.4b/neurons/firings/*.parquet",
+   "pythia-1.4b-mlp-neurons-firings",
+   "pythia-1.4b/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    196608
   ],
   [
-   "pythia-1.4b-neurons-sources",
-   "pythia-1.4b/neurons/sources/*.parquet",
+   "pythia-1.4b-mlp-neurons-sources",
+   "pythia-1.4b/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    188416
   ],

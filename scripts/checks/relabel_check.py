@@ -6,8 +6,8 @@ every card) and 4 of another such pole of its layer, shuffled, ending at the mar
 that it is the described pole's. AUROC per pole for each label on the same contexts: the pole's own (this machine's
 catalog) and the label of a third pole of the layer as a control. ``--earlier`` scores an earlier labelling's parsed
 labels (``10_labels.py``'s ``data/labels/<model>/<side>/`` JSON lines, kept under another name) as an ``old`` arm on the
-same contexts; scores saved with one (the 2.x release's labels, no longer hosted) still summarize. ``--side attn`` tests
-a gated attention's attention neurons (``attn_neurons/``) the same way, from its ``fires`` label with its ``attends``
+same contexts; scores saved with one (the 2.x release's labels, no longer hosted) still summarize. ``--side ov`` tests
+a gated mixer's OV neurons (``ov_neurons/``) the same way, from its ``fires`` label with its ``attends``
 where it has one (what it reads at other positions is part of where it fires; an earlier labelling folded it into
 ``fires``).
 
@@ -15,11 +15,11 @@ where it has one (what it reads at other positions is part of where it fires; an
   written from their ``â ± b̂`` reads and which ``10_labels.py cards --flipped`` labelled again from the up-row reads
   (findings §7), into ``data/summary/relabel_check_<model>.json``;
 - ``--poles all``: any firing pole, for a run of every pole (the lean card of §13), into
-  ``data/summary/label_check_<model>.json``.
+  ``data/summary/label_check_<model>.json`` (OV neurons': ``label_check_ov_<model>.json``).
 
     python scripts/checks/relabel_check.py --poles all     # after 10_labels.py shards
-    python scripts/checks/relabel_check.py --side attn     # Qwen3.5's attention neurons
-    python scripts/checks/relabel_check.py --side attn --earlier data/labels/qwen3.5-9b/attn_neurons/labels_two_fields
+    python scripts/checks/relabel_check.py --side ov       # Qwen3.5's OV neurons
+    python scripts/checks/relabel_check.py --side ov --earlier data/labels/qwen3.5-9b/ov_neurons/labels_two_fields
 """
 import argparse
 import importlib.util
@@ -40,7 +40,7 @@ spec.loader.exec_module(labels)
 
 PER_MODEL = 150
 SHOWN = 4
-UNIT = {"neurons": "neuron", "attn": "attention neuron"}
+UNIT = {"mlp": "neuron", "ov": "OV neuron"}  # what the scorer's prompt calls a unit
 SYSTEM = """You test descriptions of {u}s in a language model against text. Each context shows a position where some \
 {u}'s activation was large: the token in ⟦ ⟧, where the context ends. Given one {u}'s description, say for each context \
 how likely it is that this {u} produced it: some of the contexts are this {u}'s, the others another {u}'s. \
@@ -79,16 +79,16 @@ def described(unit: str, desc: dict) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--poles", choices=("flipped", "all"), default="all")
-    ap.add_argument("--side", choices=("neurons", "attn"), default="neurons", help="MLP neurons or attention neurons")
+    ap.add_argument("--side", choices=("mlp", "ov"), default="mlp", help="MLP neurons or OV neurons")
     ap.add_argument("--summary-only", action="store_true", help="re-summarize the saved per-pole scores, no batch")
     ap.add_argument("--batch", default=None, help="resume this submitted batch (the same poles and contexts) instead of sending one")
     ap.add_argument("--earlier", type=Path, default=None, help="an earlier labelling's parsed labels, scored as the old arm")
     args = ap.parse_args()
     stem, site = labels.NAME, labels.SITE[args.side]
-    if args.side == "attn" and args.poles == "flipped":
-        raise SystemExit("attention neurons have one run of labels: --side attn takes --poles all")
+    if args.side == "ov" and args.poles == "flipped":
+        raise SystemExit("OV neurons have one run of labels: --side ov takes --poles all")
     out = SUMMARY / (f"relabel_check_{stem}.json" if args.poles == "flipped"
-                     else f"label_check_{stem}.json" if args.side == "neurons" else f"label_check_attn_{stem}.json")
+                     else f"label_check_{stem}.json" if args.side == "mlp" else f"label_check_ov_{stem}.json")
     if args.summary_only:
         saved = json.loads(out.read_text())
         saved["summary"] = summarize(saved["poles"])

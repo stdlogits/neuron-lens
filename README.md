@@ -32,7 +32,8 @@ automatically, read a direction from the weights without running the model, or r
   [Olmo Hybrid](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-hybrid) and
   [Pythia](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia). Every neuron's and head's reads, activation
   statistics and token drivers; what the residual holds where each unit fires, what drives it and how units are wired;
-  every kept token read end to end; the attention neurons and query neurons of Qwen3.5, Olmicro and Olmo Hybrid; the experts of the 30B-A3B and 35B-A3B; and labels in words.
+  every kept token read end to end; the OV neurons and QK neurons of Qwen3.5, Olmicro and Olmo Hybrid; the experts of
+  the 30B-A3B and 35B-A3B; and labels in words.
 - Qwen3's two repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the
   old names point to every family's. Each repo holds its current release only; the 2.x release is no longer hosted.
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
@@ -41,11 +42,11 @@ automatically, read a direction from the weights without running the model, or r
 
 | family | models in this release | labels |
 |---|---|---|
-| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases; 30B-A3B | every pole and head of the post-trained models; each base takes its sibling's; none for the 30B-A3B |
-| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | every pole, head, attention neuron and query neuron of the post-trained models; each base takes its sibling's; none for the 35B-A3B |
+| Qwen3 | 0.6B, 1.7B, 4B, 8B, 14B and their bases; 30B-A3B | every MLP neuron and head of the post-trained models; each base takes its sibling's; none for the 30B-A3B |
+| Qwen3.5 | 0.8B, 2B, 4B, 9B and their bases; 35B-A3B | every MLP neuron, OV neuron, QK neuron and head of the post-trained models; each base takes its sibling's; none for the 35B-A3B |
 | Gemma 4 | 12B IT and base in text, the base also in images and sound | each its own |
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
-| Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every pole, head, attention neuron and query neuron |
+| Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every MLP neuron, OV neuron, QK neuron and head |
 | Olmo Hybrid | 7B: the base ([Olmo-Hybrid-7B](https://huggingface.co/allenai/Olmo-Hybrid-7B)), Instruct-SFT, Instruct-DPO, Think-SFT | Instruct-DPO's, which the others take |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
 
@@ -53,9 +54,10 @@ The labels are Claude Haiku 5.5's.
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
 its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
-33); gated attention's output channels and a Gated DeltaNet's key channels are catalogued as units (findings 31 and
-34); every kept token has its own reads (finding 28); and labels cover Qwen3.5, Gemma 4's IT and OLMo 3 too, with bases
-and checkpoints taking their sibling's where post-training keeps the neurons (finding 32).
+33); gated attention's output channels and a Gated DeltaNet's key channels are catalogued as units, OV neurons and QK
+neurons (findings 31 and 34); every kept token has its own reads (finding 28); and labels cover Qwen3.5, Gemma 4's IT
+and OLMo 3 too, with bases and checkpoints taking their sibling's where post-training keeps the MLP neurons (finding
+32).
 
 By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree), with Claude.
 [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) raised the question of what MLPs add beyond
@@ -64,7 +66,7 @@ the residual's metric (finding 29).
 
 ## Background
 
-### Neurons and heads
+### MLP neurons and heads
 
 A transformer keeps one vector per token, the *residual stream* (4,096 numbers in Qwen3-8B). Each of its 36 layers reads
 that stream and adds to it, in two steps:
@@ -76,7 +78,8 @@ that stream and adds to it, in two steps:
   points along a direction it reads (its *activation*), then adds a fixed vector (its *write*) scaled by that activation.
   Qwen3-8B has 12,288 a layer. In Qwen's SwiGLU MLPs the activation is a gated projection of the stream times a plain
   linear one ("gate" times "up"), so it can be positive or negative, and each neuron has two *poles* that can mean
-  different things. `L8 n344 +` (layer 8, neuron 344, positive pole) fires on *owl* and writes toward owls and night.
+  different things. `L8 mlp344 +` (layer 8, MLP neuron 344, positive pole) fires on *owl* and writes toward owls and
+  night.
 
 At the bottom, the embedding matrix `W_E` turns each input token into its starting vector; after the last layer, a final
 normalization (`norm`, an RMSNorm) and the unembedding matrix `W_U` turn each position's vector into next-token
@@ -84,7 +87,7 @@ probabilities. Gemma 4 12B is built the same way, with 48 layers, 16 heads and 1
 SiLU in the gate, so its neurons have two poles too), and its input positions can also hold a patch of an image or 40 ms
 of sound. Pythia's MLPs are ungated, so its neurons have one pole.
 
-![What neurons and heads do](docs/figures/01_anatomy.png)
+![What MLP neurons and heads do](docs/figures/01_anatomy.png)
 
 So "what does this unit mean?" has two halves: what makes it fire (its *input side*) and what its output does to the
 model's predictions (its *write side*). Running the model samples either one: activations over a corpus show where a unit
@@ -109,8 +112,8 @@ contexts it was fitted on.
   factor's change. The R-lens of record ends one block before the output: `J_L` maps layer `L` to the residual entering
   the last block, which the model's own final norm and unembedding then read, and the last block's units read with the
   logit lens. Through the whole model the lens is this one followed by the last block's averaged map, which leans its
-  reads toward Chinese tokens and noise (finding 30). On Qwen3-8B it predicts what steering a neuron does better than
-  the J-lens from layer 3 to 17.
+  reads toward Chinese tokens and noise (finding 30). On Qwen3-8B it predicts what steering an MLP neuron does better
+  than the J-lens from layer 3 to 17.
 - **K-lens and S-lens.** The J-lens and R-lens look forward, to the output. Theia Vogel's K-lens
   ([@voooooogel, 2026](https://x.com/voooooogel/status/2084858861551526002), unpublished) takes the Jacobian the other
   way, back to the input embeddings: `K_L` averages the Jacobian of layer `L`'s residual with respect to the current and
@@ -135,9 +138,9 @@ covector, and it reaches the R-lens through that metric (finding 29).
 
 ## The catalog
 
-Each family's catalog is one dataset with a folder per model. Every gated neuron has a `+` and a `−` pole, so the
-catalog has 884,736 neuron entries and 1,152 heads for Qwen3-8B, and 1,474,560 neuron entries and 768 heads for each
-Gemma 4 12B; the family cards give every model's counts. Each unit is read from three sides:
+Each family's catalog is one dataset with a folder per model. Every gated MLP neuron has a `+` and a `−` pole, so the
+catalog has 884,736 MLP neuron entries and 1,152 heads for Qwen3-8B, and 1,474,560 MLP neuron entries and 768 heads for
+each Gemma 4 12B; the family cards give every model's counts. Each unit is read from three sides:
 
 - **from the weights,** through both lenses: what a neuron writes and what its read direction responds to; what a head
   copies (OV) and attends to (QK), token by token;
@@ -152,16 +155,16 @@ write makes the model say, and the S-lens which tokens' *footprints* it imitates
 change it makes to the stream at that layer). Raw reads share *hub tokens* that top many units' reads at once (` the`,
 ` and` early); *layer-contrastive* reads (`_z`), each token's score z-scored across the layer's units, remove them.
 
-Some Qwen3-8B neuron entries (top tokens, abridged; ⟦ ⟧ marks the token where it fires):
+Some Qwen3-8B MLP neuron entries (top tokens, abridged; ⟦ ⟧ marks the token where it fires):
 
 | pole | fires on | exact drivers | R-lens read of its input | R-lens read of its write |
 |---|---|---|---|---|
-| `L1 n11672 −` | 德⟦國⟧ (Germany) | 德国, german, Germany | noise (S-lens read: German, Germany, 德国) | German, Germany, then hub tokens |
-| `L8 n344 +` | the sound of the⟦ ow⟧ls | owl, Owl, OWL, Athena | Owl, owl, 星空 (starry sky) | owl, noct, bedtime, night |
-| `L8 n1931 +` | non-B⟦ib⟧lical, God's⟦ Word⟧ | biblical, 圣经 (Bible), Scripture | Bible, 圣经, scripture, Christianity | 圣经, Bible, 基督徒 (Christians), Scripture |
-| `L28 n8868 −` | quite⟦ arist⟧ocratic, a⟦ plut⟧ocracy | arist, bureauc, democr, anarch | democracy, 民主 | democracy, 民主, democratic |
-| `L30 n1034 +` | is⟦ once⟧ again | Once, once | again, 再次 | again, 再次, Again |
-| `L35 n9510 +` | hashes and IDs: jsessionid=⟦0⟧000 | unrelated words | the, a and digits | none: it sets the output's temperature |
+| `L1 mlp11672 −` | 德⟦國⟧ (Germany) | 德国, german, Germany | noise (S-lens read: German, Germany, 德国) | German, Germany, then hub tokens |
+| `L8 mlp344 +` | the sound of the⟦ ow⟧ls | owl, Owl, OWL, Athena | Owl, owl, 星空 (starry sky) | owl, noct, bedtime, night |
+| `L8 mlp1931 +` | non-B⟦ib⟧lical, God's⟦ Word⟧ | biblical, 圣经 (Bible), Scripture | Bible, 圣经, scripture, Christianity | 圣经, Bible, 基督徒 (Christians), Scripture |
+| `L28 mlp8868 −` | quite⟦ arist⟧ocratic, a⟦ plut⟧ocracy | arist, bureauc, democr, anarch | democracy, 民主 | democracy, 民主, democratic |
+| `L30 mlp1034 +` | is⟦ once⟧ again | Once, once | again, 再次 | again, 再次, Again |
+| `L35 mlp9510 +` | hashes and IDs: jsessionid=⟦0⟧000 | unrelated words | the, a and digits | none: it sets the output's temperature |
 
 And some heads, read from the weights:
 
@@ -173,19 +176,19 @@ And some heads, read from the weights:
 | `L1h28` | a duplicate-token head: as a query it seeks the same token again (Paris → Paris), and copies almost nothing |
 | `L0h27` | attends to the starts of code and documents (`/*`, `import`) |
 
-**Attention neurons.** Where a layer's mixer output is gated elementwise, as in Qwen3.5's gated attention and Gated
-DeltaNet layers, the gate fixes a basis an ungated head lacks, and each output channel is a unit with a neuron's
-symmetry: an *attention neuron*, with two poles, written `L3 a165 +` (coordinate 165 of the input to layer 3's output
-projection). The catalog reads each as it reads a neuron, through its value row (read where its head attends), its gate
-row (read at its own position) and its write; Qwen3.5-2B has 98,304 attention-neuron poles beside its 294,912 neuron
-poles (finding 31). `L3 a165 +` fires in gambling text, and its value, gate and write all read gambling.
+**OV neurons.** Where a layer's mixer output is gated elementwise, as in Qwen3.5's gated attention and Gated DeltaNet
+layers, the gate fixes a basis an ungated head lacks, and each output channel is a unit with an MLP neuron's symmetry:
+an *OV neuron*, with two poles, written `L3 ov165 +` (coordinate 165 of the input to layer 3's output projection). The
+catalog reads each as it reads an MLP neuron, through its value row (read where its head attends), its gate row (read
+at its own position) and its write; Qwen3.5-2B has 98,304 OV neuron poles beside its 294,912 MLP neuron poles (finding
+31). `L3 ov165 +` fires in gambling text, and its value, gate and write all read gambling.
 
-**Query neurons.** A Gated DeltaNet layer keeps a memory per key head, one slot per key channel: the key's channel writes
+**QK neurons.** A Gated DeltaNet layer keeps a memory per key head, one slot per key channel: the key's channel writes
 the slot and the query's channel reads it back later. Each channel passes its own convolution and SiLU, so the channels
-are a basis the model uses, and each (key head, channel) pair is a unit, a *query neuron*, written `L7 q440 +`, with a
-key column (where its slot is written) and a query column (where it is read) on each of its two poles (finding 34).
-Olmicro-275M's `L7 q440` writes its slot just after a modal verb (*will*, *would*) and reads it at a later modal. A
-query neuron's write is whatever its slot holds, so what it writes comes from its firings, through an exact split of
+are a basis the model uses, and each (key head, channel) pair is a unit, a *QK neuron*, written `L7 qk440 +`, with a
+key side (where its slot is written) and a query side (where it is read) on each of its two poles (finding 34).
+Olmicro-275M's `L7 qk440` writes its slot just after a modal verb (*will*, *would*) and reads it at a later modal. A
+QK neuron's write is whatever its slot holds, so what it writes comes from its firings, through an exact split of
 each read over the positions that wrote the slot.
 
 **Tokens.** Every S-lens's map from the embeddings to the penultimate layer, where the R-lens ends, is its model's token
@@ -193,13 +196,13 @@ map up to the last block. Each kept token's embedding row is read forward throug
 say) and its unembedding row back (which input tokens make the model say it): in Qwen3-1.7B, ` Paris` → France, 巴黎,
 French, Jean, and ` king` ← kingdom, lord, throne, royal (finding 28).
 
-Neurons, attention neurons, query neurons and heads get the same tables, one row per pole or per head (a query
-neuron's with every column twice, `k_*` and `q_*`): `reads` (weight-only lens
+MLP neurons, OV neurons, QK neurons and heads get the same tables, one row per pole or per head (a QK neuron's with
+every column twice, `k_*` and `q_*`): `reads` (weight-only lens
 reads), `acts` (activation statistics and top firings), `drivers` (exact token drivers), `firings` (what the residual
 holds, what the layer writes and what the model predicts where a unit fires), `sources` (what drives a unit when it
 fires, and what fires with it), `edges` (the strongest direct weight edges) and `labels` (Claude Haiku 5.5's labels in
 words, with `labelled_on` naming the model whose evidence was labelled). Tokens get `tokens/reads`; Qwen3's and
-Qwen3.5's pruned pairs and their bases add `lineage` (in Qwen3.5 for attention and query neurons too, a query neuron's
+Qwen3.5's pruned pairs and their bases add `lineage` (in Qwen3.5 for OV and QK neurons too, a QK neuron's
 not sided); Gemma 4 adds `image`, `audio` and their optimised inputs. Each family's dataset card documents every
 column.
 
@@ -242,10 +245,11 @@ through L16, yet reads the same concepts in another order and scores the same on
 
 </details>
 
-**2. Where neurons fire.** Over 15M positions, the typical activation is flat at 3-5 from L5 to L21 and grows tenfold to
-L35. At L1, 56% of poles are near-silent; at L2-L3, most do their work at the first position alone. Chinese-selective
-poles sit at both ends of the network, code-selective ones at L10-L30, and poles selective for the chat slice fire on
-ChatGPT's register (" delve", "As of 2021") ([§2](docs/findings/lenses.md#2-activations-over-15m-positions)).
+**2. Where MLP neurons fire.** Over 15M positions, the typical activation is flat at 3-5 from L5 to L21 and grows
+tenfold to L35. At L1, 56% of poles are near-silent; at L2-L3, most do their work at the first position alone.
+Chinese-selective poles sit at both ends of the network, code-selective ones at L10-L30, and poles selective for the
+chat slice fire on ChatGPT's register (" delve", "As of 2021")
+([§2](docs/findings/lenses.md#2-activations-over-15m-positions)).
 
 ![Activation statistics](docs/figures/06_activations.png)
 
@@ -265,7 +269,7 @@ layers. Reads keep their meaning: at 128 tokens against 512 the 0.8B's top eight
 swapped, and in Qwen3.5's 0.8B, 2B and 4B the steering check moves by under 0.02 from L4. Every family's lenses take the
 same 128-token documents ([§33](docs/findings/lenses.md#33-document-length)).
 
-### II. Reading a neuron from its weights
+### II. Reading an MLP neuron from its weights
 
 **3. A write's read predicts what steering it does.** Added at its typical activation to real text, a pole's write moves
 the next-token probabilities the way the R-lens read of that vector says: median r 0.42-0.48 at L4-L8, 0.62-0.73 at
@@ -303,7 +307,7 @@ promoting pole firing harder through L32 and the suppressing pole from L34
 **6. A neuron writes more than it reads.** If MLPs mainly amplified what attention brings them, a write would point along
 what its neuron reads. Through L14 it does lean that way, almost all on the `up` side (cosine 0.35-0.55 at L6-L14), and the
 lean is gone by L30. But the rest of the write carries 84-100% of its steering effect, and its meaning can differ:
-`L21 n1180 −` reads *women* and writes women, wives and husbands; with what it reads removed, its write reads parenting,
+`L21 mlp1180 −` reads *women* and writes women, wives and husbands; with what it reads removed, its write reads parenting,
 childbirth and family education (育儿, 生育, 家庭教育)
 ([§6](docs/findings/reading-neurons.md#6-what-a-write-adds-beyond-what-it-reads)).
 
@@ -320,7 +324,7 @@ SiLU's negative lobe, a pole reads its up row alone ([§7](docs/findings/reading
 **8. What each read names.** Every pole's reads are scored against what can be counted around it: the S-lens read names
 the firing token for 85% of poles at L0, the R-lens read names exact drivers for 37-49% at L8-L12 and 42-48% at L27-L31,
 and the write names the next token for about a third at L28-L29. These are narrow targets, so a miss doesn't make a read
-wrong: an R-lens read reads forward (`L30 n7004 +` fires on *play* and reads *role*), and from L7 a firing's own token
+wrong: an R-lens read reads forward (`L30 mlp7004 +` fires on *play* and reads *role*), and from L7 a firing's own token
 supplies under 0.5% of its activation directly. Coherence ratings by two raters of different lineages set each model's
 reading plan, whose edges cut the depth bands above
 ([§8](docs/findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)).
@@ -338,7 +342,7 @@ so writes there move no prediction directly; but those dimensions hold 64% of th
 set what everything is divided by, and with it how sharp every prediction is. Three L6 neurons fire at up to 10,752 on the
 first token, writing onto one of them and creating the *attention sink* that later heads attend to by default; the trigger
 is layer 0's MLP output at that position. L16 neurons make a second sink on the year after a date ("May 7, ⟦2⟧013"), which
-four L34 neurons clear before the output. L35 n9510 + fires on hashes and IDs, where the next token is hard to guess, and
+four L34 neurons clear before the output. L35 mlp9510 + fires on hashes and IDs, where the next token is hard to guess, and
 raises the output's entropy through this scale: an entropy neuron in the sense of Stolfo et al. (2024)
 ([§9](docs/findings/units-in-context.md#9-attention-sinks-the-outputs-temperature-and-entropy-neurons)).
 
@@ -361,12 +365,12 @@ heads promote the token after their strongest firings
 
 ![What heads' reads name](docs/figures/14_head_census.png)
 
-**12. What feeds a neuron: the wiring is in the weights, the traffic in the context.** A neuron's write reaches every
-later neuron's input unchanged, so the weights give an edge between every pair of poles. Concept poles are wired from
-their concept (an L14 animals pole from L12's dogs-and-pets pole), and an edge ranks every upstream neuron's actual
+**12. What feeds an MLP neuron: the wiring is in the weights, the traffic in the context.** A neuron's write reaches
+every later neuron's input unchanged, so the weights give an edge between every pair of poles. Concept poles are wired
+from their concept (an L14 animals pole from L12's dogs-and-pets pole), and an edge ranks every upstream neuron's actual
 effect at Spearman 0.88. But when a pole fires, a few units drive it, and they are units firing with it: its 64 largest
 sources carry nearly all its activation, its 64 weight edges about a tenth. Heads carry a quarter to two fifths by band
-(half at L13-L20). Into a head, the value and keys come mostly from neurons, and the query a third to a half from
+(half at L13-L20). Into a head, the value and keys come mostly from MLP neurons, and the query a third to a half from
 earlier heads ([§12](docs/findings/units-in-context.md#12-what-feeds-a-unit-edges-and-sources)).
 
 ### IV. Describing units in words
@@ -380,8 +384,9 @@ for writes (contexts: 0.63), both on one card do best for writes (0.79), and Cla
 the bottleneck is the evidence. The catalog's labels come from Claude Haiku on a lean card, the one
 input and one write read the reading plan names for the pole's depth plus its top contexts, for twelve models at $427
 in all; blind, they pick a pole's held-out firings out from another pole's at AUROC 0.76-0.89 (another pole's label:
-0.47-0.53), an attention neuron's at 0.71-0.76 and a head's at 0.61-0.77. Asked to predict activations token by token, they correlate at 0.16 on Qwen3-8B (another pole's label: 0.01):
-they name the context a pole fires in more often than the token ([§13](docs/findings/labels.md#13-labels-from-the-evidence)).
+0.47-0.53), an OV neuron's at 0.71-0.76 and a head's at 0.61-0.77. Asked to predict activations token by token, they
+correlate at 0.16 on Qwen3-8B (another pole's label: 0.01): they name the context a pole fires in more often than the
+token ([§13](docs/findings/labels.md#13-labels-from-the-evidence)).
 
 ![Blind test](docs/figures/15_lens_blind.png)
 
@@ -435,10 +440,10 @@ independent lists would share 2.0: places and peoples, with their language
 
 | pole | image label | audio label | exact text drivers | R-lens read of its write |
 |---|---|---|---|---|
-| `L14 n8313 +` | mosque indoor | Arabic | Amal, أ, Mohamed, Noor | Arabic, Quran, islamic, Saudi |
-| `L33 n5249 +` | tacos | Spanish | Peruvian, Ecuadorian, Mexican, Aztecs | Mexican, 墨西哥 (Mexico), Mexico |
-| `L33 n6099 +` | pagoda | Mandarin Chinese | WeChat, Xiaomi, Weibo, Shanghai | Chinese, China, Beijing, 中国 |
-| `L37 n7165 +` | giant panda | Mandarin Chinese | 熊猫 (panda), 四川 (Sichuan), 成都 (Chengdu) | panda, 熊猫, Chengdu |
+| `L14 mlp8313 +` | mosque indoor | Arabic | Amal, أ, Mohamed, Noor | Arabic, Quran, islamic, Saudi |
+| `L33 mlp5249 +` | tacos | Spanish | Peruvian, Ecuadorian, Mexican, Aztecs | Mexican, 墨西哥 (Mexico), Mexico |
+| `L33 mlp6099 +` | pagoda | Mandarin Chinese | WeChat, Xiaomi, Weibo, Shanghai | Chinese, China, Beijing, 中国 |
+| `L37 mlp7165 +` | giant panda | Mandarin Chinese | 熊猫 (panda), 四川 (Sichuan), 成都 (Chengdu) | panda, 熊猫, Chengdu |
 
 ![One concept in text, images and sound](docs/figures/22_crossmodal.png)
 
@@ -451,14 +456,14 @@ label only 55% of the time, and no head carries it
 
 ![Heads in image and audio contexts](docs/figures/23_heads_media.png)
 
-**32. Gemma 4 12B IT's neurons are not its base's.** In Qwen3 and Qwen3.5, post-training keeps the neurons: neuron `n`
-of a base fires where neuron `n` of its post-trained sibling does (median r 0.81-0.98 by layer in Qwen3-1.7B, 0.83-0.98
-in the 8B, 0.90-0.98 in Qwen3.5-2B). OLMo 3 7B's checkpoints keep its Instruct's (0.96-1.00 along the Instruct line,
-0.75-0.98 along the Think line, 0.56-0.93 for the base) and share 27-98% of a pole's top documents with it (a shuffled
-pairing: 0.1-0.2%). Gemma 4 12B's IT doesn't (0.06-0.66): its weights moved in a period of six layers that follows its
-attention layout, and its late writes name the next token for 6-10% of poles, against the base's 26-27%. So Qwen3's and
-Qwen3.5's bases and OLMo 3's checkpoints take their labelled sibling's labels, and each Gemma has its own labels and
-reading plan ([§32](docs/findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)).
+**32. Gemma 4 12B IT's neurons are not its base's.** In Qwen3 and Qwen3.5, post-training keeps the MLP neurons: neuron
+`n` of a base fires where neuron `n` of its post-trained sibling does (median r 0.81-0.98 by layer in Qwen3-1.7B,
+0.83-0.98 in the 8B, 0.90-0.98 in Qwen3.5-2B). OLMo 3 7B's checkpoints keep its Instruct's (0.96-1.00 along the Instruct
+line, 0.75-0.98 along the Think line, 0.56-0.93 for the base) and share 27-98% of a pole's top documents with it (a
+shuffled pairing: 0.1-0.2%). Gemma 4 12B's IT doesn't (0.06-0.66): its weights moved in a period of six layers that
+follows its attention layout, and its late writes name the next token for 6-10% of poles, against the base's 26-27%. So
+Qwen3's and Qwen3.5's bases and OLMo 3's checkpoints take their labelled sibling's labels, and each Gemma has its own
+labels and reading plan ([§32](docs/findings/gemma-4.md#32-gemma-4-12b-its-neurons-are-not-its-bases)).
 
 ### VI. Across Qwen3's sizes
 
@@ -479,9 +484,9 @@ the 8B's unembedding), a linear map fitted on the heads takes the parent's resid
 The neurons cut were the parent's least active. This is what width pruning by activation leaves, as in Minitron, so
 finding 19's five sizes are three lineages. Each neuron's parent is identified for 93% of the 4B's neurons and 85% of
 the 0.6B's; the catalog's `lineage` table holds them. Qwen3.5's 0.8B and 4B descend from its 2B and 9B the same way:
-their heads keep the parent's heads and channels in order, so every attention and query neuron has its parent at the
-same index (identified by its own rows for 99% and 89% of the 4B's, 96% and 77% of the 0.8B's), and each neuron's
-parent is identified for 97% of the 4B's neurons and 90% of the 0.8B's
+their heads keep the parent's heads and channels in order, so every OV and QK neuron has its parent at the
+same index (identified by its own rows for 99% and 89% of the 4B's, 96% and 77% of the 0.8B's), and each MLP neuron's
+parent is identified for 97% of the 4B's MLP neurons and 90% of the 0.8B's
 ([§20](docs/findings/qwen3-sizes.md#20-qwen3-4b-and-06b-are-pruned-from-the-8b-and-the-17b)).
 
 ### VII. End to end
@@ -508,27 +513,27 @@ pole, under the whole-model lens, the share of input reads naming the exact driv
 (0.04 to 0.11 at L0-L3). A vector set against the S-lens's footprints goes through the S-lens's polar factor the same
 way ([§29](docs/findings/metric.md#29-the-residuals-metric)).
 
-### IX. Attention neurons and query neurons
+### IX. OV neurons and QK neurons
 
-**31. A gate makes a head's channels units.** An ungated head's value space has no preferred basis; a gate on each
-output channel leaves only permutations and scales, so each channel is a unit with a neuron's symmetry. Qwen3.5 uses
-that basis: its channels' activity is 2.4-25 times as heavy-tailed (excess kurtosis) as a rotation's after the gate, and
-1.5-4 times before it, against 1.02-1.27 in Qwen3-1.7B's ungated heads. Read as neurons in Qwen3.5-2B, a channel's value
-read names what drives it for 41% of poles (73% at the gated attention layers), its gate's own read only early (30-73%
-at L0-L3), and its write promotes what follows from L15. The heads' own weight reads, which average the gate out, barely
-beat chance. A gated attention layer's channels look far back and a DeltaNet layer's near, and the gated layers go from
-an earlier copy of the current token to an earlier copy of the next, which late channels write
-([§31](docs/findings/attention-neurons.md#31-a-gate-makes-a-heads-channels-units)).
+**31. OV neurons: a gate makes a head's channels units.** An ungated head's value space has no preferred basis; a gate
+on each output channel leaves only permutations and scales, so each channel is a unit with an MLP neuron's symmetry.
+Qwen3.5 uses that basis: its channels' activity is 2.4-25 times as heavy-tailed (excess kurtosis) as a rotation's after
+the gate, and 1.5-4 times before it, against 1.02-1.27 in Qwen3-1.7B's ungated heads. In Qwen3.5-2B, read as MLP
+neurons are, a channel's value read names what drives it for 41% of poles (73% at the gated attention layers), its
+gate's own read only early (30-73% at L0-L3), and its write promotes what follows from L15. The heads' own weight
+reads, which average the gate out, barely beat chance. A gated attention layer's channels look far back and a DeltaNet
+layer's near, and the gated layers go from an earlier copy of the current token to an earlier copy of the next, which
+late channels write ([§31](docs/findings/ov-neurons.md#31-ov-neurons-a-gate-makes-a-heads-channels-units)).
 
-**34. A Gated DeltaNet's key and query channels are units.** Rotating a DeltaNet head's keys and queries together
-leaves it unchanged, but each channel passes its own convolution and SiLU, and the model uses that basis: a key sits on
-5-16 of its 128 channels against 42-45 after a rotation, and a position's readout on 3-13 query neurons against 20-34.
-Blind raters, two Gemini and two Claude models, prefer native query neurons to rotated ones in both Olmicro models
+**34. QK neurons: a Gated DeltaNet's key and query channels are units.** Rotating a DeltaNet head's keys and queries
+together leaves it unchanged, but each channel passes its own convolution and SiLU, and the model uses that basis: a key
+sits on 5-16 of its 128 channels against 42-45 after a rotation, and a position's readout on 3-13 QK neurons against
+20-34. Blind raters, two Gemini and two Claude models, prefer native QK neurons to rotated ones in both Olmicro models
 (AUC .67), though only about one in seven is rated clean; the clean ones write at an opener and read at its closer or
 echo (an aside's parentheses, a modal and a later modal). The S-lens and R-lens reads of a side's row cover rows nearly
 independently. A read splits exactly over the positions that wrote its slot, and a read of either sign mostly
 retrieves what the `+` key side wrote, so each pole has a key column and a query column
-([§34](docs/findings/query-neurons.md#34-a-gated-deltanets-key-and-query-channels-are-units)).
+([§34](docs/findings/qk-neurons.md#34-qk-neurons-a-gated-deltanets-key-and-query-channels-are-units)).
 
 ### X. Experiments built on the catalog
 
@@ -558,7 +563,7 @@ repositories, under the same section numbers:
 
 ## Using the release
 
-Read one neuron's write through the R-lens:
+Read one MLP neuron's write through the R-lens:
 
 ```python
 import torch
@@ -569,7 +574,7 @@ model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B", dtype=torch.bfloat
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
 J = torch.load(hf_hub_download("stdlogits/rs-lenses-qwen3", "qwen3-8b/r-lens/lens.pt"), weights_only=True)["J"]
 
-L, n, sign = 8, 344, +1                        # L8 n344 +
+L, n, sign = 8, 344, +1                        # L8 mlp344 +
 w = sign * model.model.layers[L].mlp.down_proj.weight[:, n].float()
 h = J[L] @ w                                   # layer L's output -> the penultimate layer's output
 h = h * torch.rsqrt(h.pow(2).mean() + 1e-6) * model.model.norm.weight.float()
@@ -591,27 +596,27 @@ scores = (E - E.mean(0)) @ (c @ K[L])          # token v: c · K_L (W_E[v] − m
 print(tok.convert_ids_to_tokens(scores.topk(8).indices))   # the catalog also masks rare tokens
 ```
 
-Query the catalog (one layer of neuron reads is about 100 MB):
+Query the catalog (one layer of MLP neuron reads is about 100 MB):
 
 ```python
 import pandas as pd
 
 base = "hf://datasets/stdlogits/neuron-lens-qwen3/qwen3-8b"
-reads = pd.read_parquet(f"{base}/neurons/reads/L08.parquet")
+reads = pd.read_parquet(f"{base}/mlp_neurons/reads/L08.parquet")
 reads.query("neuron == 344 and pole == 1")[["write_R_str", "read_R_str", "read_S_str"]]
 
-labels = pd.read_parquet(f"{base}/neurons/labels/L08.parquet")
+labels = pd.read_parquet(f"{base}/mlp_neurons/labels/L08.parquet")
 labels.query("neuron == 344 and pole == 1")[["fires", "fires_conf", "writes", "writes_conf", "labelled_on"]]
 
 heads = pd.read_parquet(f"{base}/heads/reads.parquet").merge(pd.read_parquet(f"{base}/heads/acts.parquet"))
 heads.query("layer == 20 and head == 17")[["ov_R_str", "qk_S_str", "duplicate", "contexts"]]
 ```
 
-An attention neuron of Qwen3.5-2B, and a token's reads end to end in Qwen3-1.7B:
+An OV neuron of Qwen3.5-2B, and a token's reads end to end in Qwen3-1.7B:
 
 ```python
-attn = pd.read_parquet("hf://datasets/stdlogits/neuron-lens-qwen3.5/qwen3.5-2b/attn_neurons/reads/L03.parquet")
-attn.query("neuron == 165 and pole == 1")[["head", "channel", "value_S_str", "gate_S_str", "write_R_str"]]
+ov = pd.read_parquet("hf://datasets/stdlogits/neuron-lens-qwen3.5/qwen3.5-2b/ov_neurons/reads/L03.parquet")
+ov.query("neuron == 165 and pole == 1")[["head", "channel", "value_S_str", "gate_S_str", "write_R_str"]]
 
 tokens = pd.read_parquet("hf://datasets/stdlogits/neuron-lens-qwen3/qwen3-1.7b/tokens/reads.parquet")
 tokens.query("token_str == ' Paris'")[["write_R_z_str", "read_S_z_str"]]
@@ -622,13 +627,13 @@ Browse a local copy with `python -m neuron_lens.catalog show 8 344 +`, `head 20 
 there; `04_export_rlens.py` exports a whole-model fit to a Drowse home.
 
 For Gemma 4 12B, with this package installed (`neuron_lens.weights.tensors` reads only the named weights from the
-checkpoint, so no model is loaded), read a neuron's write:
+checkpoint, so no model is loaded), read an MLP neuron's write:
 
 ```python
 import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
-from neuron_lens.neurons import directions
+from neuron_lens.mlp_neurons import directions
 from neuron_lens.weights import tensors
 
 M = "google/gemma-4-12B"
@@ -637,7 +642,7 @@ J = torch.load(hf_hub_download("stdlogits/rs-lenses-gemma-4", "gemma-4-12b/r-len
 w = tensors(M, ["model.language_model.embed_tokens.weight", "model.language_model.norm.weight"])
 E, g = w["model.language_model.embed_tokens.weight"].float(), w["model.language_model.norm.weight"].float()
 
-L, n, sign = 33, 6099, +1                      # L33 n6099 +: pagodas, pandas, Mandarin speech
+L, n, sign = 33, 6099, +1                      # L33 mlp6099 +: pagodas, pandas, Mandarin speech
 h = J[L].float() @ (sign * directions(M, L)["write"][:, n])   # the write: s · γ_post ⊙ W_down[:, n]
 h = h * torch.rsqrt(h.pow(2).mean() + 1e-6) * g
 print(tok.convert_ids_to_tokens((E @ h).topk(8).indices))      # tied unembedding
@@ -646,8 +651,8 @@ print(tok.convert_ids_to_tokens((E @ h).topk(8).indices))      # tied unembeddin
 Its catalog is `hf://datasets/stdlogits/neuron-lens-gemma-4/gemma-4-12b` (the IT's, `gemma-4-12b-it`), laid out as
 Qwen3's. The base's image and sound lenses are `gemma-4-12b/image/` and `gemma-4-12b/audio/`, each an `r-lens/` and an
 `s-lens/`; the S-lens's `K[L]` is `[d, k]` with a `basis`: `K[L] @ basis` maps image or sound embeddings to layer `L`.
-Its image and audio tables are `neurons/image/`, `neurons/audio/`, `neurons/{image,audio}_optimised.parquet` and
-`heads/{image,audio}.parquet`. The IT's wait on a run in its chat template (finding 16).
+Its image and audio tables are `mlp_neurons/image/`, `mlp_neurons/audio/`, `mlp_neurons/{image,audio}_optimised.parquet`
+and `heads/{image,audio}.parquet`. The IT's wait on a run in its chat template (finding 16).
 
 ## Reproducing
 
@@ -668,14 +673,14 @@ Qwen3-8B's unless marked; Gemma 4's lens fits take about 1.5× as long.
 | `05_act_corpus.py` | the activation corpora: web (held out from the lens), Chinese, Python, chat | minutes |
 | `03_token_counts.py` | token counts over the activation corpora, which set the kept tokens | minutes |
 | `04_export_rlens.py` | export a whole-model R-lens fit to a Drowse home | minutes |
-| `06_activations.py` | one pass for every neuron and head (`--site attn`: attention neurons; `--site query`: query neurons): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
-| `17_firings.py` | one pass over every unit's top firings (`--parts neurons,heads,attn,query,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
-| `07_drivers.py` | every kept token swept through 8 real documents: neuron, head, attention-neuron and query-neuron drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
+| `06_activations.py` | one pass for every MLP neuron and head (`--site ov`: OV neurons; `--site qk`: QK neurons): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
+| `17_firings.py` | one pass over every unit's top firings (`--parts mlp,heads,ov,qk,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
+| `07_drivers.py` | every kept token swept through 8 real documents: MLP neuron, head, OV neuron and QK neuron drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
 | `08_reads.py` | weight-only reads of every unit through both lenses | 5-7 min on an H100, ~10 min per side on a Mac |
 | `checks/reads_at_firings.py` | each read scored against the tokens around a unit's firings (findings §8) | |
-| `16_edges.py` | every unit's strongest direct weight edges (`--site attn`, `--site query`, `--site experts`) | minutes |
+| `16_edges.py` | every unit's strongest direct weight edges (`--site ov`, `--site qk`, `--site experts`) | minutes |
 | `18_tokens.py` | every kept token's embedding and unembedding rows read end to end (`tokens/reads`) | |
-| `10_labels.py` | a label for every pole, head, attention neuron and query neuron by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its attention neurons (Batch API) |
+| `10_labels.py` | a label for every MLP neuron, OV neuron, QK neuron and head by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its OV neurons (Batch API) |
 | `13_media_activations.py` | Gemma 4: every pole's activation over the labelled images and sounds; its exemplars | 25-40 min per modality on an H100, and 220 GB of RAM for the images |
 | `14_media_tables.py` | Gemma 4: the per-layer image and audio tables | ~15 min on an H100 |
 | `15_media_optimised.py` | Gemma 4: the optimised patches and sounds | ~25 min per modality on an H100 |
@@ -735,8 +740,8 @@ python scripts/11_figures.py && python scripts/12_release.py --dry-run   # the f
 
 ## Citing
 
-Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/n344`), and the project as [CITATION.cff](CITATION.cff)
-says:
+Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/mlp344`), and the project as
+[CITATION.cff](CITATION.cff) says:
 
 ```bibtex
 @software{neuron_lens_2026,

@@ -76,7 +76,7 @@ def main() -> None:
                 overlap = torch.tensor([len(set(x.tolist()) & set(y.tolist())) / ia.shape[1]
                                         for x, y in zip(ia, ib)]).mean()
                 print(f"  {a} vs {b}: top-1 agree {top1:.2f}, top-10 overlap {overlap:.2f}")
-        picks = [(f"n{n}", n, sgn) for n in random.sample(range(wd.shape[1]), args.samples)
+        picks = [(f"mlp{n}", n, sgn) for n in random.sample(range(wd.shape[1]), args.samples)
                  for sgn in (1, -1)] if layer in layers else []
         picks += [(name, n, sgn) for name, (l, n, sgn) in known.items() if l == layer]
         stats = {s: layer_logit_stats(wd, unembed, gamma, jac[s]) for s in specs} if picks else {}

@@ -48,7 +48,7 @@ import read_metric as rm  # noqa: E402
 from neuron_lens import arch, metric  # noqa: E402
 from neuron_lens.catalog import (MODEL, TOP, column, firing_tokens, flat_tokens, kept, kept_index,  # noqa: E402
                                  lobe_signs, neuron_table)
-from neuron_lens.neurons import directions, read_rows  # noqa: E402
+from neuron_lens.mlp_neurons import directions, read_rows  # noqa: E402
 from neuron_lens.paths import SUMMARY  # noqa: E402
 from neuron_lens.readout import layer_reads, rms_norm_columns, transport  # noqa: E402
 from neuron_lens.weights import tensors  # noqa: E402

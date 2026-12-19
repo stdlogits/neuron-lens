@@ -43,6 +43,7 @@ import torch
 from neuron_lens import arch
 from neuron_lens.catalog import (
     MODEL,
+    SITES,
     column,
     kept,
     kept_index,
@@ -50,7 +51,7 @@ from neuron_lens.catalog import (
     neuron_table,
     tokenizer,
 )
-from neuron_lens.neurons import poles
+from neuron_lens.mlp_neurons import poles
 from neuron_lens.paths import SUMMARY
 from neuron_lens.readout import (
     _linear_stats,
@@ -157,7 +158,7 @@ def drivers_table(model: str, layer: int):
     if local.exists():
         return local
     from huggingface_hub import hf_hub_download
-    return hf_hub_download(arch.homes(model)[1], f"{arch.stem(model)}/neurons/drivers/L{layer:02d}.parquet", repo_type="dataset")
+    return hf_hub_download(arch.homes(model)[1], f"{arch.stem(model)}/{SITES['mlp']}/drivers/L{layer:02d}.parquet", repo_type="dataset")
 
 
 def score(rr: torch.Tensor, un: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor, partners: torch.Tensor):

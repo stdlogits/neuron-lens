@@ -12,12 +12,12 @@ The findings are the place to look before saying what a neuron or a lens does.
 A catalog of what every MLP neuron and attention head of several open models means. Each unit is read three ways:
 from its weights through two lenses (the R-lens, forward to the output; the S-lens, back to the input embeddings),
 from its activations over a large corpus (rate, strength, top firings), and from its exact token drivers. Where
-attention is gated (Qwen3.5), its output channels are units too, attention neurons, catalogued as neurons are; each kept
-token's embedding and unembedding rows are read end to end. Units with
-a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are read in
-the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmo Hybrid, Olmicro and Pythia run through the same stages.
-`NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py` publishes the
-lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
+attention is gated (Qwen3.5), its output channels are units too, OV neurons, catalogued as MLP neurons are, and a Gated
+DeltaNet's key and query channels are QK neurons; each kept token's embedding and unembedding rows are read end to end.
+Units with a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are
+read in the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmo Hybrid, Olmicro and Pythia run through
+the same stages. `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/12_release.py`
+publishes the lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
 `stdlogits/neuron-lens-<family>`), one card per repo covering the family's models.
 
 ## Layout
@@ -27,10 +27,10 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
     transposes, composed from components), `rules.py` (the same rules as autograd patches: the tests' reference),
     `kernels.py` (Triton kernels, with `layers.py` as their reference);
   - each model: `anatomy.py` (a layer's norms, mixer and MLP by attribute path), `arch.py` (geometry, weight names, fits
-    of record, reading plans, depth bands), `neurons.py` (poles' read and write directions), `metric.py` (the
+    of record, reading plans, depth bands), `mlp_neurons.py` (MLP poles' read and write directions), `metric.py` (the
     residual's metric), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the model),
     `olmicro.py` (Olmicro's modelling, rebuilt for current transformers and registered on import);
-  - reading: `readout.py`, `heads.py`, `attn_neurons.py` (a gated attention's channels as units), `query_neurons.py`
+  - reading: `readout.py`, `heads.py`, `ov_neurons.py` (a gated mixer's output channels as units), `qk_neurons.py`
     (a Gated DeltaNet's key and query channels as units, the delta rule run exactly and its reads split over writers),
     `lenses.py` (fits, released lenses, lens specs for the checks);
   - data: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.catalog` browses it),
@@ -49,7 +49,7 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   `tests/test_kernels.py` there, the rest where those packages are absent.
 - `data/` is ignored except `data/summary/` (compact results and logs, including `release_<model>.json`, what the cards
   say about each model) and the corpora's provenance files. `data/catalog/<model>/` is laid out as the release:
-  `neurons/<table>/L<layer>.parquet` (a row per pole, + poles first), `heads/<table>.parquet`, key columns in front.
+  `mlp_neurons/<table>/L<layer>.parquet` (a row per pole, + poles first), `heads/<table>.parquet`, key columns in front.
   The dataset card documents every column.
 
 ## The two lenses
@@ -85,38 +85,39 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
 - **The lenses of record** are fitted on DCLM-shuffled by `02_fit.py` (the R-lens with `--layers <n − 1>`) with a
   scale fit beside them; split-half agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the
   released ones (`arch.fits`). Replacing a lens means refitting, exporting to a new home under `data/lenses/`,
-  rerunning the stages that read lenses (`17 --parts neurons`, `08` and after), recording the comparison in findings,
+  rerunning the stages that read lenses (`17 --parts mlp`, `08` and after), recording the comparison in findings,
   and releasing. Drowse holds whole-model R-lenses only (`04_export_rlens.py` refuses the penultimate fit); it loads
   exports and always writes to `local/r` under `$DROWSE_HOME`, so each export gets its own home.
 
 ## Reading units
 
-- **Poles.** SwiGLU activations take both signs, so each neuron has a `+` and a `−` pole, read and described apart;
+- **Poles.** SwiGLU activations take both signs, so each MLP neuron has a `+` and a `−` pole, read and described apart;
   shards list the `+` poles of every neuron, then the `−` poles. A pole's read direction from the weights is `â ± b̂`
   (a heuristic; activations give the true poles), or the up row alone for a pole whose firings ride SiLU's negative
   lobe. Pythia's GELU gives one pole.
-- **Indices.** Neuron `n` is coordinate `n` of `down_proj`'s input. In a sparse layer neuron `e·I + i` is neuron `i` of
-  expert `e` (the shared expert last), and its activation includes the routing weight. Qwen3-4B and 0.6B are pruned
+- **Indices.** MLP neuron `n` is coordinate `n` of `down_proj`'s input. In a sparse layer neuron `e·I + i` is neuron `i`
+  of expert `e` (the shared expert last), and its activation includes the routing weight. Qwen3-4B and 0.6B are pruned
   from the 8B and 1.7B, and Qwen3.5-4B and 0.8B from the 9B and 2B, with neurons ordered by the parent's activation, so
-  an index range there is a slice by rank (`checks/lineage.py` maps each to its parent; Qwen3.5's pruned models' attention
-  and query neurons keep their parent's indices, and `lineage` gives each its status).
-- **Attention neurons** (`attn_neurons.py`): in a layer whose mixer output is gated elementwise, unit `n = h · d_head
-  + c` is coordinate `n` of the output projection's input, the gate applied, with poles by sign as a neuron's. The
-  gate fixes a channel basis an ungated head lacks. Where gated layers differ in width (Olmicro), lists of units
-  number poles on a grid of the widest (`attn_neurons.width`), and each layer's tables list its own. Heads are to attention neurons as experts are to neurons: the head
-  holds what its channels share (pattern, QK reads, the gate's shared direction), and every table a neuron has, an
-  attention neuron has under `attn_neurons/`, with the stages' `--site attn` or `--parts attn`. Lists of heads driving
-  a unit gain `driven_attn_*` twins.
-- **Query neurons** (`query_neurons.py`, findings §34): in a Gated DeltaNet layer, unit `n = h · d_k + c` is key head
-  `h`'s channel `c`, a memory slot its key writes (`β̄ k̂_c`) and its query reads (`q̂_c` times the slot's size). Its poles
-  are by sign, each with a key column and a query column (a `−` read mostly retrieves the `+` key's content negated), so
-  every table is a row per pole with every column twice, `k_*` and `q_*` (but `lineage`: a slot is kept or cut
-  whole), under `query_neurons/`, with `--site query` or
-  `--parts query`. Its read rows are fixed; its write is the slot's content, filled in context, so its write reads come
-  from firings (`17`), each read split exactly over the positions that wrote its slot (`q_src_*`) and the attention
-  neurons it feeds (`q_feeds_*`; attention neurons gain `driven_query_*`). It has no weight edges out. A list of query
-  neuron poles numbers them `layer · 2W + n` (`+ W` for the `−` pole); sided rows, the key and query of each pole, are
-  `query_neurons.rows`. Full-attention layers have none; their QK is read through the head.
+  an index range there is a slice by rank (`checks/lineage.py` maps each to its parent; Qwen3.5's pruned models' OV and
+  QK neurons keep their parent's indices, and `lineage` gives each its status).
+- **OV neurons** (`ov_neurons.py`, findings §31): in a layer whose mixer output is gated elementwise, unit
+  `n = h · d_head + c` is coordinate `n` of the output projection's input, the gate applied, with poles by sign as an
+  MLP neuron's. The gate fixes a channel basis an ungated head lacks. Where gated layers differ in width (Olmicro),
+  lists of units number poles on a grid of the widest (`ov_neurons.width`), and each layer's tables list its own. Heads
+  are to OV neurons as experts are to MLP neurons: the head holds what its channels share (pattern, QK reads, the gate's
+  shared direction), and every table an MLP neuron has, an OV neuron has under `ov_neurons/`, with the stages'
+  `--site ov` or `--parts ov`. Lists of heads driving a unit gain `driven_ov_*` twins.
+- **QK neurons** (`qk_neurons.py`, findings §34): in a Gated DeltaNet layer, unit `n = h · d_k + c` is key head `h`'s
+  channel `c`, a memory slot its key writes (`β̄ k̂_c`) and its query reads (`q̂_c` times the slot's size). Its poles
+  are by sign, each with a key side and a query side (a `−` read mostly retrieves the `+` key's content negated), so
+  every table is a row per pole with every column twice, `k_*` and `q_*` (but `lineage`: a slot is kept or cut whole),
+  under `qk_neurons/`, with `--site qk`, `--parts qk` or `07 --only qk`. Its read rows are fixed; its write is the
+  slot's content, filled in context, so its write reads come from firings (`17`), each read split exactly over the
+  positions that wrote its slot (`q_src_*`) and the OV neurons it feeds (`q_feeds_ov_*`; OV neurons gain `driven_qk_*`).
+  It has no weight edges out. A list of QK neuron poles numbers them `layer · 2W + n` (`+ W` for the `−` pole); sided
+  rows, the key and query side of each pole, are `qk_neurons.rows`. Full-attention layers have none; their QK is read
+  through the head. Neurons come in three kinds, MLP, OV and QK; the names Q neuron and K neuron are reserved for a
+  softmax attention's query and key channels as units of their own, not built, and never name a QK neuron's sides.
 - **Experts** are units as heads are: every table a head has, an expert has under `experts/` (06 and 07 collect them
   with the heads, `17 --parts experts`, `16 --site experts`, `10 --side experts`). Its activation is its output's norm,
   its router read is the margin over the experts' mean row (the mean routes nothing and is most of each row), and its
@@ -133,7 +134,7 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
   (`sources`, in context). What drives a firing pole is mostly units firing with it, which the wiring rarely lists.
   Two heads meet through a matrix, so there is no signed edge into a head.
 - **The token mask.** Every token read covers `catalog.kept()`: tokens seen often enough in the activation corpora,
-  without byte-fallback pieces. Undertrained tokens push some early neurons to huge activations.
+  without byte-fallback pieces. Undertrained tokens push some early MLP neurons to huge activations.
 - **Gemma 4** starts every document with `<bos>`, a sink, so its statistics start at position 1, and its logits pass a
   softcap that R-lens probabilities include.
 - **Label cards stay leak-free.** The label checks hold out a unit's top documents past the first `N_CONTEXTS`, so a
@@ -144,7 +145,7 @@ lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits
 
 ## Another model
 
-Stages never branch on the model: what differs comes from `anatomy.py`, `arch.py` and `neurons.py`. Only
+Stages never branch on the model: what differs comes from `anatomy.py`, `arch.py` and `mlp_neurons.py`. Only
 `anatomy.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in Qwen3 and the attention
 output's norm in OLMo). Supporting an architecture means composing its layers from `layers.py`'s components, adding a
 component (map, transpose, autograd rule) where one is missing, and a test file of tiny random models; `layers.check`
@@ -154,10 +155,10 @@ design.md has a section per family.
 ## Conventions
 
 - **One code path.** Superseded options and formats get deleted rather than kept for compatibility.
-- **One format.** A token list is `<name>_ids`, `_val`, `_str`; a list of poles `<name>_layer`, `_neuron`, `_pole`;
-  short lists pad with −1, NaN and an empty preview. Parallel sources get parallel names (R and S reads differ only by
-  `_R` / `_S`), each modality gets a table, and every model has the same columns and file names. `catalog.TOP` is the
-  length of every stored ranked list.
+- **One format.** A token list is `<name>_ids`, `_val`, `_str`; a list of poles `<name>_layer`, `_neuron`, `_pole`, its
+  name carrying the kind (`driven_mlp`, `driven_ov`, `driven_qk`); short lists pad with −1, NaN and an empty preview.
+  Parallel sources get parallel names (R and S reads differ only by `_R` / `_S`), each modality gets a table, and every
+  model has the same columns and file names. `catalog.TOP` is the length of every stored ranked list.
 - **Estimator changes** pass every file in `tests/`. CI runs them on CPU as a signal, not a gate.
 - **Findings section numbers are global and stable,** since docstrings, figure footers and the Hub cards cite them as
   "findings §N", naming no document; `docs/findings/README.md` maps each number to its document. A new result folds
@@ -177,7 +178,7 @@ design.md has a section per family.
   five sizes, priced from two pilots, cost within 1% of the projection. A new family, prompt or card layout is what
   earns a new one.
 - Models too big for a fit's working set keep their first `--offload N` layers on the GPU and stream the rest. Sparse
-  models run `06`, `07` and `17`'s neurons in layer groups (`06`'s and `07`'s group from layer 0 collects the heads).
+  models run `06`, `07` and `17`'s MLP neurons in layer groups (`06`'s and `07`'s first group collects the heads).
 - `scripts/catalog_box.sh` and `catalog_queue.sh` run the catalog's GPU stages on a box, sending each table to a Hub
   branch as it finishes; `fit_queue.sh` fits a list of models. The box scripts' headers say how to copy results back.
 - **`12_release.py` releases a model into its family's repos** (`arch.homes`, `stdlogits/rs-lenses-<family>` and

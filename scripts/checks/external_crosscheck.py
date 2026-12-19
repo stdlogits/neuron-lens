@@ -56,13 +56,13 @@ def sink_check(lines: list[str], n_docs: int = 16) -> None:
         top = e0.topk(3)
         share = (top.values / e0.sum()).tolist()
         lines.append(f"  L{l:2d}  {e0.sum():10.1f} vs {energy[l].sum():8.1f}  top "
-                     + ", ".join(f"n{i} {s:.2f}" for i, s in zip(top.indices.tolist(), share))
+                     + ", ".join(f"mlp{i} {s:.2f}" for i, s in zip(top.indices.tolist(), share))
                      + f"  |h| {norms[l][0]:8.1f} vs {norms[l][1]:6.1f}")
     e0 = energy0[6]
     order = e0.argsort(descending=True)
     for n in (8518, 422, 5723):
         rank = int((order == n).nonzero())
-        lines.append(f"  L6 n{n}: rank {rank} at token 0, share {e0[n] / e0.sum():.3f}")
+        lines.append(f"  L6 mlp{n}: rank {rank} at token 0, share {e0[n] / e0.sum():.3f}")
 
 
 def main() -> None:
@@ -79,7 +79,7 @@ def main() -> None:
     lines = ["Outside labels against the catalog. Sources and their methods:"]
     lines += [f"  {k}: {v}" for k, v in SOURCES.items()]
     for source, label, layer, neuron, sign in EXTERNAL:
-        lines.append(f"\n[{source}] {label}: L{layer} n{neuron} {'+' if sign > 0 else '−' if sign < 0 else '±'}")
+        lines.append(f"\n[{source}] {label}: L{layer} mlp{neuron} {'+' if sign > 0 else '−' if sign < 0 else '±'}")
         lib = library.get((layer, neuron), {})
         for s in (1, -1):
             if sign and s != sign:

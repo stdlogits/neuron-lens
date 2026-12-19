@@ -1,6 +1,6 @@
-"""Weight-only lens readout of neuron write vectors.
+"""Weight-only lens readout of MLP neuron write vectors.
 
-Neuron ``n`` at layer ``L`` adds ``a * W_down[:, n]`` to the residual, and ``a`` takes both
+MLP neuron ``n`` at layer ``L`` adds ``a * W_down[:, n]`` to the residual, and ``a`` takes both
 signs (SwiGLU's ``up`` factor is linear), so each neuron has two poles, ``+w`` and ``-w`` (one for an
 ungated MLP, ``arch.n_poles``). A lens reads a pole as ``softmax(W_U norm(J_L w))`` (``J_L`` = identity for the
 logit lens), with no forward pass. The final norm makes the read independent of ``|w|``, so the probabilities

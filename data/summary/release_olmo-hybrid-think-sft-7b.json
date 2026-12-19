@@ -3,7 +3,7 @@
  "dir": "olmo-hybrid-think-sft-7b",
  "layers": 32,
  "d_model": 3840,
- "neurons": 11008,
+ "mlp_neurons": 11008,
  "heads": 30,
  "lenses": {
   "text": {
@@ -26,129 +26,129 @@
  },
  "configs": [
   [
-   "olmo-hybrid-think-sft-7b-neurons-acts",
-   "olmo-hybrid-think-sft-7b/neurons/acts/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-acts",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/acts/*.parquet",
    "every pole's activation statistics and top firings",
    704512
   ],
   [
-   "olmo-hybrid-think-sft-7b-neurons-drivers",
-   "olmo-hybrid-think-sft-7b/neurons/drivers/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-drivers",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/drivers/*.parquet",
    "every pole's 64 token drivers in real contexts",
    704512
   ],
   [
-   "olmo-hybrid-think-sft-7b-neurons-reads",
-   "olmo-hybrid-think-sft-7b/neurons/reads/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-reads",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/reads/*.parquet",
    "every pole's weight-only reads through both lenses",
    704512
   ],
   [
-   "olmo-hybrid-think-sft-7b-neurons-labels",
-   "olmo-hybrid-think-sft-7b/neurons/labels/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-labels",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/labels/*.parquet",
    "every pole's labels, by Claude Haiku 5.5",
    704512
   ],
   [
-   "olmo-hybrid-think-sft-7b-neurons-edges",
-   "olmo-hybrid-think-sft-7b/neurons/edges/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-edges",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
    704512
   ],
   [
-   "olmo-hybrid-think-sft-7b-neurons-firings",
-   "olmo-hybrid-think-sft-7b/neurons/firings/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-firings",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/firings/*.parquet",
    "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
    704512
   ],
   [
-   "olmo-hybrid-think-sft-7b-neurons-sources",
-   "olmo-hybrid-think-sft-7b/neurons/sources/*.parquet",
+   "olmo-hybrid-think-sft-7b-mlp-neurons-sources",
+   "olmo-hybrid-think-sft-7b/mlp_neurons/sources/*.parquet",
    "what drives every pole when it fires, and the poles that fire with it",
    682496
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-acts",
-   "olmo-hybrid-think-sft-7b/attn_neurons/acts/*.parquet",
-   "every attention neuron pole's activation statistics, gate and top firings",
+   "olmo-hybrid-think-sft-7b-ov-neurons-acts",
+   "olmo-hybrid-think-sft-7b/ov_neurons/acts/*.parquet",
+   "every OV neuron pole's activation statistics, gate and top firings",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-drivers",
-   "olmo-hybrid-think-sft-7b/attn_neurons/drivers/*.parquet",
-   "every attention neuron pole's 64 token drivers in real contexts",
+   "olmo-hybrid-think-sft-7b-ov-neurons-drivers",
+   "olmo-hybrid-think-sft-7b/ov_neurons/drivers/*.parquet",
+   "every OV neuron pole's 64 token drivers in real contexts",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-reads",
-   "olmo-hybrid-think-sft-7b/attn_neurons/reads/*.parquet",
-   "every attention neuron pole's value, gate and write read through both lenses",
+   "olmo-hybrid-think-sft-7b-ov-neurons-reads",
+   "olmo-hybrid-think-sft-7b/ov_neurons/reads/*.parquet",
+   "every OV neuron pole's value, gate and write read through both lenses",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-firings",
-   "olmo-hybrid-think-sft-7b/attn_neurons/firings/*.parquet",
-   "what the residual holds, what the attention layer writes and what the model predicts at every attention neuron pole's top firings",
+   "olmo-hybrid-think-sft-7b-ov-neurons-firings",
+   "olmo-hybrid-think-sft-7b/ov_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes and what the model predicts at every OV neuron pole's top firings",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-sources",
-   "olmo-hybrid-think-sft-7b/attn_neurons/sources/*.parquet",
-   "what drives every attention neuron pole's value and gate when it fires, and the poles that fire with it",
+   "olmo-hybrid-think-sft-7b-ov-neurons-sources",
+   "olmo-hybrid-think-sft-7b/ov_neurons/sources/*.parquet",
+   "what drives every OV neuron pole's value and gate when it fires, and the poles that fire with it",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-edges",
-   "olmo-hybrid-think-sft-7b/attn_neurons/edges/*.parquet",
-   "every attention neuron pole's strongest direct weight edges into its value and gate and out of its write",
+   "olmo-hybrid-think-sft-7b-ov-neurons-edges",
+   "olmo-hybrid-think-sft-7b/ov_neurons/edges/*.parquet",
+   "every OV neuron pole's strongest direct weight edges into its value and gate and out of its write",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-attn-neurons-labels",
-   "olmo-hybrid-think-sft-7b/attn_neurons/labels/*.parquet",
-   "every attention neuron pole's labels, by Claude Haiku 5.5",
+   "olmo-hybrid-think-sft-7b-ov-neurons-labels",
+   "olmo-hybrid-think-sft-7b/ov_neurons/labels/*.parquet",
+   "every OV neuron pole's labels, by Claude Haiku 5.5",
    276480
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-acts",
-   "olmo-hybrid-think-sft-7b/query_neurons/acts/*.parquet",
-   "every query neuron pole's key and query activation statistics and top firings",
+   "olmo-hybrid-think-sft-7b-qk-neurons-acts",
+   "olmo-hybrid-think-sft-7b/qk_neurons/acts/*.parquet",
+   "every QK neuron pole's key and query activation statistics and top firings",
    138240
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-drivers",
-   "olmo-hybrid-think-sft-7b/query_neurons/drivers/*.parquet",
-   "every query neuron pole's 64 token drivers of its key and of its query, in real contexts",
+   "olmo-hybrid-think-sft-7b-qk-neurons-drivers",
+   "olmo-hybrid-think-sft-7b/qk_neurons/drivers/*.parquet",
+   "every QK neuron pole's 64 token drivers of its key and of its query, in real contexts",
    138240
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-reads",
-   "olmo-hybrid-think-sft-7b/query_neurons/reads/*.parquet",
-   "every query neuron pole's key and query rows read through both lenses",
+   "olmo-hybrid-think-sft-7b-qk-neurons-reads",
+   "olmo-hybrid-think-sft-7b/qk_neurons/reads/*.parquet",
+   "every QK neuron pole's key and query rows read through both lenses",
    138240
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-firings",
-   "olmo-hybrid-think-sft-7b/query_neurons/firings/*.parquet",
-   "what the residual holds, what the slot's reads write and what the model predicts at every query neuron pole's top key and query firings",
+   "olmo-hybrid-think-sft-7b-qk-neurons-firings",
+   "olmo-hybrid-think-sft-7b/qk_neurons/firings/*.parquet",
+   "what the residual holds, what the slot's reads write and what the model predicts at every QK neuron pole's top key and query firings",
    138240
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-sources",
-   "olmo-hybrid-think-sft-7b/query_neurons/sources/*.parquet",
-   "what drives every query neuron pole's key and query when they fire, what each read retrieves and from where, and the attention neurons it feeds",
+   "olmo-hybrid-think-sft-7b-qk-neurons-sources",
+   "olmo-hybrid-think-sft-7b/qk_neurons/sources/*.parquet",
+   "what drives every QK neuron pole's key and query when they fire, what each read retrieves and from where, and the OV neurons it feeds",
    138240
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-edges",
-   "olmo-hybrid-think-sft-7b/query_neurons/edges/*.parquet",
-   "every query neuron pole's strongest direct weight edges into its key and its query",
+   "olmo-hybrid-think-sft-7b-qk-neurons-edges",
+   "olmo-hybrid-think-sft-7b/qk_neurons/edges/*.parquet",
+   "every QK neuron pole's strongest direct weight edges into its key and its query",
    138240
   ],
   [
-   "olmo-hybrid-think-sft-7b-query-neurons-labels",
-   "olmo-hybrid-think-sft-7b/query_neurons/labels/*.parquet",
-   "every query neuron pole's labels, by Claude Haiku 5.5",
+   "olmo-hybrid-think-sft-7b-qk-neurons-labels",
+   "olmo-hybrid-think-sft-7b/qk_neurons/labels/*.parquet",
+   "every QK neuron pole's labels, by Claude Haiku 5.5",
    138240
   ],
   [

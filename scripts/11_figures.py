@@ -4,9 +4,9 @@ figure's caption. They are drawn in Ledger (``PAPER`` to ``LATE`` below; its Wix
 ``scripts/fonts``). Figures 1-16 are Qwen3-8B's (findings §1-§14; 1 and 2 are schematics, no data); 17
 sets Qwen3-8B and Gemma 4 12B side by side, and 18-23 are Gemma 4 12B's: steering, the census, its
 image and sound reads, the cross-modal check and its heads in media contexts (findings §15-§18), from
-``data/summary`` and Gemma's catalog tables (``data/catalog/gemma-4-12b``: ``neurons/image_optimised``,
-``neurons/audio_optimised``, ``heads/image``, ``heads/audio`` and the ``read_png`` column of the image tables the gallery
-draws). No image or sound from a dataset is drawn: only lens reads and optimised patterns.
+``data/summary`` and Gemma's catalog tables (``data/catalog/gemma-4-12b``: ``mlp_neurons/image_optimised``,
+``mlp_neurons/audio_optimised``, ``heads/image``, ``heads/audio`` and the ``read_png`` column of the image tables the
+gallery draws). No image or sound from a dataset is drawn: only lens reads and optimised patterns.
 
     python scripts/11_figures.py              # every figure and the README
     python scripts/11_figures.py --only 01 03 # just these figures (the README is left as it is)
@@ -334,7 +334,7 @@ def _anatomy() -> None:
                 r"It reads the stream along one direction; its activation, $\mathrm{silu}(gate) \cdot up$,",
                 r"can be positive or negative (the + and − poles). It adds its write $W_{\rm down}[:, n]$,",
                 "scaled by that activation, back to the stream.",
-                "e.g. L8 n344 + fires on owl and writes owl, noct(urnal), bedtime, night."],
+                "e.g. L8 mlp344 + fires on owl and writes owl, noct(urnal), bedtime, night."],
              "pole", (("fires", "top contexts and activation statistics over 15M positions"),
                       ("reads", "what drives it: lens reads of its read direction; exact drivers"),
                       ("writes", "what it pushes toward: lens reads of its write")))):
@@ -360,12 +360,12 @@ def _anatomy() -> None:
            "into the current position. In the MLP, the same neuron sits at every position; it reads the stream "
            "along one direction, its activation `silu(gate)·up` takes either sign (the `+` and `−` poles), and it "
            "adds its write `W_down[:, n]`, scaled by that activation, back to the stream. Here it fires only at "
-           "\"owl\" (L8 n344 +, which writes owl, nocturnal and bedtime words). Below each unit: what the catalog "
-           "records for every head and every neuron pole.")
+           "\"owl\" (L8 mlp344 +, which writes owl, nocturnal and bedtime words). Below each unit: what the catalog "
+           "records for every head and every MLP neuron pole.")
 
 
 def fig_lenses() -> None:
-    """A schematic, no data: the residual stream, one neuron at layer L, and each lens as a path."""
+    """A schematic, no data: the residual stream, one MLP neuron at layer L, and each lens as a path."""
     with plt.rc_context(MATH):
         _lenses()
 
@@ -429,7 +429,7 @@ def _lenses() -> None:
     label(45.5, lane + bh / 2 + 1.6, "J-lens, R-lens", "what it makes the model say")
     label(45.5, top_y + 1.6, "logit lens", "as if the later layers did nothing")
 
-    # One neuron at layer L, below the stream: reads the MLP input, writes back.
+    # One MLP neuron at layer L, below the stream: reads the MLP input, writes back.
     ny, nr = 19.45, 2.3
     ax.add_patch(Circle((xs["L"], ny), nr, fc=WASH2, ec="none", zorder=3))
     ax.text(xs["L"], ny, "n", ha="center", va="center", fontsize=10, color=INK, style="italic", zorder=4)
@@ -443,7 +443,7 @@ def _lenses() -> None:
     ax.text(43.2, ny + 2.6, r"writes $W_{\rm down}[:, n]$", ha="left", va="baseline", fontsize=8.5, color=INK)
     ax.text(43.2, ny + 0.4, "back into the stream", ha="left", va="baseline", fontsize=8, color=INK2)
 
-    # Two keys along the bottom: the lenses' formulas, and the neuron's three sides.
+    # Two keys along the bottom: the lenses' formulas, and the MLP neuron's three sides.
     ky, dy = 12.65, 2.45
     ax.text(1.0, ky + 1.0, "Lens: read of a direction h at layer L", ha="left", va="baseline", fontsize=8.5,
             color=INK, fontweight=600)
@@ -458,7 +458,7 @@ def _lenses() -> None:
         ax.text(5.0, y, name, ha="left", va="baseline", fontsize=8.5, color=INK)
         ax.text(10.5, y, formula, ha="left", va="baseline", fontsize=8.5, color=INK)
         ax.text(22.5, y, note, ha="left", va="baseline", fontsize=8.5, color=INK2)
-    ax.text(56.0, ky + 1.0, "One pole of a neuron, three sides", ha="left", va="baseline", fontsize=8.5,
+    ax.text(56.0, ky + 1.0, "One pole of an MLP neuron, three sides", ha="left", va="baseline", fontsize=8.5,
             color=INK, fontweight=600)
     for i, (side, how) in enumerate((("writes", r"R-lens and S-lens of $W_{\rm down}[:, n]$"),
                                      ("reads", r"R-lens (from the MLP input) and S-lens of $\hat{a} \pm \hat{b}$"),
@@ -473,7 +473,7 @@ def _lenses() -> None:
            "half rule on the product) instead of true gradients.",
            "schematic; docs/design.md (Estimators); findings §1, §3, §7",
            "The residual stream runs from the input tokens through the embedding `W_E`, layers L0-L35, the final "
-           "norm and the unembedding `W_U` to next-token logits. A neuron at layer L reads the MLP input along "
+           "norm and the unembedding `W_U` to next-token logits. An MLP neuron at layer L reads the MLP input along "
            "`â ± b̂` (one direction per pole) and writes `W_down[:, n]` back. The logit lens reads a direction `h` at "
            "layer L as `W_U · norm(h)`; the J-lens and R-lens first carry it through `J_L`, the corpus-mean Jacobian "
            "of the final residual with respect to layer L (true gradients and RelP rules respectively); the K-lens and "
@@ -486,7 +486,7 @@ def _lenses() -> None:
 
 def fig_depth_map() -> None:
     """Every read's share of poles naming its target at their firings, by layer, one row per side, as an annotated heatmap."""
-    rows = summary(f"reads_at_firings_{STEM}.json")["neurons"]["layers"]
+    rows = summary(f"reads_at_firings_{STEM}.json")["mlp"]["layers"]
     steer = summary(f"causal_lens_{STEM}.json")["targets"]["steer 1x"]["record"]["pass"]
     col = lambda k: [r[k] for r in rows]
     groups = [
@@ -586,7 +586,7 @@ def fig_chat_lens() -> None:
     ax.set_ylabel("median r, lens read vs steering effect")
     ax.legend(loc="lower right")
     finish(fig, "05_chat_lens", "An R-lens fitted on chat predicts steering as well as the web-text lens",
-           "How well each R-lens's read of a neuron's write predicts the measured effect of steering it (as in figure "
+           "How well each R-lens's read of an MLP neuron's write predicts the measured effect of steering it (as in figure "
            "7), for a lens fitted on 500 chat conversations and the two halves of the DCLM lens of record (which "
            "overlap almost exactly).", "findings §1; data/summary/causal_lens_chat-vs-dclm_qwen3-8b.json",
            "Median r with 1× steering for the chat-fitted lens and the DCLM lens's two halves: within 0.04 at every "
@@ -638,7 +638,7 @@ def steering_panels(stem: str, names: dict, n: int = 36):
         ax.fill_between(t["layer"], t["r_q25"], t["r_q75"], color=R_COLOR, alpha=0.12, lw=0, zorder=1)
         for spec, (label, slot) in names.items():
             series(ax, j[target][spec]["layer"], j[target][spec]["r_med"], slot, label)
-        series(ax, t["layer"], t["control_med"], None, "control: another neuron's read", end=False)
+        series(ax, t["layer"], t["control_med"], None, "control: another MLP neuron's read", end=False)
         layer_axis(ax, n=n)
         ax.set_ylim(-0.05, 1.0)
         ax.set_title(title)
@@ -650,9 +650,9 @@ def steering_panels(stem: str, names: dict, n: int = 36):
 def fig_steering() -> None:
     fig, _ = steering_panels(STEM, {"record": ("R-lens (of record)", 0), "J": ("J-lens (Neuronpedia)", 1),
                                     "logit": ("logit lens", 3)})
-    finish(fig, "07_steering", "A neuron's write, read through the R-lens, predicts what steering it does",
+    finish(fig, "07_steering", "An MLP neuron's write, read through the R-lens, predicts what steering it does",
            "Correlation over the vocabulary between a lens's read of a pole's write and the measured change in "
-           "log-probabilities; 32 random neurons a layer, both poles. Band: the R-lens's interquartile range.",
+           "log-probabilities; 32 random MLP neurons a layer, both poles. Band: the R-lens's interquartile range.",
            "findings §3, §4; data/summary/causal_lens_qwen3-8b.json",
            "Median r between each lens's write read and the measured effect, by layer. Left, steering at 1× the "
            "pole's typical activation: the R-lens reaches 0.42-0.48 at L4-L8 and 0.9 or more from L23, leads the "
@@ -663,7 +663,7 @@ def fig_steering() -> None:
 
 def fig_amplified() -> None:
     steer = summary(f"causal_lens_{STEM}.json")["targets"]["steer 1x"]["record"]
-    rows = summary(f"reads_at_firings_{STEM}.json")["neurons"]["layers"]
+    rows = summary(f"reads_at_firings_{STEM}.json")["mlp"]["layers"]
     fig, (ax,) = figure()
     x = [r["layer"] for r in rows]
     items = [series(ax, x, steer["pass"], 0, "write predicts its steering effect (amplified)") + ("amplified",),
@@ -767,10 +767,10 @@ def fig_drivers() -> None:
     legend_above(ax, 4)
     s, rr = r["drivers_S"]["mean"], r["drivers_R"]["mean"]
     span = lambda v: f"{min(v):.0%}-{max(v):.0%}".replace("%-", "-")
-    finish(fig, "11_drivers", "The S-lens names a neuron's real input tokens early, the R-lens from L9",
+    finish(fig, "11_drivers", "The S-lens names an MLP neuron's real input tokens early, the R-lens from L9",
            "Every common token placed in 8 real documents; a pole's exact drivers are the 20 that raise it most. "
            "Share of each weight-only read's top 10 among them; log scale, floored at 0.1%.",
-           "findings §7; data/summary/side_agreement_qwen3-8b.json; neurons/drivers",
+           "findings §7; data/summary/side_agreement_qwen3-8b.json; mlp_neurons/drivers",
            f"At L0, {s[0]:.0%} of the S-lens read's top 10 are exact drivers, and {span(s[1:5])} at L1-L4; the R-lens "
            f"read of the input direction leads from L9 ({span(rr[9:13] + rr[22:30])} at L9-L12 and L22-L29). L13-L20 "
            f"is the weakest stretch for every weight-only input read (R-lens {span(rr[13:21])}, S-lens at most "
@@ -959,7 +959,7 @@ def fig_head_census() -> None:
 
 
 def pole_name(layer: int, neuron: int, pole: int) -> str:
-    return f"L{layer} n{neuron} {'+' if pole > 0 else '−'}"
+    return f"L{layer} mlp{neuron} {'+' if pole > 0 else '−'}"
 
 
 def minus(v: float, digits: int) -> str:
@@ -978,7 +978,7 @@ def fig_two_models() -> None:
     at = {}
     for name, stem, record, slot in (("Qwen3-8B", STEM, "record", 1), ("Gemma 4 12B", GEMMA_STEM, "record", 2)):
         steer = summary(f"causal_lens_{stem}.json")["targets"]["steer 1x"]
-        last = len(summary(f"reads_at_firings_{stem}.json")["neurons"]["layers"]) - 1
+        last = len(summary(f"reads_at_firings_{stem}.json")["mlp"]["layers"]) - 1
         depth = lambda layers, last=last: [layer / last for layer in layers]
         series(a, depth(steer[record]["layer"]), steer[record]["r_med"], slot, f"{name}: R-lens")
         a.plot(depth(steer["logit"]["layer"]), steer["logit"]["r_med"], color=SLOT[slot], lw=0.9, ls=(0, (3, 2)),
@@ -1008,9 +1008,9 @@ def fig_gemma_steering() -> None:
     at = lambda t, layer: t["r_med"][t["layer"].index(layer)]
     lead = [at(s1, layer) - at(lg, layer) for layer in range(11, 31)]
     ctrl = max(abs(v) for t in (s1, aw) for v in t["control_med"])
-    finish(fig, "18_gemma_steering", "Gemma 4 12B: a neuron's write, read through the R-lens, predicts steering from L11",
+    finish(fig, "18_gemma_steering", "Gemma 4 12B: an MLP neuron's write, read through the R-lens, predicts steering from L11",
            "Correlation over the vocabulary between a lens's read of a pole's write (as it reaches the residual, after "
-           "the post-feedforward norm) and the measured change in log-probabilities; 24 random neurons a layer, both "
+           "the post-feedforward norm) and the measured change in log-probabilities; 24 random MLP neurons a layer, both "
            "poles. Band: the R-lens's interquartile range.",
            "findings §15; data/summary/causal_lens_gemma-4-12b.json",
            f"Median r between each lens's write read and the measured effect, by layer, as figure 7 for Qwen3-8B "
@@ -1023,7 +1023,7 @@ def fig_gemma_steering() -> None:
 
 
 def fig_gemma_census() -> None:
-    rows = summary(f"reads_at_firings_{GEMMA_STEM}.json")["neurons"]["layers"]
+    rows = summary(f"reads_at_firings_{GEMMA_STEM}.json")["mlp"]["layers"]
     x = [r["layer"] for r in rows]
     fig, (ax,) = figure()
     dash = (0, (4, 2))
@@ -1080,7 +1080,7 @@ def fig_media_reads() -> None:
         return lo if lo == hi else f"{lo}-{hi}"
 
     early = ("L0-5", "L6-11", "L12-23")
-    finish(fig, "20_media_reads", "The S-lens's image read is a projection; an optimised read makes the neuron fire",
+    finish(fig, "20_media_reads", "The S-lens's image read is a projection; an optimised read makes the MLP neuron fire",
            "A pole's read added to 32 held-out images or sounds; its change ranked among its changes under 191 other "
            "poles' reads (1 the most; dashed: 0.5, chance), over a panel of 192 poles. Optimised: gradient ascent from the read.",
            "findings §16; data/summary/gemma4_media/media_lens.json",
@@ -1099,7 +1099,7 @@ def fig_media_reads() -> None:
 def optimised_picks(modality: str):
     """The gallery's poles: in each six-layer band from L0 to L23, the three whose exemplar labels are strongest
     (one pole per label) among those whose optimised read raises them on held-out documents."""
-    opt = pq.read_table(catalog_dir(GEMMA) / "neurons" / f"{modality}_optimised.parquet").to_pandas()
+    opt = pq.read_table(catalog_dir(GEMMA) / "mlp_neurons" / f"{modality}_optimised.parquet").to_pandas()
     picks = []
     for lo in range(0, 24, 6):
         d = opt[(opt.layer >= lo) & (opt.layer < lo + 6) & (opt.gain > 0)]
@@ -1112,7 +1112,7 @@ def fig_media_gallery() -> None:
     png = lambda cell: np.asarray(Image.open(io.BytesIO(cell["bytes"])))
     reads = {}
     for layer in sorted({p.layer for p in picks}):
-        t = pq.read_table(catalog_dir(GEMMA) / "neurons" / "image" / f"L{layer:02d}.parquet",
+        t = pq.read_table(catalog_dir(GEMMA) / "mlp_neurons" / "image" / f"L{layer:02d}.parquet",
                           columns=["neuron", "pole", "read_png"],
                           filters=[("neuron", "in", [p.neuron for p in picks if p.layer == layer])]).to_pylist()
         reads.update({(layer, r["neuron"], r["pole"]): r["read_png"] for r in t})
@@ -1132,10 +1132,10 @@ def fig_media_gallery() -> None:
         axes[1, i].set_xlabel(p.label if len(p.label) <= 15 else p.label[:14] + "…", fontsize=7, color=INK2)
     axes[0, 0].set_ylabel("S-lens read", fontsize=8)
     axes[1, 0].set_ylabel("optimised", fontsize=8)
-    finish(fig, "21_media_gallery", "The patch each neuron reads, and the patch that drives it",
+    finish(fig, "21_media_gallery", "The patch each MLP neuron reads, and the patch that drives it",
            "Top: the pole's read direction through the image S-lens, back to pixels (a 48 × 48 patch, ±3 sd around "
            "grey). Bottom: the patch optimised from it to raise the pole. Below: the pole's top exemplar label.",
-           "findings §16; neurons/image (read_png), neurons/image_optimised (opt_png)",
+           "findings §16; mlp_neurons/image (read_png), mlp_neurons/image_optimised (opt_png)",
            "Three poles from each six-layer band from L0 to L23, those with the strongest reliable exemplar labels (one "
            "pole per label) among the poles whose optimised patch raises them on held-out images. The S-lens reads share "
            "one pattern of column streaks from pole to pole, as text reads share hub tokens; the optimised patches, one "

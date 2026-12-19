@@ -1,4 +1,4 @@
-"""Media exemplars for every neuron of Gemma 4 12B: which real and synthetic images and sounds
+"""Media exemplars for every MLP neuron of Gemma 4 12B: which real and synthetic images and sounds
 drive it, with a null and a held-out test.
 
 Documents are one input each in its modality's prompt (``neuron_lens.media``), from the diverse
@@ -66,7 +66,7 @@ def main():
     ap.add_argument("--modalities", default="audio,image")
     ap.add_argument("--out", help="output folder (default data/catalog/<model>/media)")
     ap.add_argument("--wait-free-gb", type=float, default=0, help="before the forward passes, wait until the GPU has this much free")
-    ap.add_argument("--chunk", type=int, default=8192, help="neurons per GPU chunk in the statistics")
+    ap.add_argument("--chunk", type=int, default=8192, help="MLP neurons per GPU chunk in the statistics")
     ap.add_argument("--partial", action="store_true", help="go on when a source failed or stalled")
     args = ap.parse_args()
     dev = args.device

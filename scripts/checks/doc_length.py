@@ -45,7 +45,7 @@ from neuron_lens import arch
 from neuron_lens.catalog import MODEL, kept, vocab
 from neuron_lens.corpus import DOC_CHARS, lens_docs, rows_sha256
 from neuron_lens.lenses import load_fits, means
-from neuron_lens.neurons import directions, softcap
+from neuron_lens.mlp_neurons import directions, softcap
 from neuron_lens.paths import CORPUS_DIR, FITS, SUMMARY
 from neuron_lens.readout import layer_reads, s_tops
 from neuron_lens.transport import SKIP_FIRST
@@ -167,7 +167,7 @@ def reads(R: list[Fit], S: list[Fit], layers: list[int], show: int | None, dev) 
             random.seed(0)
             for n in random.sample(range(f), 4):
                 for p, sign in ((n, "+"), (n + f, "−")):
-                    lines.append(f"  L{layer} n{n}{sign}")
+                    lines.append(f"  L{layer} mlp{n}{sign}")
                     for name, got in ids.items():
                         for fit, x in got.items():
                             toks = " ".join(repr(voc[i])[1:-1] for i in keep[x[p, :8].cpu()].tolist())

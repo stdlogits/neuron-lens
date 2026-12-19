@@ -2,8 +2,8 @@
 
 One of the [findings](README.md), whose index lists every section by number and defines the terms used here.
 
-Gemma 4 12B, from another lab: whether the text results hold (§15), and what its neurons and heads do with images and
-sound (§16-§18).
+Gemma 4 12B, from another lab: whether the text results hold (§15), and what its MLP neurons and heads do with images
+and sound (§16-§18).
 
 ### §15. Gemma 4 12B: the text catalog in a second model
 
@@ -199,12 +199,12 @@ the label's tokens. A rank of 0.95 or more passes; a shuffled pairing passes 5%.
 
 | pole | image label | audio label | exact text drivers | R-lens read of its write |
 |---|---|---|---|---|
-| `L14 n8313 +` | mosque indoor | Arabic | Amal, أ, Mohamed, Noor | Arabic, Saudi, Quran, islam |
-| `L21 n3475 −` | hartebeest | Afrikaans | Gauteng, Pretoria, lekker (nice), baie (very) | Namib, Gauteng, Pretoria, Afrika |
-| `L33 n5249 +` | tacos | Spanish | Peruvian, Ecuadorian, Mexican, Aztecs | Mexican, 墨西哥 (Mexico), Mexico |
-| `L33 n6099 +` | pagoda | Mandarin Chinese | WeChat, Xiaomi, Weibo, Shanghai | China, Chinese, Beijing, 中国 |
-| `L36 n14109 +` | totem pole | Maori | Cherokee, Navajo, Apache, Mohawk | Native, Indian, Indigenous, Cherokee |
-| `L37 n7165 +` | giant panda | Mandarin Chinese | 熊猫 (panda), 四川 (Sichuan), 成都 (Chengdu) | panda, 熊猫, Chengdu |
+| `L14 mlp8313 +` | mosque indoor | Arabic | Amal, أ, Mohamed, Noor | Arabic, Saudi, Quran, islam |
+| `L21 mlp3475 −` | hartebeest | Afrikaans | Gauteng, Pretoria, lekker (nice), baie (very) | Namib, Gauteng, Pretoria, Afrika |
+| `L33 mlp5249 +` | tacos | Spanish | Peruvian, Ecuadorian, Mexican, Aztecs | Mexican, 墨西哥 (Mexico), Mexico |
+| `L33 mlp6099 +` | pagoda | Mandarin Chinese | WeChat, Xiaomi, Weibo, Shanghai | China, Chinese, Beijing, 中国 |
+| `L36 mlp14109 +` | totem pole | Maori | Cherokee, Navajo, Apache, Mohawk | Native, Indian, Indigenous, Cherokee |
+| `L37 mlp7165 +` | giant panda | Mandarin Chinese | 熊猫 (panda), 四川 (Sichuan), 成都 (Chengdu) | panda, 熊猫, Chengdu |
 
   The others pair mosques, a pyramid or Arabian camels with Arabic (8 poles), a coral reef with Māori, a giant panda with
   Mandarin, tacos with Spanish, and Pembroke corgis with Welsh. Firing on both names alone is near chance (1,692 poles
@@ -249,9 +249,9 @@ without it, not all it does. With the model near chance on sound, the audio resu
 
 ### §32. Gemma 4 12B IT's neurons are not its base's
 
-**Setup** (`checks/base_pair.py`). A model against the sibling whose labels it would take, neuron n against neuron n
-(training keeps the indices): a base against its post-trained sibling, or one of OLMo 3 7B's checkpoints against its
-Instruct. Activations: the Pearson r of each neuron's activation (`down_proj`'s input) between
+**Setup** (`checks/base_pair.py`). A model against the sibling whose labels it would take, MLP neuron n against MLP
+neuron n (training keeps the indices): a base against its post-trained sibling, or one of OLMo 3 7B's checkpoints
+against its Instruct. Activations: the Pearson r of each neuron's activation (`down_proj`'s input) between
 the two models over the same 96 documents (the first full 256-token rows of the dclm, zh and code activation slices, a
 third each; from position 1), and for 256 random base neurons a layer, their r against every post-trained neuron of the
 layer. Weights: the cosine of each unit's vector between the models (a neuron's gate and up rows and its `down_proj`

@@ -5,7 +5,7 @@ is a covector; the R-lens transports vectors. Rescaling a residual coordinate wi
 an approximate symmetry, and in the frame a norm reads, ``y = γ ⊙ x / rms``, the coordinates don't move with it, so a
 read vector built there and mapped back by ``1/γ`` is free of the units: ``v = (1/γ) ⊙ f(Σ_y) w``, with ``w`` the raw row
 and ``Σ_y = diag((γσ)²)`` (``neuron_lens.metric``). Arms, each ``v = s² ⊙ c`` with the catalog's pole construction done
-in the metric (``neurons.poles``):
+in the metric (``mlp_neurons.poles``):
 
 - ``euclidean``: ``s² = 1``, the read before the metric (in the norm's frame, ``γ² w``: a weight by the units alone);
 - ``w/γ``: ``f = I``, the row itself, ``s² = 1/γ̃²`` (``γ̃``: ``|γ|`` floored at half its median, since ``w/γ`` blows up where
@@ -36,7 +36,7 @@ import torch
 
 from neuron_lens import arch, metric
 from neuron_lens.catalog import MODEL, TOP, column, firing_tokens, flat_tokens, kept, kept_index, lobe_signs, neuron_table
-from neuron_lens.neurons import directions, read_rows, softcap
+from neuron_lens.mlp_neurons import directions, read_rows, softcap
 from neuron_lens.paths import SUMMARY
 from neuron_lens.readout import layer_reads, rms_norm_columns, transport
 from neuron_lens.weights import tensors

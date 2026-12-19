@@ -1,9 +1,9 @@
 """How the three relations between units compare (findings §12): wired to (``edges``, ``16_edges.py``), driven by
 and fires with (``sources``, ``17_firings.py``), per pole, by band.
 
-For each pole's top ``K`` of each list: the share of its driven-by sources that are in its wired-to list, in its
-fires-with list, in either; and the same against the next pole's lists, the control. Writes
-``data/summary/relations_<model>.{log,json}``.
+For each MLP neuron pole's top ``K`` of each of its lists of MLP neuron poles: the share of its driven-by sources that
+are in its wired-to list, in its fires-with list, in either; and the same against the next pole's lists, the control.
+Writes ``data/summary/relations_<model>.{log,json}``.
 
     python scripts/checks/relations.py [--k 16]
 """
@@ -20,8 +20,10 @@ from neuron_lens.paths import SUMMARY
 STEM = arch.stem(MODEL)
 
 
-def ids(t, side: str, k: int, f: int) -> torch.Tensor:
-    l, n, p = (column(t, f"{side}_{c}", k).long() for c in ("layer", "neuron", "pole"))
+def ids(t, name: str, k: int, f: int) -> torch.Tensor:
+    """``[rows, k]``: the first ``k`` MLP neuron poles of list ``name`` (``driven_mlp``, ``in_mlp``, ``with_mlp``) as global
+    pole ids, −1 where none."""
+    l, n, p = (column(t, f"{name}_{c}", k).long() for c in ("layer", "neuron", "pole"))
     return torch.where(l >= 0, l * 2 * f + n + f * (p < 0), -1)
 
 
@@ -43,8 +45,8 @@ def main() -> None:
         for l in range(lo, hi + 1):
             s, e = pq.read_table(neuron_table("sources", l)), pq.read_table(neuron_table("edges", l))
             f = s.num_rows // 2
-            d = ids(s, "driven", args.k, f)
-            w, fw = ids(e, "in", args.k, f), ids(s, "with", args.k, f)
+            d = ids(s, "driven_mlp", args.k, f)
+            w, fw = ids(e, "in_mlp", args.k, f), ids(s, "with_mlp", args.k, f)
             used = torch.from_numpy(s.column("n_contexts").to_numpy().copy()) > 0
             acc["w"].append(share(d, w)[used]); acc["f"].append(share(d, fw)[used])
             acc["either"].append(share(d, torch.cat([w, fw], 1))[used])

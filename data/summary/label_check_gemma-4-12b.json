@@ -1,6 +1,6 @@
 {
  "model": "google/gemma-4-12B",
- "side": "neurons",
+ "side": "mlp",
  "batch": "msgbatch_014GPqvoKmeHv4SZfaVUMT53",
  "scorer": "claude-sonnet-5-5",
  "poles_from": "all",

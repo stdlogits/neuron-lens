@@ -1,4 +1,4 @@
-"""Optimised image and audio reads of Gemma 4 12B's best-labelled neuron poles: the patch or sound
+"""Optimised image and audio reads of Gemma 4 12B's best-labelled MLP neuron poles: the patch or sound
 that most raises each, found by gradient ascent through the model (the S-lens read is the start).
 
 The S-lens read alone moves a pole's read projection but raises its activation only in the first
@@ -18,7 +18,7 @@ documents first, then the test ones. Sounds: ESC-50 (``media.sounds(…, "esc")`
 first, then the test ones; the audio S-lens was fitted on all of ESC-50's clips, so the test clips
 are new to the optimisation but not to the lens.
 
-One file per modality, ``neurons/<modality>_optimised.parquet``: ``layer``, ``neuron``, ``pole``,
+One file per modality, ``mlp_neurons/<modality>_optimised.parquet``: ``layer``, ``neuron``, ``pole``,
 ``label``, ``label_z``, ``gain``, ``gain_lens``, ``act_base`` (the mean activation without), and
 ``opt_png`` (images: the 48 × 48 patch, as ``read_png``) or ``opt_wave`` (audio: 640 samples, fp16,
 in units of a frame's RMS).
@@ -53,7 +53,7 @@ def summarize(modality: str, path=None) -> None:
     ``data/summary/media_optimised_<model>.json``: poles, the median held-out gain of the optimised
     read and of the S-lens read, and the shares raising the pole and beating the S-lens read."""
     import pandas as pd
-    t = pd.read_parquet(path or catalog_dir() / "neurons" / f"{modality}_optimised.parquet", columns=["layer", "gain", "gain_lens"])
+    t = pd.read_parquet(path or catalog_dir() / "mlp_neurons" / f"{modality}_optimised.parquet", columns=["layer", "gain", "gain_lens"])
     out_path = SUMMARY / f"media_optimised_{arch.stem(MODEL)}.json"
     out = json.loads(out_path.read_text()) if out_path.exists() else {}
     last = int(t.layer.max())
@@ -73,7 +73,7 @@ def main() -> None:
     ap.add_argument("--group", type=int, default=16, help="poles optimised together (each its own sequences)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--layers", default=None, help="a-b (default L0-L35)")
-    ap.add_argument("--out", default=None, help="output file (default neurons/<modality>_optimised.parquet)")
+    ap.add_argument("--out", default=None, help="output file (default mlp_neurons/<modality>_optimised.parquet)")
     args = ap.parse_args()
     layers = LAYERS if args.layers is None else range(int(args.layers.split("-")[0]), int(args.layers.split("-")[1]) + 1)
     dev, modality = args.device, args.modality
@@ -87,7 +87,7 @@ def main() -> None:
     # The poles: per layer, the strongest reliable labels, with their S-lens reads.
     poles, start = [], []
     for L in layers:
-        t = pq.read_table(catalog_dir() / "neurons" / modality / f"L{L:02d}.parquet",
+        t = pq.read_table(catalog_dir() / "mlp_neurons" / modality / f"L{L:02d}.parquet",
                           columns=["layer", "neuron", "pole", "label", "label_z", "sig", "stable", "read_S_basis"]).to_pandas()
         t = t[t["sig"] & t["stable"]].sort_values("label_z", ascending=False).head(args.per_layer)
         poles += [(int(r.layer), int(r.neuron), int(r.pole), r.label, float(r.label_z)) for r in t.itertuples()]
@@ -190,7 +190,7 @@ def main() -> None:
     else:
         o = opt / opt.pow(2).mean(-1, keepdim=True).sqrt()
         cols["opt_wave"] = pa.FixedSizeListArray.from_arrays(pa.array(o.half().flatten().numpy()), o.shape[1])
-    write(cols, Path(args.out) if args.out else catalog_dir() / "neurons" / f"{modality}_optimised.parquet")
+    write(cols, Path(args.out) if args.out else catalog_dir() / "mlp_neurons" / f"{modality}_optimised.parquet")
     if args.out is None and args.layers is None:
         summarize(modality)
     print(f"{modality}: {P} optimised reads; held-out gain median {gain.median():.3g} (S-lens read {gain_lens.median():.3g}), "

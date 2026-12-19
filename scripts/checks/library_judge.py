@@ -225,7 +225,7 @@ def grade(args) -> None:
     for side, sc in sides.items():
         hits = sorted((v for v in sc.values() if v["kind"] == "matched" and v["score"] >= 2), key=lambda v: (v["layer"], v["neuron"]))
         lines.append(f"examples of clear matches, {side}: " + "; ".join(
-            f"L{v['layer']} n{v['neuron']} {'+' if v['sign'] > 0 else '−'} {v['name']}: {', '.join(v['why'][:4])}"
+            f"L{v['layer']} mlp{v['neuron']} {'+' if v['sign'] > 0 else '−'} {v['name']}: {', '.join(v['why'][:4])}"
             for v in hits[::max(1, len(hits) // 12)]))
     text = "\n".join(lines)
     print(text)
