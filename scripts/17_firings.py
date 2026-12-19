@@ -143,7 +143,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, experts, metric, ov_neurons, qk_neurons
+from neuron_lens import arch, corpus, experts, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -225,10 +225,8 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
     saved_at, t0, tokens = time.monotonic(), time.perf_counter(), 0
     for i, a in enumerate(batches):
         b = min(a + args.batch_docs, len(docs))
-        T = max(len(d) for d in docs[a:b])
-        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
-        for j, d in enumerate(docs[a:b]):
-            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        ids, mask = corpus.batch(docs[a:b])
+        T = ids.shape[1]
         acc.begin(a, b)
         src.locate(a, b, T)
         with torch.inference_mode():
@@ -337,10 +335,7 @@ def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what:
     t0, tokens = time.perf_counter(), 0
     for i, a in enumerate(batches):
         b = min(a + args.batch_docs, len(docs))
-        T = max(len(d) for d in docs[a:b])
-        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
-        for j, d in enumerate(docs[a:b]):
-            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        ids, mask = corpus.batch(docs[a:b])
         acc.begin(a, b)
         with torch.inference_mode():
             try:
@@ -361,12 +356,14 @@ def ov_qk(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     firings that ``--parts ov`` splits into sources, split exactly over the QK neurons they read through
     (``OVSources.read_through``), without the sources or the firings; every other column as it is. A full attention's
     layers get the columns empty, as ``--parts ov`` leaves them."""
+    if not layers:
+        return
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     src = OVSources(stack, args.device, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
-    src.read_through(docs, args.source_batch)
+    src.read_through(docs, args.batch_docs)
     print(f"{time.strftime('%H:%M:%S')} OV neurons: {int(src.count.sum())} firings read through in "
           f"{time.perf_counter() - t0:.0f}s", flush=True)
     remove_fp32(stack)
@@ -390,25 +387,22 @@ def ov_qk(args, layers: list[int], docs: list[torch.Tensor]) -> None:
 
 def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     """``ov_neurons/firings/L<layer>.parquet``, the residual at each OV neuron pole's top firings, read, and
-    ``ov_neurons/sources/L<layer>.parquet``, what drives them: one stack for both."""
+    ``ov_neurons/sources/L<layer>.parquet``, what drives them: one pass for both."""
+    if not layers:
+        return
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
-    rows = {l: len(site_signs(MODEL, "ov")) * ov_neurons.width(MODEL, l) for l in layers}  # each layer's own poles
-    plan = {}
-    for l in layers:
-        t = pq.read_table(neuron_table("acts", l, site="ov"), columns=["top_doc", "top_pos", "top_val"])
-        d, p, r = firing_plan(column(t, "top_doc").long(), column(t, "top_pos").long(), column(t, "top_val"))
-        plan[l] = (d, p, torch.full_like(p, -1), r)
+    widths = {l: ov_neurons.width(MODEL, l) for l in layers}
+    rows = {l: len(site_signs(MODEL, "ov")) * widths[l] for l in layers}  # each layer's own poles
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
-    acc = HeadAccumulator(plan, rows, stack.config.hidden_size, args.device,
+    empty = (torch.empty(0, dtype=torch.int32),) * 4
+    acc = HeadAccumulator({l: empty for l in layers}, rows, stack.config.hidden_size, args.device,
                           centred=arch.centred(MODEL), sites=("before", "attn", "pred"))
-    over_docs(stack, acc, docs, args, "OV neuron firings")
     src = OVSources(stack, args.device, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
     if torch.cuda.is_available():
-        print(f"OV neuron firings: peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB", flush=True)
         torch.cuda.reset_peak_memory_stats()
-    src.run(docs, args.source_batch)
+    src.run(docs, args.source_batch, acc=acc, acc_row=lambda m, j: (j // src.W) * widths[m] + (j % src.W))
     peak = f", peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB" if torch.cuda.is_available() else ""
     remove_fp32(stack)
     del stack
@@ -457,6 +451,11 @@ def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J,
     ``site`` ``pred``, the mean logit (``pred``, ``pred_z``). ``rd``: ``readout``'s."""
     keep, unembed, gamma, emb = rd
     add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
+    if not len(vec):
+        names = (f"{site}", f"{site}_z") if site == "pred" else (f"{site}_R", f"{site}_R_z", f"{site}_S", f"{site}_S_z")
+        for name in names:
+            put(cols, name, torch.full((len(fired), TOP), -1), torch.full((len(fired), TOP), float("nan")))
+        return
     if site == "pred":
         r = layer_reads(vec.T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
         add("pred", r["ids"][1], r["probs"][1])
@@ -479,23 +478,21 @@ def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J,
 
 def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     """``qk_neurons/sources/L<layer>.parquet``, what drives each QK neuron pole's two sides and what its reads
-    retrieve, and ``qk_neurons/firings/L<layer>.parquet``, the residual at each side's top firings, read: one stack for
-    both, the sources first (a read's top writer is where the firings' ``src`` is read)."""
+    retrieve, and ``qk_neurons/firings/L<layer>.parquet``, the residual at each side's top firings, read: one pass for
+    both."""
+    if not layers:
+        return
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
     QW, dev = qk_neurons.width(MODEL), args.device
     stack = load_fp32_stack(MODEL, dev, offload=args.offload, cast=True if args.cast else None)
+    empty = (torch.empty(0, dtype=torch.int32),) * 4
+    acc = HeadAccumulator({l: empty for l in layers}, {l: 4 * QW for l in layers}, stack.config.hidden_size, dev,
+                          centred=arch.centred(MODEL))
     src = QKSources(stack, dev, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
-    src.run(docs, args.source_batch)
-    print(f"{time.strftime('%H:%M:%S')} QK neurons: {int(src.count.sum())} firings' sources in {time.perf_counter() - t0:.0f}s", flush=True)
-    keep = src.doc < len(docs)
-    doc, pos, row, rank = src.doc[keep], src.pos[keep], src.row[keep].long(), src.rank[keep].long()
-    sp = src.src_pos[row, rank]  # a read's top writer, −1 for a key
-    plan = {l: (doc[row // (4 * QW) == l].int(), pos[row // (4 * QW) == l].int(), sp[row // (4 * QW) == l].int(),
-                (row[row // (4 * QW) == l] - l * 4 * QW).int()) for l in layers}
-    acc = HeadAccumulator(plan, {l: 4 * QW for l in layers}, stack.config.hidden_size, dev, centred=arch.centred(MODEL))
-    over_docs(stack, acc, docs, args, "QK neuron firings")
+    src.run(docs, args.source_batch, acc=acc)
+    print(f"{time.strftime('%H:%M:%S')} QK neurons: {int(src.count.sum())} firings' sources & means in {time.perf_counter() - t0:.0f}s", flush=True)
     remove_fp32(stack)
     del stack
     src.stack = src.flow = None
@@ -659,7 +656,7 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
     acc = head_firings_collect(args, docs, stack=stack)
     src = HeadSources(stack, args.device, sum(len(d) for d in docs))
     t0 = time.perf_counter()
-    src.run(docs)
+    src.run(docs, args.source_batch)
     remove_fp32(stack)
     del stack
     src.stack = src.flow = None
@@ -710,10 +707,8 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
     batches = list(range(0, len(docs), args.batch_docs))
     for i, a in enumerate(batches):
         b = min(a + args.batch_docs, len(docs))
-        T = max(len(d) for d in docs[a:b])
-        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
-        for j, d in enumerate(docs[a:b]):
-            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        ids, mask = corpus.batch(docs[a:b])
+        T = ids.shape[1]
         acc.begin(a, b, T)
         src.locate(a, b, T)
         with torch.inference_mode():

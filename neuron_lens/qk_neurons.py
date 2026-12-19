@@ -252,10 +252,22 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     C, rep = hk * dk, hv // hk
     B, T = x.shape[:2]
     x = x.float()
-    mixed = F.linear(x, w.qkv.float()).transpose(1, 2)
+    mixed = F.linear(x, w.qkv.float())  # [B, T, 2C + Hv·dv]
     cw = la.conv1d.weight.float()
-    head = F.pad(mixed, (cw.shape[-1] - 1, 0)) if state is None else torch.cat([state[1].float(), mixed], -1)
-    c = F.conv1d(head, cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
+    K = cw.shape[-1]
+    if x.is_cuda and _layers.kernels is not None:
+        tail = None if state is None else state[1].float().transpose(1, 2)  # [B or D, K-1, C_all]
+        c = _layers.kernels.causal_conv1d_ntc(mixed, cw.squeeze(1), tail)
+    else:
+        mt = mixed.transpose(1, 2)
+        if state is None:
+            head = F.pad(mt, (K - 1, 0))
+        else:
+            t0 = state[1].float()
+            if t0.shape[0] != B:
+                t0 = t0.repeat_interleave(B // t0.shape[0], 0)
+            head = torch.cat([t0, mt], -1)
+        c = F.conv1d(head, cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
     a = F.silu(c)
     q = F.normalize(a[..., :C].reshape(B, T, hk, dk), dim=-1, eps=1e-6) * dk ** -0.5
     k = F.normalize(a[..., C:2 * C].reshape(B, T, hk, dk), dim=-1, eps=1e-6)
@@ -265,7 +277,10 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     gate = w.norm.weight.float() * F.silu(F.linear(x, w.z.float()).reshape(B, T, hv, dv))
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
     rule = _layers.kernels.delta_sides if x.is_cuda and _layers.kernels is not None else _rule
-    o, read, U, GR, S = rule(k, q, v, beta, g.exp(), gate, eps, None if state is None else state[0], keep, final)
+    s0 = None if state is None else state[0]
+    if s0 is not None and rule is _rule and s0.shape[0] != B:
+        s0 = s0.repeat_interleave(B // s0.shape[0], 0)
+    o, read, U, GR, S = rule(k, q, v, beta, g.exp(), gate, eps, s0, keep, final)
     read = read * q.reshape(B, T, C).sign()
     bk = beta.view(B, T, hk, rep).mean(-1).repeat_interleave(dk, -1)
     out = {"key": bk * k.reshape(B, T, C), "read": read, "beta": bk, "qc": q.reshape(B, T, C),
@@ -273,5 +288,9 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     if keep:
         out |= {"u": U, "gc": g.cumsum(1), "k": k, "q": q, "gr": GR, "vb": v * beta[..., None]}
     if final:
-        out["state"] = (S, head[..., head.shape[-1] - cw.shape[-1] + 1:])
+        tail_out = mixed[:, -(K - 1):].transpose(1, 2) if T >= K - 1 else (
+            F.pad(mixed.transpose(1, 2), (K - 1 - T, 0)) if state is None else
+            torch.cat([state[1].float() if state[1].shape[0] == B else state[1].float().repeat_interleave(B // state[1].shape[0], 0),
+                       mixed.transpose(1, 2)], -1)[..., -(K - 1):])
+        out["state"] = (S, tail_out.contiguous())
     return out

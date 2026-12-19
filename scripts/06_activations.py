@@ -102,7 +102,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, experts, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, corpus, experts, ov_neurons, qk_neurons
 from neuron_lens.layers import delta_pattern
 try:
     from neuron_lens import kernels
@@ -116,6 +116,7 @@ from neuron_lens.catalog import (
     TOP,
     TYPICAL,
     acts_path,
+    batch_contexts,
     catalog_dir,
     context,
     expert_keys,
@@ -338,8 +339,8 @@ class Collector:
             return
         m = self.ctx["n_mask"]
         xb = a[m]  # [P, f]
-        if kernels is not None and xb.is_cuda and xb.dtype == torch.bfloat16:
-            kernels.bf16_stats_and_hist(xb, self.bins, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
+        if kernels is not None and xb.is_cuda and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            kernels.stats_and_hist(xb, self.bins, self.edges, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
         else:
             for s in range(0, len(xb), CHUNK):
                 xc = xb[s:s + CHUNK].float()
@@ -395,10 +396,16 @@ class Collector:
         sh = None if r.shared is None else r.shared.view(B, T, -1)
         if sh is not None:
             sv = sh[m]  # [P, Is]
-            for s in range(0, len(sv), CHUNK):
-                self.seg["sum"][li, E * I:] += sv[s:s + CHUNK].sum(0)
-                self.seg["sumsq"][li, E * I:] += sv[s:s + CHUNK].pow(2).sum(0)
-            self.count_at(cnt, sv, (E * I + torch.arange(sv.shape[1], device=sv.device)).expand_as(sv))
+            if kernels is not None and sv.is_cuda and sv.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                scnt = torch.zeros(2, NB, sv.shape[1], dtype=cnt.dtype, device=sv.device)
+                kernels.stats_and_hist(sv, self.bins, self.edges, self.seg["sum"][li, E * I:],
+                                       self.seg["sumsq"][li, E * I:], scnt)
+                cnt[:, :, E * I:] += scnt
+            else:
+                for s in range(0, len(sv), CHUNK):
+                    self.seg["sum"][li, E * I:] += sv[s:s + CHUNK].sum(0)
+                    self.seg["sumsq"][li, E * I:] += sv[s:s + CHUNK].pow(2).sum(0)
+                self.count_at(cnt, sv, (E * I + torch.arange(sv.shape[1], device=sv.device)).expand_as(sv))
         doc_row, t = rows // T, rows % T
         # each pole's extreme in each document, its position and gate there
         key = (doc_row[:, None] * f + cols).flatten()
@@ -602,7 +609,9 @@ class Collector:
         self.seg["prev"][l, :H] += (af.diagonal(-1, dim1=2, dim2=3) * qv[:, None, 1:]).sum((0, 2))
         # Without the sink: divided by the rest's sum as stored, not 1 − a₀, which bf16 rounds to 0 for sink heads.
         rest = af[..., 1:].sum(-1, keepdim=True).clamp_min(1e-30)
-        af = af * qv[:, None, :, None] * kv[:, None, None, :] / rest
+        af.div_(rest)
+        af.mul_(qv[:, None, :, None])
+        af.mul_(kv[:, None, None, :])
         recv = (af * torch.arange(T, device=a.device)[None, None, :, None]).sum(2)  # [B, H, T]: per key, times t keys
         self.seg["recv"][l, :H].index_add_(1, self.ctx["ids"].flatten(), recv.transpose(0, 1).reshape(H, -1))
         self.seg["offset"][l, :H, :T].index_add_(1, self.ctx["delta"][:T, :T].flatten(), af.sum(0).reshape(H, -1))
@@ -627,7 +636,7 @@ class Collector:
     def mlp_hooks(self, l: int, layer, p) -> list:
         """A dense MLP's MLP neurons' activations (the down projection's input) and the gate's pre-activation."""
         gate, down = anatomy.module(layer, p.gate), anatomy.module(layer, p.down)
-        return [gate.register_forward_hook(lambda m, x, out, l=l: self.stash.__setitem__(("gate", l), out)),
+        return [gate.register_forward_hook(lambda m, x, out, l=l: self.stash.__setitem__(("gate", l), out) if self.mode == "main" else None),
                 down.register_forward_pre_hook(lambda m, x, l=l: self.neuron(l, x[0]))]
 
     def ov_hooks(self, l: int, layer) -> list:
@@ -636,7 +645,7 @@ class Collector:
         g, pad = self.geo[l], self.f - ov_neurons.width(MODEL, l)
         grid = (lambda x: x) if not pad else (lambda x: torch.nn.functional.pad(x, (0, pad)))
         stash = lambda m, x, out, l=l: self.stash.__setitem__(  # noqa: E731
-            ("gate", l), grid(ov_neurons.gate_of(out, g)))
+            ("gate", l), grid(ov_neurons.gate_of(out, g))) if self.mode == "main" else None
         return [ov_neurons.gate_module(layer, g).register_forward_hook(stash),
                 anatomy.module(layer, anatomy.parts(layer).out).register_forward_pre_hook(
                     lambda m, x, l=l: self.neuron(l, grid(x[0])))]
@@ -650,8 +659,11 @@ class Collector:
         grid = (lambda x: x) if not pad else (lambda x: torch.nn.functional.pad(x, (0, pad)))
 
         def run(m, args, kwargs):
+            if self.mode not in ("main", "first"):
+                return
             s = qk_neurons.sides(m, kwargs.get("hidden_states", args[0] if args else None))
-            self.stash["gate", l] = torch.cat([grid(s["beta"]), grid(s["qc"])], -1)
+            if self.mode == "main":
+                self.stash["gate", l] = torch.cat([grid(s["beta"]), grid(s["qc"])], -1)
             self.neuron(l, torch.cat([grid(s["key"]), grid(s["read"])], -1))
         return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_pre_hook(run, with_kwargs=True)
 
@@ -746,134 +758,189 @@ def group_path(lo: int, hi: int, n_layers: int):
     return ACTS if lo == 0 else ACTS.with_name(f"{ACTS.stem}-L{lo}-{hi}.pt")
 
 
-def collect(args, docs: list) -> dict:
-    """The pass (``--site``: the MLP neurons and, from layer 0, the heads; or a gated mixer's OV neurons, or a DeltaNet's
-    QK neurons), resumed
-    from its saved state; returns that state when done."""
+SITES = ("mlp", "ov", "qk")
+
+
+def collect(args, docs: list) -> dict[str, dict]:
+    """The pass (``--site``, comma-separated: ``mlp`` and, from layer 0, the heads; ``ov``, a gated mixer's OV neurons;
+    ``qk``, a DeltaNet's QK neurons — multiple sites share one loaded model and one forward pass, each saving its own
+    state file), resumed from its saved state; returns ``{site: saved}`` when done."""
     device = args.device
     tok = tokenizer()
     L = arch.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
-    site = args.site
-    heads = lo == 0 and site == "mlp"
+    sites = args.site.split(",")
+    for s in sites:
+        if s not in SITES:
+            raise SystemExit(f"unknown --site {s!r} (expected comma-separated values from {SITES})")
     unit_layers = {"mlp": lambda: range(L), "ov": lambda: ov_neurons.layers(MODEL), "qk": lambda: qk_neurons.layers(MODEL)}
-    layers = [l for l in unit_layers[site]() if lo <= l <= hi]
-    path = group_path(lo, hi, L) if site == "mlp" else site_path(ACTS, site)
-    if not layers:
-        raise SystemExit(f"{MODEL} has no {'gated mixer' if site == 'ov' else 'Gated DeltaNet'}: no {site.upper()} neurons")
-    if str(device).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
-    lm, model = arch.load_model(MODEL, device, eager=heads)  # eager attention only when collecting heads
     rows = [r for _, _, r in docs]
     slice_of = [s for s, _, _ in docs]
-    meta = {"model": MODEL, "slices": list(ACT_SLICES), "docs": len(rows), "seq_len": SEQ,
-            "neuron_from": NEURON_FROM, "head_from": HEAD_FROM, "edges": EDGES.tolist(), "top_docs": TOP,
-            "batch_docs": args.batch_docs, "dtype": str(lm.dtype).removeprefix("torch."),
-            "attention": lm.config._attn_implementation}
-    if site != "mlp":
-        meta |= {"site": site, "unit_layers": layers}
-    elif (lo, hi) != (0, L - 1):
-        meta["layers"] = [lo, hi]
-    col = Collector(model, len(ACT_SLICES), device, layers, heads, site)
+    specs = {}
+    for site in sites:
+        layers = [l for l in unit_layers[site]() if lo <= l <= hi]
+        if not layers:
+            raise SystemExit(f"{MODEL} has no {'gated mixer' if site == 'ov' else 'Gated DeltaNet'}: no {site.upper()} neurons")
+        path = group_path(lo, hi, L) if site == "mlp" else site_path(ACTS, site)
+        specs[site] = (layers, path, lo == 0 and site == "mlp")
+    # Short-circuit sites already finished on disk (don't even load the model if all are done).
+    done_saved: dict[str, dict] = {}
+    pending = []
+    for site in sites:
+        layers, path, heads = specs[site]
+        if path.exists():
+            saved = torch.load(path, weights_only=False, map_location="cpu")
+            if saved.get("stage") == "done" and saved["meta"].get("docs") == len(rows) and saved["meta"].get("model") == MODEL:
+                done_saved[site] = saved
+                continue
+        pending.append(site)
+    if not pending:
+        return done_saved
+    if str(device).startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
+    any_heads = any(specs[s][2] for s in pending)
+    lm, model = arch.load_model(MODEL, device, eager=any_heads)  # eager attention only when collecting heads
+    base_meta = {"model": MODEL, "slices": list(ACT_SLICES), "docs": len(rows), "seq_len": SEQ,
+                 "neuron_from": NEURON_FROM, "head_from": HEAD_FROM, "edges": EDGES.tolist(), "top_docs": TOP,
+                 "batch_docs": args.batch_docs, "dtype": str(lm.dtype).removeprefix("torch."),
+                 "attention": lm.config._attn_implementation}
+    lengths_list = [len(r) for r in rows]
+    plan = plan_batches(slice_of, lengths_list, args.batch_docs)
+    cols, metas, paths, next_batches = {}, {}, {}, {}
+    for site in pending:
+        layers, path, heads = specs[site]
+        meta = dict(base_meta)
+        if site != "mlp":
+            meta |= {"site": site, "unit_layers": layers}
+        elif (lo, hi) != (0, L - 1):
+            meta["layers"] = [lo, hi]
+        col = Collector(model, len(ACT_SLICES), device, layers, heads, site)
+        nb = 0
+        if path.exists():
+            saved = torch.load(path, weights_only=False, map_location="cpu")
+            if saved["meta"] != meta:
+                raise SystemExit(f"{path} was collected with {saved['meta']}, not {meta}")
+            col.load(saved["state"])
+            nb = saved["next_batch"]
+            if saved["stage"] == "done":
+                done_saved[site] = saved
+                continue
+        cols[site], metas[site], paths[site], next_batches[site] = col, meta, path, nb
+    if not cols:
+        return done_saved
+    active = list(cols)
+    max_layer = max(specs[s][0][-1] for s in active)
 
     def halt(*_):
         raise _Stop
-    stop = [] if heads or layers[-1] == L - 1 else [model.layers[layers[-1]].register_forward_hook(halt)]
+    stop = [] if any_heads or max_layer == L - 1 else [model.layers[max_layer].register_forward_hook(halt)]
 
     def run(**kw) -> None:
         try:
             model(**kw, use_cache=False)
         except _Stop:
             pass
-    lengths_list = [len(r) for r in rows]
-    plan = plan_batches(slice_of, lengths_list, args.batch_docs)
-    next_batch, stage = 0, "main"
-    if path.exists():
-        saved = torch.load(path, weights_only=False, map_location="cpu")
-        if saved["meta"] != meta:
-            raise SystemExit(f"{path} was collected with {saved['meta']}, not {meta}")
-        col.load(saved["state"])
-        next_batch, stage = saved["next_batch"], saved["stage"]
-        if stage == "done":
-            return saved
     lengths = torch.tensor(lengths_list)
     flat = torch.cat([torch.tensor(r, dtype=torch.int32) for r in rows])
     start = torch.cat([torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)])
 
-    def save(stage: str) -> dict:
+    def save_one(site: str, stage: str) -> dict:
+        col = cols[site]
         col.flush_top()
-        out = {"meta": meta, "state": col.state(), "next_batch": next_batch, "stage": stage, "tokens": flat,
+        out = {"meta": metas[site], "state": col.state(), "next_batch": next_batches[site], "stage": stage, "tokens": flat,
                "doc_start": start, "slice_of": torch.tensor(slice_of, dtype=torch.int8),
                "line_of": torch.tensor([ln for _, ln, _ in docs], dtype=torch.int32)}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        p = paths[site]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
         torch.save(out, tmp)
-        os.replace(tmp, path)
+        os.replace(tmp, p)
         return out
 
-    hooks = col.hooks(model)
+    hooks = [h for s in active for h in cols[s].hooks(model)]
+    start_bi = min(next_batches.values())
     saved_at, t0, done = time.monotonic(), time.perf_counter(), 0
-    for bi in range(next_batch, len(plan)):
+    for bi in range(start_bi, len(plan)):
         sl, idxs = plan[bi]
-        T = max(lengths_list[idx] for idx in idxs)
-        ids = torch.zeros(len(idxs), T, dtype=torch.long)
-        mask = torch.zeros(len(idxs), T, dtype=torch.long)
-        for j, idx in enumerate(idxs):
-            r = rows[idx]
-            ids[j, :len(r)] = torch.tensor(r)
-            mask[j, :len(r)] = 1
+        ids, mask = corpus.batch([rows[idx] for idx in idxs])
         ids, mask = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True)
-        col.batch(ids, mask, torch.tensor(idxs, dtype=torch.int32, device=device))
+        doc_t = torch.tensor(idxs, dtype=torch.int32, device=device)
+        for s in active:
+            if bi >= next_batches[s]:
+                cols[s].mode = "main"
+                cols[s].batch(ids, mask, doc_t)
+            else:
+                cols[s].mode = "skip"
         with torch.inference_mode():
             run(input_ids=ids, attention_mask=mask)
         done += sum(lengths_list[idx] for idx in idxs)
-        next_batch = bi + 1
-        last = next_batch == len(plan)
-        if last or bi % FLUSH == FLUSH - 1 or plan[min(next_batch, len(plan) - 1)][0] != sl:
-            col.flush(sl)
-        if last or time.monotonic() - saved_at > 60 * args.save_minutes:
-            col.flush(sl)
-            save("main")
+        last = bi + 1 == len(plan)
+        do_flush = last or bi % FLUSH == FLUSH - 1 or plan[min(bi + 1, len(plan) - 1)][0] != sl
+        do_save = last or time.monotonic() - saved_at > 60 * args.save_minutes
+        for s in active:
+            if bi >= next_batches[s]:
+                next_batches[s] = bi + 1
+                if do_flush or do_save:
+                    cols[s].flush(sl)
+                if do_save:
+                    save_one(s, "main")
+        if do_save:
             saved_at = time.monotonic()
         if bi % 20 == 0 or last:
             print(f"{time.strftime('%H:%M:%S')} batch {bi + 1}/{len(plan)} ({ACT_SLICES[sl]}), "
                   f"{done / (time.perf_counter() - t0):.0f} tokens/s", flush=True)
-    col.flush_top()
+    for s in active:
+        cols[s].flush_top()
 
-    # Every kept token alone: the first position.
-    col.mode = "first"
+    # Every kept token alone: the first position (shared across all active sites).
     vocab_ids = kept() if args.docs is None else kept()[:1024]  # a smoke test's: a few
     pre = arch.bos(tok)  # Gemma's documents open with <bos>: the token comes after it
-    col.first_pos = len(pre)
     with_pre = lambda x: torch.cat([torch.tensor(pre, dtype=x.dtype, device=x.device).expand(len(x), -1), x], 1)  # noqa: E731
-    # Keep first_val / first_tok on GPU as [nl, P, f, FIRST_K] so topk runs on contiguous dim=1 with zero CPU syncs.
-    col._first_val = col.extra["first_val"].transpose(-2, -1).contiguous().to(device)
-    col._first_tok = col.extra["first_tok"].transpose(-2, -1).contiguous().to(device)
+    max_f = max(cols[s].f for s in active)
+    first_batch = min(2048, max(256, 2**24 // max(max_f, 1))) if str(device).startswith("cuda") else 256
+    for s in active:
+        c = cols[s]
+        c.mode = "first"
+        c.first_pos = len(pre)
+        c._first_val = c.extra["first_val"].transpose(-2, -1).contiguous().to(device)
+        c._first_tok = c.extra["first_tok"].transpose(-2, -1).contiguous().to(device)
     with torch.inference_mode():
-        col.ctx.update(chat=True)
+        for s in active:
+            cols[s].ctx.update(chat=True)
         run(input_ids=with_pre(torch.tensor([[arch.chat_open(MODEL, tok)]], device=device)))
-        col.ctx["chat"] = False
-        for s in range(0, len(vocab_ids), 256):
-            col.ctx["ids"] = vocab_ids[s:s + 256].to(device)
-            run(input_ids=with_pre(col.ctx["ids"][:, None]))
-        col.extra["first_val"] = col._first_val.transpose(-2, -1).contiguous().cpu()
-        col.extra["first_tok"] = col._first_tok.transpose(-2, -1).contiguous().cpu()
-        del col._first_val, col._first_tok
-        if heads:  # Repeated random tokens, for induction and duplicate-token scores.
-            col.mode = "rep"
+        for s in active:
+            cols[s].ctx["chat"] = False
+        for i in range(0, len(vocab_ids), first_batch):
+            ids_v = vocab_ids[i:i + first_batch].to(device)
+            for s in active:
+                cols[s].ctx["ids"] = ids_v
+            run(input_ids=with_pre(ids_v[:, None]))
+        for s in active:
+            c = cols[s]
+            c.extra["first_val"] = c._first_val.transpose(-2, -1).contiguous().cpu()
+            c.extra["first_tok"] = c._first_tok.transpose(-2, -1).contiguous().cpu()
+            del c._first_val, c._first_tok
+        if any_heads:  # Repeated random tokens, for induction and duplicate-token scores.
+            for s in active:
+                cols[s].mode = "rep" if specs[s][2] else "skip"
             special = set(tok.all_special_ids)
             pool = torch.tensor([i for i in vocab_ids.tolist() if i not in special])
             half = pool[torch.randint(len(pool), (REP_SEQS, REP_LEN), generator=torch.Generator().manual_seed(0))]
             rep = torch.cat([half, half], 1)
-            for s in range(0, REP_SEQS, 16):
-                model(input_ids=with_pre(rep[s:s + 16].to(device)), use_cache=False)
-            col.extra["induction"] /= REP_SEQS
-            col.extra["duplicate"] /= REP_SEQS
-    col.extra["inv_freq"] = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
+            for i in range(0, REP_SEQS, 16):
+                model(input_ids=with_pre(rep[i:i + 16].to(device)), use_cache=False)
+            for s in active:
+                if specs[s][2]:
+                    cols[s].extra["induction"] /= REP_SEQS
+                    cols[s].extra["duplicate"] /= REP_SEQS
+    inv_freq = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
     for h in hooks + stop:
         h.remove()
-    print(f"{time.strftime('%H:%M:%S')} done: {int(col.total['n'].sum())} positions, {len(rows)} documents", flush=True)
-    return save("done")
+    for s in active:
+        cols[s].extra["inv_freq"] = inv_freq
+        print(f"{time.strftime('%H:%M:%S')} done ({s}): {int(cols[s].total['n'].sum())} positions, {len(rows)} documents", flush=True)
+        done_saved[s] = save_one(s, "done")
+    return done_saved
 
 
 def interp(E: torch.Tensor, n, t: torch.Tensor) -> torch.Tensor:
@@ -1097,9 +1164,11 @@ def head_tables(saved: dict, device) -> None:
     for name, t in (("peak_tokens", cur), ("src_tokens", att)):
         cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[l, h].tolist()).most_common(5))
                                for l in range(L) for h in range(H)])
-    cols["contexts"] = pa.array([" ‖ ".join(context(tok, flat[start[docs[l, h, j]]:start[docs[l, h, j] + 1]], int(pos[l, h, j]),
-                                                    int(src[l, h, j])) for j in range(N_CONTEXTS))
-                                 for l in range(L) for h in range(H)])
+    doc_slices = [flat[start[d]:start[d + 1]] for d in range(len(start) - 1)]
+    entries = [(int(docs[l, h, j]), int(pos[l, h, j]), int(src[l, h, j]))
+               for l in range(L) for h in range(H) for j in range(N_CONTEXTS)]
+    dec_ctx = batch_contexts(tok, doc_slices, entries)
+    cols["contexts"] = pa.array([" ‖ ".join(dec_ctx[i:i + N_CONTEXTS]) for i in range(0, len(dec_ctx), N_CONTEXTS)])
     cols |= {k: pa.array(v.float().numpy()) for k, v in head_modes(saved).items()}
     write_heads(cols, head_table("acts"))
     print(f"{time.strftime('%H:%M:%S')} heads/acts written", flush=True)
@@ -1159,8 +1228,20 @@ def expert_tables(saved: dict) -> None:
     for name, t, ok in (("peak_tokens", cur, ~none), ("next_tokens", nxt, ~none & (nxt >= 0))):
         cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[r][ok[r]].tolist()).most_common(5))
                                for r in range(nl * E)])
-    cols["contexts"] = pa.array([" ‖ ".join(context(tok, flat[start[docs[r, j]]:start[docs[r, j] + 1]], int(pos[r, j]))
-                                            for j in range(N_CONTEXTS) if not none[r, j]) for r in range(nl * E)])
+    doc_slices = [flat[start[d]:start[d + 1]] for d in range(len(start) - 1)]
+    entries, counts = [], []
+    for r in range(nl * E):
+        n0 = len(entries)
+        for j in range(N_CONTEXTS):
+            if not none[r, j]:
+                entries.append((int(docs[r, j]), int(pos[r, j]), None))
+        counts.append(len(entries) - n0)
+    dec_ctx = batch_contexts(tok, doc_slices, entries)
+    ctxs, off = [], 0
+    for c in counts:
+        ctxs.append(" ‖ ".join(dec_ctx[off:off + c]))
+        off += c
+    cols["contexts"] = pa.array(ctxs)
     cols["cur_mode"] = pa.array(modal_share(cur, ~none).float().numpy())
     cols["next_mode"] = pa.array(modal_share(nxt, ~none & (nxt >= 0)).float().numpy())
     for k, name in (("e_cg", "mean_cg"), ("e_cu", "mean_cu")):
@@ -1185,9 +1266,8 @@ def main() -> None:
                     help="processes writing the unit tables, one layer each (forked)")
     ap.add_argument("--layers", default=None,
                     help="a-b: the MLP neurons of these layers alone (default all); the group from layer 0 also collects the heads")
-    ap.add_argument("--site", choices=("mlp", "ov", "qk"), default="mlp",
-                    help="ov: a gated mixer's OV neurons (neuron_lens.ov_neurons); qk: a Gated DeltaNet's QK "
-                         "neurons (neuron_lens.qk_neurons); each a pass of its own")
+    ap.add_argument("--site", default="mlp",
+                    help="comma-separated sites (mlp, ov, qk): multiple sites share one forward pass, each writing its own state and tables")
     ap.add_argument("--tables", action="store_true",
                     help="with --docs, write the tables too (into the catalog: a smoke test on a scratch catalog)")
     args = ap.parse_args()
@@ -1206,18 +1286,19 @@ def main() -> None:
     if args.docs is not None:
         ACTS = ACTS.with_name(f"{ACTS.stem}-smoke{args.docs}.pt")
     docs = act_docs(tokenizer(), SEQ, NEURON_FROM + 8, args.docs)
-    saved = collect(args, docs)
+    all_saved = collect(args, docs)
     if args.docs is not None and not args.tables:  # the tables are the catalog's; a partial pass must not replace them
         print(f"smoke test done: {ACTS.name} saved, tables not written", flush=True)
         return
-    neuron_tables(saved, args.table_workers)
-    if args.site != "mlp":
-        return
-    if "e_val" in saved["state"]["top"]:  # a sparse model's experts, collected with the heads
-        expert_tables(saved)
-    if neuron_layers(saved)[0] == 0:
-        head_tables(saved, args.device)
-    write({"doc": pa.array(range(len(docs)), pa.int32()), "slice": pa.array([ACT_SLICES[s] for s, _, _ in docs]),
+    for site, saved in all_saved.items():
+        neuron_tables(saved, args.table_workers)
+        if site != "mlp":
+            continue
+        if "e_val" in saved["state"]["top"]:  # a sparse model's experts, collected with the heads
+            expert_tables(saved)
+        if neuron_layers(saved)[0] == 0:
+            head_tables(saved, args.device)
+        write({"doc": pa.array(range(len(docs)), pa.int32()), "slice": pa.array([ACT_SLICES[s] for s, _, _ in docs]),
                "line": pa.array([ln for _, ln, _ in docs], pa.int32()),
                "tokens": pa.array([len(r) for _, _, r in docs], pa.int16())}, catalog_dir() / "docs.parquet")
 

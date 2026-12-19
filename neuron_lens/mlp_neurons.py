@@ -72,6 +72,36 @@ def n_neurons(model_id: str, layer: int) -> int:
     return mlp.experts.num_experts * mlp.experts.intermediate_dim + (0 if shared is None else shared.down_proj.in_features)
 
 
+def writes(model_id: str, layer: int, dev="cpu") -> torch.Tensor:
+    """``[d, f]``: each MLP neuron's write direction as the residual sees it, loading only ``down_proj`` (and any
+    post-MLP norm / layer scalar) without loading ``gate_proj`` or ``up_proj``."""
+    p, lay = anatomy.layer_parts(model_id, layer), layout(model_id)[layer]
+    if p.sparse:
+        keys, pre = anatomy.checkpoint_keys(model_id), f"{anatomy.stack_prefix(model_id)}layers.{layer}.mlp."
+        if pre + "experts.down_proj" in keys:
+            w = tensors(model_id, [pre + "experts.down_proj"])
+            dn = w[pre + "experts.down_proj"].float().to(dev)
+        else:
+            E = sum(1 for k in keys if k.startswith(pre + "experts.") and k.endswith(".down_proj.weight"))
+            names = [pre + f"experts.{e}.down_proj.weight" for e in range(E)]
+            w = tensors(model_id, names)
+            dn = torch.stack([w[n].float() for n in names]).to(dev)
+        write = dn.transpose(0, 1).reshape(dn.shape[1], -1)
+        sh_name = pre + "shared_expert.down_proj.weight"
+        if sh_name in keys:
+            write = torch.cat([write, tensors(model_id, [sh_name])[sh_name].float().to(dev)], 1)
+        return write
+    nm = mlp_names(model_id, layer)
+    want = [nm[k] for k in ("down", "post", "scalar") if k in nm]
+    w = {k: v.float().to(dev) for k, v in tensors(model_id, sorted(want)).items()}
+    write = w[nm["down"]]
+    if p.post2 is not None:
+        write = norm_scale(model_id, lay, p.post2, dev)[:, None] * write
+    if "scalar" in nm:
+        write = w[nm["scalar"]].reshape(()) * write
+    return centre(write, model_id, 0)
+
+
 def directions(model_id: str, layer: int, dev="cpu") -> dict:
     """``write`` ``[d, f]`` (the direction each neuron adds to the residual; where a norm follows the MLP, Gemma 4's
     and OLMo's, its size at a position also scales with that norm there), and the read rows ``gate``, ``up``

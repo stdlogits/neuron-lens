@@ -6,7 +6,23 @@ from pathlib import Path
 from neuron_lens.paths import CORPUS_DIR
 
 DOC_CHARS = 4000  # Drowse's per-document character cap
+BATCH_MULTIPLE = 64  # a batch's length is rounded up to this (``batch``)
 ACT_SLICES = ("dclm", "zh", "code", "chat")  # 05_act_corpus.py's slices, in the activation files' order
+
+
+def batch(docs) -> tuple:
+    """Documents (token tensors or lists) as one right-padded batch, ``(ids, mask)`` ``[B, T]`` on the CPU. ``T`` is the
+    longest document's length rounded up to ``BATCH_MULTIPLE``: the DeltaNet kernels autotune on the length, so a
+    pass whose batches each have their own length (sorted by length, or in corpus order) would tune once a batch; on
+    the right, the padding is after every real position, which a causal model never reads, and the mask leaves it out."""
+    import torch
+    lens = [len(d) for d in docs]
+    T = -(-max(lens) // BATCH_MULTIPLE) * BATCH_MULTIPLE
+    ids, mask = torch.zeros(len(docs), T, dtype=torch.long), torch.zeros(len(docs), T, dtype=torch.long)
+    for j, d in enumerate(docs):
+        ids[j, :lens[j]] = torch.as_tensor(d, dtype=torch.long)
+        mask[j, :lens[j]] = 1
+    return ids, mask
 
 
 def _rows(path: Path, tok, seq_len: int):

@@ -139,6 +139,12 @@ def test_qk_sides_match_loop(dk, dv):
             got = qk_neurons.sides(la, x.cuda(), keep=True, final=True)
             pre_c = qk_neurons.sides(la, x[:, :P].cuda(), final=True)["state"]
             cont = qk_neurons.sides(la, x[:, P:].cuda(), state=pre_c)
+            # Document-major broadcast continuation (as 07_drivers.py passes [D, ...] against [D*B, ...]).
+            B_rep = 4
+            x_suf = torch.randn(3 * B_rep, 17, 64, device="cuda")
+            cont_bc = qk_neurons.sides(la, x_suf, state=pre_c)
+            cont_rep = qk_neurons.sides(la, x_suf, state=(pre_c[0].repeat_interleave(B_rep, 0),
+                                                          pre_c[1].repeat_interleave(B_rep, 0)))
     finally:
         torch.set_float32_matmul_precision(prec)
     for name in ("key", "read", "o", "u", "gr"):
@@ -146,6 +152,7 @@ def test_qk_sides_match_loop(dk, dv):
     assert rel(got["state"][0].cpu(), want["state"][0]) < 1e-5 and rel(pre_c[0].cpu(), pre[0]) < 1e-5
     for name in ("read", "o"):
         assert rel(cont[name].cpu(), want[name][:, P:]) < 1e-5, name
+        assert rel(cont_bc[name], cont_rep[name]) < 1e-5, f"broadcast {name}"
 
 
 def test_moe_combine_matches_reference():
@@ -223,3 +230,52 @@ def test_experts_grouped_mm_matches_loop():
     n_cu = experts.outputs(mlp_cuda, r_cu.expert, r_cu.act, norms=True)
     n_cp = experts.outputs(mlp_cpu, r_cp.expert, r_cp.act, norms=True)
     assert rel(n_cu.cpu(), n_cp) < 1e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("signed", [True, False])
+@pytest.mark.parametrize("N", [96, 1536])  # small N triggers split_p > 1; larger N tests multi-CTA across columns
+def test_stats_and_hist_matches_reference(dtype, signed, N):
+    """``kernels.stats_and_hist`` matches exact ``torch.bucketize`` + ``bincount`` bit-for-bit across dtypes,
+    including exact quarter-octave edge boundaries, ±1 ULP neighbors, subnormals, zeros and overflow values."""
+    torch.manual_seed(0)
+    edges = torch.tensor([0.0] + [2.0 ** (k / 4) for k in range(-40, 41)], device="cuda", dtype=torch.float32)
+    nb = len(edges) + 1
+    raw = torch.arange(1 << 16, dtype=torch.int32).to(torch.uint16).cuda().view(torch.bfloat16).float()
+    bins = (torch.bucketize(raw.abs(), edges) + nb * (raw < 0)).to(torch.int32)
+    P = 2048
+    x = torch.randn(P, N, device="cuda", dtype=torch.float32) * 3.0
+    # Inject exact edge boundaries, ±1 ULP neighbors, zeros, subnormals, and large values.
+    special = torch.cat([
+        torch.tensor([0.0, -0.0, 1e-38, -1e-38, 1e-7, -1e-7, 2.0 ** 10, -(2.0 ** 10), 1e4, -1e4], device="cuda"),
+        edges, -edges,
+        torch.nextafter(edges, torch.full_like(edges, float("inf"))),
+        torch.nextafter(edges, torch.full_like(edges, float("-inf"))),
+        -torch.nextafter(edges, torch.full_like(edges, float("inf"))),
+    ])
+    x[:len(special), 0] = special
+    if not signed:
+        x = x.abs()
+    xd = x.to(dtype)
+    sum_out = torch.zeros(N, device="cuda", dtype=torch.float32)
+    sumsq_out = torch.zeros(N, device="cuda", dtype=torch.float32)
+    cnt_out = torch.zeros((2, nb, N) if signed else (nb, N), device="cuda", dtype=torch.int32)
+    kernels.stats_and_hist(xd, bins, edges, sum_out, sumsq_out, cnt_out)
+    xf = xd.float()
+    want_sum = xf.sum(0, dtype=torch.float64).float()
+    want_sumsq = (xf * xf).sum(0, dtype=torch.float64).float()
+    assert rel(sum_out, want_sum) < 1e-5
+    assert rel(sumsq_out, want_sumsq) < 1e-5
+    want_cnt = torch.zeros_like(cnt_out)
+    b = torch.bucketize(xf.abs(), edges)
+    if signed:
+        pos = xf >= 0
+        for s_idx, mask in ((0, pos), (1, ~pos)):
+            bm = b * mask + (nb * (~mask))
+            for col in range(N):
+                c = torch.bincount(bm[:, col], minlength=nb + 1)
+                want_cnt[s_idx, :, col] = c[:nb]
+    else:
+        for col in range(N):
+            want_cnt[:, col] = torch.bincount(b[:, col], minlength=nb)
+    assert torch.equal(cnt_out, want_cnt), f"mismatch count: {(cnt_out != want_cnt).sum().item()}"

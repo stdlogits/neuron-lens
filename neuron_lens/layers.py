@@ -629,10 +629,10 @@ def delta_pattern_suffix_key(la, pre: dict, x_suf: torch.Tensor) -> torch.Tensor
     wc_qk, w = pre["wc_qk"], pre["w"]
     K = wc_qk.shape[-1]
     mixed_s = F.linear(x_suf, pre["w_qk"])  # [DB, S, 2·kd]
-    tail = pre["conv_tail"][:, None].expand(D, B, K - 1, -1).reshape(DB, K - 1, -1)
     if kernels is not None and x_suf.is_cuda:
-        c_s = kernels.causal_conv1d_ntc(mixed_s, wc_qk, tail)
+        c_s = kernels.causal_conv1d_ntc(mixed_s, wc_qk, pre["conv_tail"])
     else:
+        tail = pre["conv_tail"][:, None].expand(D, B, K - 1, -1).reshape(DB, K - 1, -1)
         xp = torch.cat((tail, mixed_s.float()), 1)
         c_s = sum(wc_qk[:, j] * xp[:, j:j + S] for j in range(K))
     q0_s, k0_s = F.silu(c_s).split([la.key_dim, la.key_dim], -1)

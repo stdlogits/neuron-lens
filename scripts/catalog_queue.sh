@@ -175,15 +175,16 @@ for i in "${!specs[@]}"; do
     [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
     ov_offload=()
     [ "$sparse" = 1 ] && ov_offload=(--offload "${OV_OFFLOAD:-${OFFLOAD:-24}}")
+    src_batch="${SOURCE_BATCH:-$([ "$VRAM_GB" -ge 48 ] && ([ "$sparse" = 1 ] && echo 16 || echo 32) || echo 8)}"
     if [ "${APPEND-}" = qk ]; then  # QK neurons into a released catalog, and the tables that gain their columns
         { [ "$released" = released ] && [ "$qk" = 1 ]; } ||
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=qk takes a released catalog with QK neurons"; continue; }
         run "acts_qk_$s" "$m" python scripts/06_activations.py --site qk --batch-docs "$ACTS_BATCH" || continue
         up "acts_qk_$s" "$m" --tables acts
         run "firings_qk_$s" "$m" python scripts/17_firings.py --parts qk --batch-docs "$FIRINGS_BATCH" \
-            --source-batch "${SOURCE_BATCH:-8}" "${ov_offload[@]}" || continue
+            --source-batch "$src_batch" "${ov_offload[@]}" || continue
         run "firings_ov_qk_$s" "$m" python scripts/17_firings.py --parts ov_qk \
-            --source-batch "${SOURCE_BATCH:-8}" "${ov_offload[@]}" || continue
+            --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue
         up "firings_qk_$s" "$m" --tables firings,sources
         run "drivers_qk_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --only qk &&
             up "drivers_qk_$s" "$m" --tables drivers
@@ -207,11 +208,13 @@ for i in "${!specs[@]}"; do
         [ $ok = 1 ] || continue
         up "acts_$s" "$m" --tables acts,docs
     fi
-    if [ "$gated" = 1 ]; then
+    if [ "$gated" = 1 ] && [ "$qk" = 1 ]; then
+        run "acts_ov_qk_$s" "$m" python scripts/06_activations.py --site ov,qk --batch-docs "$ACTS_BATCH" || continue
+        up "acts_ov_qk_$s" "$m" --tables acts
+    elif [ "$gated" = 1 ]; then
         run "acts_ov_$s" "$m" python scripts/06_activations.py --site ov --batch-docs "$ACTS_BATCH" || continue
         up "acts_ov_$s" "$m" --tables acts
-    fi
-    if [ "$qk" = 1 ]; then
+    elif [ "$qk" = 1 ]; then
         run "acts_qk_$s" "$m" python scripts/06_activations.py --site qk --batch-docs "$ACTS_BATCH" || continue
         up "acts_qk_$s" "$m" --tables acts
     fi
@@ -232,10 +235,10 @@ for i in "${!specs[@]}"; do
     fi
     [ "$gated" = 1 ] && [ $ok = 1 ] &&
         { run "firings_ov_$s" "$m" python scripts/17_firings.py --parts ov --batch-docs "$FIRINGS_BATCH" \
-            --source-batch "${SOURCE_BATCH:-8}" "${ov_offload[@]}" || ok=0; }
+            --source-batch "$src_batch" "${ov_offload[@]}" || ok=0; }
     [ "$qk" = 1 ] && [ $ok = 1 ] &&
         { run "firings_qk_$s" "$m" python scripts/17_firings.py --parts qk --batch-docs "$FIRINGS_BATCH" \
-            --source-batch "${SOURCE_BATCH:-8}" "${ov_offload[@]}" || ok=0; }
+            --source-batch "$src_batch" "${ov_offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" --tables firings,sources
     # 07: exact drivers (lens-free: a released catalog's stay; a gated mixer's OV neurons and a sparse model's experts

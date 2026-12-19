@@ -101,10 +101,11 @@ def vocab_moments(
         if softcap:
             lg = torch.tanh(lg / softcap) * softcap
         c = lg - lg.mean(1, keepdim=True)
-        var = c.pow(2).mean(1)
-        skew.append((c.pow(3).mean(1) / var.pow(1.5)).cpu())
-        kurt.append((c.pow(4).mean(1) / var.pow(2)).cpu())
-    return torch.cat(skew), torch.cat(kurt)
+        c2 = c * c
+        var = c2.mean(1)
+        skew.append((c2 * c).mean(1) / var.pow(1.5))
+        kurt.append((c2 * c2).mean(1) / (var * var))
+    return torch.cat(skew).cpu(), torch.cat(kurt).cpu()
 
 
 def read_z(
@@ -137,6 +138,7 @@ def layer_reads(
     softcap: float | None = None,
     renorm: bool = True,
     centre: bool = False,
+    moments: bool = False,
 ) -> dict:
     """Every column's read on each sign (pole), from row-major ``[chunk, vocab]`` unembedding blocks so
     ``topk``, ``logsumexp`` and moments reduce along the contiguous dimension.
@@ -154,6 +156,12 @@ def layer_reads(
     t = rms_norm_columns(transport(vectors, jacobian), gamma, centre=centre) if renorm else \
         transport(vectors, jacobian) * gamma[:, None]
     n = t.shape[1]
+    if n == 0:
+        out = {"ids": {s: torch.empty(0, k, dtype=torch.long) for s in signs},
+               "probs": {s: torch.empty(0, k) for s in signs},
+               "zids": {s: torch.empty(0, kz, dtype=torch.long) for s in signs},
+               "z": {s: torch.empty(0, kz) for s in signs}}
+        return out | ({"skew": torch.empty(0), "kurt": torch.empty(0)} if moments else {})
     if softcap is None:
         # Linear logits: exact per-token mean/std via the [d, d] centred Gram matrix of t, so each column chunk
         # runs t.T @ unembed.T only once and no whole [n, V] logits matrix is materialized.
@@ -181,24 +189,31 @@ def layer_reads(
         mean = total / n
         std = (sq / n - mean.pow(2)).clamp_min(1e-8).sqrt()
     out = {"ids": {s: [] for s in signs}, "probs": {s: [] for s in signs},
-           "zids": {s: [] for s in signs}, "z": {s: [] for s in signs}, "skew": [], "kurt": []}
+           "zids": {s: [] for s in signs}, "z": {s: [] for s in signs}}
+    if moments:
+        out |= {"skew": [], "kurt": []}
     for s in range(0, n, chunk):
         lg = block(s)  # [chunk, V] contiguous
-        z = (lg - mean) / std
+        z = (lg - mean).div_(std)
         for sign in signs:
-            slg = lg if sign == 1 else -lg
-            top, idx = slg.topk(k, dim=1)
-            out["probs"][sign].append((top - slg.logsumexp(1, keepdim=True)).exp().cpu())
-            out["ids"][sign].append(idx.cpu())
-            sz = z if sign == 1 else -z
-            zt = sz.topk(kz, dim=1)
-            out["zids"][sign].append(zt.indices.cpu())
-            out["z"][sign].append(zt.values.cpu())
-        c = lg - lg.mean(1, keepdim=True)
-        var = c.pow(2).mean(1)
-        out["skew"].append((c.pow(3).mean(1) / var.pow(1.5)).cpu())
-        out["kurt"].append((c.pow(4).mean(1) / var.pow(2)).cpu())
-    return {key: {s: torch.cat(v[s]) for s in signs} if isinstance(v, dict) else torch.cat(v)
+            zt = z.topk(kz, dim=1, largest=(sign == 1))
+            out["zids"][sign].append(zt.indices)
+            out["z"][sign].append(zt.values if sign == 1 else -zt.values)
+        del z
+        if moments:
+            c = lg - lg.mean(1, keepdim=True)
+            c2 = c * c
+            var = c2.mean(1)
+            out["skew"].append((c2 * c).mean(1) / var.pow(1.5))
+            out["kurt"].append((c2 * c2).mean(1) / (var * var))
+            del c, c2
+        for si, sign in enumerate(signs):
+            if sign == -1:
+                lg = lg.neg_() if si == len(signs) - 1 else -lg
+            top, idx = lg.topk(k, dim=1)
+            out["probs"][sign].append((top - lg.logsumexp(1, keepdim=True)).exp())
+            out["ids"][sign].append(idx)
+    return {key: {s: torch.cat(v[s]).cpu() for s in signs} if isinstance(v, dict) else torch.cat(v).cpu()
             for key, v in out.items()}
 
 
@@ -206,12 +221,19 @@ def s_tops(cov: torch.Tensor, emb: torch.Tensor, signs: tuple[int, ...], k: int,
     """S-lens reads of unit covector rows ``cov`` ``[n, d]`` over the kept embeddings: per sign, the
     top raw scores and the top layer-contrastive z (each token's score z-scored across the rows)."""
     n = len(cov)
+    if n == 0:
+        return {(kind, sign): (torch.empty(0, k, dtype=torch.long), torch.empty(0, k))
+                for kind in ("raw", "z") for sign in signs}
     # Exact per-token mean/std from the [d, d] centred Gram of cov, halving the [n, V] GEMMs.
     mean, std = _linear_stats(cov.T, emb, floor=1e-12)
     out = {(kind, sign): [] for kind in ("raw", "z") for sign in signs}
     for s in range(0, n, chunk):
         sc = (cov[s:s + chunk].half() @ emb.T).float()
         for sign in signs:
-            out["raw", sign].append((sign * sc).topk(k, dim=1))
-            out["z", sign].append((sign * (sc - mean) / std).topk(k, dim=1))
-    return {key: (torch.cat([x.indices for x in v]).cpu(), torch.cat([x.values for x in v]).cpu()) for key, v in out.items()}
+            r = sc.topk(k, dim=1, largest=(sign == 1))
+            out["raw", sign].append((r.indices, r.values if sign == 1 else -r.values))
+        sc.sub_(mean).div_(std)
+        for sign in signs:
+            r = sc.topk(k, dim=1, largest=(sign == 1))
+            out["z", sign].append((r.indices, r.values if sign == 1 else -r.values))
+    return {key: (torch.cat([x[0] for x in v]).cpu(), torch.cat([x[1] for x in v]).cpu()) for key, v in out.items()}

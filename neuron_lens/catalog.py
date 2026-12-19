@@ -305,6 +305,55 @@ def context(tok, ids, pos: int, src: int | None = None, after: int = CONTEXT_AFT
     return text.replace("\n", "⏎")
 
 
+def batch_contexts(tok, docs, entries: list[tuple[int, int, int | None]], after: int = CONTEXT_AFTER) -> list[str]:
+    """``context`` for many ``(doc_idx, pos, src)`` entries at once, using one ``tok.batch_decode`` call over all
+    multi-token spans instead of individual ``tok.decode`` calls per firing."""
+    if not entries:
+        return []
+    dec1 = functools.cache(lambda i: tok.decode([i]))
+    doc_cache: dict[int, list[int]] = {}
+    spans: list[list[int]] = []
+    plans: list[list] = []
+
+    def add(ids: list[int], a: int, b: int):
+        a, b = max(0, a), max(0, b)
+        if b <= a:
+            return ""
+        if b - a == 1:
+            return dec1(ids[a])
+        idx = len(spans)
+        spans.append(ids[a:b])
+        return idx
+
+    for d, pos, src in entries:
+        ids = doc_cache.get(d)
+        if ids is None:
+            raw = docs[d]
+            ids = raw.tolist() if hasattr(raw, "tolist") else [int(i) for i in raw]
+            doc_cache[d] = ids
+        start = max(0, pos - CONTEXT_BEFORE)
+        p_tok = add(ids, pos, pos + 1)
+        p_after = add(ids, pos + 1, pos + 1 + after)
+        if src is not None and src > pos:
+            if src - pos <= CONTEXT_BEFORE:
+                mid = [add(ids, pos + 1, src)]
+            else:
+                mid = [add(ids, pos + 1, pos + 3), " … ", add(ids, src - 8, src)]
+            plans.append([add(ids, start, pos), "⟦", p_tok, "⟧", *mid,
+                          "⟪", add(ids, src, src + 1), "⟫", add(ids, src + 1, src + 1 + after)])
+        elif src is None or src == pos:
+            plans.append([add(ids, start, pos), "⟦", p_tok, "⟧", p_after])
+        elif src >= start:
+            plans.append([add(ids, start, src), "⟪", add(ids, src, src + 1), "⟫",
+                          add(ids, src + 1, pos), "⟦", p_tok, "⟧", p_after])
+        else:
+            plans.append([add(ids, src - 4, src), "⟪", add(ids, src, src + 1), "⟫",
+                          add(ids, src + 1, src + 3), " … ", add(ids, pos - 8, pos),
+                          "⟦", p_tok, "⟧", p_after])
+    dec = tok.batch_decode(spans) if spans else []
+    return ["".join(dec[p] if isinstance(p, int) else p for p in plan).replace("\n", "⏎") for plan in plans]
+
+
 def load_layer(layer: int, model: str = MODEL, site: str = "mlp") -> pa.Table:
     """A layer's neuron tables side by side (each holds the same rows in the same order)."""
     cols = {}
@@ -366,7 +415,7 @@ def edge_list(e: dict, name: str, k: int = 6, value: str = "push") -> str:
     the listed poles' kind) as ``L12 mlp7934 − 1.23``."""
     rows = zip(*(e[f"{name}_{c}"] for c in ("layer", "neuron", "pole", value)))
     mark = UNIT[name.rsplit("_", 1)[1]]
-    return " | ".join(f"L{l} {mark}{n} {'+' if p > 0 else '−'} {v:.2f}" for l, n, p, v in list(rows)[:k] if l >= 0)
+    return " | ".join(f"L{l} {mark}{n} {'+' if p > 0 else '−' if p < 0 else '±'} {v:.2f}" for l, n, p, v in list(rows)[:k] if l >= 0)
 
 
 def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push", mark: str = "h") -> str:
