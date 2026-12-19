@@ -278,7 +278,7 @@ def mlp_reads(layers: list[int], dev) -> None:
         cols["cos_write_gate"], cols["cos_write_up"] = pa.array(cos_gate.numpy()), pa.array(cos_up.numpy())
         cols["null_share"] = pa.array(torch.cat([((null.T @ wd).pow(2).sum(0) / wd.pow(2).sum(0)).cpu()] * P).numpy())
         r = layer_reads(wd, unembed, gamma, J_out[layer] if layer < len(J_out) else None, signs=SIGNS, k=TOP, kz=TOP,
-                        softcap=CAP, centre=CENTRE)
+                        softcap=CAP, centre=CENTRE, moments=(layer >= len(J_out)))
         if layer < len(J_out):
             skew, kurt = vocab_moments(wd, unembed, gamma, softcap=CAP, centre=CENTRE)
         else:

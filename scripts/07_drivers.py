@@ -153,7 +153,7 @@ def restore_cache(cache, snap: list, batch: int) -> None:
 def pole_drivers(a: torch.Tensor) -> dict[str, torch.Tensor]:
     """A pass's neuron activations from the token on, ``[D, B, 1 + AFTER, f]``, reduced as the drivers
     rank them and averaged over the documents: at the token, and summed over it and the 16 after."""
-    return {"at": a[:, :, 0].mean(0), "sum": a.sum(2).mean(0)}  # [B, f]
+    return {"at": a[:, :, 0].float().mean(0), "sum": a.sum(2, dtype=torch.float32).mean(0)}  # [B, f]
 
 
 def sparse_drivers(r: experts.Routed, D: int, B: int) -> dict[str, torch.Tensor]:
@@ -195,6 +195,8 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=None, help="a smoke test over the sweep's first N tokens")
     args = ap.parse_args()
     dev = args.device
+    if str(dev).startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
     docs = documents(dev)
     D = len(docs)
     L = arch.text_config(MODEL).num_hidden_layers
@@ -229,20 +231,21 @@ def main() -> None:
 
     def merge(key: str, l, val: torch.Tensor, ids: torch.Tensor) -> None:  # val [rows, B]; l indexes best[key]
         v, j = torch.cat([best[key][l], val], -1).topk(TOP, dim=-1)
-        best_ids[key][l] = torch.cat([best_ids[key][l], ids.to(torch.int32).expand_as(val)], -1).gather(-1, j)
+        best_ids[key][l] = torch.cat([best_ids[key][l], ids.expand_as(val)], -1).gather(-1, j)
         best[key][l] = v
 
     def drivers(l: int, reduced: dict, site: str = "mlp") -> None:
         row, pre, sg = (nl[l], "", signs) if site == "mlp" else (al[l], "ov_", (1, -1)) if site == "ov" else (ql[l], "qk_", (1, -1))
+        ids = cur["ids_i32"]
         for key, v in reduced.items():
             for p, sign in enumerate(sg):
-                merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, cur["ids"])
+                merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, ids)
 
     def out_hook(l: int):
         def hook(m, x):
             stash[l] = x[0]
             if l in al:
-                drivers(l, pole_drivers(x[0].float().unflatten(0, (D, -1))), "ov")
+                drivers(l, pole_drivers(x[0].unflatten(0, (D, -1))), "ov")
         return hook
 
     def sparse(l: int, mlp, r: experts.Routed) -> None:  # a sparse layer's MLP neurons, and its experts with the heads
@@ -250,11 +253,11 @@ def main() -> None:
             drivers(l, sparse_drivers(r, D, len(cur["ids"])))
         if l in xl:
             for key, v in zip(("x_out", "x_route"), expert_drivers(mlp, r, D, len(cur["ids"]))):
-                merge(key, xl[l], v, cur["ids"])
+                merge(key, xl[l], v, cur["ids_i32"])
 
     def neuron(l: int):
         def hook(m, x):
-            drivers(l, pole_drivers(x[0].float().unflatten(0, (D, -1))))  # [D, B, 1 + AFTER, f]
+            drivers(l, pole_drivers(x[0].unflatten(0, (D, -1))))  # [D, B, 1 + AFTER, f]
         return hook
 
     def head_stats(l: int, out, key: torch.Tensor) -> None:
@@ -264,9 +267,10 @@ def main() -> None:
         scale = arch.attn_scale(model.layers[l], out)  # Gemma 4: the post-attention norm's scale
         if scale is not None:
             z = z * scale[:, 0, None, None]
-        norm = torch.einsum("nhi,hij,nhj->nh", z, gram[l], z).clamp_min(0).sqrt()
-        merge("h_out", (l, slice(0, Hl)), norm.unflatten(0, (D, -1)).mean(0).T, cur["ids"])
-        merge("h_key", (l, slice(0, Hl)), key.unflatten(0, (D, -1)).mean(0).T, cur["ids"])
+        zt = z.transpose(0, 1)  # [H, D·B, hd]
+        norm = (torch.bmm(zt, gram[l]) * zt).sum(-1).T.clamp_min(0).sqrt()
+        merge("h_out", (l, slice(0, Hl)), norm.unflatten(0, (D, -1)).mean(0).T, cur["ids_i32"])
+        merge("h_key", (l, slice(0, Hl)), key.unflatten(0, (D, -1)).mean(0).T, cur["ids_i32"])
 
     def attention_hook(l: int):
         def hook(m, x, out):
@@ -282,8 +286,8 @@ def main() -> None:
             if cur.get("prefix"):
                 prefix_q[l] = qk_neurons.sides(m, x, final=True)["state"]
                 return
-            B, w = len(cur["ids"]), qk_neurons.width(MODEL, l)
-            s = qk_neurons.sides(m, x, state=tuple(z.repeat_interleave(B, 0) for z in prefix_q[l]))  # document-major
+            w = qk_neurons.width(MODEL, l)
+            s = qk_neurons.sides(m, x, state=prefix_q[l])  # document-major broadcast in delta_sides/conv1d
             act = torch.cat([F.pad(s[k], (0, fq - w)) for k in ("key", "read")], -1)  # [D·B, 1 + AFTER, 2 fq]
             drivers(l, pole_drivers(act.unflatten(0, (D, -1))), "qk")
         return hook
@@ -327,6 +331,7 @@ def main() -> None:
         for i in range(0, len(order), args.batch):
             ids = order[i:i + args.batch].to(dev)
             cur["ids"] = ids
+            cur["ids_i32"] = ids.to(torch.int32)
             if len(ids) == args.batch:
                 batch_full[:, :, 0] = ids
                 restore_cache(full_cache, snap, args.batch)

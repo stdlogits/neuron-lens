@@ -125,6 +125,7 @@ class Accumulator:
 
     def __init__(self, plan: dict[int, tuple], rows: int, d: int, device):
         self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
+        self.doc_cpu = {l: p[0].cpu() for l, p in plan.items()}
         self.layers = sorted(plan)
         self.dev = torch.device(device)
         self.sum = {site: {l: torch.zeros(rows, d) for l in self.layers} for site in SITES}
@@ -140,7 +141,7 @@ class Accumulator:
         self._buf = []
         for l in self.layers:
             doc, pos, row = self.plan[l]
-            lo, hi = torch.searchsorted(doc, a), torch.searchsorted(doc, b)
+            lo, hi = int(torch.searchsorted(self.doc_cpu[l], a)), int(torch.searchsorted(self.doc_cpu[l], b))
             self.batch[l] = (doc[lo:hi] - a, pos[lo:hi], row[lo:hi].long())
 
     def flush(self) -> None:
@@ -253,11 +254,14 @@ class HeadAccumulator:
     def __init__(self, plan: dict[int, tuple], heads_per_layer: dict[int, int], d: int, device, centred: bool = False,
                  sites: tuple[str, ...] = HEAD_SITES):
         self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
+        self.doc_cpu = {l: p[0].cpu() for l, p in plan.items()}
         self.layers = sorted(plan)
         self.dev = torch.device(device)
         self.centred = centred
         self.sites = sites
-        self.sum = {site: {l: torch.zeros(heads_per_layer[l], d) for l in self.layers} for site in sites}
+        total_bytes = sum(heads_per_layer[l] * d * 4 for l in self.layers) * len(sites)
+        self.sum_dev = self.dev if (self.dev.type == "cuda" and total_bytes <= 2 * 2**30) else torch.device("cpu")
+        self.sum = {site: {l: torch.zeros(heads_per_layer[l], d, device=self.sum_dev) for l in self.layers} for site in sites}
         self.count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.src_count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.scale, self.batch = {}, {}
@@ -268,14 +272,30 @@ class HeadAccumulator:
         self._buf = []
         for l in self.layers:
             doc, pos, src, row = self.plan[l]
-            lo, hi = torch.searchsorted(doc, a), torch.searchsorted(doc, b)
+            lo, hi = int(torch.searchsorted(self.doc_cpu[l], a)), int(torch.searchsorted(self.doc_cpu[l], b))
             self.batch[l] = (doc[lo:hi] - a, pos[lo:hi], src[lo:hi], row[lo:hi].long())
+
+    def set_batch(self, batch: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]) -> None:
+        """Set per-layer ``(bi, pos, src, row)`` directly for an arbitrary document batch (used when piggybacking on
+        ``OVSources.run`` / ``QKSources.run``)."""
+        self._buf = []
+        empty = (torch.empty(0, dtype=torch.long, device=self.dev),) * 4
+        self.batch = {l: batch.get(l, empty) for l in self.layers}
+
+    def add_src(self, l: int, x: torch.Tensor, bi: torch.Tensor, sp: torch.Tensor, r: torch.Tensor) -> None:
+        """Accumulate ``src`` vectors at positions ``sp`` of documents ``bi`` from layer ``l``'s mixer input ``x``."""
+        if not len(r) or "src" not in self.sites:
+            return
+        vs, _ = self._norm_vec(x[bi, sp])
+        self._buf.append(("src", l, r, vs))
+        self.src_count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
 
     def flush(self) -> None:
         if not self._buf:
             return
+        on_dev = self.sum_dev == self.dev
         for site, l, r, v in self._buf:
-            self.sum[site][l].index_add_(0, r.cpu(), v.cpu())
+            self.sum[site][l].index_add_(0, r if on_dev else r.cpu(), v if on_dev else v.cpu())
         self._buf.clear()
 
     def _norm_vec(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -341,7 +361,7 @@ class HeadAccumulator:
     def means(self, l: int) -> dict[str, torch.Tensor]:
         n = self.count[l].cpu().clamp_min(1)[:, None]
         ns = self.src_count[l].cpu().clamp_min(1)[:, None]
-        return {site: self.sum[site][l] / (ns if site == "src" else n) for site in self.sites}
+        return {site: self.sum[site][l].cpu() / (ns if site == "src" else n) for site in self.sites}
 
 
 class ExpertAccumulator:
@@ -353,6 +373,7 @@ class ExpertAccumulator:
 
     def __init__(self, plan: dict[int, tuple], E: int, d: int, device, centred: bool = False):
         self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
+        self.doc_cpu = {l: p[0].cpu() for l, p in plan.items()}
         self.layers = sorted(plan)
         self.dev, self.centred, self.E = torch.device(device), centred, E
         self.sum = {site: {l: torch.zeros(E, d) for l in self.layers} for site in EXPERT_SITES}
@@ -364,7 +385,7 @@ class ExpertAccumulator:
         self.batch, self._buf, self.T = {}, [], T
         for l in self.layers:
             doc, pos, row = self.plan[l]
-            lo, hi = torch.searchsorted(doc, a), torch.searchsorted(doc, b)
+            lo, hi = int(torch.searchsorted(self.doc_cpu[l], a)), int(torch.searchsorted(self.doc_cpu[l], b))
             self.batch[l] = (doc[lo:hi].long() - a, pos[lo:hi].long(), row[lo:hi].long())
 
     def flush(self) -> None:

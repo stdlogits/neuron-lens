@@ -101,15 +101,16 @@ def unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _causal_conv1d_ntc(x_ptr, tail_ptr, wc_ptr, out_ptr, B, T, C,
+def _causal_conv1d_ntc(x_ptr, tail_ptr, wc_ptr, out_ptr, B, T, C, TAIL_REP,
                        K: tl.constexpr, HAS_TAIL: tl.constexpr,
                        BT: tl.constexpr, BC: tl.constexpr):
-    """Causal depthwise 1D conv on ``[B, T, C]`` -> fp32 ``[B, T, C]``, with optional ``tail`` ``[B, K-1, C]``."""
+    """Causal depthwise 1D conv on ``[B, T, C]`` -> fp32 ``[B, T, C]``, with optional ``tail`` ``[B // TAIL_REP, K-1, C]``."""
     i_t, i_c, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     t = i_t * BT + tl.arange(0, BT)
     c = i_c * BC + tl.arange(0, BC)
     tm, cm = t < T, c < C
     acc = tl.zeros([BT, BC], dtype=tl.float32)
+    tb = i_b // TAIL_REP
     for j in tl.static_range(K):
         w = tl.load(wc_ptr + c * K + j, mask=cm, other=0.0).to(tl.float32)
         src = t - (K - 1) + j
@@ -119,7 +120,7 @@ def _causal_conv1d_ntc(x_ptr, tail_ptr, wc_ptr, out_ptr, B, T, C,
         if HAS_TAIL:
             in_tail = (src < 0) & tm
             tsrc = src + (K - 1)
-            tv = tl.load(tail_ptr + (i_b * (K - 1) + tsrc[:, None]) * C + c[None, :],
+            tv = tl.load(tail_ptr + (tb * (K - 1) + tsrc[:, None]) * C + c[None, :],
                          mask=in_tail[:, None] & cm[None, :], other=0.0).to(tl.float32)
             xv = tl.where(in_tail[:, None], tv, xv)
         acc += xv * w[None, :]
@@ -127,15 +128,17 @@ def _causal_conv1d_ntc(x_ptr, tail_ptr, wc_ptr, out_ptr, B, T, C,
 
 
 def causal_conv1d_ntc(x: torch.Tensor, wc: torch.Tensor, tail: torch.Tensor | None = None) -> torch.Tensor:
-    """Fast CUDA causal depthwise conv on ``x`` ``[B, T, C]`` with weights ``wc`` ``[C, K]``, returning fp32."""
+    """Fast CUDA causal depthwise conv on ``x`` ``[B, T, C]`` with weights ``wc`` ``[C, K]``, returning fp32.
+    ``tail`` may have batch ``B`` or ``D`` dividing ``B`` (document-major broadcast without copying)."""
     xc = x.contiguous()
     B, T, C = xc.shape
     K = wc.shape[-1]
     out = torch.empty(B, T, C, device=xc.device, dtype=torch.float32)
     tc = xc if tail is None else tail.contiguous()
+    tail_rep = 1 if tail is None else B // tc.shape[0]
     BT, BC = 32, 64
     _causal_conv1d_ntc[(triton.cdiv(T, BT), triton.cdiv(C, BC), B)](
-        xc, tc, wc.contiguous(), out, B, T, C, K=K, HAS_TAIL=(tail is not None), BT=BT, BC=BC, num_warps=4)
+        xc, tc, wc.contiguous(), out, B, T, C, tail_rep, K=K, HAS_TAIL=(tail is not None), BT=BT, BC=BC, num_warps=4)
     return out
 
 
@@ -600,7 +603,7 @@ SIDES = (32, 4)  # value features per program and num_warps: a [DK, 32] block of
 
 
 @triton.jit
-def _sides(k, q, v, beta, decay, s0, gr, o, u, sT, rsq, T,
+def _sides(k, q, v, beta, decay, s0, gr, o, u, sT, rsq, T, S0_REP,
            HV: tl.constexpr, REP: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
            INIT: tl.constexpr, READ: tl.constexpr, KEEP: tl.constexpr, FINAL: tl.constexpr):
     """One value head's memory, a block of its value features, a position at a time (a memory's columns evolve apart):
@@ -615,7 +618,9 @@ def _sides(k, q, v, beta, decay, s0, gr, o, u, sT, rsq, T,
     mc, mj = c < DK, j < DV
     at = ((b * HV + h) * DK + c[:, None]) * DV + j[None, :]
     if INIT:
-        S = tl.load(s0 + at, mask=mc[:, None] & mj[None, :], other=0.)
+        b0 = b // S0_REP
+        at0 = ((b0 * HV + h) * DK + c[:, None]) * DV + j[None, :]
+        S = tl.load(s0 + at0, mask=mc[:, None] & mj[None, :], other=0.)
     else:
         S = tl.zeros([BK, BV], dtype=tl.float32)
     for t in range(T):
@@ -639,11 +644,11 @@ def _sides(k, q, v, beta, decay, s0, gr, o, u, sT, rsq, T,
 def delta_sides(k, q, v, beta, decay, gate, eps, s0=None, keep=False, final=False):
     """``qk_neurons._rule`` on CUDA: unit keys ``k`` and scaled queries ``q`` ``[B, T, Hk, dk]``, values ``v``
     ``[B, T, Hv, dv]``, ``beta`` and ``decay`` ``[B, T, Hv]``, the output norm's ``gate`` ``[B, T, Hv, dv]`` and ``eps``,
-    the memory to start from ``s0`` ``[B, Hv, dk, dv]`` (zeros if None). Two passes over the positions, the state in
-    registers: the reads ``o`` (and pseudo-values, and the last state), then, the rms known, the query sides' sizes.
-    Returns ``o``, the query side's size unsigned ``[B, T, Hk·dk]``, ``u`` (with ``keep``), ``gr`` and the last state
-    (with ``final``); the sizes are summed by atomic adds, so they are exact to fp32's rounding but not bitwise
-    repeatable."""
+    the memory to start from ``s0`` ``[B or D, Hv, dk, dv]`` (zeros if None; ``D`` dividing ``B`` broadcasts
+    document-major without copying). Two passes over the positions, the state in registers: the reads ``o`` (and
+    pseudo-values, and the last state), then, the rms known, the query sides' sizes. Returns ``o``, the query side's
+    size unsigned ``[B, T, Hk·dk]``, ``u`` (with ``keep``), ``gr`` and the last state (with ``final``); the sizes are
+    summed by atomic adds, so they are exact to fp32's rounding but not bitwise repeatable."""
     k, q, v, beta, decay = (x.float().contiguous() for x in (k, q, v, beta, decay))
     B, T, HK, DK = k.shape
     HV, DV = v.shape[2:]
@@ -655,12 +660,13 @@ def delta_sides(k, q, v, beta, decay, gate, eps, s0=None, keep=False, final=Fals
     sT = torch.empty(B, HV, DK, DV, **f32) if final else o
     init = s0 is not None
     s0 = s0.float().contiguous() if init else o
+    s0_rep = (B // s0.shape[0]) if init else 1
     grid = (B * HV, triton.cdiv(DV, BV))
     meta = dict(HV=HV, REP=HV // HK, DK=DK, DV=DV, BK=triton.next_power_of_2(DK), BV=BV, INIT=init, num_warps=nw)
-    _sides[grid](k, q, v, beta, decay, s0, o, o, u, sT, o, T, READ=False, KEEP=keep, FINAL=final, **meta)
+    _sides[grid](k, q, v, beta, decay, s0, o, o, u, sT, o, T, s0_rep, READ=False, KEEP=keep, FINAL=final, **meta)
     gr = (gate * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps)).contiguous()
     rsq = torch.zeros(B, T, HK, DK, **f32)
-    _sides[grid](k, q, v, beta, decay, s0, gr, o, o, o, rsq, T, READ=True, KEEP=False, FINAL=False, **meta)
+    _sides[grid](k, q, v, beta, decay, s0, gr, o, o, o, rsq, T, s0_rep, READ=True, KEEP=False, FINAL=False, **meta)
     return o, rsq.view(B, T, HK * DK).sqrt(), u if keep else None, gr, sT if final else None
 
 
@@ -956,21 +962,23 @@ def _(x, w8, sw, seed):
     return x.new_empty(*x.shape[:-1], w8.shape[0])
 
 
-# ----------------------------------------------------------- fused bf16 activation histogram
+# ----------------------------------------------------------- fused activation statistics & histogram
 
 @triton.jit
-def _bf16_stats_hist(x_ptr, bins_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N,
-                     BP: tl.constexpr, BN: tl.constexpr):
+def _bf16_stats_hist(x_ptr, bins_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N, P_PER_CTA,
+                     BP: tl.constexpr, BN: tl.constexpr, SPLIT: tl.constexpr):
     """One-pass bf16 column sum, sum-of-squares and lookup-table histogram over ``x`` ``[P, N]``."""
     c0 = tl.program_id(0) * BN
+    p_start = tl.program_id(1) * P_PER_CTA
+    p_end = tl.minimum(p_start + P_PER_CTA, P)
     col = c0 + tl.arange(0, BN)
     cm = col < N
     s = tl.zeros([BN], dtype=tl.float32)
     sq = tl.zeros([BN], dtype=tl.float32)
     po = tl.arange(0, BP)
-    for p0 in range(0, P, BP):
+    for p0 in range(p_start, p_end, BP):
         p = p0 + po
-        mask = (p[:, None] < P) & cm[None, :]
+        mask = (p[:, None] < p_end) & cm[None, :]
         xv = tl.load(x_ptr + p[:, None] * N + col[None, :], mask=mask, other=0.0)
         xf = xv.to(tl.float32)
         s += tl.sum(xf, 0)
@@ -978,18 +986,88 @@ def _bf16_stats_hist(x_ptr, bins_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N,
         bits = xv.to(tl.uint16, bitcast=True).to(tl.int32)
         b = tl.load(bins_ptr + bits, mask=mask, other=0)
         tl.atomic_add(cnt_ptr + b * N + col[None, :], 1, mask=mask)
-    tl.store(sum_ptr + col, tl.load(sum_ptr + col, mask=cm) + s, mask=cm)
-    tl.store(sumsq_ptr + col, tl.load(sumsq_ptr + col, mask=cm) + sq, mask=cm)
+    if SPLIT:
+        tl.atomic_add(sum_ptr + col, s, mask=cm)
+        tl.atomic_add(sumsq_ptr + col, sq, mask=cm)
+    else:
+        tl.store(sum_ptr + col, tl.load(sum_ptr + col, mask=cm) + s, mask=cm)
+        tl.store(sumsq_ptr + col, tl.load(sumsq_ptr + col, mask=cm) + sq, mask=cm)
 
 
-def bf16_stats_and_hist(x: torch.Tensor, bins: torch.Tensor, sum_out: torch.Tensor,
-                        sumsq_out: torch.Tensor, cnt_out: torch.Tensor) -> None:
-    """Fused CUDA pass for ``06_activations.py``: add ``x`` ``[P, N]`` (bf16) into ``sum_out``, ``sumsq_out``
-    (``[N]`` fp32) and ``cnt_out`` (``[2, NB, N]`` int32) in a single HBM read of ``x``."""
+@triton.jit
+def _float_stats_hist(x_ptr, edges_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N, P_PER_CTA,
+                      NB: tl.constexpr, OFFSET: tl.constexpr, SIGNED: tl.constexpr,
+                      BP: tl.constexpr, BN: tl.constexpr, SPLIT: tl.constexpr):
+    """One-pass fp32/fp16 column sum, sum-of-squares and exact quarter-octave histogram over ``x`` ``[P, N]``.
+    Matches ``torch.bucketize(x.abs().float(), EDGES)`` (+ ``NB`` for negative if ``SIGNED``) bit for bit."""
+    c0 = tl.program_id(0) * BN
+    p_start = tl.program_id(1) * P_PER_CTA
+    p_end = tl.minimum(p_start + P_PER_CTA, P)
+    col = c0 + tl.arange(0, BN)
+    cm = col < N
+    s = tl.zeros([BN], dtype=tl.float32)
+    sq = tl.zeros([BN], dtype=tl.float32)
+    po = tl.arange(0, BP)
+    n_edges: tl.constexpr = NB - 1
+    for p0 in range(p_start, p_end, BP):
+        p = p0 + po
+        mask = (p[:, None] < p_end) & cm[None, :]
+        xf = tl.load(x_ptr + p[:, None] * N + col[None, :], mask=mask, other=0.0).to(tl.float32)
+        s += tl.sum(xf, 0)
+        sq += tl.sum(xf * xf, 0)
+        ax = tl.abs(xf)
+        est = tl.ceil(tl.log2(tl.maximum(ax, 1e-30)) * 4.0 + OFFSET)
+        b = tl.minimum(tl.maximum(est, 1.0), float(n_edges)).to(tl.int32)
+        e_hi = tl.load(edges_ptr + b, mask=mask & (b < n_edges), other=float("inf"))
+        b = tl.where((b < n_edges) & (ax > e_hi), b + 1, b)
+        e_lo = tl.load(edges_ptr + b - 1, mask=mask & (b > 1), other=0.0)
+        b = tl.where((b > 1) & (ax <= e_lo), b - 1, b)
+        b = tl.where(ax == 0.0, 0, b)
+        if SIGNED:
+            b = tl.where(xf < 0.0, b + NB, b)
+        tl.atomic_add(cnt_ptr + b * N + col[None, :], 1, mask=mask)
+    if SPLIT:
+        tl.atomic_add(sum_ptr + col, s, mask=cm)
+        tl.atomic_add(sumsq_ptr + col, sq, mask=cm)
+    else:
+        tl.store(sum_ptr + col, tl.load(sum_ptr + col, mask=cm) + s, mask=cm)
+        tl.store(sumsq_ptr + col, tl.load(sumsq_ptr + col, mask=cm) + sq, mask=cm)
+
+
+def stats_and_hist(x: torch.Tensor, bins: torch.Tensor, edges: torch.Tensor, sum_out: torch.Tensor,
+                   sumsq_out: torch.Tensor, cnt_out: torch.Tensor, offset: float = 41.0) -> None:
+    """Fused CUDA pass for ``06_activations.py``: add ``x`` ``[P, N]`` (bf16, fp16 or fp32) into ``sum_out``,
+    ``sumsq_out`` (``[N]`` fp32) and ``cnt_out`` (``[2, NB, N]`` or ``[NB, N]`` int32) in a single HBM read of ``x``.
+    ``offset`` is ``1 - log2(edges[1]) * 4`` (41.0 for ``06_activations.py``'s ``range(-40, 41)`` grid)."""
     x = x.contiguous()
     P, N = x.shape
     if P == 0:
         return
-    BN = 32
-    _bf16_stats_hist[(triton.cdiv(N, BN),)](
-        x, bins, sum_out, sumsq_out, cnt_out.view(-1), P, N, BP=64, BN=BN, num_warps=4)
+    BN, BP = 32, 64
+    n_blocks = triton.cdiv(N, BN)
+    split_p = max(1, min(triton.cdiv(P, 256), 256 // max(1, n_blocks)))
+    p_per_cta = triton.cdiv(P, split_p)
+    grid = (n_blocks, split_p)
+    if x.dtype == torch.bfloat16 and cnt_out.dim() == 3:
+        _bf16_stats_hist[grid](
+            x, bins, sum_out, sumsq_out, cnt_out.view(-1), P, N, p_per_cta,
+            BP=BP, BN=BN, SPLIT=(split_p > 1), num_warps=4)
+    else:
+        _float_stats_hist[grid](
+            x, edges.contiguous(), sum_out, sumsq_out, cnt_out.view(-1), P, N, p_per_cta,
+            NB=len(edges) + 1, OFFSET=offset, SIGNED=(cnt_out.dim() == 3), BP=BP, BN=BN, SPLIT=(split_p > 1), num_warps=4)
+
+
+def bf16_stats_and_hist(x: torch.Tensor, bins: torch.Tensor, sum_out: torch.Tensor,
+                        sumsq_out: torch.Tensor, cnt_out: torch.Tensor) -> None:
+    """Fused CUDA pass for bf16 ``x`` ``[P, N]`` (wrapper over ``stats_and_hist``)."""
+    x = x.contiguous()
+    P, N = x.shape
+    if P == 0:
+        return
+    BN, BP = 32, 64
+    n_blocks = triton.cdiv(N, BN)
+    split_p = max(1, min(triton.cdiv(P, 256), 256 // max(1, n_blocks)))
+    _bf16_stats_hist[(n_blocks, split_p)](
+        x, bins, sum_out, sumsq_out, cnt_out.view(-1), P, N, triton.cdiv(P, split_p),
+        BP=BP, BN=BN, SPLIT=(split_p > 1), num_warps=4)
