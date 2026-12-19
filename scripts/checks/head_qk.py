@@ -177,7 +177,7 @@ def main() -> None:
                     i = v_str.index(t)
                     q = Aq[h] @ (Xu[i] @ qk["Wq"].T).view(H, hd)[h]
                     row = Kr[:, h] @ q
-                    queries[f"L{l}h{h} {t!r}"] = [[v_str[j] for j in x.topk(TOP).indices.tolist()] for x in (row, -row)]
+                    queries[f"{arch.head_id(MODEL, l, h)} {t!r}"] = [[v_str[j] for j in x.topk(TOP).indices.tolist()] for x in (row, -row)]
             del Kr, X, Xu
         print(f"{time.strftime('%H:%M:%S')} L{layer}", flush=True)
     diff = (att["S"].float() - torch.load(TOKEN_Z, weights_only=False, mmap=True)["qk_S"].float()).abs().max().item()
@@ -230,7 +230,7 @@ def main() -> None:
     for lo, hi in arch.bands(MODEL):
         s = own[lo:hi + 1].nan_to_num(-9).flatten()
         for i in s.topk(3).indices.tolist():
-            lines.append(f"  L{lo + i // H}h{i % H} {s[i]:+.2f}: {reads[(lo + i // H) * H + i % H]}")
+            lines.append(f"  {arch.head_id(MODEL, lo + i // H, i % H)} {s[i]:+.2f}: {reads[(lo + i // H) * H + i % H]}")
     lines += ["", "query reads (S input): the keys a query token favours ; disfavours"]
     lines += [f"  {k} → {' | '.join(f)} ; {' | '.join(d)}" for k, (f, d) in queries.items()]
     text = "\n".join(lines)

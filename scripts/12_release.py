@@ -1364,8 +1364,11 @@ def conventions_text(fam: str, f: dict) -> str:
              "The gated activations take both signs, so each MLP neuron has two poles with separate meanings, the + poles first")
     out = [f"- **Keys.** MLP neuron tables: `layer`, `neuron` (coordinate `n` of the MLP's down projection's input, 0-indexed), "
            f"`pole` (+1 or −1). {poles}. Head tables: `layer`, `head` (query head) and `kv_head` (the key-value head it reads). "
-           "`L8 mlp344 +` is `layer` 8, `neuron` 344, `pole` 1; `L20h17` is `layer` 20, `head` 17. A list of poles names the "
-           "kind it lists: `<list>_mlp_*` MLP neurons, `<list>_ov_*` OV neurons, `<list>_qk_*` QK neurons.",
+           "`L8 mlp344 +` is `layer` 8, `neuron` 344, `pole` 1; `L20Q17` is `layer` 20, `head` 17. Units are written in lower "
+           "case and blocks in capitals, each block named by the weights it owns: an attention layer's heads are Q heads "
+           "(`L20Q17`), a Gated DeltaNet's are V heads (`L20V17`) reading a QK head (its `kv_head`, `L20QK8`), and an expert "
+           "is an MLP (`L24MLP17`). A list of poles names the kind it lists: `<list>_mlp_*` MLP neurons, `<list>_ov_*` OV "
+           "neurons, `<list>_qk_*` QK neurons.",
            "- **Token lists.** `<read>_ids` are 64 token ids of the model's tokenizer, `<read>_val` their scores, `<read>_str` "
            "the top 8 decoded and joined by ` | ` (newlines as `⏎`). Signal holds to rank 64 (§8). Short lists pad with −1, "
            "NaN and an empty preview.",

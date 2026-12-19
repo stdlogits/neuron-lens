@@ -1,6 +1,6 @@
 {
  "heads": {
-  "L0h28": {
+  "L0Q28": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 1.0,
@@ -12,7 +12,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L6h25": {
+  "L6Q25": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 0.875,
@@ -24,7 +24,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L9h18": {
+  "L9Q18": {
    "band": "sensory L0-L10",
    "own": 0.625,
    "control": 0.25,
@@ -36,7 +36,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L2h16": {
+  "L2Q16": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 1.0,
@@ -48,7 +48,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L10h15": {
+  "L10Q15": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 1.0,
@@ -60,7 +60,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L3h0": {
+  "L3Q0": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 0.5,
@@ -72,7 +72,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L7h7": {
+  "L7Q7": {
    "band": "sensory L0-L10",
    "own": 0.625,
    "control": 0.125,
@@ -84,7 +84,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L8h5": {
+  "L8Q5": {
    "band": "sensory L0-L10",
    "own": 0.5,
    "control": 0.875,
@@ -96,7 +96,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L6h10": {
+  "L6Q10": {
    "band": "sensory L0-L10",
    "own": 0.875,
    "control": 0.78125,
@@ -108,7 +108,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L1h4": {
+  "L1Q4": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 0.875,
@@ -120,7 +120,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L7h5": {
+  "L7Q5": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 1.0,
@@ -132,7 +132,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L10h16": {
+  "L10Q16": {
    "band": "sensory L0-L10",
    "own": 0.25,
    "control": 1.0,
@@ -144,7 +144,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L2h9": {
+  "L2Q9": {
    "band": "sensory L0-L10",
    "own": 0.8125,
    "control": 0.75,
@@ -156,7 +156,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L0h2": {
+  "L0Q2": {
    "band": "sensory L0-L10",
    "own": 0.375,
    "control": 0.5,
@@ -168,7 +168,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L9h8": {
+  "L9Q8": {
    "band": "sensory L0-L10",
    "own": 0.25,
    "control": 0.15625,
@@ -180,7 +180,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L2h11": {
+  "L2Q11": {
    "band": "sensory L0-L10",
    "own": 0.75,
    "control": 0.625,
@@ -192,7 +192,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L2h19": {
+  "L2Q19": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 1.0,
@@ -202,7 +202,7 @@
     "writes": 0.30000001192092896
    }
   },
-  "L0h6": {
+  "L0Q6": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 0.125,
@@ -214,7 +214,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L4h25": {
+  "L4Q25": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 1.0,
@@ -226,7 +226,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L5h26": {
+  "L5Q26": {
    "band": "sensory L0-L10",
    "own": 1.0,
    "control": 0.5,
@@ -238,7 +238,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L11h18": {
+  "L11Q18": {
    "band": "association L11-L18",
    "own": 0.78125,
    "control": 0.875,
@@ -250,7 +250,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L13h8": {
+  "L13Q8": {
    "band": "association L11-L18",
    "own": 0.4375,
    "control": 1.0,
@@ -262,7 +262,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L13h21": {
+  "L13Q21": {
    "band": "association L11-L18",
    "own": 1.0,
    "control": 0.0,
@@ -274,7 +274,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L14h7": {
+  "L14Q7": {
    "band": "association L11-L18",
    "own": 0.53125,
    "control": 0.3125,
@@ -286,7 +286,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L11h26": {
+  "L11Q26": {
    "band": "association L11-L18",
    "own": 1.0,
    "control": 0.0625,
@@ -298,7 +298,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L17h5": {
+  "L17Q5": {
    "band": "association L11-L18",
    "own": 0.8125,
    "control": 0.96875,
@@ -310,7 +310,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L11h3": {
+  "L11Q3": {
    "band": "association L11-L18",
    "own": 0.8125,
    "control": 0.1875,
@@ -322,7 +322,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L15h10": {
+  "L15Q10": {
    "band": "association L11-L18",
    "own": 0.5,
    "control": 0.375,
@@ -334,7 +334,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L11h25": {
+  "L11Q25": {
    "band": "association L11-L18",
    "own": 0.75,
    "control": 1.0,
@@ -346,7 +346,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L12h0": {
+  "L12Q0": {
    "band": "association L11-L18",
    "own": 0.1875,
    "control": 0.5,
@@ -358,7 +358,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L13h17": {
+  "L13Q17": {
    "band": "association L11-L18",
    "own": 1.0,
    "control": 0.28125,
@@ -370,7 +370,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L18h24": {
+  "L18Q24": {
    "band": "association L11-L18",
    "own": 0.96875,
    "control": 0.5,
@@ -382,7 +382,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L16h5": {
+  "L16Q5": {
    "band": "association L11-L18",
    "own": 0.6875,
    "control": 0.8125,
@@ -394,7 +394,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L18h11": {
+  "L18Q11": {
    "band": "association L11-L18",
    "own": 0.75,
    "control": 0.0,
@@ -406,7 +406,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L18h30": {
+  "L18Q30": {
    "band": "association L11-L18",
    "own": 0.9375,
    "control": 0.78125,
@@ -418,7 +418,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L15h17": {
+  "L15Q17": {
    "band": "association L11-L18",
    "own": 0.8125,
    "control": 0.5625,
@@ -430,7 +430,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L11h22": {
+  "L11Q22": {
    "band": "association L11-L18",
    "own": 0.5,
    "control": 0.25,
@@ -442,7 +442,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L11h2": {
+  "L11Q2": {
    "band": "association L11-L18",
    "own": 0.53125,
    "control": 0.1875,
@@ -454,7 +454,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L12h13": {
+  "L12Q13": {
    "band": "association L11-L18",
    "own": 0.34375,
    "control": 0.34375,
@@ -466,7 +466,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L14h29": {
+  "L14Q29": {
    "band": "association L11-L18",
    "own": 0.46875,
    "control": 0.46875,
@@ -478,7 +478,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L20h26": {
+  "L20Q26": {
    "band": "motor L19-L31",
    "own": 0.8125,
    "control": 0.09375,
@@ -490,7 +490,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L19h0": {
+  "L19Q0": {
    "band": "motor L19-L31",
    "own": 0.25,
    "control": 0.5,
@@ -502,7 +502,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L27h17": {
+  "L27Q17": {
    "band": "motor L19-L31",
    "own": 1.0,
    "control": 0.0,
@@ -514,7 +514,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L22h12": {
+  "L22Q12": {
    "band": "motor L19-L31",
    "own": 0.375,
    "control": 0.625,
@@ -526,7 +526,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L23h25": {
+  "L23Q25": {
    "band": "motor L19-L31",
    "own": 0.0,
    "control": 0.0,
@@ -538,7 +538,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L28h31": {
+  "L28Q31": {
    "band": "motor L19-L31",
    "own": 1.0,
    "control": 0.09375,
@@ -550,7 +550,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L23h24": {
+  "L23Q24": {
    "band": "motor L19-L31",
    "own": 0.46875,
    "control": 0.59375,
@@ -562,7 +562,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L31h18": {
+  "L31Q18": {
    "band": "motor L19-L31",
    "own": 1.0,
    "control": 0.53125,
@@ -574,7 +574,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L19h10": {
+  "L19Q10": {
    "band": "motor L19-L31",
    "own": 0.9375,
    "control": 0.84375,
@@ -586,7 +586,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L27h11": {
+  "L27Q11": {
    "band": "motor L19-L31",
    "own": 0.34375,
    "control": 0.125,
@@ -598,7 +598,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L23h12": {
+  "L23Q12": {
    "band": "motor L19-L31",
    "own": 0.75,
    "control": 0.0,
@@ -610,7 +610,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L26h12": {
+  "L26Q12": {
    "band": "motor L19-L31",
    "own": 0.75,
    "writes": 1.0,
@@ -621,7 +621,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L19h22": {
+  "L19Q22": {
    "band": "motor L19-L31",
    "own": 1.0,
    "control": 0.25,
@@ -633,7 +633,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L28h29": {
+  "L28Q29": {
    "band": "motor L19-L31",
    "own": 0.6875,
    "control": 0.9375,
@@ -645,7 +645,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L29h3": {
+  "L29Q3": {
    "band": "motor L19-L31",
    "own": 1.0,
    "control": 0.25,
@@ -657,7 +657,7 @@
    },
    "writes_auroc": 0.3333333333333333
   },
-  "L24h16": {
+  "L24Q16": {
    "band": "motor L19-L31",
    "own": 0.9375,
    "control": 0.0,
@@ -669,7 +669,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L31h6": {
+  "L31Q6": {
    "band": "motor L19-L31",
    "own": 1.0,
    "control": 0.5,
@@ -681,7 +681,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L29h14": {
+  "L29Q14": {
    "band": "motor L19-L31",
    "own": 0.6875,
    "control": 0.21875,
@@ -693,7 +693,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L22h16": {
+  "L22Q16": {
    "band": "motor L19-L31",
    "own": 0.8125,
    "control": 0.625,
@@ -705,7 +705,7 @@
    },
    "writes_auroc": 1.0
   },
-  "L19h16": {
+  "L19Q16": {
    "band": "motor L19-L31",
    "own": 0.09375,
    "control": 0.875,

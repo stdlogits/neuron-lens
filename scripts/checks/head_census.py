@@ -177,7 +177,7 @@ def main() -> None:
             s = stat[t][lo:hi + 1].nan_to_num(-1e9).flatten()
             for i in s.topk(3).indices.tolist():
                 l, h = lo + i // H, i % H
-                lines.append(f"  L{l}h{h} {t} z {stat[t][l, h]:.2f}: {reads[l * H + h]}")
+                lines.append(f"  {arch.head_id(MODEL, l, h)} {t} z {stat[t][l, h]:.2f}: {reads[l * H + h]}")
     text = "\n".join(lines)
     print(text)
     (SUMMARY / f"head_census_{STEM}.log").write_text(text + "\n")

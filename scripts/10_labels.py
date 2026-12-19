@@ -162,12 +162,13 @@ READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z":
 # a confidence and the separators around it, for a line whose fields aren't all tab-separated ("label, 0.4", "label | 0.5")
 CONF = re.compile(r"\s*(?:\t|\||,)\s*((?:0|1)?\.\d+|[01])\s*(?:\t|\||$)\s*")
 KIND_ = r"(?: \([^)]*\))?"  # the layer's kind, which a card's heading names where a model mixes kinds
-ID = {  # a unit's id, as the prompt asks (L12 mlp345 −) or in the card header's words (layer 12, MLP neuron 345 (kind) −)
+ID = {  # a unit's id, as the prompt asks (L12 mlp345 −; a block's in capitals, L20Q17, L21V19, L12MLP37) or in the card
+    # header's words (layer 12, MLP neuron 345 (kind) −)
     "mlp": re.compile(rf"^(?:L|layer )(\d+),? ?(?:mlp|MLP neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
-    "heads": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[hH]|(?:attention )?head )(\d+){KIND_}(?:\s.*)?$"),
+    "heads": re.compile(rf"^(?:L|layer )(\d+),? ?(?:Q|V|(?:Q |V |attention )?head )(\d+){KIND_}(?:\s.*)?$"),
     "ov": re.compile(rf"^(?:L|layer )(\d+),? ?(?:ov|OV neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "qk": re.compile(rf"^(?:L|layer )(\d+),? ?(?:qk|QK neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
-    "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:[eE]|expert )(\d+){KIND_}(?:\s.*)?$")}
+    "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:MLP|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
 
 
@@ -902,13 +903,13 @@ see the tokens an expert's output most promotes when it fires in real text (each
 experts of its layer), and four descriptions of what an expert writes, A to D. Exactly one describes this expert. \
 Reply with one JSON line and nothing else: {"pick": "A"} (or B, C, D)."""}
 
-# What the check reads of each side: the unit's name and mark, its tables, the label shown beside `fires` and how, and
+# What the check reads of each side: the unit's name and ID, its tables, the label shown beside `fires` and how, and
 # the in-context output read the judge sees (``heads/firings``' ``attn_R_z``; ``experts/firings``' ``out_R_z``, its own
 # output's), neither on the card.
 CHECKED = {
-    "heads": {"unit": "head", "mark": "h", "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
+    "heads": {"unit": "head", "id": lambda r: arch.head_id(MODEL, r["layer"], r["head"]), "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
               "written": "attn_R_z"},
-    "experts": {"unit": "expert", "mark": "e", "load": load_experts, "table": expert_table,
+    "experts": {"unit": "expert", "id": lambda r: arch.expert_id(r["layer"], r["expert"]), "load": load_experts, "table": expert_table,
                 "second": ("routed", "The router chooses it for"), "written": "out_R_z"},
 }
 
@@ -952,7 +953,7 @@ def check(args) -> None:
                     at = src["src_pos"][j] if "src_pos" in src else None
                     ctx.append((context(tok, docs[src["top_doc"][j]], src["top_pos"][j], at, after=0), truth))
             rng.shuffle(ctx)
-            uid = f"L{r['layer']}{c_['mark']}{r[key[1]]}"
+            uid = c_["id"](r)
             own = lab[tuple(r[k] for k in key)]
             text = "\n".join(f"{i + 1}. {c}" for i, (c, _) in enumerate(ctx))
             for arm, desc in (("own", own), ("control", lab[tuple(third[k] for k in key)])):

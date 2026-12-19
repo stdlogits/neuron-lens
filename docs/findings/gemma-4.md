@@ -230,15 +230,15 @@ over heads (*label writers*). Per-head values are in `heads/image` and `heads/au
 - **The model knows what it sees, but barely what it hears.** The right label's loss is below a wrong
   one's for 97% of images (3.64 against 10.29 nats), 55% of sounds (6.48 against 6.56).
 - **Images: early heads look within the image, later ones carry it out.** L0-L3 heads attend from a
-  slot to its grid neighbours (L0h13: 0.85). Reading from the text into the image peaks at L23-L31
-  and L44 (L24h13 and L44h7 at 0.96 of an even spread). Zeroing single heads costs the right label
-  more than a wrong one, most for L28h6 (z 9.9), L29h1 (9.7), L29h9 (8.4) and L25h2 (7.9): 33% of the
-  workspace band's heads pass z > 3 (association 4%, motor 9%). By the size of the loss, early heads L8h15 and L7h13 cost the most
+  slot to its grid neighbours (L0Q13: 0.85). Reading from the text into the image peaks at L23-L31
+  and L44 (L24Q13 and L44Q7 at 0.96 of an even spread). Zeroing single heads costs the right label
+  more than a wrong one, most for L28Q6 (z 9.9), L29Q1 (9.7), L29Q9 (8.4) and L25Q2 (7.9): 33% of the
+  workspace band's heads pass z > 3 (association 4%, motor 9%). By the size of the loss, early heads L8Q15 and L7Q13 cost the most
   (0.75 and 0.65 nats, z 5). 40% of the workspace band's heads and 38% of motor's write the right class
-  (q ≤ 0.05; association 13%), most at L35-L46 (L44h7 and L37h10: the right class's mean percentile 0.954 and
+  (q ≤ 0.05; association 13%), most at L35-L46 (L44Q7 and L37Q10: the right class's mean percentile 0.954 and
   0.952).
 - **Sound: heads read it early and nothing carries it.** The text attends to the audio most at L0-L10
-  (L8h5: 1.40 times an even spread), but no head passes z > 3 and no head writes the right class.
+  (L8Q5: 1.40 times an even spread), but no head passes z > 3 and no head writes the right class.
 - Which heads read the media is shared across modalities (Spearman +0.51 between image and audio
   reading), and which carry content is not (+0.09).
 

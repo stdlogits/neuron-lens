@@ -422,6 +422,8 @@ def main() -> None:
                     "qk: a DeltaNet's QK neurons")
     args = ap.parse_args()
     unit = UNIT[args.site]
+    from neuron_lens import arch
+
     if args.what == "show":
         layer, neuron = int(args.args[0]), int(args.args[1])
         for pole in site_signs(MODEL, args.site) if len(args.args) < 3 else [1 if args.args[2] == "+" else -1]:
@@ -429,11 +431,11 @@ def main() -> None:
             show(entry(layer, neuron, pole, site=args.site))
     elif args.what == "head":
         layer, head = int(args.args[0]), int(args.args[1])
-        print(f"\nL{layer}h{head}")
+        print(f"\n{arch.head_id(MODEL, layer, head)}")
         show(head_entry(layer, head))
     elif args.what == "expert":
         layer, expert = int(args.args[0]), int(args.args[1])
-        print(f"\nL{layer}e{expert}")
+        print(f"\n{arch.expert_id(layer, expert)}")
         show(expert_entry(layer, expert))
     else:
         pattern = re.compile(args.args[0])

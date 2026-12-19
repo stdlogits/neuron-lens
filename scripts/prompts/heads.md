@@ -20,8 +20,8 @@ You are describing attention heads of {model} from evidence cards. Each card con
 
 ## Output
 
-One line per head, nothing else: seven fields separated by tabs: the head's id, L and the layer, h and the head (layer 20, attention head 17 is L20h17); where it fires (≤12 words); that label's confidence (0-1); what it attends to (≤12 words); its confidence (0-1); what it writes (≤12 words); its confidence (0-1). For example:
+One line per head, nothing else: seven fields separated by tabs: the head's id, L and the layer, Q and the head (layer 20, attention head 17 is L20Q17), or V where the card names the layer a Gated DeltaNet, whose heads are value heads (L20V17); where it fires (≤12 words); that label's confidence (0-1); what it attends to (≤12 words); its confidence (0-1); what it writes (≤12 words); its confidence (0-1). For example:
 
-L20h17	closing quotes and brackets in code	0.6	the matching opening bracket	0.7	copies the attended bracket	0.5
+L20Q17	closing quotes and brackets in code	0.6	the matching opening bracket	0.7	copies the attended bracket	0.5
 
 Separate the fields with tabs, as in that line, not in the worked examples' layout.

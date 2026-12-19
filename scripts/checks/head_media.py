@@ -251,7 +251,7 @@ def main() -> None:
                 zeroed.update(layer=l, head=h)
                 abl[l, h] = nll() - base_nll
             zeroed.clear()
-            print(f"  {modality} L{l}: top content head h{int((abl[l, :, :n] - abl[l, :, n:]).mean(-1).argmax())}, "
+            print(f"  {modality} L{l}: top content head {arch.head_id(MODEL, l, int((abl[l, :, :n] - abl[l, :, n:]).mean(-1).argmax()))}, "
                   f"{time.perf_counter() - t0:.0f}s", flush=True)
         for hk in hooks:
             hk.remove()
@@ -283,7 +283,7 @@ def main() -> None:
     if pat and abl_path.exists():
         pat["ablate_copy"] = torch.load(abl_path, weights_only=False)["ablate_copy"].flatten().tolist()
     bands = arch.bands(MODEL)
-    hl = lambda i: f"L{i // H}h{i % H}"  # noqa: E731
+    hl = lambda i: arch.head_id(MODEL, i // H, i % H)  # noqa: E731
     lines = [f"attention heads in image and audio contexts, {MODEL}: {L} × {H} heads; per modality N labelled documents in "
              "media.PROMPT, each followed by ' a <label>' (its own, and another class's)"]
     table = {}

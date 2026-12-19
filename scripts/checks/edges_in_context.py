@@ -319,7 +319,7 @@ def explain(args) -> None:
     for q in head_share.abs().topk(args.k // 2).indices.tolist():
         l, h = divmod(q, H)
         he = head_entry(l, h)
-        print(f"  {head_share[q]:+.3f}  L{l}h{h}  attends: {he['attends']} | writes: {he['writes']}")
+        print(f"  {head_share[q]:+.3f}  {arch.head_id(MODEL, l, h)}  attends: {he['attends']} | writes: {he['writes']}")
 
 
 def main() -> None:

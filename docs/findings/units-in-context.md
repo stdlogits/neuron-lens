@@ -80,10 +80,10 @@ one token at a time.
 **Patterns** (`06_activations.py`, eager attention). Sink, previous-token and self attention from
 queries at 16+; induction and duplicate-token scores from 64 sequences of 64 random kept tokens said
 twice. Qwen3-8B copies such a sequence almost perfectly (13.55 nats a token on the first copy, 0.09 on
-the second). It has 33 induction heads (score past 0.3; strongest L13h13 0.99, L22h23 0.97), 33
-duplicate-token heads, mostly early (L1h31, L1h28, seven in L3), 4 previous-token heads (L0h1, L1h4,
-L19h20, L12h0) and 16 sink heads (past 0.9; none before L7). Removing one head at a time
-(`checks/head_patterns.py`) costs the second copy at most 0.07 nats (L1h28): copying is spread over
+the second). It has 33 induction heads (score past 0.3; strongest L13Q13 0.99, L22Q23 0.97), 33
+duplicate-token heads, mostly early (L1Q31, L1Q28, seven in L3), 4 previous-token heads (L0Q1, L1Q4,
+L19Q20, L12Q0) and 16 sink heads (past 0.9; none before L7). Removing one head at a time
+(`checks/head_patterns.py`) costs the second copy at most 0.07 nats (L1Q28): copying is spread over
 many heads, as is usual in large models. Duplicate-token heads cost as much as induction heads but copy
 almost nothing; they likely write a marker that the token was seen.
 
@@ -128,31 +128,31 @@ weight-only read predicts where the attended token ranks in the head's actual ou
 over firings; the same token under another head, 0.00), from +0.27 in the workspace band to +0.72 in motor
 (`checks/head_census.py`). The S-lens input is what helps: against the same logit-lens read of the
 output, an S-lens input scores +0.50 and the raw embedding +0.41. Examples:
-- **Classes, across languages:** L26h31 copies quantities (` weight | 体重 | strength | temperature`);
+- **Classes, across languages:** L26Q31 copies quantities (` weight | 体重 | strength | temperature`);
   reading ` population` it writes `人口 | population | statistics`.
-- **Pronouns by gender:** L20h17, reading ` herself`, writes ` herself | 她 | she` and suppresses
-  ` himself | 他自己 | his`, and the reverse for ` himself`. L6h21 copies *you*.
-- **Copy and copy suppression:** L34h1 copies surnames (` Heller | Crosby | Gallagher`); L32h9, a
+- **Pronouns by gender:** L20Q17, reading ` herself`, writes ` herself | 她 | she` and suppresses
+  ` himself | 他自己 | his`, and the reverse for ` himself`. L6Q21 copies *you*.
+- **Copy and copy suppression:** L34Q1 copies surnames (` Heller | Crosby | Gallagher`); L32Q9, a
   copy-suppression head (McDougall et al. 2023), suppresses the same ones.
-- **Class suppressors, late:** L32h1 suppresses ` fluid | traffic | bridge | fuel`; L30h10 ` region |
-  period | moment`. L19h7 and L10h21 suppress British spellings; reading `Whilst`, L19h7 writes
+- **Class suppressors, late:** L32Q1 suppresses ` fluid | traffic | bridge | fuel`; L30Q10 ` region |
+  period | moment`. L19Q7 and L10Q21 suppress British spellings; reading `Whilst`, L19Q7 writes
   American ones.
-- **A class the single score misses:** L30h25 scores −0.10 as a copier, yet copies one class at z up to
+- **A class the single score misses:** L30Q25 scores −0.10 as a copier, yet copies one class at z up to
   31 (`原始 | raw | formal | traditional | native`).
-- Induction heads copy nearly everything (L22h23 and L24h22: median z +3.0 and +3.6); duplicate-token
+- Induction heads copy nearly everything (L22Q23 and L24Q22: median z +3.0 and +3.6); duplicate-token
   heads almost nothing.
 
 **What each head attends to** (`qk_S`, `qk_self_S`): each key token's z under the head's mean query,
 with the q/k norms' derivative and RoPE averaged over the head's own offsets.
 - **Self-match finds duplicate-token heads from the weights** (`qk_self_S`, AUROC 0.96): as queries they
-  favour a token's own surface form (L1h28 reading ` Paris` favours ` Paris | Paris | Parse`).
+  favour a token's own surface form (L1Q28 reading ` Paris` favours ` Paris | Paris | Parse`).
 - **Attends-to agrees with the attention tokens receive in context early and late** (`qk_ctx_rho`,
   over tokens seen 10+ times as keys; `checks/head_qk.py`, every 16th document): Spearman over tokens +0.25 in the
-  sensory band (control +0.09), +0.13 in workspace (+0.08), +0.20 in motor (+0.05); best at L0 (+0.42: L0h27 attends to
-  the starts of code and documents, L0h0 to Chinese and Japanese function words). The S-lens beats raw embeddings wherever
+  sensory band (control +0.09), +0.13 in workspace (+0.08), +0.20 in motor (+0.05); best at L0 (+0.42: L0Q27 attends to
+  the starts of code and documents, L0Q0 to Chinese and Japanese function words). The S-lens beats raw embeddings wherever
   either reads anything.
 - **Late heads attend to what they copy:** at L28-L35, 23% of heads attend mostly to tokens high in
-  their own copy read (control 7%; `checks/head_census.py`), and class suppressors to the class they suppress (L31h23 attends to
+  their own copy read (control 7%; `checks/head_census.py`), and class suppressors to the class they suppress (L31Q23 attends to
   ` Combination | Equality` and suppresses ` alternative | balance | combination`). Mid-network, where a
   head looks says little about what it writes.
 - **Cross-lens self-match finds the late heads that look up what is about to be said**
@@ -168,16 +168,16 @@ with the q/k norms' derivative and RoPE averaged over the head's own offsets.
   (+0.60). The query is the R-lens row made a vector by the residual's metric (§29); at L28-L35 a Euclidean query scores
   +0.62.
   - Of the 20% of the motor band's heads that seek most, 17 lower the target's logit (direct effect, against a
-    random earlier token's): copy suppression in context, among them L33h21, L32h9, L27h7, L29h16 and
-    L31h30 (the list is in `data/summary/head_seek_qwen3-8b.log`). The weight read finds them at
+    random earlier token's): copy suppression in context, among them L33Q21, L32Q9, L27Q7, L29Q16 and
+    L31Q30 (the list is in `data/summary/head_seek_qwen3-8b.log`). The weight read finds them at
     AUROC 0.91 (`qk_self_S` 0.41); a negative OV copy score does as well (0.91). Within about half of
     them the tokens sought most are the ones suppressed most (per-token Spearman with `ov_R` −0.19 at
-    the median, −0.66 for L27h7).
+    the median, −0.66 for L27Q7).
     QK says what a head looks up and OV what it does with it: the read also finds the 79 that seek and
     boost (0.67).
   - Early the test is empty: at L3's input the R-lens top-1 is ` the` at 78% of positions (8 distinct
     tokens), so early heads' large "seeking" is attention to function words.
-- **Query reads past L1 are noise with an S-lens query:** L20h17 favours nearly the same keys whether its
+- **Query reads past L1 are noise with an S-lens query:** L20Q17 favours nearly the same keys whether its
   query is ` she` or ` he`.
 
 **Limits.** The OV read assumes the head reads one token's footprint; in context a head mixes several
@@ -271,8 +271,8 @@ over every upstream neuron, in the pole it is in, between its push and its contr
 - **In context the sources read as one concept.** `explain 14 1561 +` gives the animal pole's sources
   at its five top firings: L12 mlp7934 − (11%), then animal, veterinary, pet and young-animal poles from
   L4-L13 (L12 mlp7182 −, L11 mlp2301 −, L13 mlp12072 +, L10 mlp11987 +, L4 mlp12138 + "vet", L10 mlp4140 − cats),
-  topical copy heads (L12h18, L14h7, L14h6: +11.5%) and two heads that suppress topical nouns (L14h5,
-  L12h8: −9%). Three of its ten largest neuron sources are among its 16 strongest in-edges (L12 mlp7934 −,
+  topical copy heads (L12Q18, L14Q7, L14Q6: +11.5%) and two heads that suppress topical nouns (L14Q5,
+  L12Q8: −9%). Three of its ten largest neuron sources are among its 16 strongest in-edges (L12 mlp7934 −,
   L12 mlp7182 −, L11 mlp2301 −).
 - **Early poles read their up row.** At L1-L3 most top firings ride SiLU's negative lobe, where `â ± b̂` points the wrong
   way (§7): with it, ρ is −0.27, −0.61 and 0.52 there; with the up row for those poles, 0.80, 0.77 and 0.80.

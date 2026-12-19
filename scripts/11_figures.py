@@ -1219,9 +1219,9 @@ def fig_heads_media() -> None:
            "findings §18; data/summary/head_media_gemma-4-12b.json; heads/image, heads/audio",
            "Left: attention from the text after the image or sound to its 64 slots, as a multiple of an even spread over "
            "the keys, for the layer's strongest head and its median head. The text reads images most at L23-L31 and L44 "
-           f"(up to {t.image_read_ratio.max():.2f} of an even spread) and sounds most at L0-L10 (L{aud.layer}h{aud.head}: "
+           f"(up to {t.image_read_ratio.max():.2f} of an even spread) and sounds most at L0-L10 ({arch.head_id(GEMMA, aud.layer, aud.head)}: "
            f"{aud.audio_read_ratio:.2f} times). Right: zeroing single heads raises the right image label's loss more than a "
-           "wrong one's, most for " + ", ".join(f"L{r.layer}h{r.head} (z {r.image_content_z:.1f})"
+           "wrong one's, most for " + ", ".join(f"{arch.head_id(GEMMA, r.layer, r.head)} (z {r.image_content_z:.1f})"
                                                  for r in top.itertuples()) +
            f"; {100 * (mid.image_content_z > 3).mean():.0f}% of the workspace band's heads (L{w_lo}-L{w_hi}) exceed z = 3. For sound none does "
            f"(the largest z is {t.audio_content_z.max():.1f}), and the model ranks a sound's own label above another's "

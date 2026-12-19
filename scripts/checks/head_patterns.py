@@ -152,10 +152,10 @@ def main() -> None:
                 t1 = time.perf_counter()
                 effect[l, h] = replay(l) - base
                 if args.heads:
-                    print(f"  L{l}h{h} {effect[l, h]:+.4f} nats ({time.perf_counter() - t1:.1f}s)", flush=True)
+                    print(f"  {arch.head_id(MODEL, l, h)} {effect[l, h]:+.4f} nats ({time.perf_counter() - t1:.1f}s)", flush=True)
         hook.remove()
         e = effect[l].nan_to_num(-1)
-        print(f"{time.strftime('%H:%M:%S')} L{l}: top h{int(e.argmax())} {e.max():+.3f} nats, {time.perf_counter() - t0:.0f}s",
+        print(f"{time.strftime('%H:%M:%S')} L{l}: top {arch.head_id(MODEL, l, int(e.argmax()))} {e.max():+.3f} nats, {time.perf_counter() - t0:.0f}s",
               flush=True)
     if not args.heads:
         OUT.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +165,7 @@ def main() -> None:
 
     done = ~effect.flatten().isnan()  # every head, but for a smoke test
     flat = effect.flatten().nan_to_num(-torch.inf)
-    hl = lambda i: f"L{i // H}h{i % H}"  # noqa: E731
+    hl = lambda i: arch.head_id(MODEL, i // H, i % H)  # noqa: E731
     cls = {k: (pat[k] > v) for k, v in CLASSES.items()}
     cls["other"] = ~torch.stack(list(cls.values())).any(0)
     cls["all"] = torch.ones_like(done)

@@ -323,6 +323,23 @@ def kv_of(lay: Layer, h: int) -> int:
     return h // (lay.q_heads // lay.kv_heads)
 
 
+def head_id(model_id: str, layer: int, h: int) -> str:
+    """A head's ID. Blocks are named by the weights they own and written in capitals, units in lower case (``L8 mlp344
+    +``): an attention layer's heads are Q heads (``L20Q17``), sharing KV heads (``KV``, not catalogued); a Gated
+    DeltaNet's are V heads (``L21V19``, each with its own value, gate and output), sharing QK heads (``key_head_id``)."""
+    return f"L{layer}{'V' if layout(model_id)[layer].deltanet else 'Q'}{h}"
+
+
+def key_head_id(layer: int, k: int) -> str:
+    """A Gated DeltaNet's key head, whose query and key its V heads share: a QK head, holding QK neurons."""
+    return f"L{layer}QK{k}"
+
+
+def expert_id(layer: int, e: int) -> str:
+    """An expert is an MLP, holding MLP neurons: ``L24MLP17``."""
+    return f"L{layer}MLP{e}"
+
+
 def head_slices(lay: Layer, h: int) -> tuple[slice, slice]:
     """Head ``h``'s rows of ``W_V`` (its key-value head's, or in a DeltaNet its own) and columns of ``W_O``."""
     v, hd = h if lay.deltanet else kv_of(lay, h), lay.head_dim

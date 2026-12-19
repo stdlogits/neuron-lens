@@ -73,7 +73,7 @@ that stream and adds to it, in two steps:
 
 - **Attention heads move information between tokens.** At each position, a head looks back over the earlier tokens and
   copies something from them into the current one. Its *QK circuit* decides where it looks; its *OV circuit* decides what
-  it copies. Qwen3-8B has 32 heads a layer. Head L20h17, for example, copies *she* forward and pushes against *he*.
+  it copies. Qwen3-8B has 32 heads a layer. Head L20Q17, for example, copies *she* forward and pushes against *he*.
 - **MLP neurons transform what is already there, one position at a time.** A neuron measures how strongly the stream
   points along a direction it reads (its *activation*), then adds a fixed vector (its *write*) scaled by that activation.
   Qwen3-8B has 12,288 a layer. In Qwen's SwiGLU MLPs the activation is a gated projection of the stream times a plain
@@ -170,11 +170,11 @@ And some heads, read from the weights:
 
 | head | what its weights say |
 |---|---|
-| `L20h17` | copies *she, herself, 她* and suppresses *he, himself* (and the reverse when it reads *himself*) |
-| `L26h31` | copies quantities: weight, 体重 (body weight), strength, temperature |
-| `L34h1`, `L32h9` | L34h1 copies surnames (Heller, Crosby, Gallagher); L32h9, a copy-suppression head, suppresses the same ones |
-| `L1h28` | a duplicate-token head: as a query it seeks the same token again (Paris → Paris), and copies almost nothing |
-| `L0h27` | attends to the starts of code and documents (`/*`, `import`) |
+| `L20Q17` | copies *she, herself, 她* and suppresses *he, himself* (and the reverse when it reads *himself*) |
+| `L26Q31` | copies quantities: weight, 体重 (body weight), strength, temperature |
+| `L34Q1`, `L32Q9` | L34Q1 copies surnames (Heller, Crosby, Gallagher); L32Q9, a copy-suppression head, suppresses the same ones |
+| `L1Q28` | a duplicate-token head: as a query it seeks the same token again (Paris → Paris), and copies almost nothing |
+| `L0Q27` | attends to the starts of code and documents (`/*`, `import`) |
 
 **OV neurons.** Where a layer's mixer output is gated elementwise, as in Qwen3.5's gated attention and Gated DeltaNet
 layers, the gate fixes a basis an ungated head lacks, and each output channel is a unit with an MLP neuron's symmetry:
@@ -350,7 +350,7 @@ raises the output's entropy through this scale: an entropy neuron in the sense o
 heads, 4 previous-token heads and 16 sink heads, and removing any one head costs in-context copying at most 0.07 nats.
 A head's keys and values read best through the S-lens (a head reads what a position holds), its output through the S-lens
 early and the R-lens from L9. Feeding each token's footprint through a head's circuits gives token-by-token maps: the OV map
-says what it copies and suppresses (L26h31 copies quantities; L32h9 suppresses the surnames L34h1 copies) and predicts
+says what it copies and suppresses (L26Q31 copies quantities; L32Q9 suppresses the surnames L34Q1 copies) and predicts
 where the attended token ranks in the head's actual output (Spearman +0.52; 0.00 under another head); the QK map finds the
 duplicate-token heads (AUROC 0.96). With an R-lens query against S-lens keys (`qk_self_R`) it finds the late heads that
 look up earlier copies of the token their position is about to say, copy suppression in context (17 heads at L21-L35, AUROC
@@ -449,7 +449,7 @@ independent lists would share 2.0: places and peoples, with their language
 
 **18. Heads carry what an image shows into the text.** With an image in the prompt followed by ` a`, Gemma 4 gives the
 image's own label a lower loss than another class's 97% of the time. Early heads attend within the image, from a patch to
-its neighbours; the text reads the image most at L23-L31. Zeroing single heads (L28h6, L29h1, L29h9, L25h2) costs the
+its neighbours; the text reads the image most at L23-L31. Zeroing single heads (L28Q6, L29Q1, L29Q9, L25Q2) costs the
 right label more than a wrong one, and from L35 heads write the right class. With a sound, the model prefers the right
 label only 55% of the time, and no head carries it
 ([§18](docs/findings/gemma-4.md#18-attention-heads-in-image-and-audio-contexts)).

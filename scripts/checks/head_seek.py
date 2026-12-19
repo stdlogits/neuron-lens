@@ -280,12 +280,12 @@ def main() -> None:
                      f"{'' if 'boost' in name else '−'}ov_R_copy {sc['ov_R_copy']:.2f}")
         if "suppress" in name:
             heads = [(lo_late + i // H, i % H) for i in m.flatten().nonzero().flatten().tolist()]
-            table["late"][name]["list"] = [f"L{l}h{h}" for l, h in heads]
-            lines.append("    " + ", ".join(f"L{l}h{h}" for l, h in heads))
+            table["late"][name]["list"] = [arch.head_id(MODEL, l, h) for l, h in heads]
+            lines.append("    " + ", ".join(arch.head_id(MODEL, l, h) for l, h in heads))
     for name, m in (("copiers (ov_R_copy > 0.5)", copy[late] > 0.5), ("suppressors (ov_R_copy < −0.5)", copy[late] < -0.5)):
         lines.append(f"  {name}: {int(m.sum())} heads, median seek final {seek['final'][late][m].median():+.2f}, "
                      f"lens {seek['lens'][late][m].median():+.2f}; median effect (lens) {effect['lens'][late][m].median():+.3f}")
-    f = lambda l, h: (f"L{l}h{h}: RS {med['RS'][l, h]:+.2f} SS {med['SS'][l, h]:+.2f} RR {med['RR'][l, h]:+.2f} rho_ov "
+    f = lambda l, h: (f"{arch.head_id(MODEL, l, h)}: RS {med['RS'][l, h]:+.2f} SS {med['SS'][l, h]:+.2f} RR {med['RR'][l, h]:+.2f} rho_ov "
                       f"{rho_ov[l, h]:+.2f} ov_R_copy {copy[l, h]:+.2f}; seek lens {seek['lens'][l, h]:+.2f} final "
                       f"{seek['final'][l, h]:+.2f}, effect {effect['lens'][l, h]:+.3f}")
     lines += ["", f"the top 12 heads by RS from L{lo_late}:"]
@@ -296,7 +296,7 @@ def main() -> None:
         lines += ["", "named:"] + [f"  {f(l, h)}" for l, h in EXAMPLES[MODEL]]
     for l in range(1, L):
         for h in range(H):
-            table["heads"][f"L{l}h{h}"] = {**{k: med[k][l, h].item() for k in READS}, "rho_ov": rho_ov[l, h].item(),
+            table["heads"][arch.head_id(MODEL, l, h)] = {**{k: med[k][l, h].item() for k in READS}, "rho_ov": rho_ov[l, h].item(),
                                            "seek_lens": seek["lens"][l, h].item(), "seek_final": seek["final"][l, h].item(),
                                            "effect_lens": effect["lens"][l, h].item()}
     text = "\n".join(lines)

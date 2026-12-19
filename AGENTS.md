@@ -125,7 +125,7 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
 - **Tokens** (`18_tokens.py`, `tokens/reads.parquet`): each kept token's embedding row forward and unembedding row back
   through the S-lens's map from the embeddings to the penultimate layer, the R-lens's target (findings §28).
 - **Heads** sit in a grid of `arch.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's
-  heads are its value heads. A head's keys and values are read with the S-lens; its query with the S-lens, or late in
+  heads are its value heads (V heads; attention's are Q heads). A head's keys and values are read with the S-lens; its query with the S-lens, or late in
   the model with the R-lens at the previous layer's output (what the position is about to say).
 - **Firings are a sample.** A top firing is one context; a pole's firings need not predict each other, and a write read
   reads forward. A mismatch between a read and a firing's token says little about either on its own, which is why the
@@ -158,7 +158,10 @@ design.md has a section per family.
 - **One format.** A token list is `<name>_ids`, `_val`, `_str`; a list of poles `<name>_layer`, `_neuron`, `_pole`, its
   name carrying the kind (`driven_mlp`, `driven_ov`, `driven_qk`); short lists pad with −1, NaN and an empty preview.
   Parallel sources get parallel names (R and S reads differ only by `_R` / `_S`), each modality gets a table, and every
-  model has the same columns and file names. `catalog.TOP` is the length of every stored ranked list.
+  model has the same columns and file names. `catalog.TOP` is the length of every stored ranked list. A unit's ID is
+  lower case (`L8 mlp344 +`, `ov<n>`, `qk<n>`), a block's in capitals, named by the weights it owns (`arch.head_id`):
+  an attention layer's heads are Q heads (`L20Q17`), a DeltaNet's V heads (`L21V19`) reading QK heads (`L21QK9`), an
+  expert is an MLP (`L24MLP17`); `KV` is kept for an attention layer's shared heads, which aren't catalogued.
 - **Estimator changes** pass every file in `tests/`. CI runs them on CPU as a signal, not a gate.
 - **Findings section numbers are global and stable,** since docstrings, figure footers and the Hub cards cite them as
   "findings §N", naming no document; `docs/findings/README.md` maps each number to its document. A new result folds
