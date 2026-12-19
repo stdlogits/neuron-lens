@@ -295,6 +295,8 @@ def _rope(x, cos, sin):
     """RoPE on the first ``cos.shape[-1]`` dims of the last axis (all of them, or Qwen3.5's
     quarter); ``_rope(x, cos, -sin)`` is its transpose."""
     rd = cos.shape[-1]
+    if rd == 0:
+        return x
     if rd == x.shape[-1]:
         return x * cos + _rotate_half(x) * sin
     return torch.cat((x[..., :rd] * cos + _rotate_half(x[..., :rd]) * sin, x[..., rd:]), -1)
