@@ -755,5 +755,5 @@ Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/mlp344`), and t
 
 ## License
 
-The code and docs in this repository are [MIT](LICENSE). The lenses and the catalog on the Hugging Face Hub are
+The code, docs and lenses are [MIT](LICENSE). The catalog on the Hugging Face Hub is
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); the models are Apache 2.0.

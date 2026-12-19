@@ -195,5 +195,5 @@ design.md has a section per family.
   models release with `--parts lenses`. The Hub keeps every file a repo's history holds, so a replaced table costs its size
   again: `--squash` cuts a family's repos to one commit and deletes the files only their history held (then rebuild the
   cards, which name the lens repo's revision).
-- The code and docs are MIT; the lenses and catalog are CC BY 4.0 (set in `12_release.py`'s cards). Contributions come
+- The code, docs and lenses are MIT; the catalog is CC BY 4.0 (set in `12_release.py`'s cards). Contributions come
   as branches and pull requests.

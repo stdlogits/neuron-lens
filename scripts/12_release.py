@@ -1145,7 +1145,7 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     corpus = t0.get("corpus", "mlfoundations/dclm-baseline-1.0")
     base_models = "\n".join(f"- {m}" for m in f)
     return f"""---
-license: cc-by-4.0
+license: mit
 base_model:
 {base_models}
 tags:
@@ -1265,7 +1265,7 @@ sigma = scale["mid"][{mid}]  # the residual's scale at layer {mid}'s MLP input{m
 
 ## License
 
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The lenses are derived from the models above (Apache 2.0)
+[MIT](https://opensource.org/licenses/MIT). The lenses are derived from the models above (Apache 2.0)
 and fitted on [`{corpus}`](https://huggingface.co/datasets/{corpus}) (CC BY 4.0){media_lic}. {CREDIT}, {date}.
 """
 
@@ -2164,7 +2164,7 @@ def stub_card(dataset: bool, date: str) -> str:
                "`qwen3-8b/r-lens/lens.pt` of `stdlogits/rs-lenses` is now `qwen3-8b/r-lens/lens.pt` of "
                "`stdlogits/rs-lenses-qwen3`.")
     return f"""---
-license: cc-by-4.0
+license: {'cc-by-4.0' if dataset else 'mit'}
 ---
 
 # {'neuron-lens' if dataset else 'rs-lenses'} has moved
