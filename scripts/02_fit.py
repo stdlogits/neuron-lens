@@ -205,25 +205,38 @@ def fit(args, model, tok, device: str, dtype) -> None:
 
     mine = [i for i in range(next_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
-    for count, i in enumerate(mine, 1):
+    if args.lens == "scale":
         t0 = time.perf_counter()
-        if args.lens == "scale":
-            metric.scale_doc(model, torch.tensor(rows[i]), acc, i % 2, SKIP_FIRST)
-            length = len(rows[i])
-        elif docs is None:
-            lens_doc(args.lens, model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
-                     **({"source": args.source} if args.source else {}))
-            length = len(rows[i])
-        else:
-            length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
-        if device == "cuda":
-            torch.cuda.synchronize()
-        next_doc = i + 1
-        if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-            save()
-            saved_at = time.monotonic()
-        print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {i + 1}/{len(rows)} "
-              f"({length} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
+        scale_batch = 64 if device == "cuda" else 16
+
+        def on_batch(done_count: int, n_toks: int) -> None:
+            nonlocal next_doc, saved_at
+            next_doc = mine[done_count - 1] + 1
+            if done_count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
+                save()
+                saved_at = time.monotonic()
+            print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
+                  f"in {time.perf_counter() - t0:.1f}s", flush=True)
+
+        metric.scale_docs(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
+                          batch_docs=scale_batch, on_batch=on_batch)
+    else:
+        for count, i in enumerate(mine, 1):
+            t0 = time.perf_counter()
+            if docs is None:
+                lens_doc(args.lens, model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                         **({"source": args.source} if args.source else {}))
+                length = len(rows[i])
+            else:
+                length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
+            if device == "cuda":
+                torch.cuda.synchronize()
+            next_doc = i + 1
+            if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
+                save()
+                saved_at = time.monotonic()
+            print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {i + 1}/{len(rows)} "
+                  f"({length} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
     for target in args.targets:
         split = acc.split_half(target)
         print(f"split-half {target} by layer (‖even − odd‖ / ‖mean‖): "

@@ -90,15 +90,28 @@ class Sums:
 def scale_doc(stack, ids: torch.Tensor, acc: Sums, half: int, first: int) -> None:
     """One text document's residual at every point into ``acc``, at positions ``[first, T − 1)``, where the
     lenses seed (``transport.SKIP_FIRST``)."""
+    scale_docs(stack, [ids], [half], acc, first, batch_docs=1)
+
+
+@torch.no_grad()
+def scale_docs(stack, docs: list, halves: list[int], acc: Sums, first: int, batch_docs: int = 64,
+               on_batch=None) -> None:
+    """Batched ``scale_doc`` over ``docs`` with per-doc ``halves`` (0 or 1): registers hooks once and runs
+    ``batch_docs`` documents at a time (padded to a multiple of 64 via ``corpus.batch``)."""
+    from neuron_lens import corpus
     from neuron_lens.rules import final_norm, is_centred
+    if not docs:
+        return
     dev = stack.get_input_embeddings().weight.device
     hooks, n = [], len(stack.layers)
-    keep = slice(first, len(ids) - 1)
+    cur = {}
 
     def at(point, layer):
         def f(module, args, kwargs=None):
             x = args[0] if args else kwargs["hidden_states"]
-            acc.add(point, layer, x[0, keep], half, is_centred(module))
+            centred = is_centred(module)
+            for h_idx in cur["active"]:
+                acc.add(point, layer, x[cur["mask"][h_idx]], h_idx, centred)
         return f
 
     for layer, lay in enumerate(stack.layers):
@@ -108,12 +121,30 @@ def scale_doc(stack, ids: torch.Tensor, acc: Sums, half: int, first: int) -> Non
         hooks.append(arch.mid_point(lay).register_forward_pre_hook(at("mid", layer)))
     hooks.append(final_norm(stack).register_forward_pre_hook(at("in", n)))
     try:
-        stack(input_ids=ids[None].to(dev))
+        for a in range(0, len(docs), batch_docs):
+            b = min(a + batch_docs, len(docs))
+            sub_docs, sub_h = docs[a:b], halves[a:b]
+            tens = [d if isinstance(d, torch.Tensor) else torch.tensor(d, dtype=torch.long) for d in sub_docs]
+            ids, attn_mask = corpus.batch(tens)
+            T = ids.shape[1]
+            lens = torch.tensor([len(d) for d in tens], dtype=torch.long)
+            ar = torch.arange(T)[None]
+            valid = (ar >= first) & (ar < (lens - 1)[:, None])
+            ht = torch.tensor(sub_h, dtype=torch.long)[:, None]
+            m0, m1 = valid & (ht == 0), valid & (ht == 1)
+            n0, n1_c = int(m0.sum()), int(m1.sum())
+            cur["active"] = tuple(h for h, c in ((0, n0), (1, n1_c)) if c > 0)
+            cur["mask"] = (m0.to(dev), m1.to(dev))
+            stack(input_ids=ids.to(dev), attention_mask=attn_mask.to(dev), use_cache=False)
+            acc.sums["n"][0] += n0
+            acc.sums["n"][1] += n1_c
+            acc.n_docs[0] += sum(1 for h in sub_h if h == 0)
+            acc.n_docs[1] += sum(1 for h in sub_h if h == 1)
+            if on_batch is not None:
+                on_batch(b, sum(len(d) for d in tens))
     finally:
         for h in hooks:
             h.remove()
-    acc.sums["n"][half] += len(ids) - 1 - first
-    acc.n_docs[half] += 1
 
 
 @functools.cache
@@ -219,7 +250,9 @@ def polar(K: torch.Tensor) -> torch.Tensor:
     """``[d, d]`` (on ``K``'s device): ``(K Kᵀ)^-½`` for an S-lens ``K`` ``[d, d_in]``, its eigenvalues floored at
     ``FLOOR`` of their mean, at unit mean diagonal. Vectors ``w`` ``[n, d]`` read against the footprints as
     ``w @ polar(K) @ K`` (covectors on the embeddings) rather than ``w @ K``."""
-    kap, U = torch.linalg.eigh((K.float() @ K.float().T).cpu().double())
+    work = K.device if K.is_cuda else torch.device("cpu")  # fp64: CUDA or CPU (not MPS)
+    Kd = K.to(work).double()
+    kap, U = torch.linalg.eigh(Kd @ Kd.T)
     kap = kap.clamp_min(0)
     M = (U * (kap + FLOOR * kap.mean()).rsqrt()) @ U.T
     return (M / M.diagonal().mean()).float().to(K.device)
