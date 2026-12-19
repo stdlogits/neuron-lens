@@ -14,7 +14,7 @@
 # 17 --parts ov, 07's heads group, 16 --site ov), a Gated DeltaNet's its QK neurons (06 --site qk, 17 --parts qk, 07's
 # heads group, 08's qk part, 16 --site qk), a sparse model its experts (06's and 07's heads groups, 17 --parts experts,
 # 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is made here. APPEND=qk adds
-# QK neurons to a released catalog and runs nothing else: 06 --site qk, 17 --parts qk, 17 --parts ov_qk (OV neurons'
+# QK neurons to a released catalog and runs nothing else: 06 --site qk, 17 --parts qk, 17 --parts ov_through (OV neurons'
 # sources gain driven_qk_*, the rest of each table as released), 07 --only qk, 08 --parts qk and 16 --site qk (MLP
 # neurons' and OV neurons' edges gain the k_out_qk_* and q_out_qk_* columns), with the released OV neurons' acts,
 # sources and edges fetched beside the tables it keeps.
@@ -182,7 +182,7 @@ for i in "${!specs[@]}"; do
         up "acts_qk_$s" "$m" --tables acts
         run "firings_qk_$s" "$m" python scripts/17_firings.py --parts qk --batch-docs "$FIRINGS_BATCH" \
             --source-batch "${SOURCE_BATCH:-8}" "${ov_offload[@]}" || continue
-        run "firings_ov_qk_$s" "$m" python scripts/17_firings.py --parts ov_qk \
+        run "firings_ov_through_$s" "$m" python scripts/17_firings.py --parts ov_through \
             --source-batch "${SOURCE_BATCH:-8}" "${ov_offload[@]}" || continue
         up "firings_qk_$s" "$m" --tables firings,sources
         run "drivers_qk_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --only qk &&

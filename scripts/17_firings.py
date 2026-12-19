@@ -107,13 +107,37 @@ heads write;
 ``q_src_*``, the residual entering the layer at each read's top writer (through the previous layer's ``out``), what
 the slot was written from. ``k_n_firings``, ``q_n_firings``.
 
+``k_neurons/firings/L<layer>.parquet`` and ``q_neurons/firings/L<layer>.parquet`` (``--parts kq``: a softmax
+attention's K and Q neurons, ``neuron_lens.kq_neurons``), the means at each pole's top firings: ``before_*``, the
+residual entering the layer's mixer there (what the key or query reads; through the previous layer's ``out``, from L1),
+and ``pred``; ``n_firings``. ``k_neurons/sources`` and ``q_neurons/sources``: at every top firing, the other side of its
+strongest pairing in the attention there, by its work (``kq_neurons``: a Q neuron's ``p_ts Q_i(t) (κ_i(s) − κ̄_i(t))``,
+a K neuron's ``p_ts λ_j(t) (K_j(s) − K̄_j(t))``, a term per key): a Q neuron's matched key, the earlier position past
+the first with the largest term, and a K neuron's matching query, the query head (``match_head``) and later position
+where its key's term is largest (``match_pos``, ``[TOP]`` as the acts table's ``top_doc``, −1 where none); that term's
+share of the positive terms in the query's work (``match_share``); the unit on the other side carrying most of the
+term through ``M`` (``match_partner``, a K neuron of the key-value head or a Q neuron of the matching query head, and
+its share of the term, ``match_partner_share``); the most common tokens there (``match_tokens``) and the first
+``N_CONTEXTS`` contexts with the matched token in ``⟪ ⟫`` (``match_contexts``, after the firing for a K neuron). A match is never the firing's
+own position: a token's query commonly finds its own key (like matches like), and the match would mostly name the
+firing again. The own position's term is ``self_share`` instead, its share of the positive terms in the work of the
+query at the firing (the pole's mean over its top firings). Per layer in ``data/summary/kq_sources_<model>.json``: the
+share of matches 1-3 away, the mean share and the mean ``self_share``. At each pole's first ``N_CONTEXTS`` top firings
+the same tables add what drives it (``neuron_lens.sources.KQSources``: its row of the residual at its own position, the
+norms' scales held, its parts signed by its sign there and weighed by its size), as an OV neuron's gate (``emb_share``,
+``mlp_share``, ``heads_share``, ``const_share``, ``driven_head_*``, ``driven_mlp_*``, ``driven_ov_*``, ``with_mlp_*``,
+``n_contexts``), and the OV neurons it moves (``feeds_ov_*``: its first-order parts of them, ``kq_neurons.q_feeds`` and
+``k_feeds``, each OV neuron's share of their squared norm in the pole it is pushed toward).
+
 In a model with OV neurons, every ``driven`` list of heads (the MLP neurons', heads' and OV neurons' sources)
 has an OV neuron twin, ``driven_ov_layer``, ``driven_ov_neuron``, ``driven_ov_pole``, ``driven_ov_share``
 (per channel in the head tables): the same parts kept by OV neuron, each in the pole its activation's sign gives.
 A DeltaNet layer's OV neurons' sources add ``driven_qk_layer``, ``driven_qk_neuron``, ``driven_qk_pole``,
-``driven_qk_share``: each firing split exactly over the QK neurons it read through (``OVSources``). ``--parts
-ov_qk`` computes those columns alone into the sources tables already here, the rest of each table as it is (a
-released catalog gaining QK neurons, ``catalog_queue.sh``'s ``APPEND=qk``).
+``driven_qk_share``: each firing split exactly over the QK neurons it read through (``OVSources``); a softmax layer's,
+in a model with K and Q neurons, ``driven_k_*`` and ``driven_q_*``, each firing's first-order parts by them, and
+``driven_q_mean_share``, the mean query's, which no Q neuron carries. ``--parts ov_through`` computes those columns
+alone into the sources tables already here, the rest of each table as it is (a released catalog gaining QK neurons,
+``catalog_queue.sh``'s ``APPEND=qk``, or K and Q neurons).
 
 The MLP neurons' pass saves every ``--save-minutes`` and resumes there; the checkpoints go with the tables.
 
@@ -132,23 +156,28 @@ an 80 GB GPU with bit-identical weights.
 ``--docs N`` is a smoke test: only the first N documents, printing what it collected, writing no table.
 """
 import argparse
+import functools
 import gc
 import json
 import os
 import subprocess
 import sys
 import time
+from collections import Counter
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, experts, metric, ov_neurons, qk_neurons
+from neuron_lens import arch, corpus, experts, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
     TOP,
     column,
+    context,
+    fixed,
+    tokenizer,
     documents,
     expert_keys,
     expert_table,
@@ -176,6 +205,7 @@ from neuron_lens.sources import (
     OVSources,
     ExpertSources,
     HeadSources,
+    KQSources,
     QKSources,
     Sources,
     load_fp32_stack,
@@ -225,10 +255,8 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
     saved_at, t0, tokens = time.monotonic(), time.perf_counter(), 0
     for i, a in enumerate(batches):
         b = min(a + args.batch_docs, len(docs))
-        T = max(len(d) for d in docs[a:b])
-        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
-        for j, d in enumerate(docs[a:b]):
-            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        ids, mask = corpus.batch(docs[a:b])
+        T = ids.shape[1]
         acc.begin(a, b)
         src.locate(a, b, T)
         with torch.inference_mode():
@@ -337,10 +365,7 @@ def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what:
     t0, tokens = time.perf_counter(), 0
     for i, a in enumerate(batches):
         b = min(a + args.batch_docs, len(docs))
-        T = max(len(d) for d in docs[a:b])
-        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
-        for j, d in enumerate(docs[a:b]):
-            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        ids, mask = corpus.batch(docs[a:b])
         acc.begin(a, b)
         with torch.inference_mode():
             try:
@@ -356,11 +381,12 @@ def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what:
         h.remove()
 
 
-def ov_qk(args, layers: list[int], docs: list[torch.Tensor]) -> None:
-    """``ov_neurons/sources``' ``driven_qk_*`` alone, into the tables here: each DeltaNet layer's OV neuron
-    firings that ``--parts ov`` splits into sources, split exactly over the QK neurons they read through
-    (``OVSources.read_through``), without the sources or the firings; every other column as it is. A full attention's
-    layers get the columns empty, as ``--parts ov`` leaves them."""
+def ov_through(args, layers: list[int], docs: list[torch.Tensor]) -> None:
+    """``ov_neurons/sources``' read-through columns alone, into the tables here: the OV neuron firings that ``--parts
+    ov`` splits into sources, split over the units they read through (``OVSources.read_through``: a DeltaNet layer's QK
+    neurons, ``driven_qk_*``; a softmax layer's K and Q neurons, ``driven_k_*``, ``driven_q_*``,
+    ``driven_q_mean_share``), without the sources or the firings; every other column as it is. Other layers get the
+    columns empty, as ``--parts ov`` leaves them."""
     if args.device == "cuda":
         torch.set_float32_matmul_precision("high")
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
@@ -376,16 +402,21 @@ def ov_qk(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         here = pa.array(ov_neurons.grid_rows(MODEL, l).numpy())
         new = {k: v.take(here) for k, v in src.read_through_columns(l).items()}
         if args.docs is not None:
-            print(f"L{l}: {int((src.count[l * src.per_layer:(l + 1) * src.per_layer] > 0).sum())} OV neuron poles read "
-                  f"through in {args.docs} documents")
+            cnt = src.count[l * src.per_layer:(l + 1) * src.per_layer][ov_neurons.grid_rows(MODEL, l)]
+            r = int(cnt.argmax())
+            lists = {k.removesuffix("_neuron"): list(zip(v[r].as_py()[:4], new[k.replace("_neuron", "_share")][r].as_py()[:4]))
+                     for k, v in new.items() if k.endswith("_neuron")}
+            print(f"L{l}: {int((cnt > 0).sum())} OV neuron poles read through in {args.docs} documents; row {r} "
+                  f"({int(cnt[r])} firings): {lists}" + (f", mean query {new['driven_q_mean_share'][r].as_py():.3f}"
+                                                        if "driven_q_mean_share" in new else ""))
             continue
         path = neuron_table("sources", l, site="ov")
         old = pq.read_table(path)
-        cols = {k: old.column(k) for k in old.column_names if not k.startswith("driven_qk_")}
+        cols = {k: old.column(k) for k in old.column_names if not k.startswith(("driven_qk_", "driven_k_", "driven_q_"))}
         at = next((i for i, k in enumerate(cols) if k.startswith("src_")), len(cols))  # where --parts ov puts them
         items = list(cols.items())
         write(dict(items[:at] + list(new.items()) + items[at:]), path)
-        print(f"{time.strftime('%H:%M:%S')} ov_neurons/sources L{l}: driven_qk", flush=True)
+        print(f"{time.strftime('%H:%M:%S')} ov_neurons/sources L{l}: read through", flush=True)
 
 
 def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
@@ -449,6 +480,254 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         for site in acc.sum:
             acc.sum[site].pop(l, None)
         print(f"{time.strftime('%H:%M:%S')} ov_neurons/firings L{l} in {time.perf_counter() - t0:.0f}s", flush=True)
+
+
+class Together:
+    """Several accumulators on one forward pass (``over_docs``)."""
+
+    def __init__(self, *accs):
+        self.accs = accs
+
+    def hooks(self, stack) -> list:
+        return [h for a in self.accs for h in a.hooks(stack)]
+
+    def begin(self, a: int, b: int) -> None:
+        for x in self.accs:
+            x.begin(a, b)
+
+    def flush(self) -> None:
+        for x in self.accs:
+            x.flush()
+
+
+class KQMatcher:
+    """At each K and Q neuron pole's top firings, the other side of its strongest pairing in the attention (the module
+    docstring's ``match_*``), over a forward pass (``over_docs``): the q/k norms' outputs of each layer, the attention
+    rebuilt from them exactly (``kq_neurons``: no RoPE), each firing's terms taken a document at a time, and the unit on
+    the other side that carries most of the matched term (``match_partner``, its share ``match_partner_share``)."""
+
+    def __init__(self, layers: list[int], tops: dict, docs: list[torch.Tensor], dev):
+        """``tops[site, layer]``: the acts table's ``top_doc``, ``top_pos``, ``top_val`` ``[rows, TOP]``."""
+        self.layers, self.docs, self.dev = layers, docs, torch.device(dev)
+        self.plan, self.out = {}, {}
+        for (site, l), (doc, pos, val) in tops.items():
+            row, k = (val > 0).nonzero(as_tuple=True)
+            d = doc[row, k]
+            order = d.argsort(stable=True)
+            self.plan[site, l] = (d[order], pos[row, k][order], row[order], k[order])
+            self.out[site, l] = {"pos": torch.full(val.shape, -1, dtype=torch.int32),
+                                 "head": torch.full(val.shape, -1, dtype=torch.int16),
+                                 "partner": torch.full(val.shape, -1, dtype=torch.int16),
+                                 "partner_share": torch.full(val.shape, float("nan")),
+                                 "share": torch.full(val.shape, float("nan")),
+                                 "self": torch.full(val.shape, float("nan"))}
+        self.basis = {l: kq_neurons.basis(MODEL, l, dev) for l in layers}
+        self.M = {l: kq_neurons.pairs(MODEL, l, dev)[0].float() for l in layers}  # [H, i, j]
+        self.cap, self.a = {}, 0
+
+    def hooks(self, stack) -> list:
+        from neuron_lens.rules import attention
+        hs = []
+        for l in self.layers:
+            at = attention(stack.layers[l])
+            self.scale = at.scaling
+            for side, norm in (("q", at.q_norm), ("k", at.k_norm)):
+                hs.append(norm.register_forward_hook(
+                    lambda m, x, out, l=l, side=side, hd=at.head_dim: self.cap.__setitem__(
+                        (side, l), out.reshape(*out.shape[:2], -1, hd).float())))
+        return hs
+
+    def begin(self, a: int, b: int) -> None:
+        self.a, self.b, self.cap = a, b, {}
+
+    def flush(self) -> None:
+        lens = torch.tensor([len(self.docs[d]) for d in range(self.a, self.b)], device=self.dev)
+        for l in self.layers:
+            b, B = self.basis[l], self.b - self.a
+            k, q = self.cap["k", l][:B], self.cap["q", l][:B]
+            K, Q = kq_neurons.activations(b, k, q)
+            lam, kap = kq_neurons.cross(b, k, q, self.scale)
+            self.match(l, lens, k, q, K.view(k.shape), Q.view(q.shape), lam, kap)
+
+    def match(self, l: int, lens: torch.Tensor, k, q, K, Q, lam, kap) -> None:
+        """The batch's firings of layer ``l``, its documents at once (padded at the end to ``T``; ``lens`` ``[B]``): keys
+        ``k`` ``[B, T, G, hd]`` and queries ``q`` ``[B, T, H, hd]`` after their norms, ``K`` ``[B, T, G, hd]``, ``Q``
+        ``[B, T, H, hd]``, and the cross reads ``λ``, ``κ`` ``[B, T, H, hd]`` (``kq_neurons.cross``)."""
+        B, n, G, hd = K.shape
+        H = Q.shape[2]
+        rep = H // G
+        logit = self.scale * torch.einsum("bthd,bshd->bhts", q, k.repeat_interleave(rep, 2))
+        causal = torch.ones(n, n, dtype=torch.bool, device=K.device).tril()
+        p = logit.masked_fill(~causal, -torch.inf).softmax(-1)  # [B, H, t, s]: the attention, exactly (no RoPE)
+        del logit
+        steps = torch.arange(1, n + 1, device=K.device)[None, :, None, None]
+        Kbar, kapbar = K.cumsum(1) / steps, kap.cumsum(1) / steps  # running means over the keys s ≤ t
+        M = self.M[l]
+        ar = torch.arange(n, device=K.device)
+        share_of = lambda x, den: torch.where(den > 0, x / den, float("nan"))  # noqa: E731
+        for site in "kq":
+            doc, pos, row, rank = self.plan[site, l]
+            lo, hi = int(torch.searchsorted(doc, self.a)), int(torch.searchsorted(doc, self.b))
+            if lo == hi:
+                continue
+            bi = (doc[lo:hi] - self.a).to(K.device).long()
+            t, r, rk = pos[lo:hi].to(K.device).long(), row[lo:hi].long(), rank[lo:hi].long()
+            f = (G if site == "k" else H) * hd
+            unit = (r % f).to(K.device)
+            h, c = unit // hd, unit % hd
+            if site == "q":  # Q neuron (h, c) at query t: terms over earlier keys s (past the first and short of t)
+                g = h // rep
+                terms = p[bi, h, t] * Q[bi, t, h, c][:, None] * (kap[bi, :, h, c] - kapbar[bi, t, h, c][:, None])  # [F, s]
+                terms = terms.masked_fill((ar[None] > t[:, None]) | (ar[None] == 0), 0.0)
+                den = terms.clamp_min(0).sum(1)
+                own = terms.gather(1, t[:, None])[:, 0]
+                best, s = terms.masked_fill((ar[None] >= t[:, None]) | (ar[None] == 0), -torch.inf).max(1)
+                ok = best > -torch.inf
+                mpos, mhead = torch.where(ok, s, -1), torch.full_like(s, -1)
+                share = torch.where(ok, share_of(best, den), float("nan"))
+                # the matched term Q_c(t) Σ_j M_cj (K_j(s) − K̄_j(t)), split over the key-value head's K neurons j
+                parts = Q[bi, t, h, c][:, None] * M[h, c] * (K[bi, s, g] - Kbar[bi, t, g])  # [F, hd]
+                pv, pj = parts.max(1)
+                partner = torch.where(ok, g * hd + pj, -1)
+                partner_share = share_of(pv, parts.sum(1).where(ok, torch.zeros_like(pv)))
+            else:  # K neuron (h = its key-value head, c) at key s = t: terms over later queries t' and the heads reading it
+                hs = h[:, None] * rep + torch.arange(rep, device=K.device)  # [F, rep]
+                g, b2 = h, bi[:, None]
+                Pk = p[b2, hs, :, t[:, None]]  # [F, rep, t']: each head's attention from every query to this key
+                Lc = lam[b2, :, hs, c[:, None]]  # [F, rep, t']
+                Kdiff = K[bi, t, g, c][:, None] - Kbar[bi, :, g, c]  # [F, t']
+                later = (ar <= t[:, None]) | (ar >= lens[bi][:, None])  # later queries in the document
+                terms = (Pk * Lc * Kdiff[:, None]).masked_fill(later[:, None], -torch.inf)
+                best, at_ = terms.flatten(1).max(1)
+                hi_, tq = at_ // n, at_ % n
+                hq = hs.gather(1, hi_[:, None])[:, 0]
+                full = p[bi, hq, tq] * lam[bi, tq, hq, c][:, None] * (K[bi, :, g, c] - Kbar[bi, tq, g, c][:, None])  # [F, s']
+                full = full.masked_fill((ar[None] > tq[:, None]) | (ar[None] == 0), 0.0)
+                ok = best > -torch.inf  # a key at its document's end has no later query
+                share = torch.where(ok, share_of(best, full.clamp_min(0).sum(1)), float("nan"))
+                mpos, mhead = torch.where(ok, tq, -1), torch.where(ok, hq, -1)
+                # λ_c(t') = Σ_i M_ic Q_i(t') + β_c: the matched term split over the query head's Q neurons i (β unsplit)
+                parts = M[hq, :, c] * Q[bi, tq, hq] * Kdiff.gather(1, tq[:, None])  # [F, hd]
+                pv, pi = parts.max(1)
+                partner = torch.where(ok, hq * hd + pi, -1)
+                partner_share = torch.where(ok, share_of(pv, (lam[bi, tq, hq, c] * Kdiff.gather(1, tq[:, None])[:, 0])), float("nan"))
+                # the own position: key s's term in the work of the query at s, in the head where it is largest
+                pq_ = p[b2, hs, t[:, None], t[:, None]] * lam[b2, t[:, None], hs, c[:, None]] * Kdiff.gather(1, t[:, None])  # [F, rep]
+                own, oi = pq_.max(1)
+                ho = hs.gather(1, oi[:, None])[:, 0]
+                fo = p[bi, ho, t] * lam[bi, t, ho, c][:, None] * (K[bi, :, g, c] - Kbar[bi, t, g, c][:, None])
+                den = fo.masked_fill((ar[None] > t[:, None]) | (ar[None] == 0), 0.0).clamp_min(0).sum(1)
+            o = self.out[site, l]
+            o["pos"][r, rk] = mpos.int().cpu()
+            o["head"][r, rk] = mhead.to(torch.int16).cpu()
+            o["partner"][r, rk] = partner.to(torch.int16).cpu()
+            o["partner_share"][r, rk] = partner_share.float().cpu()
+            o["share"][r, rk] = share.float().cpu()
+            o["self"][r, rk] = share_of(own.clamp_min(0), den).float().cpu()
+
+    def columns(self, site: str, l: int, top_doc: torch.Tensor, top_pos: torch.Tensor) -> dict:
+        """``match_pos``, ``match_head`` (a K neuron's), ``match_share``, ``match_partner``, ``match_partner_share``,
+        ``self_share``, ``match_tokens``, ``match_contexts``."""
+        o = self.out[site, l]
+        cols = {"match_pos": fixed(o["pos"])}
+        if site == "k":
+            cols["match_head"] = fixed(o["head"])
+        cols["match_share"] = fixed(o["share"])
+        cols["match_partner"] = fixed(o["partner"])
+        cols["match_partner_share"] = fixed(o["partner_share"])
+        cols["self_share"] = pa.array(o["self"].nanmean(1).numpy())
+        tok = tokenizer()
+        dec = functools.cache(lambda i: tok.decode([i]))
+        doc, pos, mp = top_doc.tolist(), top_pos.tolist(), o["pos"].tolist()
+        cols["match_tokens"] = pa.array([" | ".join(f"{dec(x)!r}×{c}" for x, c in Counter(
+            int(self.docs[d][s_]) for d, s_ in zip(dr, sr) if s_ >= 0).most_common(5)) for dr, sr in zip(doc, mp)])
+        cols["match_contexts"] = pa.array([" ‖ ".join(context(tok, self.docs[d], p_, s_ if s_ >= 0 else None)
+                                                      for d, p_, s_ in zip(dr[:N_CONTEXTS], pr[:N_CONTEXTS], sr[:N_CONTEXTS])
+                                                      if 0 <= d < len(self.docs))
+                                           for dr, pr, sr in zip(doc, pos, mp)])
+        return cols
+
+    def summary(self, l: int) -> dict:
+        """Per site: how many matches, the share 1-3 away (``near``), the mean share and the mean ``self_share``."""
+        out = {}
+        for site in "kq":
+            o = self.out[site, l]
+            doc, pos, row, rank = self.plan[site, l]
+            m = o["pos"][row.long(), rank.long()].long()
+            ok = m >= 0
+            gap = (m - pos.long()).abs()[ok]
+            out[site] = {"n": int(ok.sum()),
+                         "near": float((gap <= 3).double().mean()) if ok.any() else None,
+                         "share": float(o["share"][row.long(), rank.long()][ok].nanmean()) if ok.any() else None,
+                         "self": float(o["self"][row.long(), rank.long()].nanmean())}
+        return out
+
+
+def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
+    """``k_neurons/`` and ``q_neurons/``' ``firings`` (the residual at each pole's top firings, read) and ``sources``
+    (each firing's match, ``KQMatcher``), for ``--parts kq``."""
+    if args.device == "cuda":
+        torch.set_float32_matmul_precision("high")
+    tops, accs = {}, {}
+    for site in "kq":
+        plan, rows = {}, {}
+        for l in layers:
+            t = pq.read_table(neuron_table("acts", l, site=site), columns=["top_doc", "top_pos", "top_val"])
+            doc, pos, val = column(t, "top_doc").long(), column(t, "top_pos").long(), column(t, "top_val")
+            tops[site, l] = (doc, pos, val)
+            d, p, r = firing_plan(doc, pos, val)
+            plan[l], rows[l] = (d, p, torch.full_like(p, -1), r), len(val)
+        accs[site] = (plan, rows)
+    stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
+    means = {site: HeadAccumulator(*accs[site], stack.config.hidden_size, args.device, centred=arch.centred(MODEL),
+                                   sites=("before", "pred")) for site in "kq"}
+    matcher = KQMatcher(layers, tops, docs, args.device)
+    over_docs(stack, Together(means["k"], means["q"], matcher), docs, args, "K and Q neuron firings and matches")
+    src = KQSources(stack, args.device, sum(len(d) for d in docs), layers)
+    t0 = time.perf_counter()
+    src.run(docs, args.source_batch)
+    print(f"{time.strftime('%H:%M:%S')} K and Q neurons: {int(src.count.sum())} firings' sources in "
+          f"{time.perf_counter() - t0:.0f}s", flush=True)
+    remove_fp32(stack)
+    del stack
+    src.stack = src.flow = None
+    summary = {l: matcher.summary(l) | {"sources": v} for l, v in src.summary().items() if l in layers}
+    for l, v in summary.items():
+        print(f"L{l}: {v}", flush=True)
+    print("largest error:", max(v["sources"]["x"]["err"] for v in summary.values()), flush=True)
+    if args.docs is not None:
+        for l in layers:
+            for site in "kq":
+                t = src.table(l, site)
+                n = t["n_contexts"].to_numpy()
+                r = int(n.argmax())
+                print(f"L{l} {site}: {int((n > 0).sum())} poles split; row {r} ({int(n[r])} firings): feeds "
+                      f"{list(zip(t['feeds_ov_neuron'][r].as_py()[:4], t['feeds_ov_pole'][r].as_py()[:4], [round(x, 3) for x in t['feeds_ov_share'][r].as_py()[:4]]))}, "
+                      f"driven_mlp {list(zip(t['driven_mlp_layer'][r].as_py()[:3], t['driven_mlp_neuron'][r].as_py()[:3], [round(x, 3) for x in t['driven_mlp_share'][r].as_py()[:3]]))}")
+        return
+    rd = readout(args.device)
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    for site in "kq":
+        acc = means[site]
+        for l in layers:
+            cnt = acc.count[l].cpu()
+            fired = cnt > 0
+            m = {k: v[fired].to(args.device) for k, v in acc.means(l).items()}
+            f = kq_neurons.width(MODEL, site, l)
+            cols = neuron_keys(l, f, site=site)
+            cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
+            read_means(cols, "before", m["before"], fired, J_out[l - 1] if l > 0 else None,
+                       K_out[l - 1] if l > 0 else None, rd)
+            read_means(cols, "pred", m["pred"], fired, None, None, rd)
+            write(cols, neuron_table("firings", l, site=site))
+            doc, pos, _ = tops[site, l]
+            write(neuron_keys(l, f, site=site) | matcher.columns(site, l, doc, pos) | src.table(l, site),
+                  neuron_table("sources", l, site=site))
+            print(f"{time.strftime('%H:%M:%S')} {site}_neurons/firings and sources L{l}", flush=True)
+    p = SUMMARY / f"kq_sources_{STEM}.json"
+    prev = json.loads(p.read_text()) if p.exists() else {}
+    prev |= {str(k): v for k, v in summary.items()}
+    p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
 
 
 def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J, K, rd: tuple) -> None:
@@ -710,10 +989,8 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
     batches = list(range(0, len(docs), args.batch_docs))
     for i, a in enumerate(batches):
         b = min(a + args.batch_docs, len(docs))
-        T = max(len(d) for d in docs[a:b])
-        ids, mask = torch.zeros(b - a, T, dtype=torch.long), torch.zeros(b - a, T, dtype=torch.long)
-        for j, d in enumerate(docs[a:b]):
-            ids[j, :len(d)], mask[j, :len(d)] = d.long(), 1
+        ids, mask = corpus.batch(docs[a:b])
+        T = ids.shape[1]
         acc.begin(a, b, T)
         src.locate(a, b, T)
         with torch.inference_mode():
@@ -794,7 +1071,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="mlp,heads", help="mlp (MLP neurons' firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), ov (OV neurons' firings and sources), ov_qk (their sources' driven_qk alone, into the tables here), qk (QK neurons' firings and sources), experts (a sparse model's experts' firings and sources)")
+    ap.add_argument("--parts", default="mlp,heads", help="mlp (MLP neurons' firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), ov (OV neurons' firings and sources), ov_through (their sources' read-through columns alone, into the tables here), qk (QK neurons' firings and sources), kq (K and Q neurons' firings, matches, sources and feeds), experts (a sparse model's experts' firings and sources)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
@@ -843,10 +1120,12 @@ def main() -> None:
         expert_firings(args, docs)
     if "ov" in parts:
         ov_firings(args, [l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], docs)
-    if "ov_qk" in parts:
-        ov_qk(args, [l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], docs)
+    if "ov_through" in parts:
+        ov_through(args, [l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], docs)
     if "qk" in parts:
         qk_firings(args, [l for l in qk_neurons.layers(MODEL) if lo <= l <= hi], docs)
+    if "kq" in parts:
+        kq_firings(args, [l for l in kq_neurons.layers(MODEL) if lo <= l <= hi], docs)
     if args.docs is not None:
         print("smoke test done: no table written", flush=True)
 

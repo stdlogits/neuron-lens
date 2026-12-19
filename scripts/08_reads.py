@@ -64,6 +64,18 @@ and the MLP input it writes:
   ``k_tap``, ``q_tap``, that tap's share of the taps' summed size; ``cos_key_query``, the two rows' cosine in the metric
   (positive where a slot is read where it is written).
 
+**K neurons** and **Q neurons** (``k_neurons/reads/L<layer>.parquet``, ``q_neurons/reads/L<layer>.parquet``: a
+softmax attention's key and query channels in their fitted basis, ``neuron_lens.kq_neurons``), each one's row of the
+attention's input (``kq_neurons.read_rows``: its filter or pattern through the norm's gain and the projection), read as a
+QK neuron's side is:
+
+- ``read_R``, ``read_S``: the row on the pole's sign through the R-lens from layer ``L − 1``'s output (from L1) and the
+  S-lens there (L0: the embeddings): what puts a key there, or what a query there seeks (late in the model the R side
+  says what the position is about to say, as a head's ``qk_self_R`` does);
+- the fit's ``live``, ``stability``, ``kurtosis`` and ``skew`` (``k_neurons/basis``), a Q neuron its partner's
+  ``stability``; and a Q neuron's ``cos_partner``, its row's cosine with its partner's in the metric (positive where a
+  query seeks keys that read what it reads: the attention's like-matches-like).
+
 **Heads** (``heads/reads.parquet``; findings §10): a head reads token ``v`` as its S-lens
 footprint at layer ``L − 1``'s output (the centred embedding at L0) and writes into layer ``L``'s
 MLP input (``neuron_lens.heads``).
@@ -133,7 +145,7 @@ times the post-attention norm weight, its full layers read keys as values, its v
 weightless ``v_norm`` (its true derivative averaged over positions, from ``06_activations.py``, as
 for ``q_norm`` and ``k_norm``), and RoPE is per layer type.
 
-    python scripts/08_reads.py [--parts mlp,ov,qk,heads,experts] [--layers 0-35]
+    python scripts/08_reads.py [--parts mlp,ov,qk,k,q,heads,experts] [--layers 0-35]
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -145,7 +157,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, metric, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -153,6 +165,7 @@ from neuron_lens.catalog import (
     column,
     expert_keys,
     expert_table,
+    fixed,
     head_keys,
     head_table,
     kept,
@@ -395,6 +408,85 @@ def qk_reads(layers: list[int], dev) -> None:
         cols["cos_key_query"] = pa.array(torch.cat([cos, cos]).numpy())  # a pole negates both rows: one cosine
         write(cols, neuron_table("reads", layer, site="qk"))
         print(f"{time.strftime('%H:%M:%S')} QK neurons L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
+
+
+def kq_pair_lists(cols: dict, M: torch.Tensor, live_other: torch.Tensor, ids: torch.Tensor, side: str) -> None:
+    """A K or Q neuron pole's partners through ``M`` (``kq_neurons.pairs``): ``pairs_<other>_layer``, ``_neuron``,
+    ``_pole``, ``_val``, ``[TOP]``, the other side's poles that raise the logit with this one, strongest first, ``|M|``
+    each. ``M`` ``[n, n_other]`` (rows this side's neurons, zero across heads that don't meet), ``ids`` ``[n_other]``
+    the other side's neuron indices; a pole's partner has the sign of ``pole · M``."""
+    n = M.shape[0]
+    m = M.masked_fill(~live_other[None], 0.0)
+    v, j = m.abs().topk(min(TOP, m.shape[1]), dim=1)
+    sgn = torch.sign(m.gather(1, j))
+    out = {"layer": [], "neuron": [], "pole": [], "val": []}
+    for pole in (1, -1):
+        ok = v > 0
+        out["layer"].append(torch.where(ok, cols["layer"][0].as_py(), -1))
+        out["neuron"].append(torch.where(ok, ids[j], -1))
+        out["pole"].append(torch.where(ok, pole * sgn, 0))
+        out["val"].append(torch.where(ok, v, float("nan")))
+    pad = TOP - v.shape[1]
+    for k, x in out.items():
+        x = torch.cat(x)
+        if pad:
+            x = torch.nn.functional.pad(x, (0, pad), value=float("nan") if k == "val" else -1)
+        cols[f"pairs_{side}_{k}"] = fixed(x.float().cpu() if k == "val" else x.to(torch.int16).cpu())
+
+
+def kq_reads(layers: list[int], dev) -> None:
+    """The K and Q neurons' reads (``k_neurons/reads``, ``q_neurons/reads``, ``L<layer>.parquet``): each one's row on the
+    pole's sign at the attention's input (layer ``L − 1``'s output), as a QK neuron's side, with its basis's stats and
+    its partners through ``M`` (``kq_pair_lists``); a K neuron's ``beta``, its pull from the average query of the query
+    heads reading it (their mean ``β``, signed by the pole)."""
+    if torch.device(dev).type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    keep, unembed, gamma, _, emb = readout(dev)
+    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    signs = (1, -1)
+    for layer in layers:
+        t0 = time.perf_counter()
+        r = kq_neurons.read_rows(MODEL, layer, dev)
+        s2 = metric.s2(MODEL, "in", layer, dev)
+        geo = arch.layout(MODEL)[layer]
+        hd, rep = geo.head_dim, geo.q_heads // geo.kv_heads
+        M, beta = kq_neurons.pairs(MODEL, layer)  # [H, i, j], [H, j]
+        live = {x: kq_neurons.basis(MODEL, layer)[x]["live"] for x in "kq"}
+        # M as one block matrix, Q neurons by K neurons, zero where a query head doesn't read a key-value head
+        big = torch.zeros(geo.q_heads * hd, geo.kv_heads * hd)
+        for h in range(geo.q_heads):
+            g = h // rep
+            big[h * hd:(h + 1) * hd, g * hd:(g + 1) * hd] = M[h].float()
+        K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
+        G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
+        for side in "kq":
+            c = r[side]
+            f = c.shape[0]
+            cols = neuron_keys(layer, f, site=side)
+            dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]
+            if layer:
+                rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=signs, k=TOP,
+                                 kz=TOP, softcap=CAP, centre=CENTRE)
+                put_live(cols, "read_R", keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs), dead)
+                put_live(cols, "read_R_z", keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs), dead)
+            else:
+                empty(cols, "read_R", 2 * f)
+            cs = c @ K_in if K_in is not None else c
+            st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, TOP)
+            for kind, x in (("raw", "read_S"), ("z", "read_S_z")):
+                put_live(cols, x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]), dead)
+            bt = pq.read_table(kq_neurons.basis_path(MODEL, layer, side), columns=["live", "stability", "kurtosis", "skew"])
+            for k in ("live", "stability", "kurtosis", "skew"):
+                cols[k] = pa.concat_arrays([bt.column(k).combine_chunks()] * 2)
+            other = "q" if side == "k" else "k"
+            kq_pair_lists(cols, big.T if side == "k" else big, live[other].cpu(),
+                          torch.arange(big.shape[0] if side == "k" else big.shape[1]), other)
+            if side == "k":
+                b = beta.float().view(geo.kv_heads, rep, hd).mean(1).flatten()
+                cols["beta"] = pa.array(torch.cat([b, -b]).numpy())
+            write(cols, neuron_table("reads", layer, site=side))
+            print(f"{time.strftime('%H:%M:%S')} {side.upper()} neurons L{layer}: {2 * f} poles in "
+                  f"{time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool = True, dev=None) -> None:
@@ -749,9 +841,9 @@ def experts_reads(layers: list[int], dev) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="mlp,ov,qk,heads,experts",
+    ap.add_argument("--parts", default="mlp,ov,qk,k,q,heads,experts",
                     help="mlp: the MLP neurons; ov: a gated mixer's OV neurons; qk: a Gated DeltaNet's QK neurons; "
-                         "experts: a sparse model's")
+                         "k, q: a softmax attention's K and Q neurons (both, from either); experts: a sparse model's")
     ap.add_argument("--layers", default=None, help="MLP neuron and expert layers, a-b (default all)")
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
     args = ap.parse_args()
@@ -766,6 +858,8 @@ def main() -> None:
         ov_reads([l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], args.device)
     if "qk" in parts and qk_neurons.layers(MODEL):
         qk_reads([l for l in qk_neurons.layers(MODEL) if lo <= l <= hi], args.device)
+    if parts & {"k", "q"} and kq_neurons.layers(MODEL) and all(kq_neurons.basis_path(MODEL, kq_neurons.layers(MODEL)[0], x).exists() for x in "kq"):
+        kq_reads([l for l in kq_neurons.layers(MODEL) if lo <= l <= hi], args.device)
     if "heads" in parts:
         heads(args.device)
     if "experts" in parts and expert_table("acts").exists():

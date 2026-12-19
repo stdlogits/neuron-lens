@@ -1,0 +1,80 @@
+{
+ "4": {
+  "k": {
+   "firings": 130277,
+   "median_distance": 9.0,
+   "same": 0.02103978445926756,
+   "induction": 0.017739125094989906,
+   "previous": 0.22331647182541814,
+   "near": 0.35593389470129033,
+   "same_control": 0.009625643820474834,
+   "induction_control": 0.009617967868464887,
+   "previous_control": 0.013870445281976097,
+   "near_control": 0.0400147378278591
+  },
+  "q": {
+   "firings": 258926,
+   "median_distance": 22.0,
+   "same": 0.02264739732587689,
+   "induction": 0.01700485853100886,
+   "previous": 0.12709036558707892,
+   "near": 0.22892254929979994,
+   "same_control": 0.009597336690791963,
+   "induction_control": 0.00955871561758958,
+   "previous_control": 0.02478700478128886,
+   "near_control": 0.06091701876211736
+  }
+ },
+ "9": {
+  "k": {
+   "firings": 130154,
+   "median_distance": 10.0,
+   "same": 0.009604007560274751,
+   "induction": 0.028942637183643993,
+   "previous": 0.2070470365874272,
+   "near": 0.33696236765677584,
+   "same_control": 0.010326228928807413,
+   "induction_control": 0.009726938857046268,
+   "previous_control": 0.012969251809395024,
+   "near_control": 0.035680808887932756
+  },
+  "q": {
+   "firings": 259984,
+   "median_distance": 20.0,
+   "same": 0.011508400516954889,
+   "induction": 0.026313157732783556,
+   "previous": 0.12040740968674996,
+   "near": 0.21925195396639793,
+   "same_control": 0.009827527847867562,
+   "induction_control": 0.00948904547972183,
+   "previous_control": 0.02438226967813404,
+   "near_control": 0.06126915502492461
+  }
+ },
+ "14": {
+  "k": {
+   "firings": 130422,
+   "median_distance": 12.0,
+   "same": 0.015419177746085783,
+   "induction": 0.02194415052675162,
+   "previous": 0.1826609007682753,
+   "near": 0.3123246078115655,
+   "same_control": 0.009331247795617304,
+   "induction_control": 0.009660946772783733,
+   "previous_control": 0.012796920764901626,
+   "near_control": 0.03612887396298171
+  },
+  "q": {
+   "firings": 259277,
+   "median_distance": 33.0,
+   "same": 0.01584405867084238,
+   "induction": 0.01959294499704949,
+   "previous": 0.09909093363468414,
+   "near": 0.1816397135110326,
+   "same_control": 0.009511063457229142,
+   "induction_control": 0.00921022690018783,
+   "previous_control": 0.02445261245694759,
+   "near_control": 0.06156735846218523
+  }
+ }
+}

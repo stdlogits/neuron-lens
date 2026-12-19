@@ -302,7 +302,7 @@ class HeadAccumulator:
 
     def attn(self, l: int, out) -> None:
         bi, p, _, r = self.batch[l]
-        if not len(r):
+        if not len(r) or "attn" not in self.sites:
             return
         t = out[0] if isinstance(out, tuple) else out
         v = t[bi, p].float()
