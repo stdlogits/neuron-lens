@@ -437,19 +437,21 @@ def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push", mark: st
 
 
 def show(e: dict) -> None:
-    skip_prefix = ("top_", "src_pos", "src_share", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_", "v_out_", "q_out_", "k_out_",
-                   "o_in_", "r_in_", "o_out_", "r_out_", "o_driven_", "r_driven_", "mean_c")
+    skip_prefix = ("top_", "src_pos", "src_share", "match_pos", "match_head", "match_share", "match_partner",
+                   "pairs_", "feeds_", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_",
+                   "v_out_", "q_out_", "k_out_", "o_in_", "r_in_", "o_out_", "r_out_", "o_driven_", "r_driven_", "mean_c")
     for k, v in e.items():
         if k.endswith(("_ids", "_val")) or k.startswith(skip_prefix):
             continue
-        if k == "contexts" and "src_contexts" in e:  # an OV neuron's: the same contexts, the looked-at token marked
+        if k == "contexts" and ("src_contexts" in e or "match_contexts" in e):  # marked contexts supersede plain ones
             continue
-        if k in ("contexts", "src_contexts"):
+        if k in ("contexts", "src_contexts", "match_contexts"):
             for c in str(v).split(" ‖ "):
                 print(f"  {'context':14s} {c}")
         else:
             print(f"  {k:14s} {v:.4g}" if isinstance(v, float) else f"  {k:14s} {v}")
-    for side, value, name in (("in", "push", "in edges"), ("out", "push", "out edges"),
+    for side, value, name in (("pairs", "val", "pairs"), ("feeds", "share", "feeds"),
+                              ("in", "push", "in edges"), ("out", "push", "out edges"),
                               ("v_in", "push", "v in edges"), ("q_in", "push", "q in edges"), ("k_in", "push", "k in edges"),
                               ("o_in", "push", "o in edges"), ("r_in", "push", "r in edges"),
                               ("driven", "share", "driven by"), ("o_driven", "share", "o driven by"),
@@ -479,7 +481,7 @@ def main() -> None:
     ap.add_argument("--column", default="write_R_str")
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="mlp: MLP neurons; ov: a gated mixer's OV neurons; "
-                    "qk: a DeltaNet's QK neurons")
+                    "qk: a DeltaNet's QK neurons; k, q: a softmax attention's K or Q neurons")
     args = ap.parse_args()
     unit = UNIT[args.site]
     from neuron_lens import arch

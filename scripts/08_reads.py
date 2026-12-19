@@ -72,9 +72,10 @@ QK neuron's side is:
 - ``read_R``, ``read_S``: the row on the pole's sign through the R-lens from layer ``L − 1``'s output (from L1) and the
   S-lens there (L0: the embeddings): what puts a key there, or what a query there seeks (late in the model the R side
   says what the position is about to say, as a head's ``qk_self_R`` does);
-- the fit's ``live``, ``stability``, ``kurtosis`` and ``skew`` (``k_neurons/basis``), a Q neuron its partner's
-  ``stability``; and a Q neuron's ``cos_partner``, its row's cosine with its partner's in the metric (positive where a
-  query seeks keys that read what it reads: the attention's like-matches-like).
+- the fit's ``live``, ``stability``, ``kurtosis`` and ``skew`` (``skew`` signed by the pole), its strongest partners
+  through ``M = scale · Bᵀ A`` (``pairs_q_*`` for K neurons, ``pairs_k_*`` for Q neurons: ``_layer``, ``_neuron``,
+  ``_pole`` as ``int8`` padded with 0, ``_val``), and a K neuron's ``beta``, its pull from the average query of the
+  heads reading it (signed by the pole).
 
 **Heads** (``heads/reads.parquet``; findings §10): a head reads token ``v`` as its S-lens
 footprint at layer ``L − 1``'s output (the centred embedding at L0) and writes into layer ``L``'s
@@ -172,6 +173,7 @@ from neuron_lens.catalog import (
     lobe_signs,
     neuron_keys,
     neuron_table,
+    neuron_type,
     put,
     write,
     write_heads,
@@ -410,28 +412,32 @@ def qk_reads(layers: list[int], dev) -> None:
         print(f"{time.strftime('%H:%M:%S')} QK neurons L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
-def kq_pair_lists(cols: dict, M: torch.Tensor, live_other: torch.Tensor, ids: torch.Tensor, side: str) -> None:
+def kq_pair_lists(cols: dict, M: torch.Tensor, live_self: torch.Tensor, live_other: torch.Tensor,
+                  ids: torch.Tensor, side: str) -> None:
     """A K or Q neuron pole's partners through ``M`` (``kq_neurons.pairs``): ``pairs_<other>_layer``, ``_neuron``,
     ``_pole``, ``_val``, ``[TOP]``, the other side's poles that raise the logit with this one, strongest first, ``|M|``
     each. ``M`` ``[n, n_other]`` (rows this side's neurons, zero across heads that don't meet), ``ids`` ``[n_other]``
-    the other side's neuron indices; a pole's partner has the sign of ``pole · M``."""
-    n = M.shape[0]
-    m = M.masked_fill(~live_other[None], 0.0)
+    the other side's neuron indices; a pole's partner has the sign of ``pole · M`` (``int8``, 0 where none)."""
+    m = M.masked_fill(~live_other[None] | ~live_self[:, None], 0.0)
     v, j = m.abs().topk(min(TOP, m.shape[1]), dim=1)
     sgn = torch.sign(m.gather(1, j))
+    layer_id = cols["layer"][0].as_py()
     out = {"layer": [], "neuron": [], "pole": [], "val": []}
     for pole in (1, -1):
         ok = v > 0
-        out["layer"].append(torch.where(ok, cols["layer"][0].as_py(), -1))
+        out["layer"].append(torch.where(ok, layer_id, -1))
         out["neuron"].append(torch.where(ok, ids[j], -1))
-        out["pole"].append(torch.where(ok, pole * sgn, 0))
+        out["pole"].append(torch.where(ok, (pole * sgn).to(torch.int8), torch.zeros((), dtype=torch.int8)))
         out["val"].append(torch.where(ok, v, float("nan")))
     pad = TOP - v.shape[1]
+    nt = torch.int16 if neuron_type(M.shape[1]) == pa.int16() else torch.int32
+    dtypes = {"layer": torch.int16, "neuron": nt, "pole": torch.int8, "val": torch.float32}
+    pads = {"layer": -1, "neuron": -1, "pole": 0, "val": float("nan")}
     for k, x in out.items():
-        x = torch.cat(x)
+        x = torch.cat(x).to(dtypes[k])
         if pad:
-            x = torch.nn.functional.pad(x, (0, pad), value=float("nan") if k == "val" else -1)
-        cols[f"pairs_{side}_{k}"] = fixed(x.float().cpu() if k == "val" else x.to(torch.int16).cpu())
+            x = torch.nn.functional.pad(x, (0, pad), value=pads[k])
+        cols[f"pairs_{side}_{k}"] = fixed(x.cpu())
 
 
 def kq_reads(layers: list[int], dev) -> None:
@@ -445,7 +451,6 @@ def kq_reads(layers: list[int], dev) -> None:
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     signs = (1, -1)
     for layer in layers:
-        t0 = time.perf_counter()
         r = kq_neurons.read_rows(MODEL, layer, dev)
         s2 = metric.s2(MODEL, "in", layer, dev)
         geo = arch.layout(MODEL)[layer]
@@ -457,15 +462,17 @@ def kq_reads(layers: list[int], dev) -> None:
         for h in range(geo.q_heads):
             g = h // rep
             big[h * hd:(h + 1) * hd, g * hd:(g + 1) * hd] = M[h].float()
+        J_in = J_out[layer - 1].to(dev) if layer else None
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
-        G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
+        G = metric.read_metric(MODEL, J_in, s2) if layer else None
         for side in "kq":
+            t0 = time.perf_counter()
             c = r[side]
             f = c.shape[0]
             cols = neuron_keys(layer, f, site=side)
             dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]
             if layer:
-                rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=signs, k=TOP,
+                rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_in, signs=signs, k=TOP,
                                  kz=TOP, softcap=CAP, centre=CENTRE)
                 put_live(cols, "read_R", keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs), dead)
                 put_live(cols, "read_R_z", keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs), dead)
@@ -476,10 +483,12 @@ def kq_reads(layers: list[int], dev) -> None:
             for kind, x in (("raw", "read_S"), ("z", "read_S_z")):
                 put_live(cols, x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]), dead)
             bt = pq.read_table(kq_neurons.basis_path(MODEL, layer, side), columns=["live", "stability", "kurtosis", "skew"])
-            for k in ("live", "stability", "kurtosis", "skew"):
+            for k in ("live", "stability", "kurtosis"):
                 cols[k] = pa.concat_arrays([bt.column(k).combine_chunks()] * 2)
+            sk = torch.from_numpy(bt.column("skew").to_numpy().copy())
+            cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
             other = "q" if side == "k" else "k"
-            kq_pair_lists(cols, big.T if side == "k" else big, live[other].cpu(),
+            kq_pair_lists(cols, big.T if side == "k" else big, live[side].cpu(), live[other].cpu(),
                           torch.arange(big.shape[0] if side == "k" else big.shape[1]), other)
             if side == "k":
                 b = beta.float().view(geo.kv_heads, rep, hd).mean(1).flatten()
@@ -858,7 +867,7 @@ def main() -> None:
         ov_reads([l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], args.device)
     if "qk" in parts and qk_neurons.layers(MODEL):
         qk_reads([l for l in qk_neurons.layers(MODEL) if lo <= l <= hi], args.device)
-    if parts & {"k", "q"} and kq_neurons.layers(MODEL) and all(kq_neurons.basis_path(MODEL, kq_neurons.layers(MODEL)[0], x).exists() for x in "kq"):
+    if parts & {"k", "q"} and kq_neurons.built(MODEL):
         kq_reads([l for l in kq_neurons.layers(MODEL) if lo <= l <= hi], args.device)
     if "heads" in parts:
         heads(args.device)

@@ -202,6 +202,7 @@ class Collector:
              "q": lambda: kq_neurons.width(MODEL, "q")}[site]()
         layers = list(range(L)) if layers is None else layers
         self.nl, self.heads, self.site = {l: i for i, l in enumerate(layers)}, heads, site  # a layer's row in the neuron buffers
+        self.has_gate = site not in ("k", "q")
         sparse = [lay.mlp.experts for lay in model.layers if experts.sparse(lay)] if site == "mlp" else []
         self.E, self.I = (sparse[0].num_experts, sparse[0].intermediate_dim) if sparse else (0, 0)
         kvh, hd = arch.padded(MODEL)  # per-layer statistics sit in the leading block of these
@@ -223,7 +224,7 @@ class Collector:
         self.top = {"val": torch.full((nl, P, k, f), -torch.inf, device=device),
                     "doc": torch.zeros((nl, P, k, f), dtype=torch.int32, device=device),
                     "pos": torch.zeros((nl, P, k, f), dtype=torch.int16, device=device),
-                    "gate": torch.zeros((nl, P, k, f), dtype=torch.float16, device=device),
+                    **({"gate": torch.zeros((nl, P, k, f), dtype=torch.float16, device=device)} if self.has_gate else {}),
                     "h_val": torch.full((L, H, k), -torch.inf, device=device),
                     "h_doc": torch.zeros((L, H, k), dtype=torch.int32, device=device),
                     "h_pos": torch.zeros((L, H, k), dtype=torch.int16, device=device),
@@ -297,20 +298,22 @@ class Collector:
             cand = torch.cat([ft[li, p], ids], dim=1)
             fv[li, p], ft[li, p] = v, cand.gather(1, i)
 
-    def _merge_now(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor,
+    def _merge_now(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor | None,
                    doc: torch.Tensor) -> None:
-        """Merge buffered extremes ``ext`` ``[B, f]``, ``pos`` ``[B, f]``, ``gate_at`` ``[B, f]`` and ``doc`` ``[B]``
+        """Merge buffered extremes ``ext`` ``[B, f]``, ``pos`` ``[B, f]``, ``gate_at`` ``[B, f]`` (or None) and ``doc`` ``[B]``
         into ``self.top`` for ``(li, p)``."""
         cols = (ext.amax(0) > self.top["val"][li, p, -1]).nonzero().squeeze(1)
         if not len(cols):
             return
         v, i = torch.cat([self.top["val"][li, p][:, cols], ext[:, cols]]).topk(TOP, dim=0)
         self.top["val"][li, p][:, cols] = v
-        new = {"gate": gate_at[:, cols].half(), "doc": doc[:, None].expand(-1, len(cols)), "pos": pos[:, cols].to(torch.int16)}
+        new = {"doc": doc[:, None].expand(-1, len(cols)), "pos": pos[:, cols].to(torch.int16)}
+        if gate_at is not None:
+            new["gate"] = gate_at[:, cols].half()
         for k, x in new.items():
             self.top[k][li, p][:, cols] = torch.cat([self.top[k][li, p][:, cols], x]).gather(0, i)
 
-    def queue_top(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor) -> None:
+    def queue_top(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor | None) -> None:
         """Buffer a batch's extremes and merge every ``MERGE_EVERY`` batches to amortize ``.nonzero()`` syncs."""
         buf = self.pending_top.setdefault((li, p), [])
         buf.append((ext, pos, gate_at, self.ctx["doc"]))
@@ -325,7 +328,7 @@ class Collector:
                 continue
             ext = torch.cat([x[0] for x in buf], 0)
             pos = torch.cat([x[1] for x in buf], 0)
-            gate_at = torch.cat([x[2] for x in buf], 0)
+            gate_at = None if buf[0][2] is None else torch.cat([x[2] for x in buf], 0)
             doc = torch.cat([x[3] for x in buf], 0)
             buf.clear()
             self._merge_now(k[0], k[1], ext, pos, gate_at, doc)
@@ -351,7 +354,7 @@ class Collector:
                 self.seg["sum"][li] += xc.sum(0)
                 self.seg["sumsq"][li] += xc.pow(2).sum(0)
             self.count(self.seg["count"][li], xb)
-        gate = self.stash.pop(("gate", l))  # [B, T, f]: the gate's pre-activation (GPT-NeoX: dense_h_to_4h's output)
+        gate = self.stash.pop(("gate", l)) if self.has_gate else None  # [B, T, f]: the gate's pre-activation
         nm = ~m[..., None]
         for p, sign in enumerate(self.signs):
             if sign > 0:
@@ -359,7 +362,7 @@ class Collector:
             else:
                 ext, pos = a.masked_fill(nm, torch.inf).min(1)
                 ext = -ext
-            gate_at = gate.gather(1, pos[:, None, :]).squeeze(1)
+            gate_at = gate.gather(1, pos[:, None, :]).squeeze(1) if gate is not None else None
             self.queue_top(li, p, ext.float(), pos, gate_at)
 
     def sparse(self, l: int, r: experts.Routed) -> None:
@@ -675,16 +678,21 @@ class Collector:
 
     def kq_hook(self, l: int, layer):
         """The K or Q neurons' activations from the key or query norm's output, each side in its own basis
-        (``kq_neurons.basis``), a layer narrower than the grid padded with zeros; no gate (the stash holds zeros)."""
+        (``kq_neurons.basis``), a layer narrower than the grid padded with zeros (no gate)."""
         at = attention(layer)
         b = kq_neurons.basis(MODEL, l, self.dev)[self.site]
+        Wt = b["W"].mT.contiguous()  # [H, hd, hd]
+        bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)  # [1, 1, H*hd]
+        nh, hd = Wt.shape[0], at.head_dim
         pad = self.f - kq_neurons.width(MODEL, self.site, l)
 
         def run(m, x, out):
-            y = out.reshape(*out.shape[:2], -1, at.head_dim)
-            a = torch.einsum("bthd,hcd->bthc", y.float() - b["mu"], b["W"]).flatten(2)
+            if self.mode not in ("main", "first"):
+                return
+            B, T = out.shape[:2]
+            yf = out.reshape(B * T, nh, hd).float().transpose(0, 1)  # [H, B*T, hd]
+            a = torch.bmm(yf, Wt).transpose(0, 1).reshape(B, T, nh * hd) + bias
             a = torch.nn.functional.pad(a, (0, pad)) if pad else a
-            self.stash["gate", l] = torch.zeros_like(a, dtype=torch.float16)
             self.neuron(l, a)
         return (at.k_norm if self.site == "k" else at.q_norm).register_forward_hook(run)
 
@@ -1066,7 +1074,8 @@ def _neuron_layer(li: int) -> None:
          "qk": lambda: 2 * qk_neurons.width(MODEL, layer), "k": lambda: kq_neurons.width(MODEL, "k", layer),
          "q": lambda: kq_neurons.width(MODEL, "q", layer)}[site]()
     own = torch.arange(f) if site != "qk" else torch.cat([torch.arange(f // 2), fb // 2 + torch.arange(f // 2)])
-    top = {k: saved["state"]["top"][k][li][..., own] for k in ("val", "doc", "pos", "gate")}
+    top_keys = ("val", "doc", "pos", "gate") if "gate" in saved["state"]["top"] else ("val", "doc", "pos")
+    top = {k: saved["state"]["top"][k][li][..., own] for k in top_keys}
     t0 = time.perf_counter()
     E_s = past(st["count"][:, li][..., own].double())  # [S, 2, len(EDGES), f]
     E = E_s.sum(0)

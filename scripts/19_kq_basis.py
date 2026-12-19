@@ -31,6 +31,8 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
     dtype, CPU), at positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
     layers = kq_neurons.layers(MODEL)
     docs = documents()[::stride]
+    if str(device).startswith("cuda"):
+        torch.set_float32_matmul_precision("high")
     lm, stack = arch.load_model(MODEL, device, eager=False)
     out, parity, hooks = {(side, l): [] for side in sides for l in layers}, [], []
     for l in layers:
@@ -57,12 +59,15 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
             except Stop:
                 pass
         real = mask[:, 1:].bool()
+        real_dev = real.to(device)
         for key in out:
-            out[key][-1] = out[key][-1].cpu()[real]
+            out[key][-1] = out[key][-1][real_dev].cpu()
         parity.append((torch.arange(a, a + len(batch)) % 2)[:, None].expand(-1, T - 1)[real])
     for h in hooks:
         h.remove()
     del lm, stack
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     print(f"{time.strftime('%H:%M:%S')} {' and '.join(sides)} of {len(docs)} documents, {sum(len(p) for p in parity)} "
           f"positions, in {time.perf_counter() - t0:.0f}s", flush=True)
     return {key: torch.cat(v) for key, v in out.items()}, torch.cat(parity)
@@ -72,7 +77,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stride", type=int, default=32, help="fit on every stride-th activation document")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
-    ap.add_argument("--batch-docs", type=int, default=32)
+    default_batch = 64 if (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory >= 48 * 2**30) else 32
+    ap.add_argument("--batch-docs", type=int, default=default_batch)
     ap.add_argument("--sides", default="k,q", help="k (keys), q (queries) or both")
     args = ap.parse_args()
     sides = args.sides.split(",")
@@ -81,24 +87,21 @@ def main() -> None:
     old = json.loads(p.read_text()) if p.exists() else {}
     summary = {side: old.get(side, {}) for side in kq_neurons.SIDES}
     for (side, l), X in X_all.items():
-        heads, rows = [], []
-        for g in range(X.shape[1]):
-            t0 = time.perf_counter()
-            x = X[:, g].float().contiguous()
-            whole = kq_neurons.fit(x, seed=0, dev=args.device)
-            halves = [kq_neurons.fit(x[parity == p], seed=1 + p, dev=args.device) for p in (0, 1)]
-            b = kq_neurons.finish(x, whole, halves)
-            heads.append(b)
+        t0 = time.perf_counter()
+        heads = kq_neurons.fit_heads(X, parity, dev=args.device)
+        rows = []
+        for g, b in enumerate(heads):
             live = b["live"]
             st, ku, sk = b["stability"][live], b["kurtosis"][live], b["skew"][live]
-            rows.append({"head": g, "rank": b["rank"], "iters": [whole["iters"]] + [h["iters"] for h in halves],
+            rows.append({"head": g, "rank": b["rank"], "iters": b["iters"],
                          "kurtosis": ku.median().item(), "skew": sk.median().item(),
                          "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
                          "kurtosis_past_1": (ku > 1).double().mean().item()})
             r = rows[-1]
             print(f"{time.strftime('%H:%M:%S')} L{l} {'KV' if side == 'k' else 'Q'}{g}: rank {r['rank']}, iterations {r['iters']}, median kurtosis "
                   f"{r['kurtosis']:.2f}, skew {r['skew']:.2f}, stability {r['stability']:.2f} "
-                  f"({r['stable']:.0%} past 0.7) in {time.perf_counter() - t0:.0f}s", flush=True)
+                  f"({r['stable']:.0%} past 0.7)", flush=True)
+        print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
         kq_neurons.write_basis(MODEL, l, heads, side)
         summary[side][str(l)] = rows
     SUMMARY.mkdir(parents=True, exist_ok=True)

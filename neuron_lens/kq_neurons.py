@@ -97,17 +97,17 @@ def head_channel(model_id: str, layer: int, side: str) -> tuple[torch.Tensor, to
 
 
 def moments(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per column of ``y`` ``[N, D]``: excess kurtosis and skew, in fp64."""
-    y = y.double()
+    """Per column of ``y`` ``[N, D]``: excess kurtosis and skew, in fp64 (on ``y``'s device if CUDA, else CPU)."""
+    y = y.double() if y.device.type in ("cuda", "cpu") else y.cpu().double()
     yc = y - y.mean(0)
     v = yc.pow(2).mean(0).clamp_min(1e-30)
-    return yc.pow(4).mean(0) / v.pow(2) - 3, yc.pow(3).mean(0) / v.pow(1.5)
+    return (yc.pow(4).mean(0) / v.pow(2) - 3).cpu(), (yc.pow(3).mean(0) / v.pow(1.5)).cpu()
 
 
 def _decorrelate(W: torch.Tensor) -> torch.Tensor:
-    """``(W Wᵀ)^-½ W`` in fp64."""
+    """``(W Wᵀ)^-½ W`` in fp64 (supports ``[r, r]`` and batched ``[B, r, r]``)."""
     e, V = torch.linalg.eigh(W @ W.mT)
-    return (V * e.clamp_min(1e-30).rsqrt()[None]) @ V.mT @ W
+    return (V * e.clamp_min(1e-30).rsqrt()[..., None, :]) @ V.mT @ W
 
 
 def _random_rotation(r: int, seed: int) -> torch.Tensor:
@@ -118,44 +118,138 @@ def _random_rotation(r: int, seed: int) -> torch.Tensor:
 def fastica(Z: torch.Tensor, seed: int = 0, max_iter: int = 400, tol: float = 1e-4) -> tuple[torch.Tensor, int]:
     """Symmetric ``logcosh`` FastICA on whitened rows ``Z`` ``[N, r]`` (on its device): the rotation ``R`` ``[r, r]``
     (fp64, on the CPU), its rows the components, and the iterations taken. The products run in fp32 (TF32 off), the
-    decorrelation in fp64."""
+    decorrelation in fp64 (on CUDA when ``Z`` is on CUDA, else CPU)."""
     n, r = Z.shape
     Zf = Z.float()
-    R = _random_rotation(r, seed)
+    f64_dev = Z.device if Z.device.type == "cuda" else torch.device("cpu")
+    R = _random_rotation(r, seed).to(f64_dev)
     tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
         for it in range(1, max_iter + 1):
-            g = torch.tanh(Zf @ R.float().to(Z.device).T)
-            gp = (1 - g.square()).mean(0).cpu().double()
-            new = _decorrelate((g.T @ Zf).cpu().double() / n - gp[:, None] * R)
+            Rf = R.float() if f64_dev == Z.device else R.float().to(Z.device)
+            g = torch.tanh(Zf @ Rf.T)
+            gp = (1 - g.square()).mean(0).to(f64_dev).double()
+            gtz = (g.T @ Zf).to(f64_dev).double() / n
+            new = _decorrelate(gtz - gp[:, None] * R)
             done = (1 - (new * R).sum(1).abs()).max().item() < tol
             R = new
             if done:
-                return R, it
+                return R.cpu(), it
     finally:
         torch.backends.cuda.matmul.allow_tf32 = tf32
-    return R, max_iter
+    return R.cpu(), max_iter
+
+
+def fastica_batched(Zs: list[torch.Tensor], seeds: list[int], max_iter: int = 400,
+                    tol: float = 1e-4) -> list[tuple[torch.Tensor, int]]:
+    """``fastica`` batched over heads that share ``(N, r)`` via ``torch.bmm`` and batched fp64 ``_decorrelate``,
+    with per-head convergence dropping finished heads immediately. Returns ``[(R_i, iters_i), ...]`` matching
+    single-head ``fastica``."""
+    out: list[tuple[torch.Tensor, int] | None] = [None] * len(Zs)
+    groups: dict[tuple[int, int, torch.device], list[int]] = {}
+    for i, Z in enumerate(Zs):
+        groups.setdefault((Z.shape[0], Z.shape[1], Z.device), []).append(i)
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for (n, r, zdev), idxs in groups.items():
+            if len(idxs) == 1:
+                i = idxs[0]
+                out[i] = fastica(Zs[i], seeds[i], max_iter, tol)
+                continue
+            f64_dev = zdev if zdev.type == "cuda" else torch.device("cpu")
+            # Keep peak [B_h, n, r] working set (Zf + g + temp) under ~2 GiB.
+            chunk_h = max(1, (2 * 2**30) // max(1, n * r * 12))
+            for s0 in range(0, len(idxs), chunk_h):
+                sub = idxs[s0:s0 + chunk_h]
+                Bh = len(sub)
+                Za = torch.stack([Zs[i].float() for i in sub], 0)  # [Bh, n, r]
+                Ra = torch.stack([_random_rotation(r, seeds[i]) for i in sub], 0).to(f64_dev)  # [Bh, r, r]
+                R_final = [None] * Bh
+                it_final = [max_iter] * Bh
+                live = list(range(Bh))
+                for it in range(1, max_iter + 1):
+                    Rf = Ra.float() if f64_dev == zdev else Ra.float().to(zdev)
+                    g = torch.tanh(torch.bmm(Za, Rf.mT))
+                    gp = (1 - g.square()).mean(1).to(f64_dev).double()
+                    gtz = torch.bmm(g.mT, Za).to(f64_dev).double() / n
+                    new = _decorrelate(gtz - gp[..., None] * Ra)
+                    conv = (1 - (new * Ra).sum(-1).abs()).amax(-1) < tol
+                    Ra = new
+                    if conv.any().item():
+                        conv_list = conv.tolist()
+                        keep_pos = []
+                        for pos, done in enumerate(conv_list):
+                            if done:
+                                R_final[live[pos]] = Ra[pos].cpu()
+                                it_final[live[pos]] = it
+                            else:
+                                keep_pos.append(pos)
+                        if not keep_pos:
+                            break
+                        live = [live[p] for p in keep_pos]
+                        kp = torch.tensor(keep_pos, device=zdev)
+                        Za = Za[kp]
+                        Ra = Ra[kp if f64_dev == zdev else kp.cpu()]
+                for pos, bi in enumerate(live):
+                    if R_final[bi] is None:
+                        R_final[bi] = Ra[pos].cpu()
+                for bi, orig in enumerate(sub):
+                    out[orig] = (R_final[bi], it_final[bi])
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+    return out  # type: ignore[return-value]
+
+
+def _whiten(X: torch.Tensor, rank_tol: float, dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]:
+    """Mean, eigenvalues/vectors (descending), live rank, and whitened ``Z`` ``[N, rank]`` (fp32 on ``dev``).
+    Runs covariance and ``eigh`` in fp64 on CUDA when ``dev`` is CUDA, else on CPU."""
+    dev = torch.device(dev)
+    f64_dev = dev if dev.type == "cuda" else torch.device("cpu")
+    Xd = X.to(f64_dev).double()
+    mu = Xd.mean(0)
+    Xc = Xd - mu
+    e, U = torch.linalg.eigh(Xc.T @ Xc / max(len(X) - 1, 1))
+    e, U = e.flip(0), U.flip(1)
+    rank = max(1, int((e > rank_tol * e[0].clamp_min(1e-30)).sum().item()))
+    s = e[:rank].clamp_min(1e-30).sqrt()
+    Z = (Xc @ (U[:, :rank] / s[None])).float().to(dev)
+    return mu.cpu(), s.cpu(), U.cpu(), rank, Z
 
 
 def fit(X: torch.Tensor, seed: int = 0, rank_tol: float = 1e-4, dev="cpu") -> dict:
-    """ICA of keys ``X`` ``[N, d]`` (on the CPU; FastICA's products on ``dev``): ``filters`` ``W`` ``[d, d]`` (rows),
-    ``patterns`` ``A`` ``[d, d]`` (columns; ``W A = I``), ``mean`` ``[d]``, ``rank``, ``iters``, fp64. Components whiten
-    the live subspace (the covariance's eigenvalues past ``rank_tol`` of the largest), each with unit variance over
-    ``X``; the null space completes the basis orthonormally after them, at rows ``rank`` on. Unoriented and unordered
-    (``finish``)."""
-    mu = X.double().mean(0)
-    Xc = X.double() - mu
-    e, U = torch.linalg.eigh(Xc.T @ Xc / max(len(X) - 1, 1))
-    e, U = e.flip(0), U.flip(1)
-    rank = max(1, int((e > rank_tol * e[0].clamp_min(1e-30)).sum()))
-    s = e[:rank].clamp_min(1e-30).sqrt()
-    Z = (Xc @ (U[:, :rank] / s[None])).float().to(dev)
-    del Xc
+    """ICA of keys ``X`` ``[N, d]`` (covariance/``eigh``/decorrelation in fp64 on CUDA when ``dev`` is CUDA, else CPU):
+    ``filters`` ``W`` ``[d, d]`` (rows), ``patterns`` ``A`` ``[d, d]`` (columns; ``W A = I``), ``mean`` ``[d]``, ``rank``,
+    ``iters``, fp64. Components whiten the live subspace (the covariance's eigenvalues past ``rank_tol`` of the largest),
+    each with unit variance over ``X``; the null space completes the basis orthonormally after them, at rows ``rank`` on.
+    Unoriented and unordered (``finish``)."""
+    mu, s, U, rank, Z = _whiten(X, rank_tol, dev)
     R, iters = fastica(Z, seed)
     W = torch.cat([(R / s[None]) @ U[:, :rank].T, U[:, rank:].T])
     A = torch.cat([(U[:, :rank] * s[None]) @ R.T, U[:, rank:]], 1)
     return {"filters": W, "patterns": A, "mean": mu, "rank": rank, "iters": iters}
+
+
+def fit_heads(X: torch.Tensor, parity: torch.Tensor, rank_tol: float = 1e-4, dev="cpu") -> list[dict]:
+    """``fit`` (whole + even/odd halves) and ``finish`` for all heads of a layer ``X`` ``[N, H, hd]`` at once,
+    batching FastICA across heads sharing ``(N, rank)`` on ``dev``."""
+    dev = torch.device(dev)
+    H = X.shape[1]
+    splits = []
+    for mask, seed in ((None, 0), (parity == 0, 1), (parity == 1, 2)):
+        Xs = X if mask is None else X[mask]
+        whitened = [_whiten(Xs[:, g], rank_tol, dev) for g in range(H)]
+        ics = fastica_batched([w[4] for w in whitened], [seed] * H)
+        res = []
+        for (mu, s, U, rank, _), (R, iters) in zip(whitened, ics):
+            W = torch.cat([(R / s[None]) @ U[:, :rank].T, U[:, rank:].T])
+            A = torch.cat([(U[:, :rank] * s[None]) @ R.T, U[:, rank:]], 1)
+            res.append({"filters": W, "patterns": A, "mean": mu, "rank": rank, "iters": iters})
+        splits.append(res)
+    whole, h0, h1 = splits
+    return [finish(X[:, g], whole[g], [h0[g], h1[g]], dev=dev) | {"iters": [whole[g]["iters"], h0[g]["iters"], h1[g]["iters"]]}
+            for g in range(H)]
 
 
 def best_cos(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -164,12 +258,14 @@ def best_cos(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     return (a.T @ b).abs().max(1).values
 
 
-def finish(X: torch.Tensor, whole: dict, halves: list[dict]) -> dict:
+def finish(X: torch.Tensor, whole: dict, halves: list[dict], dev="cpu") -> dict:
     """``fit``'s basis for keys ``X``, oriented and ordered: each live component's sign set so its keys' skew is
     positive, the live components by ``stability`` (the mean over ``halves``' fits of its pattern's ``best_cos`` with
     theirs), the null space after. Adds ``live``, ``stability``, ``kurtosis`` and ``skew`` ``[d]`` (NaN past ``rank``)."""
     W, A, r = whole["filters"].clone(), whole["patterns"].clone(), whole["rank"]
-    kurt, skew = moments((X.double() - whole["mean"]) @ W[:r].T)
+    f64_dev = torch.device(dev) if torch.device(dev).type == "cuda" else torch.device("cpu")
+    proj = (X.to(f64_dev).double() - whole["mean"].to(f64_dev)) @ W[:r].to(f64_dev).T
+    kurt, skew = moments(proj)
     sign = torch.where(skew < 0, -1.0, 1.0).double()
     stab = torch.stack([best_cos(A[:, :r], h["patterns"][:, :h["rank"]]) for h in halves]).mean(0)
     order = torch.cat([stab.argsort(descending=True), torch.arange(r, len(W))])
@@ -183,23 +279,22 @@ def finish(X: torch.Tensor, whole: dict, halves: list[dict]) -> dict:
 
 
 def basis_path(model_id: str, layer: int, side: str = "k"):
-    from neuron_lens.catalog import catalog_dir
-    return catalog_dir(model_id) / f"{side}_neurons" / "basis" / f"L{layer:02d}.parquet"
+    from neuron_lens.catalog import neuron_table
+    return neuron_table("basis", layer, model_id, site=side)
 
 
 def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k") -> None:
     """``<side>_neurons/basis/L<layer>.parquet`` from each head's ``finish``ed basis (key-value heads for ``k``, query
     heads for ``q``), a row per unit."""
-    from neuron_lens.catalog import write
+    from neuron_lens.catalog import fixed, neuron_type, write
     hd = arch.layout(model_id)[layer].head_dim
     h, c = head_channel(model_id, layer, side)
-    lists = lambda x: pa.array(list(np.asarray(x, dtype=np.float32)), pa.list_(pa.float32(), hd))  # noqa: E731
     cat = lambda k: torch.cat([b[k] for b in heads])  # noqa: E731
-    write({"layer": pa.array([layer] * len(h), pa.int16()), "neuron": pa.array(np.arange(len(h)), pa.int16()),
+    write({"layer": pa.array([layer] * len(h), pa.int16()), "neuron": pa.array(np.arange(len(h)), neuron_type(len(h))),
            "head": pa.array(h.numpy(), pa.int16()), "channel": pa.array(c.numpy(), pa.int16()),
-           "filter": lists(torch.cat([b["filters"] for b in heads]).numpy()),
-           "pattern": lists(torch.cat([b["patterns"].T for b in heads]).numpy()),
-           "mean": lists(torch.cat([b["mean"].expand(hd, hd) for b in heads]).numpy()),
+           "filter": fixed(torch.cat([b["filters"] for b in heads]).float()),
+           "pattern": fixed(torch.cat([b["patterns"].T for b in heads]).float()),
+           "mean": fixed(torch.cat([b["mean"].expand(hd, hd) for b in heads]).float()),
            "live": pa.array(cat("live").numpy()), "stability": pa.array(cat("stability").float().numpy()),
            "kurtosis": pa.array(cat("kurtosis").float().numpy()), "skew": pa.array(cat("skew").float().numpy())},
           basis_path(model_id, layer, side))
@@ -207,13 +302,14 @@ def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k") -
 
 @functools.cache
 def _basis(model_id: str, layer: int, side: str) -> dict:
+    from neuron_lens.catalog import column
     t = pq.read_table(basis_path(model_id, layer, side))
     geo = arch.layout(model_id)[layer]
     n, hd = (geo.kv_heads if side == "k" else geo.q_heads), geo.head_dim
-    mat = lambda k: torch.from_numpy(np.stack(t.column(k).to_numpy(zero_copy_only=False))).view(n, hd, hd)  # noqa: E731
+    mat = lambda k: column(t, k).view(n, hd, hd)  # noqa: E731
     return {"W": mat("filter"), "A": mat("pattern").mT, "mu": mat("mean")[:, 0],
-            "live": torch.from_numpy(t.column("live").to_numpy(zero_copy_only=False)),
-            "stability": torch.from_numpy(t.column("stability").to_numpy())}
+            "live": torch.from_numpy(t.column("live").to_numpy(zero_copy_only=False).copy()),
+            "stability": torch.from_numpy(t.column("stability").to_numpy().copy())}
 
 
 def built(model_id: str) -> bool:
@@ -255,11 +351,13 @@ def cross(b: dict, k: torch.Tensor, q: torch.Tensor, scale: float) -> tuple[torc
     """``(λ, κ)``, each ``[B, T, H, hd]`` in fp32: every K neuron's query-side read in each query head reading it,
     ``λ_j(t) = scale · a_j · q̂_t`` (its logit term at key ``s`` is ``λ_j(t) K_j(s)``), and every Q neuron's key-side read,
     ``κ_i(s) = scale · b_i · (k̂_s − μ)`` (its term ``Q_i(t) κ_i(s)``)."""
-    H, G = q.shape[2], k.shape[2]
-    A = b["k"]["A"].repeat_interleave(H // G, 0)  # [H, d, j]
-    lam = scale * torch.einsum("bthd,hdj->bthj", q.float(), A)
-    kc = (k.float() - b["k"]["mu"]).repeat_interleave(H // G, 2)  # [B, T, H, d]
-    kap = scale * torch.einsum("bthd,hdi->bthi", kc, b["q"]["A"])
+    B, T, H, hd = q.shape
+    G = k.shape[2]
+    rep = H // G
+    # Zero-copy GQA: project grouped queries/keys directly against [G, hd, hd] and [G, rep, hd, hd].
+    lam = scale * torch.einsum("btgrd,gdj->btgrj", q.float().view(B, T, G, rep, hd), b["k"]["A"]).reshape(B, T, H, hd)
+    kc = k.float() - b["k"]["mu"]  # [B, T, G, hd]
+    kap = scale * torch.einsum("btgd,grdi->btgri", kc, b["q"]["A"].view(G, rep, hd, hd)).reshape(B, T, H, hd)
     return lam, kap
 
 
@@ -301,26 +399,49 @@ class State(NamedTuple):
     rep: int
 
 
-def attend(at, x: torch.Tensor, b: dict) -> State:
+_CAUSAL_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
+def _causal_mask(T: int, device: torch.device) -> torch.Tensor:
+    key = (T, device)
+    m = _CAUSAL_CACHE.get(key)
+    if m is None:
+        m = torch.ones(T, T, dtype=torch.bool, device=device).tril()
+        if len(_CAUSAL_CACHE) < 16:
+            _CAUSAL_CACHE[key] = m
+    return m
+
+
+def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True) -> State:
     """A softmax-attention mixer ``at`` over documents ``x`` ``[B, T, d]`` (its input norm's output, padded at the end,
-    which no earlier position sees), as the model runs it without RoPE, and the bases ``b`` (``basis``) on it."""
+    which no earlier position sees), as the model runs it without RoPE, and the bases ``b`` (``basis``) on it.
+    With ``need_ov=False``, skips ``v``, ``o``, ``sg`` (set to None)."""
     from neuron_lens import layers
     from neuron_lens.rules import gate_proj
     B, T, _ = x.shape
     hd = at.head_dim
-    lin = lambda mod: torch.nn.functional.linear(x.float(), mod.weight.float())  # noqa: E731
+    xf = x.float()
+    lin = lambda mod: torch.nn.functional.linear(xf, mod.weight.float())  # noqa: E731
     q, k = lin(at.q_proj).view(B, T, -1, hd), lin(at.k_proj).view(B, T, -1, hd)
-    v = lin(getattr(at, "v_proj", None) or at.k_proj).view(B, T, -1, hd)
     qn, rq, _ = layers._qk_normed(getattr(at, "q_norm", None), q)
     kn, rk, _ = layers._qk_normed(getattr(at, "k_norm", None), k)
     qn, kn = qn.float(), kn.float()
-    rep = qn.shape[2] // kn.shape[2]
-    logit = at.scaling * torch.einsum("bthd,bshd->bhts", qn, kn.repeat_interleave(rep, 2))
-    causal = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()
-    p = logit.masked_fill(~causal, -torch.inf).softmax(-1)
-    o = torch.einsum("bhts,bshd->bthd", p, v.repeat_interleave(rep, 2))
-    gp = gate_proj(at)
-    sg = None if gp is None else torch.sigmoid(lin(gp)).view(o.shape)
+    H, G = qn.shape[2], kn.shape[2]
+    rep = H // G
+    # Zero-copy GQA batched GEMM: [B, G, rep, T, hd] @ [B, G, 1, hd, T] -> [B, H, T, T].
+    qn_g = qn.view(B, T, G, rep, hd).permute(0, 2, 3, 1, 4)
+    kn_g = kn.permute(0, 2, 3, 1).unsqueeze(2)
+    logit = (qn_g @ kn_g).mul_(at.scaling).reshape(B, H, T, T)
+    p = logit.masked_fill(~_causal_mask(T, x.device), -torch.inf).softmax(-1)
+    del logit
+    if need_ov:
+        v = lin(getattr(at, "v_proj", None) or at.k_proj).view(B, T, G, hd)
+        v_g = v.permute(0, 2, 1, 3).unsqueeze(2)  # [B, G, 1, T, hd]
+        o = (p.view(B, G, rep, T, T) @ v_g).permute(0, 3, 1, 2, 4).reshape(B, T, H, hd)
+        gp = gate_proj(at)
+        sg = None if gp is None else torch.sigmoid(lin(gp)).view(o.shape)
+    else:
+        v = o = sg = None
     K, Q = activations(b, kn, qn)
     K, Q = K.view(kn.shape), Q.view(qn.shape)
     lam, kap = cross(b, kn, qn, at.scaling)
