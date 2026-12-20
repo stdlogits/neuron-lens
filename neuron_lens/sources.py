@@ -1014,7 +1014,7 @@ class Sources:
         for k in SHARES:
             cols[f"{k}_share"] = pa.array((d[k] / n).numpy())
         mean_heads = d["heads"] / n[:, None]
-        cols["heads_share"] = pa.array(mean_heads.sum(1).numpy())
+        cols["head_share"] = pa.array(mean_heads.sum(1).numpy())
         head_list(cols, "driven", mean_heads, H, d["n"] == 0)  # no firing: no sources
         held = self.held[M]
         held.flush(d["n"], self.rate_cpu, self.rate_floor)
@@ -1105,7 +1105,7 @@ class ExpertSources(Sources):
             for k in SHARES:
                 cols[f"{name}_{k}_share"] = pa.array((d[k][rows] / nc).numpy())
             mean_heads = d["heads"][rows] / nc[:, None]
-            cols[f"{name}_heads_share"] = pa.array(mean_heads.sum(1).numpy())
+            cols[f"{name}_head_share"] = pa.array(mean_heads.sum(1).numpy())
             head_list(cols, f"{name}_driven", mean_heads, H, d["n"][rows] == 0)
             pole_list(cols, f"{name}_driven_mlp", *(x[rows] for x in held.out["driven"]), "share", f)
             if self.ov_width:
@@ -1432,7 +1432,7 @@ class HeadSources:
             share = lambda x, none=none, nc=nc: pa.array(torch.where(none, float("nan"), x / nc).numpy())
             cols[f"{c}_emb_share"], cols[f"{c}_mlp_share"] = share(d["emb"]), share(d["mlp"])
             cols[f"{c}_const_share"] = share(d["const"])
-            cols[f"{c}_heads_share"] = share(d["heads"].sum(1))
+            cols[f"{c}_head_share"] = share(d["heads"].sum(1))
             head_list(cols, f"{c}_driven", d["heads"] / nc[:, None], H, silent | none)
             ids, values = mean_top(gather(self.sparse[c]), nc, L * self.P * f, lo)
             pole_list(cols, f"{c}_driven_mlp", ids, values, "share", f)

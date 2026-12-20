@@ -18,9 +18,9 @@ One forward pass per batch of documents, eager attention in bf16, over every doc
   ``neuron_lens.qk_neurons``), at each DeltaNet layer's mixer, the delta rule run exactly beside the model's own:
   each QK neuron's key side (``β̄ k̂_c``, the write) and query side (``q̂_c ‖S[c, :] ⊙ gate‖ / rms``, the read), each
   signed, collected as ``2W`` sided channels (the key sides, then the query sides) as the MLP neurons are and written a
-  row per pole with every column twice, ``k_*`` and ``q_*``; at each top firing the key side's ``β̄`` or the query
-  side's ``q̂_c`` (``top_gate``: how much of a write is its strength, of a read the asking rather than the slot), and no
-  ``neg_lobe``;
+  row per pole with every column twice, ``k_*`` and ``q_*``; at each top firing the key side's ``β̄`` (``k_top_beta``:
+  how much of a write is its strength) or the query side's ``q̂_c`` (``q_top_query``: how much of a read is the asking
+  rather than the slot), and no ``neg_lobe``;
 - **K neurons** and **Q neurons** (``--site k``, ``--site q``, a pass each: a softmax attention's key and query channels
   each in the basis ``19_kq_basis.py`` fitted to its side, ``neuron_lens.kq_neurons``), from the attention's key or query norm's output,
   collected as OV neurons are, without ``top_gate`` or ``neg_lobe``;
@@ -1087,7 +1087,7 @@ def _neuron_layer(li: int) -> None:
     lobed = site == "mlp" or (site == "ov" and arch.layout(MODEL)[layer].deltanet)
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in ACT_SLICES],
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")
-           if not (k == "neg_lobe" and site in ("k", "q"))}
+           if not (k == "neg_lobe" and site in ("qk", "k", "q"))}
     P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
     for p in range(P):
         val = top["val"][p]  # [K, f]
@@ -1160,7 +1160,10 @@ def _neuron_layer(li: int) -> None:
         W = f // 2
         rows = 2 * W * torch.arange(2).view(2, 1, 1) + W * torch.arange(2).view(1, 2, 1) + torch.arange(W)  # [pole, side, n]
         idx = {"k": pa.array(rows[:, 0].flatten().numpy()), "q": pa.array(rows[:, 1].flatten().numpy())}
-        cols = neuron_keys(layer, W, site=site) | {f"{s}_{k}": v.take(idx[s]) for s in "kq" for k, v in cols.items()}
+        rename = {"k": {"top_gate": "top_beta"}, "q": {"top_gate": "top_query"}}
+        cols = neuron_keys(layer, W, site=site) | {
+            f"{s}_{rename[s].get(k, k)}": v.take(idx[s]) for s in "kq" for k, v in cols.items()
+        }
     path = neuron_table("acts", layer, site=site)
     write(cols, path)
     print(f"{time.strftime('%H:%M:%S')} {path.parent.parent.name}/acts L{layer} in {time.perf_counter() - t0:.0f}s", flush=True)

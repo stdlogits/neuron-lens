@@ -38,7 +38,7 @@ cards show, so these can sit on them):
   and earlier MLP neurons (``neuron_lens.sources``), each upstream MLP neuron in the pole its activation's sign gives.
   ``driven_mlp_layer``, ``driven_mlp_neuron``, ``driven_mlp_pole``, ``driven_mlp_share``: the ``TOP`` largest |mean
   share over the firings|; ``driven_head_layer``, ``driven_head``, ``driven_head_share``: the same of the heads;
-  ``emb_share``, ``heads_share``, ``mlp_share``: each kind of source's mean share (they sum to 1);
+  ``emb_share``, ``head_share``, ``mlp_share``: each kind of source's mean share (they sum to 1);
 - **fires with** (``with_mlp_*``): the earlier MLP poles active at ``act_top / 4`` or more at the pole's firings,
   by ``with_mlp_lift``, the share of the firings where they are active over their overall ``rate``; ``with_mlp_co``, that
   share.
@@ -51,7 +51,7 @@ firings (one, if the pole has only one), and its ``rate`` is at least one positi
 
 ``heads/sources.parquet``, a row per head, at each head's first ``N_CONTEXTS`` top firings (``--parts heads``, the documents
 holding one, each alone): what drives it through each input (``neuron_lens.sources``), per channel ``c`` of ``v`` (value, what it
-copies), ``q`` and ``k`` (query and key, why it looks there): ``<c>_emb_share``, ``<c>_heads_share``, ``<c>_mlp_share``,
+copies), ``q`` and ``k`` (query and key, why it looks there): ``<c>_emb_share``, ``<c>_head_share``, ``<c>_mlp_share``,
 which sum to 1; the lists ``<c>_driven_head_layer``, ``<c>_driven_head``, ``<c>_driven_head_share`` and
 ``<c>_driven_mlp_layer``, ``<c>_driven_mlp_neuron``, ``<c>_driven_mlp_pole``, ``<c>_driven_mlp_share``; ``with_mlp_*``,
 the MLP poles firing at the query's position, as above.
@@ -772,7 +772,7 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     for l in layers:  # the sources, with each side's write over the firings the cards show
         n = src.count[l * 4 * QW:(l + 1) * 4 * QW]
         extra = {}
-        read_means(extra, "write", src.means(l, n, card=True)[n > 0].to(dev), n > 0, J_w[l], K_w[l], rd)
+        read_means(extra, "card_write", src.means(l, n, card=True)[n > 0].to(dev), n > 0, J_w[l], K_w[l], rd)
         if args.docs is None:
             write(src.table(l, extra), neuron_table("sources", l, site="qk"))
         else:
