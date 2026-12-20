@@ -1,6 +1,6 @@
 """Figures of the catalog's units, lenses and checks, from ``data/summary``, the released lenses'
 provenance and the catalog, into ``docs/figures/`` (PNG, light), with ``docs/figures/README.md``: each
-figure's caption. They are drawn in Ledger (``PAPER`` to ``LATE`` below; its Wix Madefor faces, at static weights, in
+figure's caption. They are drawn in Logprob (``PAPER`` to ``LATE`` below; its Wix Madefor faces, at static weights, in
 ``scripts/fonts``). Figures 1-16 are Qwen3-8B's (findings §1-§14; 1 and 2 are schematics, no data); 17
 sets Qwen3-8B and Gemma 4 12B side by side, and 18-23 are Gemma 4 12B's: steering, the census, its
 image and sound reads, the cross-modal check and its heads in media contexts (findings §15-§18), from
@@ -63,7 +63,7 @@ def _from_oklab(lab) -> tuple:
 
 
 def mix(a, b, share: float) -> tuple:
-    """CSS ``color-mix(in oklch, a share, b)``, as Ledger mixes its tints: lightness, chroma and hue apart."""
+    """CSS ``color-mix(in oklch, a share, b)``, as Logprob mixes its tints: lightness, chroma and hue apart."""
     (la, ca, ha), (lb, cb, hb) = [(lab[0], math.hypot(lab[1], lab[2]), math.atan2(lab[2], lab[1]))
                                   for lab in (_oklab(a), _oklab(b))]
     if ca < 0.02:  # a neutral has no hue to carry: take the other's
@@ -76,7 +76,7 @@ def mix(a, b, share: float) -> tuple:
     return _from_oklab(np.array([L, C * math.cos(H), C * math.sin(H)]))
 
 
-# Ledger, Standard Logits' design language (github.com/stdlogits/ledger, DESIGN.md): white paper, two washes, three
+# Logprob, Standard Logits' design language (github.com/stdlogits/logprob, DESIGN.md): white paper, two washes, three
 # inks and one accent, the depth ramp from violet (layer 0) to cyan (the last layer); no lines around anything, and
 # the accent fills but never colours text. Categorical slots in order: the ramp's two ends and two inks (checked with
 # the data-viz validator: colour-blind ΔE 12 or more, normal vision 17.8 or more, contrast 3:1 or more on paper).
@@ -89,7 +89,7 @@ BASE = mix(INK3, PAPER, 0.4)  # a schematic's residual stream and zero lines
 R_COLOR, S_COLOR = LATE, DEEP  # the R-lens reads toward the output, the S-lens back to the input
 HEAD_COLOR, NEURON_COLOR = DEEP, LATE  # the anatomy schematic's two units
 BANDS = arch.bands("Qwen/Qwen3-8B")  # the depth bands (arch.depth_bands)
-FONTS = pathlib.Path(__file__).parent / "fonts"  # Ledger's Wix Madefor faces at static weights (SIL Open Font License)
+FONTS = pathlib.Path(__file__).parent / "fonts"  # Logprob's Wix Madefor faces at static weights (SIL Open Font License)
 for _f in sorted(FONTS.glob("*.ttf")):
     matplotlib.font_manager.fontManager.addfont(str(_f))
 TEXT = ["Wix Madefor Text", "Arial Unicode MS", "DejaVu Sans"]  # a list, so glyphs it lacks (CJK, arrows) fall back
@@ -160,7 +160,7 @@ def fit(fig, text: str, width: float, **font) -> str:
 
 def finish(fig, name: str, title: str, subtitle: str, source: str, caption: str) -> None:
     """Title and subtitle at the top left, the source at the bottom left; save and record the caption. Titles (the
-    figure's and its panels') are set in Ledger's display face, the rest in its text face."""
+    figure's and its panels') are set in Logprob's display face, the rest in its text face."""
     for ax in fig.axes:
         ax.title.set_fontfamily(DISPLAY)
     width = fig.get_figwidth() * fig.dpi * 0.98
@@ -215,7 +215,7 @@ def pct(ax) -> None:
 
 
 def tint(color: str, t: float) -> tuple:
-    """``color`` mixed into the paper, as Ledger mixes its tints (in oklch): 0 is the paper, 1 the full color."""
+    """``color`` mixed into the paper, as Logprob mixes its tints (in oklch): 0 is the paper, 1 the full color."""
     return mix(color, PAPER, t)
 
 
@@ -1255,7 +1255,7 @@ def main() -> None:
              "`data/summary/` and the released lenses' provenance. Figure 17 sets "
              f"it beside {GEMMA}, and 18-23 are Gemma's, from `data/summary/` and its catalog's media and head tables; "
              "no image or sound from a dataset is drawn, only lens reads and optimised patterns. Each figure's footer "
-             "names its findings section and source. They are drawn in [Ledger](https://github.com/stdlogits/ledger), "
+             "names its findings section and source. They are drawn in [Logprob](https://github.com/stdlogits/logprob), "
              "the design of neuron-lens.com: the depth ramp's violet (layer 0) and cyan (the last layer) mark the "
              "S-lens and the R-lens, which read toward the input and toward the output.")
     md = ["# Figures", "", intro, ""]

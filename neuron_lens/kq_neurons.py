@@ -6,7 +6,7 @@ A softmax head's query-key product has no channel basis of its own: ``qᵀk`` is
 but for its gain, which a basis absorbs). MLP, OV and QK neurons have a basis that an elementwise nonlinearity or gate
 fixes; these units have one we fit, the catalog's first: ICA of each key-value head's keys and, apart, of each query
 head's queries (``logcosh`` FastICA in the live subspace after whitening, ``fit``), which finds heavy-tailed, one-sided
-directions the native coordinates hide. The site draws them on Ledger's second ramp.
+directions the native coordinates hide. The site draws them on Logprob's second ramp.
 
 Channel ``j`` of key-value head ``g`` is K neuron ``g · d_head + j``, ``K_j(s) = w_j · (k̂_s − μ_g)``; channel ``i`` of
 query head ``h`` is Q neuron ``h · d_head + i``, ``Q_i(t) = v_i · (q̂_t − ν_h)``: ``k̂``, ``q̂`` the key and query after

@@ -1,6 +1,6 @@
 # Figures
 
-Drawn by `scripts/11_figures.py`. Figures 1-16 are Qwen/Qwen3-8B's: 1 and 2 are schematics, the others draw `data/summary/` and the released lenses' provenance. Figure 17 sets it beside google/gemma-4-12B, and 18-23 are Gemma's, from `data/summary/` and its catalog's media and head tables; no image or sound from a dataset is drawn, only lens reads and optimised patterns. Each figure's footer names its findings section and source. They are drawn in [Ledger](https://github.com/stdlogits/ledger), the design of neuron-lens.com: the depth ramp's violet (layer 0) and cyan (the last layer) mark the S-lens and the R-lens, which read toward the input and toward the output.
+Drawn by `scripts/11_figures.py`. Figures 1-16 are Qwen/Qwen3-8B's: 1 and 2 are schematics, the others draw `data/summary/` and the released lenses' provenance. Figure 17 sets it beside google/gemma-4-12B, and 18-23 are Gemma's, from `data/summary/` and its catalog's media and head tables; no image or sound from a dataset is drawn, only lens reads and optimised patterns. Each figure's footer names its findings section and source. They are drawn in [Logprob](https://github.com/stdlogits/logprob), the design of neuron-lens.com: the depth ramp's violet (layer 0) and cyan (the last layer) mark the S-lens and the R-lens, which read toward the input and toward the output.
 
 ## 1. What attention heads and MLP neurons do
 
