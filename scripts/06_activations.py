@@ -18,9 +18,9 @@ One forward pass per batch of documents, eager attention in bf16, over every doc
   ``neuron_lens.qk_neurons``), at each DeltaNet layer's mixer, the delta rule run exactly beside the model's own:
   each QK neuron's key side (``β̄ k̂_c``, the write) and query side (``q̂_c ‖S[c, :] ⊙ gate‖ / rms``, the read), each
   signed, collected as ``2W`` sided channels (the key sides, then the query sides) as the MLP neurons are and written a
-  row per pole with every column twice, ``k_*`` and ``q_*``; at each top firing the key side's ``β̄`` or the query
-  side's ``q̂_c`` (``top_gate``: how much of a write is its strength, of a read the asking rather than the slot), and no
-  ``neg_lobe``;
+  row per pole with every column twice, ``k_*`` and ``q_*``; at each top firing the key side's ``β̄`` (``k_top_beta``:
+  how much of a write is its strength) or the query side's ``q̂_c`` (``q_top_query``: how much of a read is the asking
+  rather than the slot), and no ``neg_lobe``;
 - **heads,** at each layer's ``o_proj`` input, from position 16 (where the lenses start; a head
   with few keys attends sharply): the norm of each head's output ``W_O^h z``, counted on the same
   grid, and its top ``TOP`` documents, each with the position it attends to most past the sink
@@ -1052,7 +1052,8 @@ def _neuron_layer(li: int) -> None:
     # silu(z)); gated attention's σ has none
     lobed = site == "mlp" or (site == "ov" and arch.layout(MODEL)[layer].deltanet)
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in ACT_SLICES],
-                           "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")}
+                           "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")
+           if not (k == "neg_lobe" and site == "qk")}
     P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
     for p in range(P):
         val = top["val"][p]  # [K, f]
@@ -1073,7 +1074,8 @@ def _neuron_layer(li: int) -> None:
         after = start[docs] + poss + 1  # the token after each firing; past its document's end, none
         following = torch.where(after < start[docs + 1], flat[after.clamp_max(len(flat) - 1)].long(), -1)
         size = val.clamp_min(0)  # activation-weighted, so a pole's weak tail of top firings doesn't decide its side
-        acc["neg_lobe"].append((size * (top["gate"][p] < 0) * lobed).sum(0).double() / size.sum(0).clamp_min(1e-9))
+        if "neg_lobe" in acc:
+            acc["neg_lobe"].append((size * (top["gate"][p] < 0) * lobed).sum(0).double() / size.sum(0).clamp_min(1e-9))
         val_l, peak_l, foll_l = val.T.tolist(), peak.T.tolist(), following.T.tolist()
         docs_l, poss_l = docs.T.tolist(), poss.T.tolist()
         before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
@@ -1124,7 +1126,10 @@ def _neuron_layer(li: int) -> None:
         W = f // 2
         rows = 2 * W * torch.arange(2).view(2, 1, 1) + W * torch.arange(2).view(1, 2, 1) + torch.arange(W)  # [pole, side, n]
         idx = {"k": pa.array(rows[:, 0].flatten().numpy()), "q": pa.array(rows[:, 1].flatten().numpy())}
-        cols = neuron_keys(layer, W, site=site) | {f"{s}_{k}": v.take(idx[s]) for s in "kq" for k, v in cols.items()}
+        rename = {"k": {"top_gate": "top_beta"}, "q": {"top_gate": "top_query"}}
+        cols = neuron_keys(layer, W, site=site) | {
+            f"{s}_{rename[s].get(k, k)}": v.take(idx[s]) for s in "kq" for k, v in cols.items()
+        }
     path = neuron_table("acts", layer, site=site)
     write(cols, path)
     print(f"{time.strftime('%H:%M:%S')} {path.parent.parent.name}/acts L{layer} in {time.perf_counter() - t0:.0f}s", flush=True)

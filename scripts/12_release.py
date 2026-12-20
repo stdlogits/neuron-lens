@@ -1565,9 +1565,9 @@ slot is filled by its context, so what it writes comes from its firings. Full-at
   R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens, each with `_z`. `k_lag`, `q_lag`: the
   lag of each side's largest tap (0 the token itself), and `k_tap`, `q_tap`, that tap's share of the taps' absolute sum;
   `cos_key_query`, the two rows' cosine.
-- **`acts`:** each side's activation statistics and top firings as an MLP neuron's, with `top_gate` holding the key side's `β̄`
-  (how much of the write is its strength) or the query side's `q̂_c` (how much of the read is the asking rather than the
-  slot's content) at each top firing, and `neg_lobe` 0.
+- **`acts`:** each side's activation statistics and top firings as an MLP neuron's (without `neg_lobe`), with `k_top_beta`
+  holding the key side's `β̄` (how much of the write is its strength) and `q_top_query` holding the query side's `q̂_c`
+  (how much of the read is the asking rather than the slot) at each top firing.
 - **`drivers`:** each side's 64 token drivers (`k_drivers`, `q_drivers`) and their summed form over the positions after
   (`*_drivers_sum`), as an MLP neuron's, the delta rule run exactly from the memory each document's prefix left.
 - **`firings`:** at each side's top firings, `before_R`, `before_S` (the residual entering the mixer), `attn_R`, `attn_S`
@@ -1576,8 +1576,8 @@ slot is filled by its context, so what it writes comes from its firings. Full-at
   next-token logit), each with `_z`; the query side adds `q_src_R`, `q_src_S`, the residual at each read's top writer.
 - **`sources`:** each side's input split exactly at its first 5 top firings over the embedding, heads, MLP neurons, OV
   neurons and constant terms, with the units driving it most (`*_driven_mlp_*`, `*_driven_ov_*`, `*_driven_head_*`) and
-  the MLP neuron poles firing with it (`*_with_mlp_*`), as an OV neuron's value; each side's write over those firings (`*_write_*`, as
-  `firings`' `write_*`). The query side adds where each read came from, the read split exactly over the positions that
+  the MLP neuron poles firing with it (`*_with_mlp_*`), as an OV neuron's value; each side's write over those firings (`*_card_write_*`, as
+  `firings`' `*_write_*` over all top firings). The query side adds where each read came from, the read split exactly over the positions that
   wrote the slot: the top writer's position (`q_src_pos`), its share (`q_src_share`), the tokens there (`q_src_tokens`)
   and the first 5 contexts with it in ⟪ ⟫ (`q_src_contexts`); and the OV neurons the read feeds (`q_feeds_ov_*`, its
   part over its value heads' channels, each one's share of the part's squared norm, in the pole the part pushes it
@@ -1944,7 +1944,7 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     if fam in DELTANET and config_rows(x, "qk-neurons-acts"):
         ql = max(qk_neurons.layers(lead))
         ov_load += (f'\nqk = pd.read_parquet(f"{{base}}/qk_neurons/sources/L{ql:02d}.parquet")\n'
-                    'qk.query("head == 0 and pole == 1")[["channel", "k_write_R_str", "q_write_R_str", "q_src_contexts"]]')
+                    'qk.query("head == 0 and pole == 1")[["channel", "k_card_write_R_str", "q_card_write_R_str", "q_src_contexts"]]')
     limits_media = ("\n- Media labels name what a whole image or sound is about, not each patch or frame; media reads lose "
                     "fidelity with depth (§16).") if media else ""
     limits_ov = ("\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
@@ -2081,7 +2081,7 @@ multiple of that part, and how much it adds off that direction, on the same scal
 
 At a pole's first 5 top firings, the exact RelP split of its activation over the embedding, the heads and earlier neurons
 (§12). `driven_mlp_*`: the {TOP} upstream MLP neuron poles with the largest mean share, `driven_ov_*` the same of the OV
-neurons where the model has them, `driven_head_*` of the heads, and `emb_share`, `heads_share`, `mlp_share` each kind's
+neurons where the model has them, `driven_head_*` of the heads, and `emb_share`, `head_share`, `mlp_share` each kind's
 mean share. `with_mlp_*`: the {TOP} earlier MLP neuron poles active at `act_top / 4` or more at the pole's firings, by
 lift (`with_mlp_lift`, the share of those firings where they are active over their overall `rate`), with that share
 (`with_mlp_co`). `n_contexts`: the firings used. The three relations (wired to, driven

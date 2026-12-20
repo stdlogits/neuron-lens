@@ -158,7 +158,7 @@ READ = {"read_S": "in·S", "read_S_z": "in·S z", "read_R": "in·R", "read_R_z":
         **{f"{side}_{x}": f"{side}·{x.replace('_', ' ')}" for side in ("value", "gate", "router")
            for x in ("S", "S_z", "R", "R_z")},
         **{f"{s}_read_{x}": f"{w}·{x.replace('_', ' ')}" for s, w in (("k", "key"), ("q", "query")) for x in ("S", "S_z", "R", "R_z")},
-        **{f"{s}_write_{x}": f"{w}·out·{x.replace('_', ' ')}" for s, w in (("k", "key"), ("q", "query")) for x in ("S", "S_z", "R", "R_z")}}
+        **{f"{s}_card_write_{x}": f"{w}·out·{x.replace('_', ' ')}" for s, w in (("k", "key"), ("q", "query")) for x in ("S", "S_z", "R", "R_z")}}
 # a confidence and the separators around it, for a line whose fields aren't all tab-separated ("label, 0.4", "label | 0.5")
 CONF = re.compile(r"\s*(?:\t|\||,)\s*((?:0|1)?\.\d+|[01])\s*(?:\t|\||$)\s*")
 KIND_ = r"(?: \([^)]*\))?"  # the layer's kind, which a card's heading names where a model mixes kinds
@@ -400,7 +400,7 @@ def cards_qk_layer(layer: int) -> int:
         return cache[i]
 
     reads = arch.qk_reads(PLAN["plan"], layer)
-    used = [*reads["k"], *reads["q"], "k_write_R", "q_write_R"]
+    used = [*reads["k"], *reads["q"], "k_card_write_R", "q_card_write_R"]
     t = load_layer(layer, site="qk")
     f = t.num_rows // 2
     hub = hubs(t, used)
@@ -419,7 +419,7 @@ def cards_qk_layer(layer: int) -> int:
                 for s in "kq":
                     lag = r[f"{s}_lag"]
                     lines.append(f"{what[s]} ({'at its own token' if lag == 0 else f'mostly from the token {lag} back'}):")
-                    lines += [f"{READ[b]}: " + shown(r, b) for b in [*reads[s], f"{s}_write_R"]]
+                    lines += [f"{READ[b]}: " + shown(r, b) for b in [*reads[s], f"{s}_card_write_R"]]
                     lines += context_lines(r[ctx[s]], r[f"{s}_act_top"] < quiet[s])
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
