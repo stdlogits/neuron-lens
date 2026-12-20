@@ -482,10 +482,10 @@ def kq_reads(layers: list[int], dev) -> None:
             st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, TOP)
             for kind, x in (("raw", "read_S"), ("z", "read_S_z")):
                 put_live(cols, x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]), dead)
-            bt = pq.read_table(kq_neurons.basis_path(MODEL, layer, side), columns=["live", "stability", "kurtosis", "skew"])
+            bside = kq_neurons.basis(MODEL, layer)[side]
             for k in ("live", "stability", "kurtosis"):
-                cols[k] = pa.concat_arrays([bt.column(k).combine_chunks()] * 2)
-            sk = torch.from_numpy(bt.column("skew").to_numpy().copy())
+                cols[k] = pa.array(torch.cat([bside[k], bside[k]]).numpy())
+            sk = bside["skew"]
             cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
             other = "q" if side == "k" else "k"
             kq_pair_lists(cols, big.T if side == "k" else big, live[side].cpu(), live[other].cpu(),

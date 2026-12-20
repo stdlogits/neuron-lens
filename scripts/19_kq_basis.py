@@ -5,8 +5,8 @@ Keys and queries after their norms, from every ``--stride``-th activation docume
 in proportion) at positions 1 on (position 0, the sink, holds an outlier key in every coordinate), one forward pass in
 the model's half dtype. Per key-value head (keys) and per query head (queries), apart, ``logcosh`` FastICA in the live
 subspace on all those documents, and on its even and odd documents apart for each channel's ``stability``
-(``kq_neurons.fit``, ``finish``). Writes ``k_neurons/basis/L<layer>.parquet`` and ``q_neurons/basis/L<layer>.parquet``,
-and ``data/summary/kq_basis_<model>.json``: per side, layer and head the rank, FastICA's iterations, and the channels'
+(``kq_neurons.fit``, ``finish``). Writes ``data/fits/kq_basis_<model>.pt`` (released to ``rs-lenses-<family>`` as
+``<model>/kq-basis.pt`` beside ``scale.pt``), and ``data/summary/kq_basis_<model>.json``: per side, layer and head the rank, FastICA's iterations, and the channels'
 median kurtosis, skew and stability, with the share past 0.7 stability. ``--sides`` fits one side alone, keeping the
 other's basis and summary.
 
@@ -102,7 +102,7 @@ def main() -> None:
                   f"{r['kurtosis']:.2f}, skew {r['skew']:.2f}, stability {r['stability']:.2f} "
                   f"({r['stable']:.0%} past 0.7)", flush=True)
         print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
-        kq_neurons.write_basis(MODEL, l, heads, side)
+        kq_neurons.write_basis(MODEL, l, heads, side, stride=args.stride, positions=len(parity))
         summary[side][str(l)] = rows
     SUMMARY.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"stride": args.stride, "positions": len(parity), **summary}, indent=1))

@@ -199,6 +199,7 @@ for i in "${!specs[@]}"; do
         { [ "$released" = released ] && [ "$kq" = 1 ]; } ||
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with no-RoPE softmax attention"; continue; }
         run "kq_basis_$s" "$m" python scripts/19_kq_basis.py --batch-docs "$ACTS_BATCH" || continue
+        up "kq_basis_$s" "$m" --lenses kq
         run "acts_kq_$s" "$m" python scripts/06_activations.py --site k,q --batch-docs "$ACTS_BATCH" || continue
         up "acts_kq_$s" "$m" --tables acts
         run "firings_kq_$s" "$m" python scripts/17_firings.py --parts kq --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue
@@ -229,6 +230,7 @@ for i in "${!specs[@]}"; do
     fi
     if [ "$kq" = 1 ]; then
         run "kq_basis_$s" "$m" python scripts/19_kq_basis.py --batch-docs "$ACTS_BATCH" || continue
+        up "kq_basis_$s" "$m" --lenses kq
     fi
     extra_sites=()
     [ "$gated" = 1 ] && extra_sites+=(ov)

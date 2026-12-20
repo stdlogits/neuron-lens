@@ -122,7 +122,7 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
               "olmicro": "SiLU", "pythia": "GELU"}
 DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
-PARTS = ("lenses", "r", "s", "scale", "catalog")
+PARTS = ("lenses", "r", "s", "scale", "kq", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
 FIGURES = ROOT / "docs" / "figures"
@@ -133,7 +133,7 @@ DATA_FIGURES = {"qwen3": ("01_anatomy.png", "03_depth_map.png", "12_rank_depth.p
                           "15_lens_blind.png", "14_head_census.png"),
                 "gemma-4": ("01_anatomy.png", "17_two_models.png", "19_gemma_census.png", "21_media_gallery.png",
                             "22_crossmodal.png", "23_heads_media.png")}
-SHARDED = ("mlp_neurons", "ov_neurons", "qk_neurons")  # a table per layer, L<layer>.parquet; the other sides' tables are one file each
+SHARDED = ("mlp_neurons", "ov_neurons", "qk_neurons", "k_neurons", "q_neurons")  # a table per layer, L<layer>.parquet; the other sides' tables are one file each
 TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top firings",
                       "drivers": "every pole's 64 token drivers in real contexts",
                       "reads": "every pole's weight-only reads through both lenses",
@@ -160,6 +160,20 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                             "edges": "every QK neuron pole's strongest direct weight edges into its key and its query",
                             "labels": "every QK neuron pole's labels, by Claude Haiku 5.5",
                             "lineage": "every QK neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
+          "k_neurons": {"acts": "every K neuron pole's activation statistics and top firings",
+                        "drivers": "every K neuron pole's 64 token drivers in real contexts",
+                        "reads": "every K neuron pole's key row read through both lenses, basis stats, M pairs and β",
+                        "firings": "what the residual holds and what the model predicts at every K neuron pole's top firings",
+                        "sources": "what drives every K neuron pole when it fires, its matches in attention and the OV neurons it feeds",
+                        "edges": "every K neuron pole's strongest direct weight edges from earlier MLP and OV neurons",
+                        "labels": "every K neuron pole's labels, by Claude Haiku 5.5"},
+          "q_neurons": {"acts": "every Q neuron pole's activation statistics and top firings",
+                        "drivers": "every Q neuron pole's 64 token drivers in real contexts",
+                        "reads": "every Q neuron pole's query row read through both lenses, basis stats and M pairs",
+                        "firings": "what the residual holds and what the model predicts at every Q neuron pole's top firings",
+                        "sources": "what drives every Q neuron pole when it fires, its matches in attention and the OV neurons it feeds",
+                        "edges": "every Q neuron pole's strongest direct weight edges from earlier MLP and OV neurons",
+                        "labels": "every Q neuron pole's labels, by Claude Haiku 5.5"},
           "heads": {"acts": "every head's output statistics, top firings and attention patterns",
                     "drivers": "every head's 64 token drivers, as query and as key",
                     "reads": "every head's OV and QK circuits read per token",
@@ -369,6 +383,18 @@ def write_scale(model: str, out: Path) -> dict:
                 "split_half": {p: acc.split_half(p) for p in ("in", "mid")}}, out / "scale.pt")
     print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} scale written", flush=True)
     return {"docs": sum(acc.n_docs), "split": spread(acc.split_half("in") + acc.split_half("mid"))}
+
+
+def write_kq_basis(model: str, out: Path) -> bool:
+    """Stage ``out / "kq-basis.pt"`` from ``data/fits/kq_basis_<model>.pt`` (or carry from the lens repo); False if absent."""
+    from neuron_lens import kq_neurons
+    src = kq_neurons.basis_path(model)
+    if not src.exists():
+        return carry(model, ["kq-basis.pt"], out)
+    out.mkdir(parents=True, exist_ok=True)
+    link(src, out / "kq-basis.pt")
+    print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} kq-basis staged", flush=True)
+    return True
 
 
 def catalog_files(model: str) -> list[tuple[Path, str]]:
@@ -596,7 +622,7 @@ def labelled(x: dict) -> list[str]:
     """The folders (MLP neurons, OV neurons, QK neurons, heads, experts) the model's catalog has labels for, from its
     record's configs."""
     names = {c for c, *_ in x.get("configs", [])}
-    return [s for s in ("mlp_neurons", "ov_neurons", "qk_neurons", "heads", "experts")
+    return [s for s in ("mlp_neurons", "ov_neurons", "qk_neurons", "k_neurons", "q_neurons", "heads", "experts")
             if f"{x['dir']}-{s.replace('_', '-')}-labels" in names]
 
 
@@ -2207,7 +2233,8 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
                           operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in plain])
     if rest := [t for t in tables if t != "files"]:
         pats = [p for t in rest for p in named.get(t, [f"mlp_neurons/{t}/L*.parquet", f"ov_neurons/{t}/L*.parquet",
-                                                       f"qk_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
+                                                       f"qk_neurons/{t}/L*.parquet", f"k_neurons/{t}/L*.parquet",
+                                                       f"q_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
                                                        f"experts/{t}.parquet", f"mlp_neurons/{t}_optimised.parquet",
                                                        *(["experts/shared.parquet"] if t == "reads" else [])])]
         api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
@@ -2225,11 +2252,14 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     shutil.rmtree(out, ignore_errors=True)
     facts = write_lenses(model, out, sides=tuple(s for s in sides if s in ("r", "s")))
     scale = write_scale(model, out) if "scale" in sides else None
+    has_kq = write_kq_basis(model, out) if "kq" in sides else False
     api.create_repo(repo, private=True, exist_ok=True)
     if branch:
         api.create_branch(repo, branch=branch, exist_ok=True)
     pats = ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in sides else []) + \
-           ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + ([f"{stem}/scale.pt"] if "scale" in sides else [])
+           ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + \
+           ([f"{stem}/scale.pt"] if "scale" in sides else []) + \
+           ([f"{stem}/kq-basis.pt"] if has_kq else [])
     api.upload_folder(repo_id=repo, folder_path=out.parent, revision=branch, allow_patterns=pats,
                       commit_message=f"{stem}: {', '.join(sides)} (3.0)")
     shutil.rmtree(out, ignore_errors=True)
@@ -2314,7 +2344,7 @@ def main() -> None:
     parts = set(filter(None, args.parts.split(",")))
     if parts - set(PARTS):
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")
-    if args.from_branch and parts & {"r", "s", "scale"}:
+    if args.from_branch and parts & {"r", "s", "scale", "kq"}:
         raise ValueError("--from-branch copies whole folders: --parts lenses, catalog or both")
     fam, stem = arch.family(MODEL), arch.stem(MODEL)
     if MODEL not in FAMILY_MODELS[fam]:
@@ -2333,10 +2363,12 @@ def main() -> None:
             record(MODEL, lenses=write_lenses(MODEL, lens_root / stem, sides=sides))
         if parts & {"lenses", "scale"}:
             record(MODEL, scale=write_scale(MODEL, lens_root / stem))
+        has_kq = write_kq_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq"} else False
         lens_files = ([f"{stem}/**"] if "lenses" in parts else
                       ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in parts else []) +
                       ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in parts else []) +
-                      ([f"{stem}/scale.pt"] if "scale" in parts else []))
+                      ([f"{stem}/scale.pt"] if "scale" in parts else []) +
+                      ([f"{stem}/kq-basis.pt"] if has_kq else []))
     built = []
     if "catalog" in parts:
         if args.from_branch:
@@ -2358,7 +2390,7 @@ def main() -> None:
     if not parts and not args.hub_facts:
         record(MODEL)  # its geometry, for a model new to the cards
     f = family_facts(fam)
-    sent = ({"lenses"} if parts & {"lenses", "r", "s", "scale"} else set()) | ({"catalog"} if "catalog" in parts else set())
+    sent = ({"lenses"} if parts & {"lenses", "r", "s", "scale", "kq"} else set()) | ({"catalog"} if "catalog" in parts else set())
     if sent:  # what this run sends, its home holds once it is done
         f[MODEL]["held"] = f[MODEL].get("held", {}) | dict.fromkeys(sent, True)
     f_lens, f_cat = on_card(f, "lenses"), on_card(f, "catalog")

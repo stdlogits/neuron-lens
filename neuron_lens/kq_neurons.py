@@ -47,21 +47,21 @@ near-Gaussian channels are unidentifiable on refit and read like rotated units, 
 so they are units too, numbered after. Channels in the null space (constant keys or queries) come last, ``live`` false,
 and never fire.
 
-Each side's basis is a table, ``k_neurons/basis/L<layer>.parquet`` and ``q_neurons/basis/L<layer>.parquet``
-(``scripts/19_kq_basis.py`` fits and writes them), a row per unit: its ``filter`` and ``pattern`` (``d_head`` each), its
-head's ``mean``, ``live``, ``stability``, and its side's ``kurtosis`` and ``skew`` over the fit.
+The fitted bases for all softmax layers live in one file, ``data/fits/kq_basis_<model>.pt``, released to the model's
+lens repo (``arch.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt`` beside ``scale.pt``), written by
+``scripts/19_kq_basis.py``: per side (``k``, ``q``) and layer, the filters ``W`` and patterns ``A`` (``[heads, hd, hd]``),
+head means ``mu`` (``[heads, hd]``), and per-unit ``live``, ``stability``, ``kurtosis`` and ``skew`` over the fit.
 """
 from __future__ import annotations
 
 import functools
+from pathlib import Path
 from typing import NamedTuple
 
-import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
 import torch
 
 from neuron_lens import anatomy, arch
+from neuron_lens.paths import FITS
 
 SIDES = ("k", "q")
 
@@ -278,51 +278,70 @@ def finish(X: torch.Tensor, whole: dict, halves: list[dict], dev="cpu") -> dict:
             "rank": r, "iters": whole["iters"]}
 
 
-def basis_path(model_id: str, layer: int, side: str = "k"):
-    from neuron_lens.catalog import neuron_table
-    return neuron_table("basis", layer, model_id, site=side)
+def basis_path(model_id: str) -> Path:
+    """Local fit file ``data/fits/kq_basis_<model>.pt``, released to ``rs-lenses-<family>/<model>/kq-basis.pt``."""
+    return FITS / f"kq_basis_{arch.stem(model_id)}.pt"
 
 
-def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k") -> None:
-    """``<side>_neurons/basis/L<layer>.parquet`` from each head's ``finish``ed basis (key-value heads for ``k``, query
-    heads for ``q``), a row per unit."""
-    from neuron_lens.catalog import fixed, neuron_type, write
-    hd = arch.layout(model_id)[layer].head_dim
-    h, c = head_channel(model_id, layer, side)
+def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k",
+                stride: int | None = None, positions: int | None = None) -> None:
+    """Save layer ``layer``'s ``finish``ed ``side`` basis into ``data/fits/kq_basis_<model>.pt``, preserving other
+    layers and the other side."""
+    path = basis_path(model_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = torch.load(path, weights_only=True, map_location="cpu") if path.exists() else {"model": model_id, "k": {}, "q": {}}
     cat = lambda k: torch.cat([b[k] for b in heads])  # noqa: E731
-    write({"layer": pa.array([layer] * len(h), pa.int16()), "neuron": pa.array(np.arange(len(h)), neuron_type(len(h))),
-           "head": pa.array(h.numpy(), pa.int16()), "channel": pa.array(c.numpy(), pa.int16()),
-           "filter": fixed(torch.cat([b["filters"] for b in heads]).float()),
-           "pattern": fixed(torch.cat([b["patterns"].T for b in heads]).float()),
-           "mean": fixed(torch.cat([b["mean"].expand(hd, hd) for b in heads]).float()),
-           "live": pa.array(cat("live").numpy()), "stability": pa.array(cat("stability").float().numpy()),
-           "kurtosis": pa.array(cat("kurtosis").float().numpy()), "skew": pa.array(cat("skew").float().numpy())},
-          basis_path(model_id, layer, side))
+    data.setdefault(side, {})[int(layer)] = {
+        "W": torch.stack([b["filters"] for b in heads]).float().contiguous(),
+        "A": torch.stack([b["patterns"] for b in heads]).float().contiguous(),
+        "mu": torch.stack([b["mean"] for b in heads]).float().contiguous(),
+        "live": cat("live").bool().contiguous(),
+        "stability": cat("stability").float().contiguous(),
+        "kurtosis": cat("kurtosis").float().contiguous(),
+        "skew": cat("skew").float().contiguous(),
+    }
+    data["layers"] = sorted({int(l) for s in SIDES for l in data.get(s, {})})
+    if stride is not None:
+        data["stride"] = int(stride)
+    if positions is not None:
+        data["positions"] = int(positions)
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(data, tmp)
+    tmp.replace(path)
+    _load_bases.cache_clear()
 
 
 @functools.cache
-def _basis(model_id: str, layer: int, side: str) -> dict:
-    from neuron_lens.catalog import column
-    t = pq.read_table(basis_path(model_id, layer, side))
-    geo = arch.layout(model_id)[layer]
-    n, hd = (geo.kv_heads if side == "k" else geo.q_heads), geo.head_dim
-    mat = lambda k: column(t, k).view(n, hd, hd)  # noqa: E731
-    return {"W": mat("filter"), "A": mat("pattern").mT, "mu": mat("mean")[:, 0],
-            "live": torch.from_numpy(t.column("live").to_numpy(zero_copy_only=False).copy()),
-            "stability": torch.from_numpy(t.column("stability").to_numpy().copy())}
+def _load_bases(model_id: str) -> dict:
+    """Load the model's K/Q basis dict from ``data/fits/kq_basis_<model>.pt`` if present, else from its lens repo
+    (``arch.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt``)."""
+    path = basis_path(model_id)
+    if path.exists():
+        return torch.load(path, weights_only=True, map_location="cpu")
+    from huggingface_hub import hf_hub_download
+    repo, _, rev = arch.homes(model_id)
+    return torch.load(hf_hub_download(repo, f"{arch.stem(model_id)}/kq-basis.pt", revision=rev),
+                      weights_only=True, map_location="cpu")
 
 
 def built(model_id: str) -> bool:
-    """Whether the model has K and Q neurons: every softmax layer's bases on disk."""
+    """Whether the model has K and Q bases for every softmax layer (local fit or released in ``rs-lenses``)."""
     L = layers(model_id)
-    return bool(L) and all(basis_path(model_id, l, s).exists() for l in L for s in SIDES)
+    if not L:
+        return False
+    try:
+        data = _load_bases(model_id)
+    except Exception:
+        return False
+    return all(l in data.get(s, {}) for l in L for s in SIDES)
 
 
 def basis(model_id: str, layer: int, dev="cpu") -> dict:
     """Layer ``layer``'s fitted bases, fp32, ``{"k": …, "q": …}``: per head the filters ``W`` ``[heads, hd, hd]``
-    (rows), the patterns ``A`` ``[heads, hd, hd]`` (columns), the mean ``mu`` ``[heads, hd]``; ``live`` and
-    ``stability`` ``[heads · hd]``."""
-    return {side: {k: v.to(dev) for k, v in _basis(model_id, layer, side).items()} for side in SIDES}
+    (rows), the patterns ``A`` ``[heads, hd, hd]`` (columns), the mean ``mu`` ``[heads, hd]``; ``live``,
+    ``stability``, ``kurtosis`` and ``skew`` ``[heads · hd]``."""
+    data = _load_bases(model_id)
+    return {side: {k: v.to(dev) for k, v in data[side][int(layer)].items()} for side in SIDES}
 
 
 def pairs(model_id: str, layer: int, dev="cpu") -> tuple[torch.Tensor, torch.Tensor]:
