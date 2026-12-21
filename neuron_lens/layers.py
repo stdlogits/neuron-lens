@@ -1,7 +1,9 @@
 """Decoder layers as linear maps for the lens estimators (``neuron_lens.transport``), one
 implementation per component, composed per layer from what the model's layer holds: a new
 architecture built from these parts needs no new map. Qwen3 (dense and MoE), Gemma 4, Qwen3.5 (dense and
-MoE), GPT-NeoX (Pythia), OLMo 2 and 3, OLMoE, Olmo Hybrid and Olmicro are covered; ``check`` refuses what is not.
+MoE), GPT-NeoX (Pythia), OLMo 2 and 3, OLMoE, Olmo Hybrid, Olmicro and Sprout are covered; ``check`` refuses what is not.
+Sprout's layers read and write a bank of sources through routers in place of a residual stream (Block AttnRes):
+``neuron_lens.routing`` wires its layers' mixers and MLPs, built here, to the bank.
 
 A layer is read as
 
@@ -42,12 +44,15 @@ the tests' reference):
 
 Mixers:
 
-- **Softmax attention:** grouped query heads, q/k norms per head or over the whole projection (OLMo: one rsqrt
-  a position across its heads), a weightless value norm (Gemma 4), keys as values (Gemma 4's full layers), RoPE on
+- **Softmax attention:** grouped query heads, q/k norms per head (Sprout's queries: a gain per head and channel; its
+  keys: none) or over the whole projection (OLMo: one rsqrt a position across its heads), a SiLU before them (Sprout's
+  TGA on queries and keys, its DGA on keys: the identity rule), a weightless value norm (Gemma 4), keys as values
+  (Gemma 4's full layers), RoPE on
   all or the first part of each head (the model's own tables, one per layer type where it has several: Gemma 4,
   OLMo 3), or none (Olmo Hybrid, Olmicro), an output gate (Qwen3.5: ``q_proj`` gives per head the query, then the gate;
   Olmicro: its own projection, ``attn_gate``), or one
-  fused projection (GPT-NeoX's ``query_key_value``: per head the query, key and value rows). Masks are
+  fused projection (GPT-NeoX's ``query_key_value``: per head the query, key and value rows); Sprout's attention has its
+  own gate projection too. Masks are
   causal, within a sliding window where the layer has one (key ``s`` seen from ``t`` if
   ``s > t − window``, as HF's), and both ways inside a ``block`` of positions in sliding layers
   (an image, as Gemma 4's vision mask). Masks enter the forward pass only: a masked key's weight is
@@ -58,7 +63,9 @@ Mixers:
   read as ``o_t = S_t q_t``, with write strength ``β = σ(W_b x)`` and log decay
   ``g = −e^{A_log} softplus(W_a x + dt_bias)``; then ``norm(o) · silu(W_z x)`` per head, and
   ``W_out``. Olmo Hybrid's has separate projections (``rules.delta_parts``), as many value heads as key heads, values
-  wider than keys, and ``β = 2σ(W_b x)`` (``allow_neg_eigval``: the memory's update ``I − β k kᵀ`` may flip ``k``). Unrolled, ``o = A v`` with ``A = W L⁻¹ diag(β)``, ``W = (Q Kᵀ) ⊙ Γ`` (lower
+  wider than keys, and ``β = 2σ(W_b x)`` (``allow_neg_eigval``: the memory's update ``I − β k kᵀ`` may flip ``k``);
+  Sprout's has separate projections, ``β = 2σ(W_b x)``, and the gate ``σ(W_up W_down x + c)`` through a bottleneck
+  with a bias (``rules.delta_gate``). Unrolled, ``o = A v`` with ``A = W L⁻¹ diag(β)``, ``W = (Q Kᵀ) ⊙ Γ`` (lower
   triangle with its diagonal), ``L = I + diag(β) ((K Kᵀ) ⊙ Γ)`` (strictly lower) and
   ``Γ_ts = e^{gc_t − gc_s}`` for the cumulative log decay ``gc``: attention with a structured
   matrix that does not depend on v. The pseudo-values ``U = L⁻¹ diag(β) V`` are the memory's
@@ -105,6 +112,7 @@ from neuron_lens.rules import (
     act_factor,
     attention,
     check_layer,
+    delta_gate,
     delta_parts,
     gate_in_q,
     gate_proj,
@@ -113,6 +121,7 @@ from neuron_lens.rules import (
     mlp_act,
     norm_eps,
     norm_weight,
+    qk_over_projection,
 )
 
 try:
@@ -167,6 +176,8 @@ class Attention(NamedTuple):
     rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input, where the scores have no q/k norms
     qu: torch.Tensor | None = None  # [N, Hq, hd], [N, Hk, hd]: the projections of the input norm's radial direction
     ku: torch.Tensor | None = None  # (a x̂ r, no bias); the queries' and keys' tangents lose it (the scores' norm)
+    sq: torch.Tensor | None = None  # [N, Hq, hd], [N, Hk, hd]: σ of the projections where a SiLU follows them (Sprout's
+    sk: torch.Tensor | None = None  # TGA: both; DGA: keys), the identity rule's factor
 
 
 class DeltaNet(NamedTuple):
@@ -198,8 +209,8 @@ class DeltaNet(NamedTuple):
     kh: torch.Tensor
     db: torch.Tensor  # [N, Hv]: σ'(b), dβ/db
     dga: torch.Tensor  # [N, Hv]: dg/da
-    zo: torch.Tensor  # [N, Hv, dv]: ½ · the output norm's scaling (LN rule) · silu(z): o's way to y
-    zg: torch.Tensor  # [N, Hv, dv]: ½ · norm(o) · σ(z): z's way (half rule; identity rule for silu)
+    zo: torch.Tensor  # [N, Hv, dv]: ½ · the output norm's scaling (LN rule) · the gate: o's way to y
+    zg: torch.Tensor  # [N, Hv, dv]: ½ · norm(o) · the gate's factor: z's way (half rule; ``rules.delta_gate``)
     s0: int
 
 
@@ -326,7 +337,7 @@ def _qk_normed(norm, t: torch.Tensor):
     one rsqrt a position across its heads); ``(normed t, rsqrt, t as the map keeps it)``, ``t`` flat for the latter."""
     if norm is None:
         return t, None, t
-    if t.shape[-2] > 1 and norm_weight(norm).numel() == t.shape[-2] * t.shape[-1]:
+    if t.shape[-2] > 1 and qk_over_projection(norm, t.shape[-1]):
         y, r = _normed(norm, t.flatten(-2))
         return y.view_as(t), r, t.flatten(-2)
     y, r = _normed(norm, t)
@@ -373,6 +384,11 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
         k = _f32(x, at.k_proj).view(T, hk, hd)
         wv = getattr(at, "v_proj", None)
         v = k if wv is None else _f32(x, wv).view(T, hk, hd)
+    sq = sk = None
+    if getattr(at, "q_silu", False):  # Sprout's TGA: the identity rule's factor
+        sq, q = torch.sigmoid(q), F.silu(q)
+    if getattr(at, "k_silu", False):
+        sk, k = torch.sigmoid(k), F.silu(k)
     qn_, kn_, vn_ = (getattr(at, n, None) for n in ("q_norm", "k_norm", "v_norm"))
     qn, rq, q = _qk_normed(qn_, q)
     kn, rk, k = _qk_normed(kn_, k)
@@ -391,16 +407,26 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
                   wv=None if wv is None else wv.weight, wqkv=None if fused is None else fused.weight,
                   wo=wo.weight,
                   q=None if rq is None else q[S:].float(), rq=part(rq),
-                  wqn=None if qn_ is None else norm_weight(qn_).float(),
+                  wqn=_qk_scale(qn_, hd, x.device),
                   k=None if rk is None else k[S:].float(), rk=part(rk),
-                  wkn=None if kn_ is None else norm_weight(kn_).float(),
+                  wkn=_qk_scale(kn_, hd, x.device),
                   v=None if rv is None else v[S:].float(), rv=part(rv),
                   cos=cos[S:].float(), sin=sin[S:].float(),
                   qr=qr[:, :, S:].reshape(hk, -1, hd).to(dt), kr=pad(kt).to(dt), vn=pad(vt).to(dt),
                   kc=kc.to(dt), vc=vc.to(dt), p=p[:, :, S:].reshape(hk, -1, tp).to(dt),
                   o=None if sg is None else o[S:], sg=part(sg),
-                  dsg=None if sg is None else sg[S:] * (1 - sg[S:]), scale=float(at.scaling), s0=S)
+                  dsg=None if sg is None else sg[S:] * (1 - sg[S:]), scale=float(at.scaling), s0=S,
+                  sq=part(sq), sk=part(sk))
     return out, m
+
+
+def _qk_scale(norm, hd: int, device) -> torch.Tensor | None:
+    """A query or key norm's scale as the map holds it: its weight (``[hd]``, ``[H, hd]``, or ``[H·hd]`` over the whole
+    projection), ones for a weightless norm (Sprout's keys), ``None`` without a norm."""
+    if norm is None:
+        return None
+    w = norm_weight(norm)
+    return torch.ones(hd, device=device) if w is None else w.float()
 
 
 def _scores_norm(m: Attention, norm, h: torch.Tensor, r: torch.Tensor, S: int) -> Attention:
@@ -474,7 +500,8 @@ def _delta_primal(la, x, S):
     qkv = F.silu(c)  # [T, C] fp32
     q0, k0, v = qkv.split([la.key_dim, la.key_dim, la.value_dim], -1)
     q0, k0, v = q0.view(T, hk, dk), k0.view(T, hk, dk), v.view(T, hv, dv)
-    z = F.linear(x, w.z).view(T, hv, dv).float()
+    z = F.linear(x, w.z, w.zb).view(T, hv, dv).float()
+    gate, gate_d = delta_gate(w, z)
     b = F.linear(x, w.b).float()
     a = F.linear(x, w.a).float()
     sb = torch.sigmoid(b)
@@ -493,7 +520,7 @@ def _delta_primal(la, x, S):
     u = torch.linalg.solve_triangular(L, beta[..., None] * vh, upper=False, unitriangular=True)
     o = W @ u  # [Hv, T, dv]
     on, ao = _gated_norm(w.norm, o.transpose(0, 1))
-    y = (on * F.silu(z)).reshape(T, -1).to(dt)
+    y = (on * gate).reshape(T, -1).to(dt)
     out = F.linear(y, w.out)
     tp = -(-T // CHUNK) * CHUNK
     pad = lambda t: F.pad(t, (0, 0, 0, tp - T)).contiguous()  # (rows first, as the kernels read them)
@@ -505,8 +532,8 @@ def _delta_primal(la, x, S):
               q=pad(qh), k=pad(kh), u=pad(u), vmc=pad(vh - Cm @ u), beta=bp, gc=gp,
               **_chunks(gp, pad(qh), pad(kh), pad(u), bp),
               db=(w.beta * sb * (1 - sb))[S:], dga=-la.A_log.float().exp() * torch.sigmoid(a + la.dt_bias.float())[S:],
-              zo=(HALF_RULE_BETA * ao[S:] * w.norm.weight.float() * F.silu(z[S:])).contiguous(),
-              zg=(HALF_RULE_BETA * on[S:] * torch.sigmoid(z[S:])).contiguous(), s0=S)
+              zo=(HALF_RULE_BETA * ao[S:] * w.norm.weight.float() * gate[S:]).contiguous(),
+              zg=(HALF_RULE_BETA * on[S:] * gate_d[S:]).contiguous(), s0=S)
     return out, m
 
 
@@ -517,7 +544,7 @@ class DeltaPattern(NamedTuple):
     q0: torch.Tensor  # [B, T, Hk, dk]: queries and keys before their L2 norms
     k0: torch.Tensor
     gate: torch.Tensor | None  # [B, T, Hv, dv]: what multiplies o on its way to the output projection, the output
-    # norm's scale and rsqrt times silu(z); None from ``delta_pattern(..., need_gate=False)``
+    # norm's scale and rsqrt times the gate (``silu(z)``, Sprout's ``σ(z)``); None from ``delta_pattern(..., need_gate=False)``
     u: torch.Tensor | None = None  # [B, Hv, T, dv]: the pseudo-values U = L⁻¹ diag(β) V, what each position writes
     # (``delta_pattern(..., need_u=True)``; neuron_lens.qk_neurons)
     gc: torch.Tensor | None = None  # [B, Hv, T]: the cumulative log decay, with ``u``
@@ -556,8 +583,8 @@ def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True, need_u: bool =
         return DeltaPattern(A, c, q0, k0, None, *u)
     o = (A @ vh).transpose(1, 2)  # [B, T, Hv, dv]
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon)
-    z = F.linear(x, w.z).float().view(B, T, hv, dv)
-    return DeltaPattern(A, c, q0, k0, w.norm.weight.float() * r * F.silu(z), *u)
+    z = F.linear(x, w.z, w.zb).float().view(B, T, hv, dv)
+    return DeltaPattern(A, c, q0, k0, w.norm.weight.float() * r * delta_gate(w, z)[0], *u)
 
 
 def _decays(gc):
@@ -1010,6 +1037,10 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
         dv = dk if m.wv is None else (_lin8(x8, sx, fp8_w["wv"], dt) if fp8_w is not None else F.linear(xn, m.wv)).view(b, N, hk, hd).float()
     if c is not None:  # the scores' input norm's radial part (_scores_norm)
         dq, dk = dq - c * m.qu, dk - c * m.ku
+    if m.sq is not None:  # a SiLU before the norms (identity rule)
+        dq = dq * m.sq
+    if m.sk is not None:
+        dk = dk * m.sk
     if m.wqn is not None:
         dq = _qk_jvp(dq, m.q, m.rq, m.wqn)
     dq = _rope(dq, m.cos, m.sin).to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
@@ -1065,6 +1096,10 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     gk = _rope(gk.float(), m.cos, -m.sin)
     if m.wkn is not None:
         gk = _qk_vjp(gk, m.k, m.rk, m.wkn)
+    if m.sq is not None:
+        gq = gq * m.sq
+    if m.sk is not None:
+        gk = gk * m.sk
     if m.rv is not None:
         gv = _norm_vjp(gv, m.v, m.rv, 1.0)
     e = None if m.rx is None else -((gq * m.qu).sum((-2, -1)) + (gk * m.ku).sum((-2, -1)))[..., None]  # [b, N, 1]

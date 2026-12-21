@@ -37,6 +37,9 @@ to it.
 
 **Documents** weigh equally (per-document means) and alternate between two halves, even and
 odd, for split-half checks.
+
+A stack with no residual stream (Block AttnRes: Sprout) reads and writes at different places; ``neuron_lens.routing``
+says where its lenses start and end, and runs them.
 """
 import functools
 
@@ -298,7 +301,11 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     ``basis`` (``[k, d]``, orthonormal rows) seeds only those embedding directions, so the sums
     hold ``K_L Bᵀ`` (``acc`` made with ``d_in=k``): exact for inputs in the span of ``B`` (audio
     frames reach a 640-dimensional subspace); ``linearize_kw`` goes to the model's ``linearize``."""
-    from neuron_lens import layers
+    from neuron_lens import layers, routing
+    if routing.routed(model):
+        if basis is not None or source_rows is not None or target_rows is not None or source or linearize_kw:
+            raise ValueError("a routed stack's S-lens is seeded at every embedding direction and valid position")
+        return routing.s_lens_doc(model, ids, acc, half, dim_batch=dim_batch)
     maps = layers.linearize(model, ids, **linearize_kw)
     N, d, dev = _rows(maps)
     kinds = {t for t, _ in acc.sums}
@@ -410,7 +417,11 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     For documents with image or audio tokens: ``seed_rows`` (``[N]`` bool over the valid
     positions) restricts the target positions ``t'`` seeded, and ``read_rows`` the source
     positions ``t`` averaged; ``linearize_kw`` goes to the model's ``linearize``."""
-    from neuron_lens import layers
+    from neuron_lens import layers, routing
+    if routing.routed(model):
+        if seed_rows is not None or read_rows is not None or linearize_kw:
+            raise ValueError("a routed stack's R-lens is seeded at every direction and valid position")
+        return routing.r_lens_doc(model, ids, acc, half, dim_batch=dim_batch)
     maps = layers.linearize(model, ids, **linearize_kw)
     N, d, dev = _rows(maps)
     kinds = {t for t, _ in acc.sums}
@@ -524,6 +535,11 @@ def input_reads_doc(model, ids: torch.Tensor, covectors: torch.Tensor, layers: l
     ``seed_rows`` and ``source_rows`` (``[N]`` bool over the valid positions) restrict the
     positions read and summed (say, an image's tokens); ``linearize_kw`` goes to the model's
     ``linearize`` (Gemma 4: ``embeds``, ``block``)."""
+    from neuron_lens import routing
+    if routing.routed(model):
+        if seed_rows is not None or source_rows is not None or linearize_kw:
+            raise ValueError("a routed stack's input reads cover every valid position")
+        return routing.input_reads_doc(model, ids, covectors, layers)
     linearize, _, vjp = _maps(model)
     maps = linearize(model, ids, **linearize_kw)
     N, d, dev = _rows(maps)
@@ -540,9 +556,10 @@ def input_reads_doc(model, ids: torch.Tensor, covectors: torch.Tensor, layers: l
     return G.sum(1) if source_rows is None else G[:, source_rows.to(dev)].sum(1)
 
 
-def target_layers(lens: str, target: str, n: int) -> int:
-    """Layers a target holds: the R-lens's ``out`` stops below the last layer, its target."""
-    return n - 1 if (lens, target) == ("R", "out") else n
+def target_layers(lens: str, target: str, n: int, routed: bool = False) -> int:
+    """Layers a target holds: the R-lens's ``out`` stops below the last layer, its target, except in a routed stack,
+    whose last layer writes reach the target through the readout router (``neuron_lens.routing``)."""
+    return n - 1 if (lens, target) == ("R", "out") and not routed else n
 
 
 def lens_doc(lens: str, *args, **kwargs) -> None:

@@ -49,7 +49,7 @@ import torch.nn.functional as F
 
 from neuron_lens import arch
 from neuron_lens import layers as _layers
-from neuron_lens.rules import delta_parts
+from neuron_lens.rules import delta_gate, delta_parts
 
 
 def layers(model_id: str) -> list[int]:
@@ -115,7 +115,7 @@ class Unrolled(NamedTuple):
     k: torch.Tensor  # [B, T, C]: k̂, unit
     u: torch.Tensor  # [B, Hv, T, dv]: the pseudo-values
     gc: torch.Tensor  # [B, Hv, T]: the cumulative log decay
-    gate: torch.Tensor  # [B, T, Hv, dv]: the output norm's weight and rsqrt times silu(z)
+    gate: torch.Tensor  # [B, T, Hv, dv]: the output norm's weight and rsqrt times the gate (silu(z), Sprout's σ(z))
     rep: int  # value heads a key head
     dk: int
 
@@ -274,7 +274,8 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     v = a[..., 2 * C:].reshape(B, T, hv, dv)
     beta = w.beta * F.linear(x, w.b.float()).sigmoid()  # [B, T, Hv]
     g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a.float()) + la.dt_bias.float())
-    gate = w.norm.weight.float() * F.silu(F.linear(x, w.z.float()).reshape(B, T, hv, dv))
+    zb = None if w.zb is None else w.zb.float()
+    gate = w.norm.weight.float() * delta_gate(w, F.linear(x, w.z.float(), zb).reshape(B, T, hv, dv))[0]
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
     rule = _layers.kernels.delta_sides if x.is_cuda and _layers.kernels is not None else _rule
     s0 = None if state is None else state[0]

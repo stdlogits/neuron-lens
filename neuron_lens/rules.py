@@ -14,13 +14,16 @@ operation, wherever the operation sits:
   ``φ = (1 + tanh(√(2/π)(g + 0.044715 g³)))/2`` for tanh-GELU (Gemma 4), ``φ = Φ``, the normal
   CDF, for GELU (GPT-NeoX's ungated MLP);
 - **half rule:** an elementwise gate on a vector of features passes half of each factor's change
-  (β = 0.5): ``act(g)·up``, DeltaNet's ``norm(o)·silu(z)``, gated attention's ``o·σ(gate)`` (Qwen3.5's gate from
-  ``q_proj``'s rows, Olmicro's from its own projection).
+  (β = 0.5): ``act(g)·up``, DeltaNet's ``norm(o)·silu(z)`` (Sprout's ``norm(o)·σ(z)``, σ's true derivative), gated
+  attention's ``o·σ(gate)`` (Qwen3.5's gate from ``q_proj``'s rows, Olmicro's and Sprout's from its own projection).
+  Sprout's softmax attention puts a SiLU on its queries and keys before their norms (``q_silu``, ``k_silu``), which
+  takes the identity rule, as the SiLU after DeltaNet's convolution does.
 
 Scalar weights that decide how much of a value or a module passes keep their true derivative:
 softmax attention's, DeltaNet's mixing matrix (its q, k, β and decay), a router's weights over its
-chosen experts and a shared expert's sigmoid gate; so do q/k norms (Drowse's
-``include_qk_norms: false``), Gemma 4's weightless value norm and DeltaNet's L2 norms.
+chosen experts, a shared expert's sigmoid gate and Block AttnRes's routers over their sources
+(``neuron_lens.routing``); so do q/k norms (Drowse's ``include_qk_norms: false``), Gemma 4's weightless value norm,
+DeltaNet's L2 norms and the routers' key norms.
 
 The scores read their input norm's true derivative: where softmax attention has no q/k norms (GPT-NeoX), the queries
 and keys read the input norm's own output, true derivative and all, and the values the LN rule's
@@ -147,8 +150,7 @@ def _check_norm(norm, p) -> None:
             raise ValueError("LayerNorms over the last dim, with a scale, are the ones the rules know")
         return
     w = norm_weight(norm)
-    dim = w.shape[0] if w is not None else 8
-    x = torch.randn(2, dim, device=p.device, dtype=p.dtype)
+    x = torch.randn(2, *(w.shape if w is not None else (8,)), device=p.device, dtype=p.dtype)  # [H, hd]: a gain a head
     with torch.no_grad():
         y = norm(x).float()
         xf = x.float()
@@ -217,7 +219,8 @@ def _proj_scores(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_values=None, **kwargs):
-    """Gated attention with q/k norms, RoPE where the layer has it (Olmicro's has none), the half rule on its gate."""
+    """Gated attention with q/k norms, RoPE where the layer has it (Olmicro's and Sprout's have none), the half rule on
+    its gate, and the identity rule on a SiLU before the q/k norms (Sprout's ``q_silu``, ``k_silu``)."""
     apply_rotary_pos_emb, eager_attention_forward = _hf(self, "apply_rotary_pos_emb"), _hf(self, "eager_attention_forward")
     shape = hidden_states.shape[:-1]
     if gate_in_q(self):
@@ -225,10 +228,12 @@ def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=No
     else:
         q, gate = self.q_proj(hidden_states), gate_proj(self)(hidden_states)
     heads = (*shape, -1, self.head_dim)
-    normed = lambda norm, x: (norm(x.reshape(heads)) if norm.weight.numel() == self.head_dim  # noqa: E731
+    normed = lambda norm, x: (norm(x.reshape(heads)) if not qk_over_projection(norm, self.head_dim)  # noqa: E731
                               else norm(x.reshape(*shape, -1)).view(heads))  # per head, or over the whole projection
+    k = self.k_proj(hidden_states)
+    q, k = (_silu_id(q) if getattr(self, "q_silu", False) else q), (_silu_id(k) if getattr(self, "k_silu", False) else k)
     q = normed(self.q_norm, q).transpose(1, 2)
-    k = normed(self.k_norm, self.k_proj(hidden_states)).transpose(1, 2)
+    k = normed(self.k_norm, k).transpose(1, 2)
     v = self.v_proj(hidden_states).view(heads).transpose(1, 2)
     if position_embeddings is not None:
         q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
@@ -237,14 +242,23 @@ def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=No
     return self.o_proj(_half(o, torch.sigmoid(gate.reshape(*shape, -1)))), None
 
 
+def qk_over_projection(norm, head_dim: int) -> bool:
+    """A query or key norm over a position's whole projection (OLMo's: one ``[H·hd]`` scale and one rsqrt across its
+    heads), not per head (a ``[hd]`` scale, or Sprout's ``[H, hd]``, a gain per head and channel, or none)."""
+    w = getattr(norm, "weight", None)
+    return w is not None and w.dim() == 1 and w.numel() != head_dim
+
+
 class DeltaParts(NamedTuple):
     qkv: torch.Tensor  # [C, d]: the q, k, v channels the convolution reads
-    z: torch.Tensor  # [Hv·dv, d]: the output gate
+    z: torch.Tensor  # [Hv·dv, d]: the output gate (Sprout's low-rank gate multiplied out: ``W_up W_down``)
     b: torch.Tensor  # [Hv, d]: write strength, β = beta · σ(b x)
     a: torch.Tensor  # [Hv, d]: decay
     out: torch.Tensor  # [d, Hv·dv]
     norm: torch.nn.Module  # the gated output norm
     beta: float  # 2 where β may reach 2 (Olmo Hybrid's ``allow_neg_eigval``: the delta rule's eigenvalues go negative)
+    zb: torch.Tensor | None = None  # [Hv·dv]: the gate's bias (Sprout's)
+    zact: str = "silu"  # the gate: ``silu(z)``, or ``σ(z)`` (Sprout's)
 
 
 def delta_parts(la) -> DeltaParts:
@@ -253,9 +267,19 @@ def delta_parts(la) -> DeltaParts:
     if hasattr(la, "in_proj_qkv"):
         return DeltaParts(la.in_proj_qkv.weight, la.in_proj_z.weight, la.in_proj_b.weight, la.in_proj_a.weight,
                           la.out_proj.weight, la.norm, 1.0)
-    return DeltaParts(torch.cat((la.q_proj.weight, la.k_proj.weight, la.v_proj.weight)), la.g_proj.weight,
-                      la.b_proj.weight, la.a_proj.weight, la.o_proj.weight, la.o_norm,
-                      2.0 if getattr(la, "allow_neg_eigval", False) else 1.0)
+    qkv = torch.cat((la.q_proj.weight, la.k_proj.weight, la.v_proj.weight))
+    beta = 2.0 if getattr(la, "allow_neg_eigval", False) else 1.0
+    if hasattr(la, "gate_up"):  # Sprout: σ(W_up W_down x + c), a rank-dv bottleneck
+        return DeltaParts(qkv, la.gate_up.weight @ la.gate_down.weight, la.b_proj.weight, la.a_proj.weight,
+                          la.o_proj.weight, la.o_norm, beta, la.gate_up.bias, "sigmoid")
+    return DeltaParts(qkv, la.g_proj.weight, la.b_proj.weight, la.a_proj.weight, la.o_proj.weight, la.o_norm, beta)
+
+
+def delta_gate(w: DeltaParts, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The output gate's value at its pre-activation ``z`` (the bias included) and its derivative under the rules:
+    ``silu(z)`` and ``σ(z)`` (identity rule), or ``σ(z)`` and ``σ(z)(1 − σ(z))`` (σ's true derivative)."""
+    s = torch.sigmoid(z)
+    return (z * s, s) if w.zact == "silu" else (s, s * (1 - s))
 
 
 def _delta(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
@@ -269,7 +293,7 @@ def _delta(self, hidden_states, cache_params=None, attention_mask=None, **kwargs
     q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
     q, k = q.reshape(B, T, -1, self.head_k_dim), k.reshape(B, T, -1, self.head_k_dim)
     v = v.reshape(B, T, -1, self.head_v_dim)
-    z = F.linear(hidden_states, w.z).reshape(B, T, -1, self.head_v_dim)
+    z = F.linear(hidden_states, w.z, w.zb).reshape(B, T, -1, self.head_v_dim)
     beta = w.beta * F.linear(hidden_states, w.b).sigmoid()
     g = -self.A_log.float().exp() * F.softplus(F.linear(hidden_states, w.a).float() + self.dt_bias)
     rep = self.num_v_heads // self.num_k_heads
@@ -277,7 +301,8 @@ def _delta(self, hidden_states, cache_params=None, attention_mask=None, **kwargs
     o, _ = torch_chunk_gated_delta_rule(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
     o = o.float()
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon).detach()
-    y = _half(w.norm.weight.float() * o * r, _silu_id(z.float()))
+    gate = _silu_id(z.float()) if w.zact == "silu" else torch.sigmoid(z.float())
+    y = _half(w.norm.weight.float() * o * r, gate)
     return F.linear(y.reshape(B, T, -1).to(hidden_states.dtype), w.out)
 
 
