@@ -184,7 +184,7 @@ RULES = {"ln_rule": "decoder-layer norms' rsqrt held constant (a LayerNorm keeps
          "half_rule": HALF_RULE_BETA, "qk_norms": "true derivative", "attention": "true derivative",
          "scores_norm": "without q/k norms, queries and keys read the input norm's true derivative, values the LN rule"}
 SECTIONS = {"gemma-4": "§3, §7, §8, §10, §15, §16, §29", "qwen3.5": "§3, §7, §8, §10, §29, §31"}  # the which-lens list's sources
-CREDIT = "By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree) with Claude (Anthropic)"
+CREDIT = "By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree)"
 
 
 def provenance(meta: dict, acc: Accumulator, target: str, **extra) -> dict | None:

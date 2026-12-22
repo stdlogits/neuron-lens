@@ -59,7 +59,7 @@ neurons (findings 31 and 34); every kept token has its own reads (finding 28); a
 and OLMo 3 too, with bases and checkpoints taking their sibling's where post-training keeps the MLP neurons (finding
 32).
 
-By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree), with Claude.
+By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree).
 [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) raised the question of what MLPs add beyond
 amplifying their input and suggested the orthogonal write read (finding 6), and spotted the junk input reads that led to
 the residual's metric (finding 29).
@@ -746,7 +746,7 @@ Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/mlp344`), and t
 ```bibtex
 @software{neuron_lens_2026,
   title  = {neuron-lens: every MLP neuron and attention head of open language models},
-  author = {a9lim and treetown and Claude},
+  author = {a9lim and treetown},
   year   = {2026},
   url    = {https://neuron-lens.com},
   note   = {Code: https://github.com/stdlogits/neuron-lens; data: https://huggingface.co/stdlogits (neuron-lens-<family>, rs-lenses-<family>)}

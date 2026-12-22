@@ -7,8 +7,6 @@ authors:
     website: "https://a9l.im"
   - name: "@treetowntree"
     website: "https://logits.ml"
-  - name: "Claude"
-    website: "https://www.anthropic.com/claude"
 abstract: >-
   Reads every MLP neuron (both poles) and every attention head of five open model families three
   ways: from their weights alone, through two Jacobian lenses (the R-lens, from a layer to the
