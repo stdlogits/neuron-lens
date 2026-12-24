@@ -44,6 +44,12 @@
    256
   ],
   [
+   "daughter-eim1-mlp-neurons-labels",
+   "daughter-eim1/mlp_neurons/labels/*.parquet",
+   "every pole's labels, by Gemini 4 Neon",
+   256
+  ],
+  [
    "daughter-eim1-mlp-neurons-edges",
    "daughter-eim1/mlp_neurons/edges/*.parquet",
    "every pole's strongest direct weight edges from earlier units and to later ones",
@@ -86,6 +92,12 @@
    4
   ],
   [
+   "daughter-eim1-heads-labels",
+   "daughter-eim1/heads/labels.parquet",
+   "every head's labels, by Gemini 4 Neon",
+   4
+  ],
+  [
    "daughter-eim1-heads-edges",
    "daughter-eim1/heads/edges.parquet",
    "every head's strongest direct weight edges with earlier and later units",
@@ -120,6 +132,12 @@
    "daughter-eim1/tokens/reads.parquet",
    "every kept token's embedding and unembedding rows read end to end",
    383
+  ],
+  [
+   "daughter-eim1-tokens-glosses",
+   "daughter-eim1/tokens/glosses.parquet",
+   "English poetic glosses and Mandarin pinyin for all 384 characters of Daughter's vocabulary",
+   384
   ]
  ],
  "docs": 6000,

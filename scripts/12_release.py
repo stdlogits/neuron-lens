@@ -126,6 +126,11 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
                      "(2 layers, 2 shifted-key attention heads and 128 ReLU neurons a layer, frozen 128-feature descriptors, and an output copy head)"}
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
               "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU"}
+LABELLER = {"daughter": "Gemini 4 Neon"}
+
+
+def labeller(fam: str) -> str:
+    return LABELLER.get(fam, "Claude Haiku 5.5")
 DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
 PARTS = ("lenses", "r", "s", "scale", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
@@ -185,7 +190,8 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                       "sources": "what drives every expert when it fires, through its output and its router, and the poles that fire with it",
                       "shared": "the shared expert's gate row, a row per layer"},
           "descriptors": {"features": "Daughter's 128 frozen semantic, grammatical and Mandarin phonological descriptor features with top reading and writing MLP neurons"},
-          "tokens": {"reads": "every kept token's embedding and unembedding rows read end to end"}}
+          "tokens": {"reads": "every kept token's embedding and unembedding rows read end to end",
+                     "glosses": "English poetic glosses and Mandarin pinyin for all 384 characters of Daughter's vocabulary"}}
 OPTIMISED = {"image": "the patch that most raises each of the best-labelled poles",
              "audio": "the 40 ms of sound that most raises each of the best-labelled poles"}
 RULES = {"ln_rule": "decoder-layer norms' rsqrt held constant (a LayerNorm keeps its centring)", "identity_rule": "act(g) as (act(g)/g)·dg",
@@ -466,13 +472,15 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
             return pq.ParquetFile(f).metadata.num_rows
 
     found = []  # [config, glob, what, paths]
+    who = labeller(arch.family(model))
     for side, tables in TABLES.items():
         for t, what in tables.items():
             pat = f"{side}/{t}/L*.parquet" if side in SHARDED else f"{side}/{t}.parquet"
             paths = [have[p] for p in sorted(fnmatch.filter(have, pat))]
             if paths:
                 glob = f"{stem}/{side}/{t}/*.parquet" if side in SHARDED else f"{stem}/{side}/{t}.parquet"
-                found.append([f"{stem}-{side.replace('_', '-')}-{t}", glob, what, paths])
+                desc = what.replace("Claude Haiku 5.5", who) if t == "labels" else what
+                found.append([f"{stem}-{side.replace('_', '-')}-{t}", glob, desc, paths])
         if side == "mlp_neurons":
             for m, what in OPTIMISED.items():
                 if (p := f"mlp_neurons/{m}_optimised.parquet") in have:
@@ -1338,7 +1346,7 @@ def tables_table(fam: str, f: dict) -> str:
             "| `edges` | the earlier units whose writes push it most, and the later units it pushes most | the earlier units pushing its value, query and key channels, and the later units it pushes most |",
             "| `sources` | what drives the pole when it fires, and the poles that fire with it | what drives the head when it fires, through its value, query and key |"]
     if any(labelled(x) for x in f.values()):
-        rows.append("| `labels` | Claude Haiku 5.5's labels: where it fires, what it writes | where it fires, what it attends to, what it writes |")
+        rows.append(f"| `labels` | {labeller(fam)}'s labels: where it fires, what it writes | where it fires, what it attends to, what it writes |")
     if any(config_rows(x, "mlp-neurons-lineage") for x in f.values()):
         rows.append("| `lineage` | the pole's parent in the model it was pruned from, or its child in the model pruned from it | |")
     if media_tables(f):
@@ -1360,6 +1368,12 @@ def tables_table(fam: str, f: dict) -> str:
         extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
                      "head's own, and `experts-shared` (below)")
     extra.append("`tokens-reads`: every kept token's embedding and unembedding rows read end to end")
+    if any(config_rows(x, "tokens-glosses") for x in f.values()):
+        extra.append("`tokens-glosses`: English poetic glosses and Mandarin pinyin for all 384 characters")
+    if any(config_rows(x, "descriptors-features") for x in f.values()):
+        extra.append("`descriptors-features`: the 128 frozen semantic/phonological descriptor features and their top neurons")
+    if any(config_rows(x, "mlp-neurons-copy_reads") for x in f.values()):
+        extra.append("`mlp-neurons-copy_reads`, `heads-copy_reads`: copy-head R-lens (`copy_gate`, `copy_lag`, pointer QK) and descriptor readouts")
     return out + "\n\nBeside them: " + "; ".join(extra) + "."
 
 
@@ -1465,8 +1479,9 @@ def conventions_text(fam: str, f: dict) -> str:
 
 
 def labels_text(fam: str, f: dict) -> str:
-    """The labels tables the family's records show, by Claude Haiku 5.5, and the blind checks of those the checks ran on."""
+    """The labels tables the family's records show, and the blind checks of those the checks ran on."""
     poles = [m for m, x in f.items() if "mlp_neurons" in labelled(x)]
+    who = labeller(fam)
     out = []
     taken = {"gemma-4": "the model itself (each Gemma is labelled on its own: the IT's neurons don't track the base's, "
                         "findings §32)",
@@ -1475,6 +1490,7 @@ def labels_text(fam: str, f: dict) -> str:
                        "0.56-0.93 by layer in the base, 0.75-0.98 in the Think line and 0.96-1.00 in the Instruct line, "
                        "findings §32)",
              "olmicro": "the model itself (the five are base models, each labelled from its own cards)",
+             "daughter": "the model itself (all 256 MLP neurons and 4 heads labelled from leak-free cards including copy-head and descriptor reads)",
              "olmo-hybrid": "Instruct DPO, for itself and for the other three, which take its labels row for row "
                             "(training keeps every unit; unlike OLMo 3's, these checkpoints' activations weren't compared "
                             "with the labelled one's, findings §32)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
@@ -1486,9 +1502,9 @@ def labels_text(fam: str, f: dict) -> str:
         out.append(f"""
 ### `<model>-mlp-neurons-labels`: a label for every MLP neuron pole
 
-The labels tables of {listing(map(name, poles))}, by Claude Haiku 5.5 (§13): `fires` (where the pole fires, 12 words or
+The labels tables of {listing(map(name, poles))}, by {who} (§13): `fires` (where the pole fires, 12 words or
 fewer) and `writes` (what its write pushes the model toward when amplified), each with a confidence 0-1, and
-`labelled_on`, the model whose cards were labelled: {taken}. A handful of poles have empty labels.
+`labelled_on`, the model whose cards were labelled: {taken}.{" A handful of poles have empty labels." if fam != "daughter" else ""}
 {label_check_text(poles)}{blind}
 """)
     for folder, side, unit, fields in (
@@ -1513,7 +1529,7 @@ fewer) and `writes` (what its write pushes the model toward when amplified), eac
         out.append(f"""
 ### `<model>-{folder.replace('_', '-')}-labels`: a label for every {unit}
 
-The labels tables of {listing(map(name, ms))}, by Claude Haiku 5.5: {fields}, each with a confidence 0-1, and
+The labels tables of {listing(map(name, ms))}, by {who}: {fields}, each with a confidence 0-1, and
 `labelled_on`, as for the poles.
 """ + "".join(f"\n{c}\n" for c in checks))
     return "".join(out)
