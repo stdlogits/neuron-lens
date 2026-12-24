@@ -73,11 +73,11 @@ from neuron_lens.catalog import (
     write,
     write_heads,
 )
-from neuron_lens.corpus import act_file, lens_docs
+from neuron_lens.corpus import act_file, act_slices, lens_docs
 from neuron_lens.rules import attention
 
-SLICES = {"dclm": 4, "code": 2, "chat": 2}
-SEQ = 128  # the documents' length: full-length ones are typical text
+SLICES = {"free": 4, "prompted": 2, "dialogue": 2} if arch.is_daughter(MODEL) else {"dclm": 4, "code": 2, "chat": 2}
+SEQ = min(128, getattr(arch.text_config(MODEL), "max_position_embeddings", 128))  # the documents' length: full-length ones are typical text
 AT, AFTER = 24, 16
 
 

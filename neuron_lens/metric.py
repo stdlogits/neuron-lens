@@ -45,7 +45,7 @@ FLOOR = 0.1  # polar: K Kᵀ's eigenvalues floored at this share of their mean, 
 
 
 def fit_name(model_id: str) -> str:
-    return f"scale-{arch.stem(model_id)}-L{arch.text_config(model_id).num_hidden_layers}-dclm"
+    return f"scale-{arch.stem(model_id)}-L{arch.text_config(model_id).num_hidden_layers}-{arch.lens_corpus(model_id)}"
 
 
 class Sums:

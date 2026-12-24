@@ -82,12 +82,13 @@ from neuron_lens.lenses import means
 from neuron_lens.transport import SKIP_FIRST, Accumulator
 
 REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x release's names (stubs); each model's home
-FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia")  # arch.FAMILIES in the stub cards' order
+FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter")  # arch.FAMILIES in the stub cards' order
 QWEN3 = ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-4B",
          "Qwen/Qwen3-4B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B-Base", "Qwen/Qwen3-14B", "Qwen/Qwen3-14B-Base", "Qwen/Qwen3-32B",
          "Qwen/Qwen3-30B-A3B")
 PYTHIA = tuple(f"EleutherAI/pythia-{s}" for s in ("14m", "70m", "160m", "410m", "1b", "1.4b", "2.8b", "6.9b", "12b"))
 OLMICRO = tuple(f"allenai/olmicro-{s}-base" for s in ("275m", "450m", "810m", "1.4b", "2.7b"))
+DAUGHTER = ("Sauers/daughter-eim1",)
 # Each family's models in its cards' order; a card covers those with a release record.
 FAMILY_MODELS = {
     "qwen3": QWEN3,
@@ -100,6 +101,7 @@ FAMILY_MODELS = {
                                                                                               "Think-SFT")),
     "olmicro": OLMICRO,
     "pythia": PYTHIA,
+    "daughter": DAUGHTER,
 }
 # Models still being run whose family is already public: its cards name them as landing until they have a record.
 COMING: dict[str, tuple[str, ...]] = {}
@@ -107,9 +109,10 @@ COMING: dict[str, tuple[str, ...]] = {}
 LEAD = {"qwen3": ("Qwen/Qwen3-8B",), "qwen3.5": ("Qwen/Qwen3.5-2B",), "gemma-4": ("google/gemma-4-12B-it", "google/gemma-4-12B"),
         "olmo-3": ("allenai/Olmo-3-1025-7B",), "olmo-hybrid": ("allenai/Olmo-Hybrid-7B",),
         "olmicro": ("allenai/olmicro-2.7b-base", "allenai/olmicro-1.4b-base"),
-        "pythia": ("EleutherAI/pythia-6.9b", "EleutherAI/pythia-2.8b")}
+        "pythia": ("EleutherAI/pythia-6.9b", "EleutherAI/pythia-2.8b"),
+        "daughter": DAUGHTER}
 TITLE = {"qwen3": "Qwen3", "qwen3.5": "Qwen3.5", "gemma-4": "Gemma 4 12B", "olmo-3": "OLMo 3 7B", "olmo-hybrid": "Olmo Hybrid 7B",
-         "olmicro": "Olmicro", "pythia": "Pythia"}
+         "olmicro": "Olmicro", "pythia": "Pythia", "daughter": "Daughter (EIM1)"}
 ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released dense bases up to 14B), and its mixture of experts",
          "qwen3.5": "Qwen's Qwen3.5 family, hybrids of Gated DeltaNet and gated softmax attention, post-trained and base",
          "gemma-4": "Google's Gemma 4 12B, instruction-tuned and base, which also takes images and sound",
@@ -118,9 +121,11 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
                         "post-trained checkpoints",
          "olmicro": "AI2's Olmicro suite, small hybrids of Gated DeltaNet and gated softmax attention from 275M to 2.7B "
                     "parameters, base models",
-         "pythia": "EleutherAI's Pythia suite (GPT-NeoX models, every size trained on one data order)"}
+         "pythia": "EleutherAI's Pythia suite (GPT-NeoX models, every size trained on one data order)",
+         "daughter": "Daughter (EIM1), the 639K-parameter character-level Chinese poetry transformer trained by the EIM1 agents "
+                     "(2 layers, 2 shifted-key attention heads and 128 ReLU neurons a layer, frozen 128-feature descriptors, and an output copy head)"}
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
-              "olmicro": "SiLU", "pythia": "GELU"}
+              "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU"}
 DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
 PARTS = ("lenses", "r", "s", "scale", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
@@ -141,6 +146,7 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                       "edges": "every pole's strongest direct weight edges from earlier units and to later ones",
                       "firings": "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
                       "sources": "what drives every pole when it fires, and the poles that fire with it",
+                      "copy_reads": "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts",
                       "lineage": "every pole's parent in the model it was pruned from, or its child in the model pruned from it",
                       "image": "every pole's image read and write, the images that drive it, and its cross-modal ranks",
                       "audio": "every pole's audio read and write, the sounds that drive it, and its cross-modal ranks"},
@@ -167,6 +173,7 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                     "edges": "every head's strongest direct weight edges with earlier and later units",
                     "firings": "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
                     "sources": "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+                    "copy_reads": "Daughter's copy-head R-lens (copy_gate, copy_lag) and 128-feature descriptor write readouts per head",
                     "image": "every head in image contexts",
                     "audio": "every head in audio contexts"},
           "experts": {"acts": "every expert's routing and output statistics and top firings",
@@ -177,6 +184,7 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                       "firings": "what the residual holds, what the MLP layer and the expert write and what the model predicts at every expert's top firings",
                       "sources": "what drives every expert when it fires, through its output and its router, and the poles that fire with it",
                       "shared": "the shared expert's gate row, a row per layer"},
+          "descriptors": {"features": "Daughter's 128 frozen semantic, grammatical and Mandarin phonological descriptor features with top reading and writing MLP neurons"},
           "tokens": {"reads": "every kept token's embedding and unembedding rows read end to end"}}
 OPTIMISED = {"image": "the patch that most raises each of the best-labelled poles",
              "audio": "the 40 ms of sound that most raises each of the best-labelled poles"}
@@ -198,8 +206,10 @@ def provenance(meta: dict, acc: Accumulator, target: str, **extra) -> dict | Non
               "positions": f"summed over offsets, seeded at positions [{SKIP_FIRST}, T-1)",
               "documents": "equal weight (per-document means)", "fit_dtype": meta["dtype"],
               "code": "neuron-lens (neuron_lens/transport.py)"}
-    return {"model_id": meta["model"], "dataset_id": f"{corpus['repo']}@{corpus['revision']}",
-            "rows": corpus["rows"], "rows_sha256": meta["rows_sha256"], "n_prompts": sum(acc.n_docs),
+    dataset_id = f"{corpus['repo']}@{corpus['revision']}" if "repo" in corpus else f"{corpus.get('model', meta['model'])}@generated"
+    rows = corpus.get("rows", [0, corpus.get("n", sum(acc.n_docs))])
+    return {"model_id": meta["model"], "dataset_id": dataset_id,
+            "rows": rows, "rows_sha256": meta["rows_sha256"], "n_prompts": sum(acc.n_docs),
             "t_max": meta["seq_len"], "skip_first": SKIP_FIRST, "config_json": json.dumps(config),
             "split_half": [round(x, 4) for x in acc.split_half(target)], "date": time.strftime("%Y-%m-%d"),
             **extra}
@@ -279,8 +289,9 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
     stem, n_layers = arch.stem(model), arch.text_config(model).num_hidden_layers
     last = n_layers - 1
     facts = {}
-    for sub, corpus in [("", "dclm")] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
-        fit = {"r": FITS / f"r-{stem}-L{n_layers - 1}-{corpus}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}.pt"}
+    for sub, corpus in [("", arch.lens_corpus(model))] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
+        r_layers = n_layers if arch.is_daughter(model) and (FITS / f"r-{stem}-L{n_layers}-{corpus}.pt").exists() else n_layers - 1
+        fit = {"r": FITS / f"r-{stem}-L{r_layers}-{corpus}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}.pt"}
         key = sub.strip("/") or "text"
         info = {}
         d = None
@@ -309,8 +320,22 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
                      "R_target": target}
             if sub == "":
                 corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
-                info |= {"corpus": corpus_rec["repo"], "revision": corpus_rec["revision"],
+                info |= {"corpus": corpus_rec.get("repo", f"{model} (generated poems)"),
+                         "revision": corpus_rec.get("revision", "generated"),
                          "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"]}
+        copy_fit = FITS / f"copy-{stem}-L{n_layers}-{corpus}.pt"
+        if sub == "" and copy_fit.exists():
+            from neuron_lens.daughter_reads import CopyAccumulator
+            cf = torch.load(copy_fit, weights_only=False, map_location="cpu")
+            cacc = CopyAccumulator.from_state(cf["state"])
+            (out / "copy-lens").mkdir(parents=True, exist_ok=True)
+            torch.save({
+                "meta": cf["meta"],
+                "n_prompts": sum(cacc.n_docs),
+                **{f"{k}_{t}": cacc.mean(k, t) for k in ("copy_gate", "copy_lag", "vocab_pre", "logp") for t in ("mid", "out")},
+                "split_half": {f"{k}_{t}": [round(x, 4) for x in cacc.split_half(k, t)]
+                               for k in ("copy_gate", "copy_lag", "vocab_pre", "logp") for t in ("mid", "out")},
+            }, out / "copy-lens" / "lens.pt")
         if "s" in sides and fit["s"].exists():
             s = torch.load(fit["s"], weights_only=False, map_location="cpu", mmap=True)
             s_acc = Accumulator.from_state(s["state"])
@@ -915,7 +940,7 @@ def reads_table(fam: str) -> str:
 
 def rules_text(fam: str) -> str:
     act = ACTIVATION[fam]
-    if fam == "pythia":
+    if fam in ("pythia", "daughter"):
         mlp = (f"the MLP's activation `act(g)` is linearized as `(act(g)/g)·dg` ({act}; its MLP is ungated, so the half "
                "rule has no product to act on)")
     else:
@@ -937,7 +962,8 @@ def rules_text(fam: str) -> str:
                          "per-head output norm takes the norm rule, the SiLU after its convolution the activation rule, and the "
                          "elementwise output gates, DeltaNet's `norm(o) · silu(z)` and gated attention's `o · σ(gate)`, the "
                          "half rule."),
-             "pythia": " Attention and RoPE keep their true derivative."}.get(fam, " Attention, the q/k norms and RoPE keep their true derivative.")
+             "pythia": " Attention and RoPE keep their true derivative.",
+             "daughter": " Attention (with shifted half-keys, fixed causal positional biases, no RoPE and no q/k norms) keeps its true derivative, with queries and keys reading the input norm's true derivative."}.get(fam, " Attention, the q/k norms and RoPE keep their true derivative.")
     return (f"- **The rules:** {norms}; {mlp}.{extra} Under the rules each layer is a fixed linear map per document, and the "
             "R-lens's backward map is exactly the transpose of the S-lens's forward one.")
 
@@ -1160,7 +1186,7 @@ tags:
 # R-lens and S-lens for {TITLE[fam]}
 
 Linear lenses that turn a vector inside a model into a ranking over tokens, for {ABOUT[fam]}: {listing(map(model_link, f))},
-fitted with one estimator on the same {' or '.join(f'{n:,}' for n in docs) or 'web'} web documents:
+fitted with one estimator on the same {' or '.join(f'{n:,}' for n in docs) or 'web'} {'generated Chinese poems' if fam == 'daughter' else 'web documents'}:
 
 - the **R-lens** reads what a residual-stream vector at layer `L` makes the model say, after the later layers have
   acted on it (read with the model's final norm and unembedding `W_U`);
@@ -1222,11 +1248,10 @@ K_L = mean_t Σ_{{s ≤ t}}  ∂h_L(t) / ∂e(s)              S-lens, forward mo
 
 ## Fitting
 
-- **Text:** the first {' or '.join(f'{n:,}' for n in docs)} rows of [`{corpus}`](https://huggingface.co/datasets/{corpus})
-  (revision `{t0.get('revision', '–')}`), the first {' or '.join(map(str, t_max))} tokens of each.{media_fit}
+- **Text:** {'1,000 128-character Chinese poems generated by [`Sauers/daughter-eim1`](https://huggingface.co/Sauers/daughter-eim1) (`data/corpus/daughter.jsonl`, reproducible seeds)' if fam == 'daughter' else f"the first {' or '.join(f'{n:,}' for n in docs)} rows of [`{corpus}`](https://huggingface.co/datasets/{corpus}) (revision `{t0.get('revision', '–')}`), the first {' or '.join(map(str, t_max))} tokens of each."}{media_fit}
 - Seeds at every position from {SKIP_FIRST} to `T − 2`{' (for media, at the slots)' if gemma else ''}: the attention-sink positions and the
   last are left out. Documents weigh equally.
-- bf16{' (Pythia: fp16)' if fam == 'pythia' else ''} on one H100 with fp32 sums, by hand-written layer maps tested
+- {'fp32 (639K params) with fp32 sums' if fam == 'daughter' else f"bf16{' (Pythia: fp16)' if fam == 'pythia' else ''} on one H100 with fp32 sums"}, by hand-written layer maps tested
   against autograd Jacobians under the same rules.
 
 ## Reliability
@@ -1360,7 +1385,7 @@ def census_text(fam: str, f: dict) -> str:
 
 
 def conventions_text(fam: str, f: dict) -> str:
-    poles = ("Pythia's MLP is ungated, so each MLP neuron has one pole (`pole` is +1), a row per neuron" if fam == "pythia" else
+    poles = ("Each MLP is ungated, so each MLP neuron has one pole (`pole` is +1), a row per neuron" if fam in ("pythia", "daughter") else
              "The gated activations take both signs, so each MLP neuron has two poles with separate meanings, the + poles first")
     out = [f"- **Keys.** MLP neuron tables: `layer`, `neuron` (coordinate `n` of the MLP's down projection's input, 0-indexed), "
            f"`pole` (+1 or −1). {poles}. Head tables: `layer`, `head` (query head) and `kv_head` (the key-value head it reads). "
@@ -1426,6 +1451,16 @@ def conventions_text(fam: str, f: dict) -> str:
         out.append("- **OLMo 3.** It norms only its sublayers' outputs: an MLP neuron reads the residual itself, through its raw "
                    "gate and up rows, and its write passes the post-feedforward norm's weight. The base model has no chat "
                    "template: its chat slice is plain `User:` / `Assistant:` turns.")
+    if fam == "daughter":
+        out.append("- **Daughter (EIM1).** 2 layers, 128-dim residual, 2 full-width attention heads per layer (shifted "
+                   "half-keys: dims 0–63 come from position `t − 1`, fixed causal positional biases `position.0`/`1`, "
+                   "no RoPE, no q/k norms), 128 ungated ReLU neurons per layer (one pole each), embeddings and unembedding "
+                   "factored through a frozen `[128, 384]` `descriptors` matrix (96 semantic/grammatical + 32 Mandarin "
+                   "phonology features), and an output pointer/copy head sharing a joint softmax with `unembed`. Its "
+                   "R-lens is fitted to the whole model (`L2`, which beats penultimate `L1` on steering: r 1.00 vs 0.92), "
+                   "paired with a dedicated copy-head R-lens (`copy_gate`, `copy_lag`, `logp`) and descriptor readouts in "
+                   "`copy_reads` and `descriptors/features.parquet`. Fitted and evaluated on in-distribution 128-character "
+                   "poems (`free`, `prompted`, `dialogue` slices; 383/384 vocabulary characters seen 5+ times).")
     return "\n".join(out)
 
 
@@ -1926,7 +1961,7 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     gemma = fam == "gemma-4"
     media = gemma and media_tables(cat)  # the image and sound tables, when its catalog holds them
     docs = " or ".join(sorted({f"{x['docs']:,} documents, {x['positions']:,} positions" for x in cat.values()})) or "–"
-    poles = "one pole each" if fam == "pythia" else "two poles each"
+    poles = "one pole each" if fam in ("pythia", "daughter") else "two poles each"
     units = (f"MLP neurons ({poles}), attention heads and OV neurons (the output channels of the gated mixers, "
              "two poles each)" if fam in DELTANET else f"MLP neurons ({poles}) and attention heads")
     media_intro = ("\n\nGemma 4 takes images and sound too, so each of its neurons is also read through lenses fitted on images "
@@ -1973,7 +2008,7 @@ sides:
 
 - **from the weights alone,** through two lenses: what a unit writes and what it reads; for a head, what it copies and
   what it attends to, token by token;
-- **from its activations** over web, Chinese, Python and chat text ({docs});
+- **from its activations** over {'generated Chinese poetry (`free`, `prompted` and `dialogue` slices; ' + docs + ')' if fam == 'daughter' else f'web, Chinese, Python and chat text ({docs})'};
 - **from the tokens that drive it** when swept through real contexts.{media_intro}
 
 {catalog_models_table(fam, f)}

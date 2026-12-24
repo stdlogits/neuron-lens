@@ -1,0 +1,8 @@
+head reads, Sauers/daughter-eim1: 4 heads in 2 layers, 383 tokens; QK statistics over 6000 documents, 382 tokens seen 10+ times as keys
+
+qk_self_S against duplicate-token heads (duplicate > 0.3, 0 heads): AUROC nan, Spearman with the duplicate score +0.40; qk_self_R nan (from L1)
+
+by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
+  L0-0: ctx +0.53/-0.05 (1.00/0.00)  align +0.018/-0.082 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.36 S +0.94  self S +0.16 R +nan
+  L1-1: ctx -0.03/-0.07 (0.00/0.00)  align +0.019/+0.024 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.47 S +0.47  self S -1.03 R -0.14
+  L0-1: ctx +0.25/-0.06 (0.50/0.00)  align +0.018/-0.029 (+ 0.00/0.00, − 0.00/0.00)  copy R +0.47 S +0.72  self S -0.08 R -0.14

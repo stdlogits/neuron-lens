@@ -111,14 +111,17 @@ def firing_tokens(flat: torch.Tensor, start: torch.Tensor, doc: torch.Tensor, po
     return torch.where(p < start[doc + 1] - start[doc], flat[(start[doc] + p).clamp_max(len(flat) - 1)], -1)
 
 
-def corpus_doc_tokens(model: str = MODEL, seq_len: int = 256) -> list[list[int]]:
+def corpus_doc_tokens(model: str = MODEL, seq_len: int | None = None) -> list[list[int]]:
     """Each document's tokens rebuilt from the activation slices, as ``06_activations.py`` cut them
     (``seq_len``), for where the activations file isn't at hand: ``docs.parquet`` gives each
     document's slice and line, and its token count, which every rebuilt row must match."""
-    from neuron_lens.corpus import ACT_SLICES, _rows, act_file
+    from neuron_lens import arch
+    from neuron_lens.corpus import _rows, act_file, act_slices
 
+    if seq_len is None:
+        seq_len = min(256, getattr(arch.text_config(model), "max_position_embeddings", 256))
     tok = tokenizer(model)
-    rows = {name: list(_rows(act_file(name, model), tok, seq_len)) for name in ACT_SLICES}
+    rows = {name: list(_rows(act_file(name, model), tok, seq_len)) for name in act_slices(model)}
     out = []
     for r in pq.read_table(catalog_dir(model) / "docs.parquet").to_pylist():
         ids = rows[r["slice"]][r["line"]]

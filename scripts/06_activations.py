@@ -133,20 +133,21 @@ from neuron_lens.catalog import (
     write,
     write_heads,
 )
-from neuron_lens.corpus import ACT_SLICES, act_docs
+from neuron_lens.corpus import act_docs, act_slices
 from neuron_lens.paths import LOGS, ROOT
 from neuron_lens.rules import attention
 from neuron_lens.stats import modal_share
 from neuron_lens.transport import SKIP_FIRST
 
-SEQ = 256
+SLICES = act_slices(MODEL)
+SEQ = min(256, getattr(arch.text_config(MODEL), "max_position_embeddings", 256))
 NEURON_FROM, HEAD_FROM = 1, SKIP_FIRST
 EDGES = torch.tensor([0.0] + [2.0 ** (k / 4) for k in range(-40, 41)])  # counts of |x| past each
 NB = len(EDGES) + 1  # bins: 0 is x = 0, i is (EDGES[i-1], EDGES[i]], the last past 2¹⁰
 FLUSH = 50  # batches between moving the device's running sums into the float64 totals
 MERGE_EVERY = 4  # batches buffered before merging the units' top-k (cuts GPU→CPU .nonzero() syncs 4×)
 CHUNK = 2048  # positions per counting step
-REP_SEQS, REP_LEN = 64, 64
+REP_SEQS, REP_LEN = 64, min(64, SEQ // 2)
 FIRST_K = 3
 ACTS = acts_path()
 
@@ -204,7 +205,8 @@ class Collector:
         d, V = cfg.hidden_size, cfg.vocab_size
         self.geo = arch.layout(MODEL)
         self.L, self.f, self.H, self.hd, self.d, self.dev = L, f, H, hd, d, device
-        self.dn = d if arch.is_neox(MODEL) else 0  # no q/k norms: the scores read the input norm's true derivative
+        self.dn = d if any(not hasattr(lay, "linear_attn") and getattr(attention(lay), "q_norm", None) is None
+                           for lay in model.layers) else 0  # no q/k norms: the scores read the input norm's true derivative
         C = max((m.linear_attn.conv_dim for m in model.layers if hasattr(m, "linear_attn")), default=0)
         self.spec = buffers(L, len(layers), f, self.E, self.I, H, kvh, hd, V, self.dn, C)
         if not heads:
@@ -488,14 +490,14 @@ class Collector:
                 xf = x.flatten(0, 1)
                 self.seg["in_m"][l] += (xf * (r.pow(2) * w).flatten()[:, None]).T @ xf
 
-    def query(self, l: int, qkv: torch.Tensor) -> None:
-        """The mean query without q/k norms (GPT-NeoX's, from its fused projection: per head the query rows first,
-        bias included, before RoPE), as ``qk_norm`` takes it after the q norm."""
+    def query(self, l: int, q_out: torch.Tensor, fused: bool = True) -> None:
+        """The mean query without q/k norms (GPT-NeoX's fused QKV or Daughter's separate ``q_proj``, before RoPE),
+        as ``qk_norm`` takes it after the q norm."""
         if self.mode != "main":
             return
-        B, T = qkv.shape[:2]
+        B, T = q_out.shape[:2]
         H = self.geo[l].q_heads
-        q = qkv.view(B, T, H, 3, -1)[..., 0, :].float()
+        q = (q_out.view(B, T, H, 3, -1)[..., 0, :] if fused else q_out.view(B, T, H, -1)).float()
         self.seg["q"][l, :H, :q.shape[-1]] += (q * self.ctx["qv"][..., None, None]).sum((0, 1))
 
     def qk_norm(self, l: int, side: str, x: torch.Tensor, out: torch.Tensor, eps: float) -> None:
@@ -687,8 +689,10 @@ class Collector:
             g = self.geo[l]
             hs.append(ov_neurons.gate_module(layer, g).register_forward_hook(
                 lambda m, x, out, l=l, g=g: self.out_gate(l, ov_neurons.gate_of(out, g))))
-        if hasattr(at, "query_key_value"):  # no q/k norms
-            hs.append(at.query_key_value.register_forward_hook(lambda m, x, out, l=l: self.query(l, out)))
+        if hasattr(at, "query_key_value"):  # no q/k norms (fused QKV: GPT-NeoX)
+            hs.append(at.query_key_value.register_forward_hook(lambda m, x, out, l=l: self.query(l, out, fused=True)))
+        elif getattr(at, "q_norm", None) is None:  # no q/k norms (separate q_proj: Daughter)
+            hs.append(at.q_proj.register_forward_hook(lambda m, x, out, l=l: self.query(l, out, fused=False)))
         else:
             for side, norm in (("q", at.q_norm), ("k", at.k_norm)) + ((("v", at.v_norm),) if hasattr(at, "v_norm") else ()):
                 hs.append(norm.register_forward_hook(
@@ -800,7 +804,7 @@ def collect(args, docs: list) -> dict[str, dict]:
         torch.set_float32_matmul_precision("high")
     any_heads = any(specs[s][2] for s in pending)
     lm, model = arch.load_model(MODEL, device, eager=any_heads)  # eager attention only when collecting heads
-    base_meta = {"model": MODEL, "slices": list(ACT_SLICES), "docs": len(rows), "seq_len": SEQ,
+    base_meta = {"model": MODEL, "slices": list(SLICES), "docs": len(rows), "seq_len": SEQ,
                  "neuron_from": NEURON_FROM, "head_from": HEAD_FROM, "edges": EDGES.tolist(), "top_docs": TOP,
                  "batch_docs": args.batch_docs, "dtype": str(lm.dtype).removeprefix("torch."),
                  "attention": lm.config._attn_implementation}
@@ -814,7 +818,7 @@ def collect(args, docs: list) -> dict[str, dict]:
             meta |= {"site": site, "unit_layers": layers}
         elif (lo, hi) != (0, L - 1):
             meta["layers"] = [lo, hi]
-        col = Collector(model, len(ACT_SLICES), device, layers, heads, site)
+        col = Collector(model, len(SLICES), device, layers, heads, site)
         nb = 0
         if path.exists():
             saved = torch.load(path, weights_only=False, map_location="cpu")
@@ -887,7 +891,7 @@ def collect(args, docs: list) -> dict[str, dict]:
         if do_save:
             saved_at = time.monotonic()
         if bi % 20 == 0 or last:
-            print(f"{time.strftime('%H:%M:%S')} batch {bi + 1}/{len(plan)} ({ACT_SLICES[sl]}), "
+            print(f"{time.strftime('%H:%M:%S')} batch {bi + 1}/{len(plan)} ({SLICES[sl]}), "
                   f"{done / (time.perf_counter() - t0):.0f} tokens/s", flush=True)
     for s in active:
         cols[s].flush_top()
@@ -1051,7 +1055,7 @@ def _neuron_layer(li: int) -> None:
     # where a gate's pre-activation below zero turns the activation's sign: SiLU's negative lobe (an MLP's, a DeltaNet's
     # silu(z)); gated attention's σ has none
     lobed = site == "mlp" or (site == "ov" and arch.layout(MODEL)[layer].deltanet)
-    acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in ACT_SLICES],
+    acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in SLICES],
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")
            if not (k == "neg_lobe" and site == "qk")}
     P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
@@ -1062,7 +1066,7 @@ def _neuron_layer(li: int) -> None:
         acc["act_max"].append(val[0].double().nan_to_num(nan=float("nan"), neginf=float("nan")))
         acc["pos_share"].append(E[p, 0] / n)
         acc["rate"].append(interp(E[p], n, act_top / 4))
-        for si, s in enumerate(ACT_SLICES):
+        for si, s in enumerate(SLICES):
             acc[f"rate_{s}"].append(interp(E_s[si, p], n_s[si].clamp_min(1), act_top / 4))
         S = torch.cat([1 - E[1 - p, 1:].flip(0) / n, E[p] / n])  # P(s·act > t) on the grid
         for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(grid, S)):
@@ -1151,7 +1155,7 @@ def head_tables(saved: dict, device) -> None:
     cols["out_max"] = pa.array(top["h_val"][..., 0].flatten().numpy())
     flatE = E.reshape(len(EDGES), L * H)
     cols["rate"] = pa.array(interp(flatE, n, out_top.flatten() / 4).float().numpy())
-    for si, s in enumerate(ACT_SLICES):
+    for si, s in enumerate(SLICES):
         cols[f"rate_{s}"] = pa.array(interp(E_s[si].reshape(len(EDGES), L * H), n_s[si].clamp_min(1), out_top.flatten() / 4).float().numpy())
     for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(EDGES.double(), flatE / n)):
         cols[k] = pa.array(q.float().numpy())
@@ -1204,7 +1208,7 @@ def expert_tables(saved: dict) -> None:
     count = routed.sum(0)
     cols = expert_keys(layers, E)
     cols["routed"] = pa.array((count / n).flatten().float().numpy())
-    for si, s in enumerate(ACT_SLICES):
+    for si, s in enumerate(SLICES):
         cols[f"routed_{s}"] = pa.array((routed[si] / n_s[si].clamp_min(1)).flatten().float().numpy())
     cols["weight"] = pa.array((st["e_w"][at] / count.clamp_min(1)).flatten().float().numpy())
     val = top["e_val"][at].reshape(nl * E, K).float()
@@ -1216,7 +1220,7 @@ def expert_tables(saved: dict) -> None:
     flatE = E_s.sum(0)
     silent = out_top.isnan()  # never routed to
     cols["rate"] = pa.array(interp(flatE, n, out_top.nan_to_num(1.0) / 4).masked_fill(silent, 0).float().numpy())
-    for si, s in enumerate(ACT_SLICES):
+    for si, s in enumerate(SLICES):
         r = interp(E_s[si], n_s[si].clamp_min(1), out_top.nan_to_num(1.0) / 4).masked_fill(silent, 0)
         cols[f"rate_{s}"] = pa.array(r.float().numpy())
     for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(EDGES.double(), flatE / n)):
@@ -1303,7 +1307,7 @@ def main() -> None:
             expert_tables(saved)
         if neuron_layers(saved)[0] == 0:
             head_tables(saved, args.device)
-        write({"doc": pa.array(range(len(docs)), pa.int32()), "slice": pa.array([ACT_SLICES[s] for s, _, _ in docs]),
+        write({"doc": pa.array(range(len(docs)), pa.int32()), "slice": pa.array([SLICES[s] for s, _, _ in docs]),
                "line": pa.array([ln for _, ln, _ in docs], pa.int32()),
                "tokens": pa.array([len(r) for _, _, r in docs], pa.int16())}, catalog_dir() / "docs.parquet")
 

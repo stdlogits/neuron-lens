@@ -1,0 +1,16 @@
+direct weight edges, Sauers/daughter-eim1: top 64 in and out per pole by |push| among |cos| >= 5.0/sqrt(d) = 0.442; residual RMS at the MLP input L0 0.1, L1 0.2
+
+band     prev  rotated  edged  top|cos|  top push  in-edges  gap1  gap  pos   hubs | out-edged  out-edges  out gap
+  (prev, rotated: median of each pole's largest |cos| with the layer before's writes, and with them rotated at random; edged: share of poles with an in-edge; top |cos|, top push: medians of the strongest in-edge's; in-edges: median count above the floor, of k; gap1: share of strongest in-edges from the layer before; gap: median layer gap; pos: share of strongest in-edges that drive the pole; hubs: share of the band's in-list entries held by the 1% most-listed sources; out-: the same for out-lists)
+L0-0      nan      nan   0.00       nan       nan         0   nan  nan   nan   nan |      0.00          0      nan
+L1-1     0.288    0.234   0.00       nan       nan         0   nan  nan   nan   nan |      0.00          0      nan
+L0-1     0.288    0.234   0.00       nan       nan         0   nan  nan   nan   nan |      0.00          0      nan
+
+head weight edges (tail-matched floor): edged  median-edges  top-cos  top-push
+  attn_to_mlp          0.50             0   0.1568     1.414
+  mlp_to_attn_v        0.50             0   0.1666     0.411
+  mlp_to_attn_q        0.50             0   0.2138     0.515
+  mlp_to_attn_k        0.50             0   0.2445     0.366
+  attn_to_attn_v       0.50             0   0.1101     0.870
+  attn_to_attn_q       0.50             0   0.1131     0.893
+  attn_to_attn_k       0.50             0   0.1314     1.037

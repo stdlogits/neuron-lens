@@ -1,0 +1,9 @@
+{
+ "model": "Sauers/daughter-eim1",
+ "slice": "free",
+ "seed": 10000,
+ "temperature": 0.85,
+ "len": 128,
+ "file": "act-daughter-free.jsonl",
+ "n": 2000
+}

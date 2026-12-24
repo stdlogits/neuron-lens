@@ -1,0 +1,15 @@
+{
+ "model": "Sauers/daughter-eim1",
+ "kind": "lens",
+ "seeds": [
+  1000,
+  2000
+ ],
+ "temperatures": [
+  0.85,
+  0.9
+ ],
+ "len": 128,
+ "file": "daughter.jsonl",
+ "n": 1000
+}

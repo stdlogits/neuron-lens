@@ -16,12 +16,12 @@ from transformers import AutoTokenizer
 
 from neuron_lens.arch import counts_path
 from neuron_lens.catalog import MODEL
-from neuron_lens.corpus import act_file
+from neuron_lens.corpus import act_file, act_slices
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--slices", default="dclm,zh,code,chat")
+    ap.add_argument("--slices", default=",".join(act_slices(MODEL)))
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(MODEL)
     by_slice = {}

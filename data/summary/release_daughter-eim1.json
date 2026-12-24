@@ -1,0 +1,129 @@
+{
+ "model": "Sauers/daughter-eim1",
+ "dir": "daughter-eim1",
+ "layers": 2,
+ "d_model": 128,
+ "mlp_neurons": 128,
+ "heads": 2,
+ "lenses": {
+  "text": {
+   "corpus": "Sauers/daughter-eim1 (generated poems)",
+   "revision": "generated",
+   "rows_sha": "6d95b22895dd4d92",
+   "t_max": 128,
+   "R_docs": 1000,
+   "R": "0.01-0.01",
+   "R_mid": "0.01-0.01",
+   "R_target": 1,
+   "S_docs": 1000,
+   "S_mid": "0.01-0.02",
+   "S_out": "0.02-0.02"
+  }
+ },
+ "scale": {
+  "docs": 1000,
+  "split": "0.02-0.02"
+ },
+ "configs": [
+  [
+   "daughter-eim1-mlp-neurons-acts",
+   "daughter-eim1/mlp_neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   256
+  ],
+  [
+   "daughter-eim1-mlp-neurons-drivers",
+   "daughter-eim1/mlp_neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   256
+  ],
+  [
+   "daughter-eim1-mlp-neurons-reads",
+   "daughter-eim1/mlp_neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   256
+  ],
+  [
+   "daughter-eim1-mlp-neurons-edges",
+   "daughter-eim1/mlp_neurons/edges/*.parquet",
+   "every pole's strongest direct weight edges from earlier units and to later ones",
+   256
+  ],
+  [
+   "daughter-eim1-mlp-neurons-firings",
+   "daughter-eim1/mlp_neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
+   256
+  ],
+  [
+   "daughter-eim1-mlp-neurons-sources",
+   "daughter-eim1/mlp_neurons/sources/*.parquet",
+   "what drives every pole when it fires, and the poles that fire with it",
+   128
+  ],
+  [
+   "daughter-eim1-mlp-neurons-copy_reads",
+   "daughter-eim1/mlp_neurons/copy_reads/*.parquet",
+   "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts",
+   256
+  ],
+  [
+   "daughter-eim1-heads-acts",
+   "daughter-eim1/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   4
+  ],
+  [
+   "daughter-eim1-heads-drivers",
+   "daughter-eim1/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   4
+  ],
+  [
+   "daughter-eim1-heads-reads",
+   "daughter-eim1/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   4
+  ],
+  [
+   "daughter-eim1-heads-edges",
+   "daughter-eim1/heads/edges.parquet",
+   "every head's strongest direct weight edges with earlier and later units",
+   4
+  ],
+  [
+   "daughter-eim1-heads-firings",
+   "daughter-eim1/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
+   4
+  ],
+  [
+   "daughter-eim1-heads-sources",
+   "daughter-eim1/heads/sources.parquet",
+   "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+   4
+  ],
+  [
+   "daughter-eim1-heads-copy_reads",
+   "daughter-eim1/heads/copy_reads.parquet",
+   "Daughter's copy-head R-lens (copy_gate, copy_lag) and 128-feature descriptor write readouts per head",
+   4
+  ],
+  [
+   "daughter-eim1-descriptors-features",
+   "daughter-eim1/descriptors/features.parquet",
+   "Daughter's 128 frozen semantic, grammatical and Mandarin phonological descriptor features with top reading and writing MLP neurons",
+   128
+  ],
+  [
+   "daughter-eim1-tokens-reads",
+   "daughter-eim1/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   383
+  ]
+ ],
+ "docs": 6000,
+ "positions": 762000,
+ "kept": 383,
+ "causal_picks": 128
+}

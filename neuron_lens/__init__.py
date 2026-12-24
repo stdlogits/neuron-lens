@@ -9,4 +9,5 @@ from huggingface_hub import constants as _hub
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 _hub.HF_HUB_DISABLE_XET = os.environ["HF_HUB_DISABLE_XET"].upper() in _hub.ENV_VARS_TRUE_VALUES
 
+from neuron_lens import daughter as _daughter  # noqa: E402,F401  (registers Daughter with transformers' Auto classes)
 from neuron_lens import olmicro as _olmicro  # noqa: E402,F401  (registers Olmicro with transformers' Auto classes)

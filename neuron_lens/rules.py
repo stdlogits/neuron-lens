@@ -74,6 +74,8 @@ def act_factor(act_fn, g: torch.Tensor) -> torch.Tensor:
         return 0.5 * (1 + torch.tanh(_GELU_C * (g + 0.044715 * g.pow(3))))
     if name == "geluactivation":  # the erf GELU
         return 0.5 * (1 + torch.erf(g * 0.5 ** 0.5))
+    if name in ("relu", "reluactivation"):
+        return (g > 0).to(g.dtype)
     raise ValueError(f"RelP identity rule has no factor for {type(act_fn).__name__}")
 
 

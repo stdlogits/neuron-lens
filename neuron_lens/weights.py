@@ -25,6 +25,10 @@ def _weight_map(repo: str, revision: str | None) -> dict[str, str] | None:
 
 def present(repo: str, names: list[str], revision: str | None = None) -> list[str]:
     """The subset of ``names`` present in ``repo``'s safetensors checkpoint."""
+    from neuron_lens import daughter
+    if daughter.is_daughter_repo(repo, revision):
+        have = set(daughter.state_dict(repo, revision))
+        return [n for n in names if n in have]
     shard_of = _weight_map(repo, revision)
     if shard_of is not None:
         return [n for n in names if n in shard_of]
@@ -36,6 +40,10 @@ def present(repo: str, names: list[str], revision: str | None = None) -> list[st
 def tensors(repo: str, names: list[str], revision: str | None = None) -> dict[str, torch.Tensor]:
     """``{name: tensor}`` in the checkpoint's dtype, fetching shards into the HF cache (or the
     one ``model.safetensors`` of an unsharded checkpoint, as Gemma 4 12B's)."""
+    from neuron_lens import daughter
+    if daughter.is_daughter_repo(repo, revision):
+        sd = daughter.state_dict(repo, revision)
+        return {name: sd[name] for name in names}
     shard_of = _weight_map(repo, revision)
     by_shard: dict[str, list[str]] = defaultdict(list)
     for name in names:

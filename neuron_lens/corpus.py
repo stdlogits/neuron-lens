@@ -8,6 +8,14 @@ from neuron_lens.paths import CORPUS_DIR
 DOC_CHARS = 4000  # Drowse's per-document character cap
 BATCH_MULTIPLE = 64  # a batch's length is rounded up to this (``batch``)
 ACT_SLICES = ("dclm", "zh", "code", "chat")  # 05_act_corpus.py's slices, in the activation files' order
+DAUGHTER_SLICES = ("free", "prompted", "dialogue")  # Daughter's Chinese poetry slices
+
+
+def act_slices(model: str | None = None) -> tuple[str, ...]:
+    """The activation corpus slices for ``model``: Daughter's poetry slices, else ``ACT_SLICES``."""
+    from neuron_lens import arch
+    from neuron_lens.catalog import MODEL
+    return DAUGHTER_SLICES if arch.is_daughter(model or MODEL) else ACT_SLICES
 
 
 def batch(docs) -> tuple:
@@ -53,22 +61,25 @@ def lens_docs(path: Path, tok, n: int, seq_len: int, min_len: int, full: bool = 
 def act_file(name: str, model: str | None = None) -> Path:
     """An activation slice's JSONL (``05_act_corpus.py``). The chat slice is rendered for its model
     (in the chat template, or as plain turns), so each model has its own:
-    ``act-chat-<model>.jsonl``. The other slices are shared."""
+    ``act-chat-<model>.jsonl``. Daughter's slices live at ``act-daughter-<name>.jsonl``."""
+    from neuron_lens import arch
     from neuron_lens.catalog import MODEL
     model = model or MODEL
+    if arch.is_daughter(model):
+        return CORPUS_DIR / f"act-daughter-{name}.jsonl"
     if name == "chat":
         return CORPUS_DIR / f"act-chat-{model.split('/')[-1].lower()}.jsonl"
     return CORPUS_DIR / f"act-{name}.jsonl"
 
 
-def act_docs(tok, seq_len: int, min_len: int, n: int | None = None) -> list[tuple[int, int, list[int]]]:
+def act_docs(tok, seq_len: int, min_len: int, n: int | None = None, model: str | None = None) -> list[tuple[int, int, list[int]]]:
     """Every document of the activation slices (``act_file``), cut as
     ``lens_docs`` cuts them: ``(slice index, line in the slice's file, token row)``, the first ``n``
     lines of each slice, rows shorter than ``min_len`` dropped. The provenance records
     (``act-<slice>.provenance.json``) give each line's source dataset, revision and row id."""
     out = []
-    for si, name in enumerate(ACT_SLICES):
-        for line, r in enumerate(_rows(act_file(name), tok, seq_len)):
+    for si, name in enumerate(act_slices(model)):
+        for line, r in enumerate(_rows(act_file(name, model), tok, seq_len)):
             if n is not None and line == n:
                 break
             if len(r) >= min_len:

@@ -1,0 +1,12 @@
+{
+ "model": "Sauers/daughter-eim1",
+ "slice": "dialogue",
+ "seeds": [
+  30000,
+  40000
+ ],
+ "temperature": 1.0,
+ "len": 128,
+ "file": "act-daughter-dialogue.jsonl",
+ "n": 2000
+}

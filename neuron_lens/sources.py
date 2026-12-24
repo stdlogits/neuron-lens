@@ -1248,12 +1248,24 @@ class HeadSources:
         weight[s - 1] += 1
         qk = layers._rope(q.expand(t, -1), m.cos[keys, 0], -m.sin[keys, 0])  # the query as a read of each key, before RoPE
         wk, rk = _per_head(m.wkn, m.rk, kv, keys, hd)
-        K = back(Wk, qk * wk)
-        K = K * (weight * rk * inv[keys, 0] * m.scale / size)[:, None]
+        if m.key_shift:
+            ks = m.key_shift
+            K = torch.zeros(t + 1, Wk.shape[1], device=dev)
+            w_cur = (weight * rk * inv[keys, 0] * m.scale / size)[:, None]
+            w_prev = (weight * rk * inv[keys - 1, 0] * m.scale / size)[:, None]
+            wk_prev = wk if isinstance(wk, float) else wk[:ks]
+            wk_cur = wk if isinstance(wk, float) else wk[ks:]
+            K[1:] += back(Wk[ks:], qk[:, ks:] * wk_cur) * w_cur
+            K[:-1] += back(Wk[:ks], qk[:, :ks] * wk_prev) * w_prev
+            k_pos = torch.arange(t + 1, device=dev)
+        else:
+            K = back(Wk, qk * wk)
+            K = K * (weight * rk * inv[keys, 0] * m.scale / size)[:, None]
+            k_pos = keys
         consts = ((c * own(Wv, bv)).sum(), (mq * own(Wq, bq)).sum() / size,  # (no biases, no LayerNorm: zero)
                   (weight * (qk @ own(Wk, bk))).sum() * m.scale / size)
         return {"v": (V, torch.arange(t + 1, device=dev), consts[0]), "q": (Q, torch.tensor([t], device=dev), consts[1]),
-                "k": (K, keys, consts[2])}
+                "k": (K, k_pos, consts[2])}
 
     def delta_reads(self, d: layers.DeltaPattern, M: int, h: int, t: int, inv: torch.Tensor) -> dict:
         """A DeltaNet head's value channel (module docstring), as ``reads``'s: the reads of the residual entering layer

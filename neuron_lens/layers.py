@@ -167,6 +167,7 @@ class Attention(NamedTuple):
     rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input, where the scores have no q/k norms
     qu: torch.Tensor | None = None  # [N, Hq, hd], [N, Hk, hd]: the projections of the input norm's radial direction
     ku: torch.Tensor | None = None  # (a x̂ r, no bias); the queries' and keys' tangents lose it (the scores' norm)
+    key_shift: int = 0  # first key_shift dims of each key come from position t − 1 (Daughter)
 
 
 class DeltaNet(NamedTuple):
@@ -373,6 +374,9 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
         k = _f32(x, at.k_proj).view(T, hk, hd)
         wv = getattr(at, "v_proj", None)
         v = k if wv is None else _f32(x, wv).view(T, hk, hd)
+    ks = getattr(at, "key_shift_dims", 0)
+    if ks:
+        k = torch.cat((F.pad(k[:-1, :, :ks], (0, 0, 0, 0, 1, 0)), k[:, :, ks:]), -1)
     qn_, kn_, vn_ = (getattr(at, n, None) for n in ("q_norm", "k_norm", "v_norm"))
     qn, rq, q = _qk_normed(qn_, q)
     kn, rk, k = _qk_normed(kn_, k)
@@ -382,7 +386,11 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
     kt, vt = _rope(kn, cos, sin).transpose(0, 1), vn.transpose(0, 1)  # [Hk, T, hd]
     pad = lambda t: F.pad(t, (0, 0, 0, tp - T))  # to [Hk, Tp, hd]
     kc, vc = pad(kt - kt.mean(1, keepdim=True)), pad(vt - vt.mean(1, keepdim=True))
-    p = torch.softmax((qr @ kc[:, None].mT) * at.scaling + mask, -1)
+    scores = (qr @ kc[:, None].mT) * at.scaling + mask
+    pb = getattr(at, "pos_bias", None)
+    if pb is not None:
+        scores = scores + F.pad(pb[:, :T, :T].float().view(hk, g, T, T), (0, tp - T))
+    p = torch.softmax(scores, -1)
     o = (p @ pad(vt)[:, None]).reshape(hk * g, T, hd).transpose(0, 1).reshape(T, -1)
     sg = torch.sigmoid(gate) if gated else None
     out = _f32(o if sg is None else o * sg, wo)
@@ -399,7 +407,8 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
                   qr=qr[:, :, S:].reshape(hk, -1, hd).to(dt), kr=pad(kt).to(dt), vn=pad(vt).to(dt),
                   kc=kc.to(dt), vc=vc.to(dt), p=p[:, :, S:].reshape(hk, -1, tp).to(dt),
                   o=None if sg is None else o[S:], sg=part(sg),
-                  dsg=None if sg is None else sg[S:] * (1 - sg[S:]), scale=float(at.scaling), s0=S)
+                  dsg=None if sg is None else sg[S:] * (1 - sg[S:]), scale=float(at.scaling), s0=S,
+                  key_shift=ks)
     return out, m
 
 
@@ -1010,6 +1019,8 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
         dv = dk if m.wv is None else (_lin8(x8, sx, fp8_w["wv"], dt) if fp8_w is not None else F.linear(xn, m.wv)).view(b, N, hk, hd).float()
     if c is not None:  # the scores' input norm's radial part (_scores_norm)
         dq, dk = dq - c * m.qu, dk - c * m.ku
+    if m.key_shift:
+        dk = torch.cat((F.pad(dk[:, :-1, :, :m.key_shift], (0, 0, 0, 0, 1, 0)), dk[:, :, :, m.key_shift:]), -1)
     if m.wqn is not None:
         dq = _qk_jvp(dq, m.q, m.rq, m.wqn)
     dq = _rope(dq, m.cos, m.sin).to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
@@ -1065,6 +1076,8 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     gk = _rope(gk.float(), m.cos, -m.sin)
     if m.wkn is not None:
         gk = _qk_vjp(gk, m.k, m.rk, m.wkn)
+    if m.key_shift:
+        gk = torch.cat((F.pad(gk[:, 1:, :, :m.key_shift], (0, 0, 0, 0, 0, 1)), gk[:, :, :, m.key_shift:]), -1)
     if m.rv is not None:
         gv = _norm_vjp(gv, m.v, m.rv, 1.0)
     e = None if m.rx is None else -((gq * m.qu).sum((-2, -1)) + (gk * m.ku).sum((-2, -1)))[..., None]  # [b, N, 1]

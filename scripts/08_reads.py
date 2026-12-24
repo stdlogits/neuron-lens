@@ -210,7 +210,8 @@ def readout(dev) -> tuple:
     for s in range(0, u_full.shape[0], 16384):
         uc = arch.centre(u_full[s:s + 16384].to(dev, torch.float32) * gamma, MODEL)
         gram.addmm_(uc.T, uc)
-    null = torch.linalg.eigh(gram)[1][:, :max(1, int(NULL_SHARE * u_full.shape[1]))]  # ascending
+    eig_dev = "cpu" if torch.device(dev).type == "mps" else dev  # MPS eigh falls back to CPU past 32 KB threadgroup limit
+    null = torch.linalg.eigh(gram.to(eig_dev))[1][:, :max(1, int(NULL_SHARE * u_full.shape[1]))].to(dev)  # ascending
     del gram, u_full
     emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])  # the residual's input (Gemma: × √d; Olmicro: normed)
     emb = (emb - emb.mean(0)).to(dev, torch.float16)

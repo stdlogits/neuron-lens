@@ -282,8 +282,9 @@ def main() -> None:
         raise SystemExit("--source moves a text S-lens's seed")
     if args.lens == "scale" and args.modality != "text":
         raise SystemExit("the scale is the text lenses': a pole's read direction is one for every modality")
+    from neuron_lens.arch import lens_corpus
     args.targets = tuple(args.targets.split(",")) if args.targets else TARGETS.get(args.lens, ("in", "mid"))
-    args.corpus = args.corpus or {"text": "dclm.jsonl", "image": "coco", "audio": "esc50"}[args.modality]
+    args.corpus = args.corpus or {"text": f"{lens_corpus(args.model)}.jsonl", "image": "coco", "audio": "esc50"}[args.modality]
     # Held-out tests (checks/rule_diag.py, on clips without silent frames) favour RelP for every
     # modality: on audio, true derivatives read worse (0.64 against 0.81 at L0-L11) and their
     # per-document estimates are heavy-tailed (split-half near 2 by L11 at 16 documents).

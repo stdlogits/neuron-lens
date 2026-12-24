@@ -54,7 +54,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import anatomy, arch, experts
 from neuron_lens.catalog import MODEL, column, documents, neuron_table
-from neuron_lens.corpus import lens_docs
+from neuron_lens.corpus import act_file, act_slices, lens_docs
 from neuron_lens.known import EXTERNAL, KNOWN
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
 from neuron_lens.rules import norm_weight
@@ -169,7 +169,8 @@ def measure(args) -> None:
     K = args.top_contexts
     top = catalog_top(sorted({l for l, _ in picks}), f, K)
     tokens = documents(args.model)
-    ctx = lens_docs(CORPUS_DIR / "act-dclm.jsonl", tok, 4 * args.contexts, args.ctx_len, args.ctx_len)[:args.contexts]
+    ctx_len = min(args.ctx_len, getattr(arch.text_config(args.model), "max_position_embeddings", args.ctx_len))
+    ctx = lens_docs(act_file(act_slices(args.model)[0], args.model), tok, 4 * args.contexts, ctx_len, ctx_len)[:args.contexts]
     ctx = torch.tensor(ctx, device=device)
     C, T = ctx.shape
     V = lm_head.weight.shape[0]

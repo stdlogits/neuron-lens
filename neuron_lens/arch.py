@@ -68,7 +68,7 @@ def stem(model_id: str) -> str:
     return model_id.split("/")[-1].lower()
 
 
-FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia")  # the release's repos, one per family
+FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter")  # the release's repos, one per family
 REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the release's names: a family's repos add "-<family>";
 # these two, the 2.x release's names, are cards pointing to them (12_release.py --stubs). The 2.x release is no longer
 # hosted: each repo keeps only its current release.
@@ -104,6 +104,17 @@ def text_config(model_id: str):
 def is_neox(model_id: str) -> bool:
     """GPT-NeoX (Pythia): its own weight names, a fused QKV projection, LayerNorms, an ungated MLP."""
     return text_config(model_id).model_type == "gpt_neox"
+
+
+@functools.cache
+def is_daughter(model_id: str) -> bool:
+    """Daughter (EIM1): 2-layer character-level Chinese poetry transformer with shifted half-keys, ReLU MLP and copy head."""
+    return text_config(model_id).model_type == "daughter"
+
+
+def lens_corpus(model_id: str) -> str:
+    """The default lens-fitting corpus stem for ``model_id`` (``daughter`` for Daughter's Chinese poetry vocab, else ``dclm``)."""
+    return "daughter" if is_daughter(model_id) else "dclm"
 
 
 def n_poles(model_id: str) -> int:
@@ -176,8 +187,11 @@ def chat_model(model_id: str) -> str:
 
 
 def half_dtype(config) -> torch.dtype:
-    """The half dtype a checkpoint is stored in, which GPU passes run it in: bf16 (Qwen3, Gemma 4), or fp16 (Pythia,
-    trained in fp16, whose bf16-rounded weights move late layers' attention by up to 0.2 in probability)."""
+    """The half dtype a checkpoint is stored in, which GPU passes run it in: bf16 (Qwen3, Gemma 4), fp16 (Pythia,
+    trained in fp16, whose bf16-rounded weights move late layers' attention by up to 0.2 in probability), or fp32
+    for Daughter (639K params, stored and run in fp32)."""
+    if getattr(config, "model_type", None) == "daughter":
+        return torch.float32
     dt = getattr(config, "dtype", None)
     dt = getattr(torch, dt) if isinstance(dt, str) else dt
     return dt if dt in (torch.float16, torch.bfloat16) else torch.bfloat16
@@ -631,6 +645,8 @@ def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     p = plan(model_id)
     if p is None:
         n = text_config(model_id).num_hidden_layers
+        if n < 4:
+            return {f"L{i}-L{i}": (i, i) for i in range(n)}
         q = n // 4
         return {f"L{lo}-L{hi}": (lo, hi) for lo, hi in ((i * q, (i + 1) * q - 1 if i < 3 else n - 1) for i in range(4))}
     role = lambda L: ("motor" if L >= p.late else "sensory" if L <= p.s_last else "association" if L <= p.assoc_last
@@ -775,8 +791,10 @@ def bos(tok) -> list[int]:
 
 
 def chat_open(model_id: str, tok) -> int:
-    """The token a chat transcript opens with: Qwen3's ``<|im_start|>``; for a model without a chat
-    template, the first token of ``05_act_corpus.py``'s plain ``User:`` turns."""
+    """The token a chat transcript opens with: Qwen3's ``<|im_start|>``; for Daughter, ``~`` (poem start); for a model
+    without a chat template, the first token of ``05_act_corpus.py``'s plain ``User:`` turns."""
+    if is_daughter(model_id):
+        return tok.convert_tokens_to_ids("~")
     if tok.chat_template:
         if "<|im_start|>" in tok.get_vocab():
             return tok.convert_tokens_to_ids("<|im_start|>")
@@ -831,7 +849,9 @@ def fits(model_id: str) -> tuple[str, str]:
     if os.environ.get("NEURON_LENS_FITS"):
         return tuple(os.environ["NEURON_LENS_FITS"].split(","))
     n = text_config(model_id).num_hidden_layers
-    names = tuple(f"{lens}-{stem(model_id)}-L{n - (lens == 'r')}-dclm" for lens in "rs")
+    corp = lens_corpus(model_id)
+    r_layers = n if is_daughter(model_id) and (FITS / f"r-{stem(model_id)}-L{n}-{corp}.pt").exists() else n - 1
+    names = (f"r-{stem(model_id)}-L{r_layers}-{corp}", f"s-{stem(model_id)}-L{n}-{corp}")
     return tuple(x if (FITS / f"{x}.pt").exists() else "home" for x in names)
 
 

@@ -146,6 +146,9 @@ def skeleton(model_id: str):
 @functools.cache
 def checkpoint_keys(model_id: str) -> frozenset[str]:
     """The checkpoint's tensor names, from its safetensors headers (no weights fetched)."""
+    from neuron_lens import daughter
+    if daughter.is_daughter_repo(model_id):
+        return frozenset(daughter.state_dict(model_id))
     from huggingface_hub import get_safetensors_metadata
     return frozenset(get_safetensors_metadata(model_id).weight_map)
 

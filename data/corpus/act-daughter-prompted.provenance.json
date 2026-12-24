@@ -1,0 +1,9 @@
+{
+ "model": "Sauers/daughter-eim1",
+ "slice": "prompted",
+ "seed": 20000,
+ "temperature": 0.85,
+ "len": 128,
+ "file": "act-daughter-prompted.jsonl",
+ "n": 2000
+}

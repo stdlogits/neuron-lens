@@ -1,0 +1,34 @@
+causal check of lens reads, Sauers/daughter-eim1: {'model': 'Sauers/daughter-eim1', 'contexts_from': 'catalog', 'docs': 6000, 'per_layer': 64, 'contexts': 32, 'ctx_len': 64, 'doses': [1.0, 4.0], 'window': 8, 'top_contexts': 8}
+median Pearson r over the vocabulary (matched / control: next sampled neuron's read), mean top-10 overlap; random picks only (named poles listed after)
+
+steer 1x
+layer                  logit fit:r-daughter-eim1-L1-daughter fit:r-daughter-eim1-L2-daughter
+L0      0.92 / 0.02 ov 0.61   0.92 / 0.02 ov 0.61   1.00 / 0.02 ov 0.93
+L1      1.00 /-0.04 ov 0.95   1.00 /-0.04 ov 0.95   1.00 /-0.04 ov 0.95
+
+steer 4x
+layer                  logit fit:r-daughter-eim1-L1-daughter fit:r-daughter-eim1-L2-daughter
+L0      0.93 / 0.03 ov 0.66   0.93 / 0.03 ov 0.66   0.99 / 0.03 ov 0.88
+L1      1.00 /-0.04 ov 0.93   1.00 /-0.04 ov 0.93   1.00 /-0.04 ov 0.93
+
+ablate pos
+layer                  logit fit:r-daughter-eim1-L1-daughter fit:r-daughter-eim1-L2-daughter
+L0      0.91 /-0.01 ov 0.57   0.91 /-0.01 ov 0.57   0.83 /-0.03 ov 0.48
+L1      0.97 /-0.02 ov 0.73   0.97 /-0.02 ov 0.73   0.97 /-0.02 ov 0.73
+
+ablate win
+layer                  logit fit:r-daughter-eim1-L1-daughter fit:r-daughter-eim1-L2-daughter
+L0      0.86 /-0.00 ov 0.51   0.86 /-0.00 ov 0.51   0.89 /-0.02 ov 0.57
+L1      0.97 /-0.02 ov 0.73   0.97 /-0.02 ov 0.73   0.97 /-0.02 ov 0.73
+
+steer 1x: share of poles whose read predicts it (r past the control's 99% point, pooled over layers: logit 0.55, fit:r-daughter-eim1-L1-daughter 0.55, fit:r-daughter-eim1-L2-daughter 0.55; control pairs in brackets)
+layer          logit fit:r-daughter-eim1-L1-daughter fit:r-daughter-eim1-L2-daughter
+L0      1.00 [0.02]   1.00 [0.02]   1.00 [0.02]
+L1      1.00 [0.02]   1.00 [0.02]   1.00 [0.02]
+
+steer 4x: share of poles whose read predicts it (r past the control's 99% point, pooled over layers: logit 0.54, fit:r-daughter-eim1-L1-daughter 0.54, fit:r-daughter-eim1-L2-daughter 0.54; control pairs in brackets)
+layer          logit fit:r-daughter-eim1-L1-daughter fit:r-daughter-eim1-L2-daughter
+L0      1.00 [0.02]   1.00 [0.02]   1.00 [0.02]
+L1      1.00 [0.02]   1.00 [0.02]   1.00 [0.02]
+
+named poles: Pearson r (top-10 overlap) per lens, steer 4x | ablate win
