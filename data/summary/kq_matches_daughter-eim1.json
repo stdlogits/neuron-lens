@@ -1,0 +1,54 @@
+{
+ "0": {
+  "k": {
+   "firings": 32610,
+   "median_distance": 2.0,
+   "same": 0.02425636307881018,
+   "induction": 0.050199325360318924,
+   "previous": 0.25041398344066235,
+   "near": 0.65114995400184,
+   "same_control": 0.05173259736277216,
+   "induction_control": 0.05136461208218338,
+   "previous_control": 0.06850659306961054,
+   "near_control": 0.17451701931922722
+  },
+  "q": {
+   "firings": 31038,
+   "median_distance": 3.0,
+   "same": 0.0006121528448998002,
+   "induction": 0.0011276499774470004,
+   "previous": 0.19298923899735806,
+   "near": 0.650944004123977,
+   "same_control": 0.0,
+   "induction_control": 0.0012565242605838006,
+   "previous_control": 0.08280172691539403,
+   "near_control": 0.18277595205876668
+  }
+ },
+ "1": {
+  "k": {
+   "firings": 32519,
+   "median_distance": 3.0,
+   "same": 0.026230818905870413,
+   "induction": 0.08115255696669639,
+   "previous": 0.19299486454073003,
+   "near": 0.6072142439804422,
+   "same_control": 0.0510163289154033,
+   "induction_control": 0.05113933392785756,
+   "previous_control": 0.036963006242504384,
+   "near_control": 0.10563055444509364
+  },
+  "q": {
+   "firings": 32496,
+   "median_distance": 3.0,
+   "same": 0.025049236829148204,
+   "induction": 0.02594165435745938,
+   "previous": 0.14666420482520925,
+   "near": 0.6282003938946332,
+   "same_control": 0.01683284096504185,
+   "induction_control": 0.015263417035942885,
+   "previous_control": 0.056991629739044807,
+   "near_control": 0.13537050713934023
+  }
+ }
+}

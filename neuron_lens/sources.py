@@ -269,6 +269,13 @@ class Stream:
         self.centred = any(is_centred(anatomy.module(first, n)) for n in anatomy.parts(first).norms)
         dev = self.embed.weight.device
         heads = [arch.head_write(lay).to(dev) for lay in self.layers]  # [d, H·hd], hd may differ by layer (Gemma 4's full-attention layers)
+        d = heads[0].shape[0]
+        self.ov_bases = {l: ov_neurons.basis(MODEL, l, dev) for l in range(len(self.layers)) if ov_neurons.fitted(MODEL, l)}
+        ov_mu_bias = {}
+        for l, b in self.ov_bases.items():
+            Wo = heads[l].view(d, geo[l].q_heads, geo[l].head_dim)
+            ov_mu_bias[l] = torch.einsum("dhc,hc->d", Wo, b["mu"])
+            heads[l] = torch.einsum("dhc,hck->dhk", Wo, b["A"]).reshape(d, -1).contiguous()
         self.all_heads = joined(heads)  # a layer's sources are a prefix of these
         self.f = experts.stack_width(stack)  # a sparse layer's: its experts' neurons side by side, then its shared expert's
         # a sparse stack's writes stay its experts' own weights (Qwen3.5-35B-A3B's side by side would be 43 GB), and a
@@ -281,20 +288,19 @@ class Stream:
         self.head_end = torch.tensor([w.shape[1] for w in heads]).cumsum(0).tolist()  # layer l's heads end at this column
         self.head_of = torch.cat([l * self.n_heads + torch.arange(w.shape[1], device=dev) // geo[l].head_dim
                                   for l, w in enumerate(heads)])  # the head each column of all_heads belongs to
-        # a gated layer's columns are its OV neurons (neuron_lens.ov_neurons): their + poles' ids on the grid,
-        # layer · 2W + n, W the widest gated layer's width
+        # gated or fitted synthetic-OV layers' columns are OV neurons (neuron_lens.ov_neurons): their + poles' ids on
+        # the grid, layer · 2W + n, W the widest OV layer's width
         self.ov_width = W = ov_neurons.width(MODEL)
-        gated = [l for l, g in enumerate(geo) if g.gated]
-        for l in gated:
+        ov_layers = ov_neurons.layers(MODEL)
+        for l in ov_layers:
             if heads[l].shape[1] != ov_neurons.width(MODEL, l):
                 raise ValueError(f"{MODEL}: L{l}'s output projection isn't {ov_neurons.width(MODEL, l)} units wide")
         starts, none = [0, *self.head_end[:-1]], [torch.zeros(0, dtype=torch.long)]
-        self.ov_cols = torch.cat([starts[l] + torch.arange(heads[l].shape[1]) for l in gated] or none).to(dev)
-        self.ov_ids = torch.cat([l * 2 * W + torch.arange(heads[l].shape[1]) for l in gated] or none).to(dev)
+        self.ov_cols = torch.cat([starts[l] + torch.arange(heads[l].shape[1]) for l in ov_layers] or none).to(dev)
+        self.ov_ids = torch.cat([l * 2 * W + torch.arange(heads[l].shape[1]) for l in ov_layers] or none).to(dev)
         self.scalars = torch.tensor([arch.layer_scale(lay) for lay in self.layers], device=dev)
-        # the residual's constant (its writes' biases) entering each layer, and each MLP's input
-        d = self.all_heads.shape[0]
-        ab = [_bias(anatomy.module(lay, anatomy.parts(lay).out), d, dev) for lay in self.layers]
+        # the residual's constant (its writes' biases + fitted OV basis means) entering each layer, and each MLP's input
+        ab = [_bias(anatomy.module(lay, anatomy.parts(lay).out), d, dev) + ov_mu_bias.get(l, 0) for l, lay in enumerate(self.layers)]
         cin = [torch.zeros(d, device=dev)]
         for l, lay in enumerate(self.layers):
             cin.append((cin[-1] + ab[l] + _bias(_down(lay), d, dev)) * self.scalars[l])
@@ -322,6 +328,10 @@ class Stream:
         def store(key):
             return lambda mod, a: cap.__setitem__(key, at(a[0]).float())
 
+        def store_ov(l):
+            b = self.ov_bases[l]
+            return lambda mod, a: cap.__setitem__(("z", l), ov_neurons.project(b, at(a[0])))
+
         def scale(key, of):
             def hook(mod, a, o):
                 v = of(o[0] if isinstance(o, tuple) else o)
@@ -330,7 +340,8 @@ class Stream:
             return hook
         out = [self.input.register_forward_hook(lambda mod, a, o: cap.__setitem__("emb", at(o).float()))]
         for l, lay in enumerate(self.layers[:None if upto is None else upto + 1]):
-            out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(store(("z", l))))
+            out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(
+                store_ov(l) if l in self.ov_bases else store(("z", l))))
             out.append(anatomy.module(lay, anatomy.parts(lay).mixer).register_forward_hook(  # (attention or a DeltaNet)
                 scale(("attn", l), lambda o, lay=lay: arch.attn_scale(lay, o))))
             out.append(arch.mid_point(lay).register_forward_pre_hook(store(("x", l))))
@@ -1524,6 +1535,7 @@ class OVSources(HeadSources):
     def __init__(self, stack, dev, positions: int, layers: list[int]):
         self.setup(stack, dev, positions)
         self.layers = layers
+        self.channels = ("v",) if all(ov_neurons.fitted(MODEL, l) for l in layers) else ("v", "g")
         self.W = W = self.flow.ov_width
         self.QW = qk_neurons.width(MODEL)  # 0 without QK neurons
         self.by_qk = defaultdict(list)  # per layer: (rows, QK neuron pole ids, shares)
@@ -1564,7 +1576,9 @@ class OVSources(HeadSources):
         if m not in self.bases:
             self.bases[m] = kq_neurons.basis(MODEL, m, self.dev)
         lay = self.flow.layers[m]
-        return kq_neurons.attend(attention(lay), layers._normed(_input_norm(lay), cap["y", m][bs])[0], self.bases[m])
+        ov_b = self.flow.ov_bases.get(m)
+        return kq_neurons.attend(attention(lay), layers._normed(_input_norm(lay), cap["y", m][bs])[0],
+                                 self.bases[m], ov_basis=ov_b)
 
     def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
         """Layer ``m``'s firings ``at`` (documents ``fb[at]``, among the batch's ``bs``) as ``run`` reads them: a document at
@@ -1675,13 +1689,38 @@ class OVSources(HeadSources):
             h, ch = n // hd, n % hd
             grp = getattr(at, "num_key_value_groups", 1)
             kv = h // grp
-            gp = gate_proj(at)  # the gate's own projection (Olmicro), or q_proj's gate rows (Qwen3.5)
+            gp = gate_proj(at)  # the gate's own projection (Olmicro), or q_proj's gate rows (Qwen3.5); None if ungated
+            v_mod = getattr(at, "v_proj", None) or at.k_proj
+            own = lambda mod, i, W: (zero if mod is None or mod.bias is None else mod.bias.float()[i]) + (
+                zero if beta is None else W.float() @ beta)
+            if M in self.flow.ov_bases:
+                bov = self.flow.ov_bases[M]
+                w_row = bov["W"][h, ch]  # [F, hd]
+                if state is not None:
+                    p_all, o_all = state
+                    p = p_all[h, t, :T]
+                    o = o_all[t, h, ch]
+                    rv = 1.0
+                else:
+                    xn = layers._normed(ln, y)[0]
+                    m = layers.attention_map(self.stack, M, xn)
+                    p = m.p[kv, h % grp * T + t, :T]
+                    o_raw = torch.einsum("ft,tfd->fd", p, m.vn[kv, :T].permute(1, 0, 2))
+                    o = (w_row * (o_raw - bov["mu"][h])).sum(-1)
+                    rv = 1.0 if m.rv is None else m.rv[:T, :, 0][:, kv].T
+                Wv_h = v_mod.weight.view(g.kv_heads, hd, -1)[kv].float()  # [F, hd, d]
+                Wv = torch.einsum("fc,fcd->fd", w_row, Wv_h)
+                v_bias = zero if v_mod.bias is None else (w_row * v_mod.bias.view(g.kv_heads, hd)[kv].float()).sum(-1)
+                mu_term = -(w_row * bov["mu"][h]).sum(-1)
+                own_v = (mu_term + v_bias + (zero if beta is None else Wv @ beta)) / o
+                r_v, w_v = back(Wv), p * rv * inv[:, 0] / o[:, None]
+                return {"v": (r_v, w_v, own_v, torch.ones(F_, device=self.dev))}
             if state is not None:
                 p_all, o_all = state
                 p = p_all[h, t, :T]
                 o = o_all[t, h, ch]
                 rv = 1.0
-                Wv = (getattr(at, "v_proj", None) or at.k_proj).weight[kv * hd + ch]
+                Wv = v_mod.weight[kv * hd + ch]
                 Wg = at.q_proj.weight[(2 * h + 1) * hd + ch] if gp is None else gp.weight[h * hd + ch]
             else:
                 xn = layers._normed(ln, y)[0]
@@ -1690,9 +1729,7 @@ class OVSources(HeadSources):
                 o = (p * m.vn[kv[:, None], torch.arange(T, device=self.dev)[None], ch[:, None]]).sum(1)
                 rv = 1.0 if m.rv is None else m.rv[:T, :, 0][:, kv].T
                 Wv, Wg = (m.wk if m.wv is None else m.wv)[kv * hd + ch], m.wq[(2 * h + 1) * hd + ch]
-            own = lambda mod, i, W: (zero if mod is None or mod.bias is None else mod.bias.float()[i]) + (
-                zero if beta is None else W.float() @ beta)
-            r_v, w_v, own_v = back(Wv), p * rv * inv[:, 0] / o[:, None], own(getattr(at, "v_proj", None) or at.k_proj, kv * hd + ch, Wv) / o
+            r_v, w_v, own_v = back(Wv), p * rv * inv[:, 0] / o[:, None], own(v_mod, kv * hd + ch, Wv) / o
             r_g, own_g = back(Wg), (own(at.q_proj, (2 * h + 1) * hd + ch, Wg) if gp is None else own(gp, h * hd + ch, Wg))
         pre = (r_g * y[t]).sum(-1) * inv[t, 0] + own_g  # the gate's pre-activation
         sg = torch.where(pre < 0, -1.0, 1.0)
@@ -1767,7 +1804,7 @@ class OVSources(HeadSources):
                     pp, pn = rw * mix_d(z.clamp_min(0), od, Fd), rw * mix_d(z.clamp_max(0), od, Fd)
                     di = d_idx[od:]
                     out["heads"][di] = out["heads"][di].index_add(1, flow.head_of[a0:a1], pp + pn)
-                    if geo[l].gated:
+                    if ov_neurons.has_ov(MODEL, l):
                         ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                         aid[di], aval[di] = keep_top(aid[di], aval[di], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
             if sparse is not None:
@@ -1780,7 +1817,7 @@ class OVSources(HeadSources):
                         zt = z[db_s[os_:], p0[os_:]]
                         each = rw * (zt * w0[os_:][:, None])
                         out["heads"][si] = out["heads"][si].index_add(1, flow.head_of[a0:a1], each)
-                        if geo[l].gated:
+                        if ov_neurons.has_ov(MODEL, l):
                             ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                             ov_ids = ids[None] + W * (zt < 0)
                             aid[si], aval[si] = keep_top(aid[si], aval[si], ov_ids, each, RANK)
@@ -1794,7 +1831,7 @@ class OVSources(HeadSources):
                             zn += wt_t * zt.clamp_max(0)
                         pp, pn = rw * zp, rw * zn
                         out["heads"][si] = out["heads"][si].index_add(1, flow.head_of[a0:a1], pp + pn)
-                        if geo[l].gated:
+                        if ov_neurons.has_ov(MODEL, l):
                             ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                             aid[si], aval[si] = keep_top(aid[si], aval[si], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
             del z
@@ -2424,7 +2461,7 @@ class KQSources(OVSources):
         hk, hq, c = torch.where(q, 0, n // hd), torch.where(q, n // hd, 0), n % hd
         r = torch.where(q[:, None], self.read[m]["q"][torch.where(q, n, 0)], self.read[m]["k"][torch.where(q, 0, n)])
         own = torch.where(q, self.const[m]["q"][torch.where(q, n, 0)], self.const[m]["k"][torch.where(q, 0, n)])
-        pre = torch.where(q, prep.Q[bi, t, hq, c], prep.K[bi, t, hk, c])
+        pre = torch.where(q, prep.Q[bi, t, hq, c], prep.K_raw[bi, t, hk, c])
         side_rms = lambda x, h: 1.0 if x is None else (x[bi, t, h, 0] if x.dim() == 4 else x[bi, t, 0])  # noqa: E731
         rms = torch.where(q, side_rms(prep.rq, hq), side_rms(prep.rk, hk))
         sg = torch.where(pre < 0, -1.0, 1.0)

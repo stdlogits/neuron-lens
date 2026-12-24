@@ -162,6 +162,7 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                            "sources": "what drives every OV neuron pole's value and gate when it fires, and the poles that fire with it",
                            "edges": "every OV neuron pole's strongest direct weight edges into its value and gate and out of its write",
                            "labels": "every OV neuron pole's labels, by Claude Haiku 5.5",
+                           "copy_reads": "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts per synthetic OV neuron",
                            "lineage": "every OV neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
           "qk_neurons": {"acts": "every QK neuron pole's key and query activation statistics and top firings",
                             "drivers": "every QK neuron pole's 64 token drivers of its key and of its query, in real contexts",
@@ -425,6 +426,18 @@ def write_kq_basis(model: str, out: Path) -> bool:
     out.mkdir(parents=True, exist_ok=True)
     link(src, out / "kq-basis.pt")
     print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} kq-basis staged", flush=True)
+    return True
+
+
+def write_ov_basis(model: str, out: Path) -> bool:
+    """Stage ``out / "ov-basis.pt"`` from ``data/fits/ov_basis_<model>.pt`` (or carry from the lens repo); False if absent."""
+    from neuron_lens import ov_neurons
+    src = ov_neurons.basis_path(model)
+    if not src.exists():
+        return carry(model, ["ov-basis.pt"], out)
+    out.mkdir(parents=True, exist_ok=True)
+    link(src, out / "ov-basis.pt")
+    print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} ov-basis staged", flush=True)
     return True
 
 
@@ -941,6 +954,14 @@ def lens_files_table(fam: str, f: dict) -> str:
             "| `<folder>/s-lens/out.pt` | S, `K[L]` | token embeddings → layer `L`'s output |",
             "| `<folder>/scale.pt` | the residual's scale, `in`, `mid` | σ per coordinate at every norm's input: `in[L]` layer "
             "`L`'s input (`in[n]` the final norm's), `mid[L]` its MLP input, `[d]` each |"]
+    if any((FITS / f"kq_basis_{arch.stem(m)}.pt").exists() or config_rows(x, "k-neurons-reads") for m, x in f.items()):
+        rows.append("| `<folder>/kq-basis.pt` | synthetic K and Q ICA bases | per-head whitening and `logcosh` FastICA "
+                    "bases (`k`, `q`) fitted on key and query activations (block-diagonal across shifted/unshifted "
+                    "halves where keys are shifted), with split-half stability, kurtosis and skew |")
+    if any((FITS / f"ov_basis_{arch.stem(m)}.pt").exists() or (fam not in DELTANET and config_rows(x, "ov-neurons-reads"))
+           for m, x in f.items()):
+        rows.append("| `<folder>/ov-basis.pt` | synthetic OV ICA basis | per-head `logcosh` FastICA basis fitted on "
+                    "pre-`o_proj` attention outputs `o` for ungated heads, with split-half stability, kurtosis and skew |")
     if fam == "gemma-4":
         for media, (what, unit) in MEDIA_WHAT.items():
             basis = sorted({x["lenses"][media]["basis"] for x in f.values() if media in x.get("lenses", {})})
@@ -1390,6 +1411,10 @@ def tables_table(fam: str, f: dict) -> str:
             extra.append("`qk-neurons-<table>`: a Gated DeltaNet's key and query channels, QK neurons, with every "
                          f"MLP neuron table{but['qk']}, each{' but `lineage`' if not but['qk'] else ''} with a key and a query "
                      "column (below)")
+    elif any(config_rows(x, "ov-neurons-acts") for x in f.values()):
+        extra.append("`ov-neurons-<table>`: synthetic OV neurons in ICA bases fitted on each head's outputs (`ov-basis.pt`)")
+    if any(config_rows(x, "k-neurons-acts") for x in f.values()):
+        extra.append("`k-neurons-<table>`, `q-neurons-<table>`: synthetic K and Q neurons in ICA bases fitted per side (`kq-basis.pt`)")
     if sparse(f):
         extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
                      "head's own, and `experts-shared` (below)")
@@ -1399,7 +1424,8 @@ def tables_table(fam: str, f: dict) -> str:
     if any(config_rows(x, "descriptors-features") for x in f.values()):
         extra.append("`descriptors-features`: the 128 frozen semantic/phonological descriptor features and their top neurons")
     if any(config_rows(x, "mlp-neurons-copy_reads") for x in f.values()):
-        extra.append("`mlp-neurons-copy_reads`, `heads-copy_reads`: copy-head R-lens (`copy_gate`, `copy_lag`, pointer QK) and descriptor readouts")
+        ov_cr = ", `ov-neurons-copy_reads`" if any(config_rows(x, "ov-neurons-copy_reads") for x in f.values()) else ""
+        extra.append(f"`mlp-neurons-copy_reads`, `heads-copy_reads`{ov_cr}: copy-head R-lens (`copy_gate`, `copy_lag`, pointer QK) and descriptor readouts")
     return out + "\n\nBeside them: " + "; ".join(extra) + "."
 
 
@@ -1516,7 +1542,8 @@ def labels_text(fam: str, f: dict) -> str:
                        "0.56-0.93 by layer in the base, 0.75-0.98 in the Think line and 0.96-1.00 in the Instruct line, "
                        "findings §32)",
              "olmicro": "the model itself (the five are base models, each labelled from its own cards)",
-             "daughter": "the model itself (all 256 MLP neurons and 4 heads labelled from leak-free cards including copy-head and descriptor reads)",
+             "daughter": "the model itself (all 256 MLP neurons, 4 heads, and all live synthetic OV, K and Q neuron poles "
+                         "labelled from leak-free cards; Daughter's MLP and OV cards include copy-head and descriptor reads)",
              "olmo-hybrid": "Instruct DPO, for itself and for the other three, which take its labels row for row "
                             "(training keeps every unit; unlike OLMo 3's, these checkpoints' activations weren't compared "
                             "with the labelled one's, findings §32)"}.get(fam, "the model itself, or for a base its post-trained sibling, whose labels it "
@@ -1533,12 +1560,18 @@ fewer) and `writes` (what its write pushes the model toward when amplified), eac
 `labelled_on`, the model whose cards were labelled: {taken}.{" A handful of poles have empty labels." if fam != "daughter" else ""}
 {label_check_text(poles)}{blind}
 """)
+    ov_fields = ("`fires` (what opens its gate at its own token), `attends` (what it picks up from the positions its head "
+                 "reads) and `writes` (what its write pushes the model toward)" if fam in DELTANET else
+                 "`fires` (where the pole fires in context), `attends` (what it picks up from the positions its head reads) "
+                 "and `writes` (what its write pushes the model toward); null-space poles (`live = false`) are left empty")
     for folder, side, unit, fields in (
-            ("ov_neurons", "ov", "OV neuron pole", ("`fires` (what opens its gate at its own token), `attends` (what "
-                                                       "it picks up from the positions its head reads) and `writes` (what "
-                                                       "its write pushes the model toward)")),
+            ("ov_neurons", "ov", "OV neuron pole", ov_fields),
             ("qk_neurons", "qk", "QK neuron pole", ("`key` (where the pole's key writes its slot), `query` (where its "
                                                     "query reads the slot) and `writes` (what reading the slot writes)")),
+            ("k_neurons", "k", "K neuron pole", ("`fires` (what token/context triggers the key) and `matched` (what later "
+                                                 "query matches it); null-space poles (`live = false`) are left empty")),
+            ("q_neurons", "q", "Q neuron pole", ("`fires` (what query token/context triggers it) and `attends` (what earlier "
+                                                 "key/token it looks up); null-space poles (`live = false`) are left empty")),
             ("heads", "heads", "head", ("`fires` (where the head's output is large), `attends` (what it attends to there) and "
                                "`writes` (what its output promotes)")),
             ("experts", "experts", "expert", ("`fires` (where the expert's output is large), `routed` (what the router chooses it "
@@ -1562,8 +1595,30 @@ The labels tables of {listing(map(name, ms))}, by {who}: {fields}, each with a c
 
 
 def ov_neurons_text(fam: str, f: dict) -> str:
-    if fam not in DELTANET:
+    if fam not in DELTANET and not any(config_rows(x, "ov-neurons-acts") for x in f.values()):
         return ""
+    if fam not in DELTANET:
+        return """
+## Synthetic OV, K and Q neurons
+
+Daughter's attention is ungated and has no RoPE (only fixed lag-only positional biases `position.0`/`1` and shifted
+half-keys: dims `0..63` of `K` come from position `t − 1`, dims `64..127` from position `t`). Because no rotation
+couples channels across positions, we fit separate `logcosh` FastICA bases per head (`19_kq_basis.py --sides k,q,ov`,
+saved in `rs-lenses-daughter` as `kq-basis.pt` and `ov-basis.pt`):
+
+- **Synthetic OV neurons (`ov-neurons-<table>`):** one fused ICA basis per head fitted on its pre-`o_proj` outputs `o`,
+  so each channel's value activation passes unchanged through the attention weights to its output activation and writes
+  `W_O a_c` into the residual (with `+` and `−` poles, oriented by positive skew and ordered by split-half stability).
+  Includes `reads`, `acts`, `drivers`, `firings`, `sources` (with `driven_k_*`, `driven_q_*`, `driven_q_mean_share`),
+  `edges`, and Daughter's `copy_reads` (`copy_gate`, `copy_lag`, pointer QK, and 128-feature descriptors).
+- **Synthetic K and Q neurons (`k-neurons-<table>`, `q-neurons-<table>`):** block-diagonal ICA per head fitting the
+  shifted `prev` half (`0..63`, `shifted = true`) and unshifted `cur` half (`64..127`, `shifted = false`) apart so
+  every K neuron lives at a single token position and the bilinear attention logit splits exactly as
+  `scale · q_tᵀ k_eff(s) = Σ M_ij Q_i(t) K_j(s_slot) + Σ β_j K_j(s_slot) + pos_bias(t, s) + c(t)`.
+  Includes `reads` (with `M` partners `pairs_*`, `beta`, `shifted`, and basis stats `live`/`stability`/`kurtosis`/`skew`),
+  `acts`, `drivers`, `firings`, `sources` (exact RelP drivers, attention matches `match_*`, and first-order
+  `feeds_ov_*` into the synthetic OV neurons), and `edges`.
+"""
     m, j = pick(fam, "reads_at_firings", f)
     census = ""
     if j is not None and "ov" in j:
@@ -2304,13 +2359,15 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     facts = write_lenses(model, out, sides=tuple(s for s in sides if s in ("r", "s")))
     scale = write_scale(model, out) if "scale" in sides else None
     has_kq = write_kq_basis(model, out) if "kq" in sides else False
+    has_ov = write_ov_basis(model, out) if "kq" in sides or "ov" in sides else False
     api.create_repo(repo, private=True, exist_ok=True)
     if branch:
         api.create_branch(repo, branch=branch, exist_ok=True)
     pats = ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in sides else []) + \
            ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + \
            ([f"{stem}/scale.pt"] if "scale" in sides else []) + \
-           ([f"{stem}/kq-basis.pt"] if has_kq else [])
+           ([f"{stem}/kq-basis.pt"] if has_kq else []) + \
+           ([f"{stem}/ov-basis.pt"] if has_ov else [])
     api.upload_folder(repo_id=repo, folder_path=out.parent, revision=branch, allow_patterns=pats,
                       commit_message=f"{stem}: {', '.join(sides)} (3.0)")
     shutil.rmtree(out, ignore_errors=True)
@@ -2415,11 +2472,13 @@ def main() -> None:
         if parts & {"lenses", "scale"}:
             record(MODEL, scale=write_scale(MODEL, lens_root / stem))
         has_kq = write_kq_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq"} else False
+        has_ov = write_ov_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq", "ov"} else False
         lens_files = ([f"{stem}/**"] if "lenses" in parts else
                       ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in parts else []) +
                       ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in parts else []) +
                       ([f"{stem}/scale.pt"] if "scale" in parts else []) +
-                      ([f"{stem}/kq-basis.pt"] if has_kq else []))
+                      ([f"{stem}/kq-basis.pt"] if has_kq else []) +
+                      ([f"{stem}/ov-basis.pt"] if has_ov else []))
     built = []
     if "catalog" in parts:
         if args.from_branch:

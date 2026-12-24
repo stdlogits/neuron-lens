@@ -338,10 +338,18 @@ def ov_reads(layers: list[int], dev) -> None:
         cols = neuron_keys(layer, f, site="ov")
         write_columns(cols, wd, signs, null, unembed, gamma)
         w = wd.T / metric.vec_norm(wd.T, s2)
-        cv, cg = (w * u["value"]).sum(1).cpu(), (w * u["gate"]).sum(1).cpu()
-        cols["gate_shared"] = pa.array(torch.cat([u["gate_shared"].cpu()] * 2).numpy())
+        cv = (w * u["value"]).sum(1).cpu()
         cols["cos_write_value"] = pa.array(torch.cat([cv, cv]).numpy())  # a pole reads ±v̂ and writes ±w: one cosine
-        cols["cos_write_gate"] = pa.array(torch.cat([cg, -cg]).numpy())
+        if u["gate"] is not None:
+            cg = (w * u["gate"]).sum(1).cpu()
+            cols["gate_shared"] = pa.array(torch.cat([u["gate_shared"].cpu()] * 2).numpy())
+            cols["cos_write_gate"] = pa.array(torch.cat([cg, -cg]).numpy())
+        if ov_neurons.fitted(MODEL, layer):
+            bov = ov_neurons.basis(MODEL, layer)
+            for k in ("live", "stability", "kurtosis"):
+                cols[k] = pa.array(torch.cat([bov[k], bov[k]]).numpy())
+            sk = bov["skew"]
+            cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
         r = layer_reads(wd, unembed, gamma, J_w[layer] if layer < len(J_w) else None, signs=signs, k=TOP, kz=TOP,
                         softcap=CAP, centre=CENTRE)
         put(cols, "write_R", keep[by_sign(r["ids"], signs)], by_sign(r["probs"], signs))
@@ -351,10 +359,11 @@ def ov_reads(layers: list[int], dev) -> None:
         st = s_tops(sw / sw.norm(dim=1, keepdim=True), emb, signs, TOP)
         for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
             put(cols, name, keep[torch.cat([st[kind, x][0] for x in signs])], torch.cat([st[kind, x][1] for x in signs]))
-        # the read rows: the value on the pole's sign, the gate (its own part) open on both
+        # the read rows: the value on the pole's sign, and (when gated) the gate's own part open on both
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
-        for name, c, sg in (("value", u["value"], signs), ("gate", u["gate"], (1,))):
+        read_sides = (("value", u["value"], signs),) + ((("gate", u["gate"], (1,)),) if u["gate"] is not None else ())
+        for name, c, sg in read_sides:
             rows = lambda x: x if len(sg) == 2 else torch.cat([x, x])  # noqa: E731  # both poles' rows
             dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]  # a zero row
             out = lambda x, ids, val: put_live(cols, x, ids, val, dead)  # noqa: E731
@@ -488,6 +497,8 @@ def kq_reads(layers: list[int], dev) -> None:
                 cols[k] = pa.array(torch.cat([bside[k], bside[k]]).numpy())
             sk = bside["skew"]
             cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
+            if "shifted" in bside:
+                cols["shifted"] = pa.array(torch.cat([bside["shifted"], bside["shifted"]]).numpy())
             other = "q" if side == "k" else "k"
             kq_pair_lists(cols, big.T if side == "k" else big, live[side].cpu(), live[other].cpu(),
                           torch.arange(big.shape[0] if side == "k" else big.shape[1]), other)

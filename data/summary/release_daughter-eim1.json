@@ -74,6 +74,138 @@
    256
   ],
   [
+   "daughter-eim1-ov-neurons-acts",
+   "daughter-eim1/ov_neurons/acts/*.parquet",
+   "every OV neuron pole's activation statistics, gate and top firings",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-drivers",
+   "daughter-eim1/ov_neurons/drivers/*.parquet",
+   "every OV neuron pole's 64 token drivers in real contexts",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-reads",
+   "daughter-eim1/ov_neurons/reads/*.parquet",
+   "every OV neuron pole's value, gate and write read through both lenses",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-firings",
+   "daughter-eim1/ov_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes and what the model predicts at every OV neuron pole's top firings",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-sources",
+   "daughter-eim1/ov_neurons/sources/*.parquet",
+   "what drives every OV neuron pole's value and gate when it fires, and the poles that fire with it",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-edges",
+   "daughter-eim1/ov_neurons/edges/*.parquet",
+   "every OV neuron pole's strongest direct weight edges into its value and gate and out of its write",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-labels",
+   "daughter-eim1/ov_neurons/labels/*.parquet",
+   "every OV neuron pole's labels, by Gemini 4 Neon",
+   1024
+  ],
+  [
+   "daughter-eim1-ov-neurons-copy_reads",
+   "daughter-eim1/ov_neurons/copy_reads/*.parquet",
+   "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts per synthetic OV neuron",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-acts",
+   "daughter-eim1/k_neurons/acts/*.parquet",
+   "every K neuron pole's activation statistics and top firings",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-drivers",
+   "daughter-eim1/k_neurons/drivers/*.parquet",
+   "every K neuron pole's 64 token drivers in real contexts",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-reads",
+   "daughter-eim1/k_neurons/reads/*.parquet",
+   "every K neuron pole's key row read through both lenses, basis stats, M pairs and \u03b2",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-firings",
+   "daughter-eim1/k_neurons/firings/*.parquet",
+   "what the residual holds and what the model predicts at every K neuron pole's top firings",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-sources",
+   "daughter-eim1/k_neurons/sources/*.parquet",
+   "what drives every K neuron pole when it fires, its matches in attention and the OV neurons it feeds",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-edges",
+   "daughter-eim1/k_neurons/edges/*.parquet",
+   "every K neuron pole's strongest direct weight edges from earlier MLP and OV neurons",
+   1024
+  ],
+  [
+   "daughter-eim1-k-neurons-labels",
+   "daughter-eim1/k_neurons/labels/*.parquet",
+   "every K neuron pole's labels, by Gemini 4 Neon",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-acts",
+   "daughter-eim1/q_neurons/acts/*.parquet",
+   "every Q neuron pole's activation statistics and top firings",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-drivers",
+   "daughter-eim1/q_neurons/drivers/*.parquet",
+   "every Q neuron pole's 64 token drivers in real contexts",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-reads",
+   "daughter-eim1/q_neurons/reads/*.parquet",
+   "every Q neuron pole's query row read through both lenses, basis stats and M pairs",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-firings",
+   "daughter-eim1/q_neurons/firings/*.parquet",
+   "what the residual holds and what the model predicts at every Q neuron pole's top firings",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-sources",
+   "daughter-eim1/q_neurons/sources/*.parquet",
+   "what drives every Q neuron pole when it fires, its matches in attention and the OV neurons it feeds",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-edges",
+   "daughter-eim1/q_neurons/edges/*.parquet",
+   "every Q neuron pole's strongest direct weight edges from earlier MLP and OV neurons",
+   1024
+  ],
+  [
+   "daughter-eim1-q-neurons-labels",
+   "daughter-eim1/q_neurons/labels/*.parquet",
+   "every Q neuron pole's labels, by Gemini 4 Neon",
+   1024
+  ],
+  [
    "daughter-eim1-heads-acts",
    "daughter-eim1/heads/acts.parquet",
    "every head's output statistics, top firings and attention patterns",

@@ -473,12 +473,13 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
 
 
 def ov_units(layer: int, dev) -> tuple:
-    """A gated layer's OV neurons as ``poles`` gives MLP neurons: writes ``[d, n]``, each pole's ``act_top`` ``[2n]``
-    (``+`` poles first) and per channel (``v``, ``g``) the units' read covectors ``[n, d]`` (the value's as the ``+``
-    pole reads it) at unit length in the metric at the mixer's input, and that metric."""
+    """A gated or synthetic-OV layer's OV neurons as ``poles`` gives MLP neurons: writes ``[d, n]``, each pole's
+    ``act_top`` ``[2n]`` (``+`` poles first) and per channel (``v``, and ``g`` when gated) the units' read covectors
+    ``[n, d]`` (the value's as the ``+`` pole reads it) at unit length in the metric at the mixer's input, and that
+    metric."""
     u = ov_neurons.units(MODEL, layer, dev)
     act = pq.read_table(neuron_table("acts", layer, site="ov"), columns=["act_top"]).column(0).to_numpy().copy()
-    reads = {"v": u["value"], "g": u["gate"]}
+    reads = {"v": u["value"]} | ({"g": u["gate"]} if u["gate"] is not None else {})
     return u["write"].to(dev), torch.from_numpy(act).float().to(dev), {c: r.to(dev) for c, r in reads.items()}, u["s2"].to(dev)
 
 
@@ -544,13 +545,14 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
     store = "cpu" if L * P * f * (k * 40 + d * 2) > STORE else dev
     to = lambda x, where: tuple(t.to(where) for t in x)  # noqa: E731
     na = 2 * n
-    a_in = {c: {m: _empty(w[m], k, dev) for m in A} for c in ("v", "g")}            # units', from MLP poles
-    a_in_ov = {c: {m: _empty(w[m], k, dev) for m in A} for c in ("v", "g")}         # units', from OV neurons
-    a_out = {l: _empty(2 * w[l], k, dev) for l in A}                                # into MLP poles
-    a_out_ov = {c: {l: _empty(2 * w[l], k, dev) for l in A} for c in ("v", "g")}    # into OV neurons
-    n_in_ov = [_empty(P * f, k, store) for _ in range(L)]
-    n_out_ov = {c: [_empty(P * f, k, store) for _ in range(L)] for c in ("v", "g")}
     units = {l: ov_units(l, dev) for l in A}
+    chs = ("v", "g") if any("g" in units[l][2] for l in A) else ("v",)
+    a_in = {c: {m: _empty(w[m], k, dev) for m in A} for c in chs}            # units', from MLP poles
+    a_in_ov = {c: {m: _empty(w[m], k, dev) for m in A} for c in chs}         # units', from OV neurons
+    a_out = {l: _empty(2 * w[l], k, dev) for l in A}                         # into MLP poles
+    a_out_ov = {c: {l: _empty(2 * w[l], k, dev) for l in A} for c in chs}    # into OV neurons
+    n_in_ov = [_empty(P * f, k, store) for _ in range(L)]
+    n_out_ov = {c: [_empty(P * f, k, store) for _ in range(L)] for c in chs}
     t0 = time.perf_counter()
     for m in range(L):
         w_m, act_m, read_m, s2_mid = poles(m, dev)
@@ -562,16 +564,17 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
                                    l * na, m * P * f, k, n)
         n_in_ov[m] = to(lists, store)
         # layer m's MLP poles into later OV neurons' channels (share w_m norm in each target's s2)
-        outs = {c: to(n_out_ov[c][m], dev) for c in ("v", "g")}
+        outs = {c: to(n_out_ov[c][m], dev) for c in chs}
         for t in (t for t in A if t > m):
             s2 = units[t][3]
             norm = metric.vec_norm(w_m.T, s2).squeeze(1)
             pre = (w_m / norm.clamp_min(1e-30), norm)
             gain = (mlp_scale[m] * scalars[m + 1:t].prod() / rms_in[t]).item()
-            for c in ("v", "g"):
-                a_in[c][t], outs[c] = pair(units[t][2][c], w_m, act_m, SIGNS, s2, gain, a_in[c][t], outs[c],
-                                           m * P * f, t * n, k, pre=pre)
-        for c in ("v", "g"):
+            for c in chs:
+                if c in units[t][2]:
+                    a_in[c][t], outs[c] = pair(units[t][2][c], w_m, act_m, SIGNS, s2, gain, a_in[c][t], outs[c],
+                                               m * P * f, t * n, k, pre=pre)
+        for c in chs:
             n_out_ov[c][m] = to(outs[c], store)
         del w_m, act_m, read_m, outs
         # layer m's OV neurons into later OV neurons' channels
@@ -581,13 +584,14 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
                 norm = metric.vec_norm(units[m][0].T, s2).squeeze(1)
                 pre = (units[m][0] / norm.clamp_min(1e-30), norm)
                 gain = (scalars[m:t].prod() / rms_in[t]).item()
-                for c in ("v", "g"):
-                    a_in_ov[c][t], a_out_ov[c][m] = pair(units[t][2][c], units[m][0], units[m][1], (1, -1),
-                                                         s2, gain, a_in_ov[c][t], a_out_ov[c][m],
-                                                         m * na, t * n, k, n, pre=pre)
+                for c in chs:
+                    if c in units[t][2]:
+                        a_in_ov[c][t], a_out_ov[c][m] = pair(units[t][2][c], units[m][0], units[m][1], (1, -1),
+                                                             s2, gain, a_in_ov[c][t], a_out_ov[c][m],
+                                                             m * na, t * n, k, n, pre=pre)
         print(f"{time.strftime('%H:%M:%S')} OV neuron edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
     cpu = lambda x: tuple(t.cpu() for t in x)  # noqa: E731
-    return {"n": n, "w": w, "f": f, "a_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in.items()},
+    return {"n": n, "w": w, "f": f, "chs": chs, "a_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in.items()},
             "a_in_ov": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in_ov.items()},
             "a_out": {l: cpu(v) for l, v in a_out.items()},
             "a_out_ov": {c: {l: cpu(v) for l, v in x.items()} for c, x in a_out_ov.items()},
@@ -596,15 +600,15 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
 
 def ov_tables(e: dict) -> None:
     """``ov_neurons/edges`` and the MLP neuron tables' OV neuron columns from ``compute_ov_edges``."""
-    n, f = e["n"], e["f"]
+    n, f, chs = e["n"], e["f"], e["chs"]
     by_pole = lambda x, c: tuple(torch.cat([t, -t if c == "v" and i >= 2 else t]) for i, t in enumerate(x))  # noqa: E731
     for m in ov_neurons.layers(MODEL):
         cols = neuron_keys(m, e["w"][m], site="ov")
-        for c in ("v", "g"):  # a unit's in-lists on both its poles' rows, the value's signed by the pole
+        for c in chs:  # a unit's in-lists on both its poles' rows, the value's signed by the pole
             columns(cols, f"{c}_in_mlp", by_pole(e["a_in"][c][m], c), f)
             columns(cols, f"{c}_in_ov", by_pole(e["a_in_ov"][c][m], c), n, 2)
         columns(cols, "out_mlp", e["a_out"][m], f)
-        for c in ("v", "g"):
+        for c in chs:
             unit_columns(cols, f"{c}_out_ov", e["a_out_ov"][c][m], n, c)
         write(cols, neuron_table("edges", m, site="ov"))
     for m in range(len(e["n_in_ov"])):
@@ -612,13 +616,12 @@ def ov_tables(e: dict) -> None:
         keep = [c for c in t.column_names if not c.startswith(("in_ov_", "v_out_ov_", "g_out_ov_"))]
         cols = {c: t.column(c) for c in keep}
         columns(cols, "in_ov", e["n_in_ov"][m], n, 2)
-        for c in ("v", "g"):
+        for c in chs:
             unit_columns(cols, f"{c}_out_ov", e["n_out_ov"][c][m], n, c)
         write(cols, neuron_table("edges", m))
     lines = [f"OV neuron edges, {MODEL}: share of OV neuron poles with an edge, median top |cos|"]
-    for name, lists in (("mlp_to_ov_v", e["a_in"]["v"]), ("mlp_to_ov_g", e["a_in"]["g"]),
-                        ("ov_to_ov_v", e["a_in_ov"]["v"]), ("ov_to_ov_g", e["a_in_ov"]["g"]),
-                        ("ov_to_mlp", e["a_out"])):
+    pairs_log = [(f"mlp_to_ov_{c}", e["a_in"][c]) for c in chs] + [(f"ov_to_ov_{c}", e["a_in_ov"][c]) for c in chs] + [("ov_to_mlp", e["a_out"])]
+    for name, lists in pairs_log:
         s_, _, _, cs = (torch.cat([v[i] for v in lists.values()]) for i in range(4))
         has = s_[:, 0] >= 0
         lines.append(f"  {name:15s} {has.float().mean().item():5.2f}  "

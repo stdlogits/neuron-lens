@@ -33,7 +33,7 @@ def capture(docs, device, batch_docs=32):
     hooks = []
     for l in layers:
         at = attention(stack.layers[l])
-        for side, norm in (("k", at.k_norm), ("q", at.q_norm)):
+        for side, norm in (("k", getattr(at, "k_norm", None) or at.k_proj), ("q", getattr(at, "q_norm", None) or at.q_proj)):
             hooks.append(norm.register_forward_hook(
                 lambda m, x, y, l=l, side=side, hd=at.head_dim: got[side, l].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:].float())))
     for a in range(0, len(docs), batch_docs):

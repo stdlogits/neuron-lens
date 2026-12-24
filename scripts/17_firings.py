@@ -537,7 +537,9 @@ class KQMatcher:
                 own = terms.gather(1, t_s[:, None])[:, 0]
                 best, s = terms.masked_fill((ar[None] >= t_s[:, None]) | (ar[None] == 0), -torch.inf).max(1)
                 ok = best > -torch.inf
-                mpos, mhead = torch.where(ok, s, -1), torch.full_like(s, -1)
+                is_prev = (c < prep.shift) if prep.shift > 0 else torch.zeros_like(c, dtype=torch.bool)
+                mpos = torch.where(ok, torch.where(is_prev, (s - 1).clamp_min(-1), s), -1)
+                mhead = torch.full_like(s, -1)
                 share = torch.where(ok, share_of(best, den), float("nan"))
                 parts = Q[bi_s, t_s, h, c][:, None] * M[h, c] * (K[bi_s, s, g] - Kbar[bi_s, t_s, g])
                 pv, pj = parts.max(1)
@@ -548,10 +550,14 @@ class KQMatcher:
             else:
                 hs = h[:, None] * rep + torch.arange(rep, device=K.device)
                 g, b2 = h, bi_s[:, None]
-                Pk = p[b2, hs, :, t_s[:, None]]
+                is_prev = (c < prep.shift) if prep.shift > 0 else torch.zeros_like(c, dtype=torch.bool)
+                slot = torch.where(is_prev, t_s + 1, t_s)
+                slot_valid = slot < lens[bi_s]
+                slot_c = slot.clamp_max(n - 1)
+                Pk = p[b2, hs, :, slot_c[:, None]]
                 Lc = lam[b2, :, hs, c[:, None]]
-                Kdiff = K[bi_s, t_s, g, c][:, None] - Kbar[bi_s, :, g, c]
-                later = (ar <= t_s[:, None]) | (ar >= lens[bi_s][:, None])
+                Kdiff = prep.K_raw[bi_s, t_s, g, c][:, None] - Kbar[bi_s, :, g, c]
+                later = (ar <= t_s[:, None]) | (ar >= lens[bi_s][:, None]) | (~slot_valid[:, None])
                 terms = (Pk * Lc * Kdiff[:, None]).masked_fill(later[:, None], -torch.inf)
                 best, at_ = terms.flatten(1).max(1)
                 hi_, tq = at_ // n, at_ % n
@@ -572,6 +578,7 @@ class KQMatcher:
                 ho = hs.gather(1, oi[:, None])[:, 0]
                 fo = p[bi_s, ho, t_s] * lam[bi_s, t_s, ho, c][:, None] * (K[bi_s, :, g, c] - Kbar[bi_s, t_s, g, c][:, None])
                 den = fo.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0).clamp_min(0).sum(1)
+                own = torch.where(is_prev, torch.zeros_like(own), own)
             o = self.out[site, l]
             o["pos"][r_s, rk_s] = mpos.int()
             o["head"][r_s, rk_s] = mhead.to(torch.int16)

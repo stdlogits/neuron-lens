@@ -386,6 +386,55 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         write(cols, catalog_dir(model_id) / "mlp_neurons" / "copy_reads" / f"L{layer:02d}.parquet")
         print(f"mlp_neurons/copy_reads/L{layer:02d}.parquet written ({f} poles)", flush=True)
 
+    # Synthetic OV neurons copy_reads (when ov-basis.pt is fitted)
+    from neuron_lens import ov_neurons
+    for layer in ov_neurons.layers(model_id):
+        ov_d = ov_neurons.directions(model_id, layer)
+        W = ov_d["write"].float()  # [d, n]
+        n_ov = W.shape[1]
+        wn = W / W.norm(dim=0, keepdim=True).clamp_min(1e-12)
+        wn2 = torch.cat([wn, -wn], dim=1)  # [d, 2n]: + poles then − poles
+        cg = cacc.mean("copy_gate", "mid")[layer, 0]
+        cl = cacc.mean("copy_lag", "mid")[layer]
+        lp = cacc.mean("logp", "mid")[layer]
+        cols = neuron_keys(layer, n_ov, model=model_id, site="ov")
+        cols["copy_gate"] = pa.array((wn2.T @ cg).numpy(), pa.float32())
+        lag_sc = (cl @ wn2).T
+        cols["copy_lag"] = fixed(lag_sc.float())
+        lv, lt = lag_sc.max(dim=1)
+        cols["copy_lag_top"] = pa.array(lt.numpy(), pa.int16())
+        cols["copy_lag_val"] = pa.array(lv.numpy(), pa.float32())
+        logp_sc = (lp @ wn2).T[:, keep]
+        vals, idx = logp_sc.topk(TOP, dim=1)
+        put(cols, "write_full", keep[idx], vals)
+        z = (logp_sc - logp_sc.mean(0)) / logp_sc.std(0).clamp_min(1e-8)
+        zvals, zidx = z.topk(TOP, dim=1)
+        put(cols, "write_full_z", keep[zidx], zvals)
+        w_fin = J_mid[layer].float() @ wn2
+        w_fin = w_fin * torch.rsqrt(w_fin.pow(2).mean(0, keepdim=True) + 1e-6)
+        q_w = (Pq @ w_fin).T
+        for name, sl in (("copy_after", slice(0, ks)), ("copy_target", slice(ks, d))):
+            sc = q_w[:, sl] @ K_tok[:, sl].T / (ks ** 0.5)
+            tv, ti = sc.topk(TOP, dim=1)
+            put(cols, name, keep[ti], tv)
+            scz = (sc - sc.mean(0)) / sc.std(0).clamp_min(1e-8)
+            zv, zi = scz.topk(TOP, dim=1)
+            put(cols, f"{name}_z", keep[zi], zv)
+        di, dv, ds = _top_desc(w_fin.T @ out_m)
+        cols["write_desc_ids"] = fixed(di.to(torch.int16))
+        cols["write_desc_val"] = fixed(dv.float())
+        cols["write_desc_str"] = ds
+        c_val = ov_d["value"].float()
+        c_val2 = torch.cat([c_val, -c_val], dim=0)
+        c_emb = c_val2 @ K_out[layer - 1].float() if layer > 0 else c_val2
+        c_emb = c_emb / c_emb.norm(dim=1, keepdim=True).clamp_min(1e-12)
+        di, dv, ds = _top_desc(c_emb @ in_m)
+        cols["read_desc_ids"] = fixed(di.to(torch.int16))
+        cols["read_desc_val"] = fixed(dv.float())
+        cols["read_desc_str"] = ds
+        write(cols, catalog_dir(model_id) / "ov_neurons" / "copy_reads" / f"L{layer:02d}.parquet")
+        print(f"ov_neurons/copy_reads/L{layer:02d}.parquet written ({2 * n_ov} poles)", flush=True)
+
     # Head copy_reads table (each head's mean output direction across its top firings)
     h_acts = torch.load(catalog_dir(model_id).parent.parent / "acts" / f"{arch.stem(model_id)}.pt",
                         weights_only=False, map_location="cpu")

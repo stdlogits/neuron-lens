@@ -18,7 +18,7 @@ import time
 
 import torch
 
-from neuron_lens import arch, corpus, kq_neurons
+from neuron_lens import anatomy, arch, corpus, kq_neurons, ov_neurons
 from neuron_lens.catalog import MODEL, documents
 from neuron_lens.paths import ROOT
 from neuron_lens.rules import attention
@@ -27,20 +27,34 @@ SUMMARY = ROOT / "data" / "summary"
 
 
 def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tuple[dict, torch.Tensor]:
-    """Every softmax layer's keys and queries after their norms, ``{(side, layer): [N, heads, hd]}`` (the model's half
-    dtype, CPU), at positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
-    layers = kq_neurons.layers(MODEL)
+    """Every softmax layer's keys/queries (after their norms when present, else projections) and/or ungated attention
+    outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at positions 1 on
+    of every ``stride``-th document, and each position's document parity ``[N]``."""
+    layers = kq_neurons.layers(MODEL) if any(s in ("k", "q") for s in sides) else []
+    ov_layers = [l for l, g in enumerate(arch.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
+    all_layers = sorted(set(layers) | set(ov_layers))
     docs = documents()[::stride]
     if str(device).startswith("cuda"):
         torch.set_float32_matmul_precision("high")
     lm, stack = arch.load_model(MODEL, device, eager=False)
-    out, parity, hooks = {(side, l): [] for side in sides for l in layers}, [], []
-    for l in layers:
-        at = attention(stack.layers[l])
-        for side in sides:
-            hooks.append((at.k_norm if side == "k" else at.q_norm).register_forward_hook(
-                lambda m, x, y, key=(side, l), hd=at.head_dim: out[key].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:])))
-    stop = stack.layers[layers[-1]]
+    out = {(side, l): [] for side in sides for l in (ov_layers if side == "ov" else layers)}
+    parity, hooks = [], []
+    for l in all_layers:
+        lay = stack.layers[l]
+        at = attention(lay)
+        if "k" in sides and l in layers:
+            mod = getattr(at, "k_norm", None) or at.k_proj
+            hooks.append(mod.register_forward_hook(
+                lambda m, x, y, key=("k", l), hd=at.head_dim: out[key].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:])))
+        if "q" in sides and l in layers:
+            mod = getattr(at, "q_norm", None) or at.q_proj
+            hooks.append(mod.register_forward_hook(
+                lambda m, x, y, key=("q", l), hd=at.head_dim: out[key].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:])))
+        if "ov" in sides and l in ov_layers:
+            mod = anatomy.module(lay, anatomy.parts(lay).out)
+            hooks.append(mod.register_forward_pre_hook(
+                lambda m, x, key=("ov", l), hd=at.head_dim: out[key].append(x[0].reshape(*x[0].shape[:2], -1, hd)[:, 1:])))
+    stop = stack.layers[all_layers[-1]]
 
     class Stop(Exception):
         pass
@@ -79,16 +93,21 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     default_batch = 64 if (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory >= 48 * 2**30) else 32
     ap.add_argument("--batch-docs", type=int, default=default_batch)
-    ap.add_argument("--sides", default="k,q", help="k (keys), q (queries) or both")
+    ap.add_argument("--sides", default="k,q", help="k (keys), q (queries), ov (ungated attention outputs), comma-separated")
     args = ap.parse_args()
     sides = args.sides.split(",")
     X_all, parity = capture(args.stride, args.device, args.batch_docs, sides)
-    p = SUMMARY / f"kq_basis_{MODEL.split('/')[-1].lower()}.json"
-    old = json.loads(p.read_text()) if p.exists() else {}
-    summary = {side: old.get(side, {}) for side in kq_neurons.SIDES}
+    stem = MODEL.split("/")[-1].lower()
+    p_kq = SUMMARY / f"kq_basis_{stem}.json"
+    p_ov = SUMMARY / f"ov_basis_{stem}.json"
+    old_kq = json.loads(p_kq.read_text()) if p_kq.exists() else {}
+    old_ov = json.loads(p_ov.read_text()) if p_ov.exists() else {}
+    summary_kq = {side: old_kq.get(side, {}) for side in kq_neurons.SIDES}
+    summary_ov = old_ov.get("ov", {})
     for (side, l), X in X_all.items():
         t0 = time.perf_counter()
-        heads = kq_neurons.fit_heads(X, parity, dev=args.device)
+        split_at = kq_neurons.shift_dims(MODEL, l) if side in ("k", "q") else 0
+        heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_at=split_at)
         rows = []
         for g, b in enumerate(heads):
             live = b["live"]
@@ -98,15 +117,24 @@ def main() -> None:
                          "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
                          "kurtosis_past_1": (ku > 1).double().mean().item()})
             r = rows[-1]
-            print(f"{time.strftime('%H:%M:%S')} L{l} {'KV' if side == 'k' else 'Q'}{g}: rank {r['rank']}, iterations {r['iters']}, median kurtosis "
+            tag = "KV" if side == "k" else "Q" if side == "q" else "OV"
+            print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {r['rank']}, iterations {r['iters']}, median kurtosis "
                   f"{r['kurtosis']:.2f}, skew {r['skew']:.2f}, stability {r['stability']:.2f} "
                   f"({r['stable']:.0%} past 0.7)", flush=True)
         print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
-        kq_neurons.write_basis(MODEL, l, heads, side, stride=args.stride, positions=len(parity))
-        summary[side][str(l)] = rows
+        if side == "ov":
+            ov_neurons.write_basis(MODEL, l, heads, stride=args.stride, positions=len(parity))
+            summary_ov[str(l)] = rows
+        else:
+            kq_neurons.write_basis(MODEL, l, heads, side, stride=args.stride, positions=len(parity))
+            summary_kq[side][str(l)] = rows
     SUMMARY.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"stride": args.stride, "positions": len(parity), **summary}, indent=1))
-    print(f"wrote {p}", flush=True)
+    if any(s in ("k", "q") for s in sides):
+        p_kq.write_text(json.dumps({"stride": args.stride, "positions": len(parity), **summary_kq}, indent=1))
+        print(f"wrote {p_kq}", flush=True)
+    if "ov" in sides:
+        p_ov.write_text(json.dumps({"stride": args.stride, "positions": len(parity), "ov": summary_ov}, indent=1))
+        print(f"wrote {p_ov}", flush=True)
 
 
 if __name__ == "__main__":

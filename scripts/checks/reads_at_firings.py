@@ -241,8 +241,9 @@ def band_lines(what: str, n: int, bands: dict, tests: tuple[str, ...]) -> list[s
               "of theirs. Detectors: a third of top firings share a token."), "",
              "band     " + "  ".join(f"{k:>14s}" for k in keys)]
     for name, r in bands.items():
-        lines.append(f"{name:8s} " + "  ".join((f"{r[k]:.2f} [{r[k + '_net']:.2f}]" if k + "_net" in r else f"{r[k]:.2f}").rjust(14)
-                                             for k in keys))
+        lines.append(f"{name:8s} " + "  ".join(
+            ("—" if k not in r else f"{r[k]:.2f} [{r[k + '_net']:.2f}]" if k + "_net" in r else f"{r[k]:.2f}").rjust(14)
+            for k in keys))
     return lines
 
 
@@ -324,11 +325,13 @@ def ov(dev) -> tuple[list[str], dict]:
         K = K_w[layer].to(dev)
         sw = unit(wd.T @ (metric.polar(K) @ K))
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
-        sv, sg = (unit(c @ K_in) if K_in is not None else unit(c) for c in (u["value"], u["gate"]))
+        sv = unit(u["value"] @ K_in) if K_in is not None else unit(u["value"])
         stats = {"value_S": mean_z(poled(sv), emb, k_sum, k_sum >= 0, perm),
-                 "gate_S": mean_z(both(sg), emb, fr["cur"], fr["ok_cur"], perm),
                  "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm),
                  "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
+        if u["gate"] is not None:
+            sg = unit(u["gate"] @ K_in) if K_in is not None else unit(u["gate"])
+            stats["gate_S"] = mean_z(both(sg), emb, fr["cur"], fr["ok_cur"], perm)
         src = neuron_table("sources", layer, site="ov")
         looked = src.exists()
         if looked:  # the token each top firing looked at
@@ -340,13 +343,14 @@ def ov(dev) -> tuple[list[str], dict]:
                       "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm)}
         if layer:  # the read rows as vectors in the metric through the R-lens from the attention's input
             J, G = J_out[layer - 1].to(dev), metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2)
-            rv, rg = (rms_norm_columns(transport(metric.to_vector(c, G).T, J), gamma, centre=CENTRE).T
-                      for c in (u["value"], u["gate"]))
-            stats |= {"value_R": mean_z(poled(rv), unembed, k_sum, k_sum >= 0, perm),
-                      "gate_R": mean_z(both(rg), unembed, k_drv, k_drv >= 0, perm)}
+            rv = rms_norm_columns(transport(metric.to_vector(u["value"], G).T, J), gamma, centre=CENTRE).T
+            stats["value_R"] = mean_z(poled(rv), unembed, k_sum, k_sum >= 0, perm)
+            if u["gate"] is not None:
+                rg = rms_norm_columns(transport(metric.to_vector(u["gate"], G).T, J), gamma, centre=CENTRE).T
+                stats["gate_R"] = mean_z(both(rg), unembed, k_drv, k_drv >= 0, perm)
             if looked:
                 stats["value_R_looked"] = mean_z(poled(rv), unembed, k_look, ok_look, perm)
-        del u, wd, r, K, sw, sv, sg
+        del u, wd, r, K, sw, sv
         row = detectors(layer, fr)
         score(stats, row, fr["silent"], unit_q, ov_neurons.grid_rows(MODEL, layer), 2 * W)
         per.append(row)

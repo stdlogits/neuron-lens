@@ -203,7 +203,7 @@ class Collector:
              "q": lambda: kq_neurons.width(MODEL, "q")}[site]()
         layers = list(range(L)) if layers is None else layers
         self.nl, self.heads, self.site = {l: i for i, l in enumerate(layers)}, heads, site  # a layer's row in the neuron buffers
-        self.has_gate = site not in ("k", "q")
+        self.has_gate = site not in ("k", "q") and not (site == "ov" and all(ov_neurons.fitted(MODEL, l) for l in layers))
         sparse = [lay.mlp.experts for lay in model.layers if experts.sparse(lay)] if site == "mlp" else []
         self.E, self.I = (sparse[0].num_experts, sparse[0].intermediate_dim) if sparse else (0, 0)
         kvh, hd = arch.padded(MODEL)  # per-layer statistics sit in the leading block of these
@@ -651,10 +651,25 @@ class Collector:
                 down.register_forward_pre_hook(lambda m, x, l=l: self.neuron(l, x[0]))]
 
     def ov_hooks(self, l: int, layer) -> list:
-        """The OV neurons' activations (the output projection's input) and their gates' pre-activations, a layer
-        narrower than the grid (``ov_neurons.width``) padded with zeros, which its tables leave out."""
+        """The OV neurons' activations (the output projection's input, projected through the fitted basis when ungated)
+        and their gates' pre-activations (for gated mixers), a layer narrower than the grid (``ov_neurons.width``)
+        padded with zeros, which its tables leave out."""
         g, pad = self.geo[l], self.f - ov_neurons.width(MODEL, l)
         grid = (lambda x: x) if not pad else (lambda x: torch.nn.functional.pad(x, (0, pad)))
+        if ov_neurons.fitted(MODEL, l):
+            b = ov_neurons.basis(MODEL, l, self.dev)
+            Wt = b["W"].mT.contiguous()
+            bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)
+            nh, hd = Wt.shape[0], g.head_dim
+
+            def run_ov(m, x):
+                if self.mode not in ("main", "first"):
+                    return
+                B, T = x[0].shape[:2]
+                yf = x[0].reshape(B * T, nh, hd).float().transpose(0, 1)
+                a = torch.bmm(yf, Wt).transpose(0, 1).reshape(B, T, nh * hd) + bias
+                self.neuron(l, grid(a))
+            return [anatomy.module(layer, anatomy.parts(layer).out).register_forward_pre_hook(run_ov)]
         stash = lambda m, x, out, l=l: self.stash.__setitem__(  # noqa: E731
             ("gate", l), grid(ov_neurons.gate_of(out, g))) if self.mode == "main" else None
         return [ov_neurons.gate_module(layer, g).register_forward_hook(stash),
@@ -696,7 +711,8 @@ class Collector:
             a = torch.bmm(yf, Wt).transpose(0, 1).reshape(B, T, nh * hd) + bias
             a = torch.nn.functional.pad(a, (0, pad)) if pad else a
             self.neuron(l, a)
-        return (at.k_norm if self.site == "k" else at.q_norm).register_forward_hook(run)
+        mod = (getattr(at, "k_norm", None) or at.k_proj) if self.site == "k" else (getattr(at, "q_norm", None) or at.q_proj)
+        return mod.register_forward_hook(run)
 
     def mixer_hooks(self, l: int, layer, p) -> list:
         """The heads' outputs (the output projection's input), the input norm's scaling, the q/k norms' sums, an output
@@ -1091,7 +1107,7 @@ def _neuron_layer(li: int) -> None:
     lobed = site == "mlp" or (site == "ov" and arch.layout(MODEL)[layer].deltanet)
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in SLICES],
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")
-           if not (k == "neg_lobe" and site in ("qk", "k", "q"))}
+           if not (k == "neg_lobe" and (site in ("qk", "k", "q") or "gate" not in top))}
     P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
     for p in range(P):
         val = top["val"][p]  # [K, f]
@@ -1149,7 +1165,7 @@ def _neuron_layer(li: int) -> None:
     for k, v in acc.items():
         cols[k] = pa.array(v) if isinstance(v[0], str) else pa.array(torch.cat(v).float().numpy())
     none = torch.cat([top["val"][p].T for p in range(P)]) == -torch.inf  # a shorter list's padding
-    for k in ("doc", "pos", "val") + (() if site in ("k", "q") else ("gate",)):  # K and Q neurons have no gate
+    for k in ("doc", "pos", "val") + (("gate",) if "gate" in top else ()):  # K, Q and ungated synthetic OV have no gate
         x = torch.cat([top[k][p].T for p in range(P)])
         cols[f"top_{k}"] = fixed(x.masked_fill(none, -1 if k in ("doc", "pos") else float("nan")))
     fv, ft = extra["first_val"][li][..., own], extra["first_tok"][li][..., own]  # [P, K, f]

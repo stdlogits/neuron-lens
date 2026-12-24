@@ -190,8 +190,8 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--layers", default=None,
                     help="a-b: the MLP neurons of these layers alone (default all), the heads with the group from layer 0")
-    ap.add_argument("--only", choices=["qk", "kq"], default=None,
-                    help="qk: the QK neurons' drivers alone; kq: the K and Q neurons' drivers alone")
+    ap.add_argument("--only", choices=["qk", "kq", "ov", "synthetic"], default=None,
+                    help="qk: QK neurons alone; kq: K and Q neurons alone; ov: OV neurons alone; synthetic: K, Q and OV neurons")
     ap.add_argument("--tokens", type=int, default=None, help="a smoke test over the sweep's first N tokens")
     args = ap.parse_args()
     dev = args.device
@@ -215,11 +215,11 @@ def main() -> None:
         del wo
     else:
         gram = []
-    al = {l: i for i, l in enumerate(ov_neurons.layers(MODEL))} if heads else {}  # OV neurons, with the heads
-    fa = ov_neurons.width(MODEL)  # on the grid, each layer's first (ov_neurons.width)
+    al = {l: i for i, l in enumerate(ov_neurons.layers(MODEL))} if heads or only in ("ov", "synthetic") else {}  # OV neurons
+    fa = ov_neurons.width(MODEL) if al else 0  # on the grid, each layer's first (ov_neurons.width)
     ql = {l: i for i, l in enumerate(qk_neurons.layers(MODEL))} if heads or only == "qk" else {}  # QK neurons, with the heads
-    fq = qk_neurons.width(MODEL)  # each side on the grid, the key sides then the query sides
-    kl = {l: i for i, l in enumerate(kq_neurons.layers(MODEL))} if (heads or only == "kq") and kq_neurons.built(MODEL) else {}
+    fq = qk_neurons.width(MODEL) if ql else 0  # each side on the grid, the key sides then the query sides
+    kl = {l: i for i, l in enumerate(kq_neurons.layers(MODEL))} if (heads or only in ("kq", "synthetic")) and kq_neurons.built(MODEL) else {}
     fk, fqq = (kq_neurons.width(MODEL, "k"), kq_neurons.width(MODEL, "q")) if kl else (0, 0)
     xl = {l: i for i, l in enumerate(l for l, m in enumerate(model.layers) if anatomy.parts(m).sparse)} if heads else {}
     E = model.layers[next(iter(xl))].mlp.experts.num_experts if xl else 0  # experts, with the heads
@@ -249,10 +249,13 @@ def main() -> None:
                 merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, ids)
 
     def out_hook(l: int):
+        ov_b = ov_neurons.basis(MODEL, l, dev) if (l in al and ov_neurons.fitted(MODEL, l)) else None
         def hook(m, x):
-            stash[l] = x[0]
+            if heads:
+                stash[l] = x[0]
             if l in al:
-                drivers(l, pole_drivers(x[0].unflatten(0, (D, -1))), "ov")
+                y = ov_neurons.project(ov_b, x[0]) if ov_b is not None else x[0]
+                drivers(l, pole_drivers(y.unflatten(0, (D, -1))), "ov")
         return hook
 
     def sparse(l: int, mlp, r: experts.Routed) -> None:  # a sparse layer's MLP neurons, and its experts with the heads
@@ -340,14 +343,14 @@ def main() -> None:
                 experts.Tap(m.mlp, lambda r, l=l, mlp=m.mlp: sparse(l, mlp, r))
             elif l in nl:
                 anatomy.module(m, p.down).register_forward_pre_hook(neuron(l))
-            if heads:
+            if heads or l in al:
                 anatomy.module(m, p.out).register_forward_pre_hook(out_hook(l))
             if heads and not p.deltanet:
                 attention(m).register_forward_hook(attention_hook(l))
             if l in kl:
                 at = attention(m)
-                at.k_norm.register_forward_hook(kq_hook(l, "k", at.head_dim))
-                at.q_norm.register_forward_hook(kq_hook(l, "q", at.head_dim))
+                (getattr(at, "k_norm", None) or at.k_proj).register_forward_hook(kq_hook(l, "k", at.head_dim))
+                (getattr(at, "q_norm", None) or at.q_proj).register_forward_hook(kq_hook(l, "q", at.head_dim))
         full_cache = copy.deepcopy(prefix)
         repeat(full_cache, args.batch)
         snap = snapshot_cache(full_cache, prefix)
@@ -395,10 +398,6 @@ def main() -> None:
                 put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
                             torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
             write(cols, neuron_table("drivers", l, site=side))
-    if not heads:
-        what = {"qk": "QK neurons", "kq": "K and Q neurons"}.get(only, f"L{lo}-L{hi}")
-        print(f"{time.strftime('%H:%M:%S')} drivers of {what} written, {time.time() - t0:.0f}s", flush=True)
-        return
     for l, i in al.items():
         w = ov_neurons.width(MODEL, l)
         cols = neuron_keys(l, w, site="ov")
@@ -406,6 +405,10 @@ def main() -> None:
             put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
                 torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
         write(cols, neuron_table("drivers", l, site="ov"))
+    if not heads:
+        what = {"qk": "QK neurons", "kq": "K and Q neurons", "ov": "OV neurons", "synthetic": "K, Q and OV neurons"}.get(only, f"L{lo}-L{hi}")
+        print(f"{time.strftime('%H:%M:%S')} drivers of {what} written, {time.time() - t0:.0f}s", flush=True)
+        return
     cols = head_keys()
     for key, name in (("h_out", "drivers"), ("h_key", "keys")):
         put_drivers(cols, name, best_ids[key].flatten(0, 1).cpu(), best[key].flatten(0, 1).cpu())

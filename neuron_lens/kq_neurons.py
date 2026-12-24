@@ -86,6 +86,11 @@ def width(model_id: str, side: str, layer: int | None = None) -> int:
     return max((heads(g) * g.head_dim for g in geo if not g.deltanet), default=0)
 
 
+def shift_dims(model_id: str, layer: int = 0) -> int:
+    """Number of leading key dimensions shifted by 1 position (Daughter's shifted half-keys: 64; 0 elsewhere)."""
+    return int(getattr(arch.text_config(model_id), "key_shift_dims", 0))
+
+
 def head_channel(model_id: str, layer: int, side: str) -> tuple[torch.Tensor, torch.Tensor]:
     """``(head, channel)`` ``[n]`` of each K neuron (its key-value head) or Q neuron (its query head) of ``layer``."""
     hd = arch.layout(model_id)[layer].head_dim
@@ -231,9 +236,34 @@ def fit(X: torch.Tensor, seed: int = 0, rank_tol: float = 1e-4, dev="cpu") -> di
     return {"filters": W, "patterns": A, "mean": mu, "rank": rank, "iters": iters}
 
 
-def fit_heads(X: torch.Tensor, parity: torch.Tensor, rank_tol: float = 1e-4, dev="cpu") -> list[dict]:
+def fit_heads(X: torch.Tensor, parity: torch.Tensor, rank_tol: float = 1e-4, dev="cpu",
+              split_at: int = 0) -> list[dict]:
     """``fit`` (whole + even/odd halves) and ``finish`` for all heads of a layer ``X`` ``[N, H, hd]`` at once,
-    batching FastICA across heads sharing ``(N, rank)`` on ``dev``."""
+    batching FastICA across heads sharing ``(N, rank)`` on ``dev``. With ``split_at > 0`` (Daughter's shifted half-keys:
+    64), fits ``X[:, :, :split_at]`` and ``X[:, :, split_at:]`` separately and assembles block-diagonal ``filters`` and
+    ``patterns`` so shifted and unshifted key subspaces never mix."""
+    if split_at > 0:
+        lo = fit_heads(X[:, :, :split_at], parity, rank_tol=rank_tol, dev=dev, split_at=0)
+        hi = fit_heads(X[:, :, split_at:], parity, rank_tol=rank_tol, dev=dev, split_at=0)
+        hd = X.shape[2]
+        out = []
+        for a, b in zip(lo, hi):
+            W = torch.zeros(hd, hd, dtype=a["filters"].dtype)
+            A = torch.zeros(hd, hd, dtype=a["patterns"].dtype)
+            W[:split_at, :split_at], W[split_at:, split_at:] = a["filters"], b["filters"]
+            A[:split_at, :split_at], A[split_at:, split_at:] = a["patterns"], b["patterns"]
+            shifted = torch.cat([torch.ones(split_at, dtype=torch.bool), torch.zeros(hd - split_at, dtype=torch.bool)])
+            out.append({
+                "filters": W, "patterns": A, "mean": torch.cat([a["mean"], b["mean"]]),
+                "live": torch.cat([a["live"], b["live"]]),
+                "stability": torch.cat([a["stability"], b["stability"]]),
+                "kurtosis": torch.cat([a["kurtosis"], b["kurtosis"]]),
+                "skew": torch.cat([a["skew"], b["skew"]]),
+                "shifted": shifted,
+                "rank": a["rank"] + b["rank"],
+                "iters": [max(x, y) for x, y in zip(a["iters"], b["iters"])],
+            })
+        return out
     dev = torch.device(dev)
     H = X.shape[1]
     splits = []
@@ -291,7 +321,7 @@ def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k",
     path.parent.mkdir(parents=True, exist_ok=True)
     data = torch.load(path, weights_only=True, map_location="cpu") if path.exists() else {"model": model_id, "k": {}, "q": {}}
     cat = lambda k: torch.cat([b[k] for b in heads])  # noqa: E731
-    data.setdefault(side, {})[int(layer)] = {
+    entry = {
         "W": torch.stack([b["filters"] for b in heads]).float().contiguous(),
         "A": torch.stack([b["patterns"] for b in heads]).float().contiguous(),
         "mu": torch.stack([b["mean"] for b in heads]).float().contiguous(),
@@ -300,6 +330,9 @@ def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k",
         "kurtosis": cat("kurtosis").float().contiguous(),
         "skew": cat("skew").float().contiguous(),
     }
+    if "shifted" in heads[0]:
+        entry["shifted"] = cat("shifted").bool().contiguous()
+    data.setdefault(side, {})[int(layer)] = entry
     data["layers"] = sorted({int(l) for s in SIDES for l in data.get(s, {})})
     if stride is not None:
         data["stride"] = int(stride)
@@ -401,21 +434,26 @@ def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
 class State(NamedTuple):
     """A softmax layer over a batch of documents (``attend``), fp32: queries and keys after their norms and the norms'
     rsqrts (per head ``[B, T, H, 1]``, or over the whole projection ``[B, T, 1]``), the attention, the values, the gate
-    and the mixed values, the units' activations, cross reads and the keys' running means."""
+    and the mixed values (in the fitted OV basis when ``ov_basis`` is passed), the units' activations (``K`` at each key
+    slot, shifted for leading ``shift`` dims; ``K_raw`` at the token that produced it), cross reads and the keys'
+    running means."""
     q: torch.Tensor  # [B, T, H, hd]
     k: torch.Tensor  # [B, T, G, hd]
     rq: torch.Tensor | None
     rk: torch.Tensor | None
     p: torch.Tensor  # [B, H, T, T]
-    v: torch.Tensor  # [B, T, G, hd]
+    v: torch.Tensor  # [B, T, G, hd] or [B, T, H, hd] when ov_basis is applied
     sg: torch.Tensor | None  # [B, T, H, hd]: σ(gate), None ungated
     o: torch.Tensor  # [B, T, H, hd]
-    K: torch.Tensor  # [B, T, G, hd]
+    K: torch.Tensor  # [B, T, G, hd]: effective key activations at key slot s
     Q: torch.Tensor  # [B, T, H, hd]
     lam: torch.Tensor  # [B, T, H, hd]
     kap: torch.Tensor
     Kbar: torch.Tensor  # [B, T, G, hd]
     rep: int
+    K_raw: torch.Tensor  # [B, T, G, hd]: unshifted key activations at token t
+    shift: int = 0
+    v_per_head: bool = False
 
 
 _CAUSAL_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
@@ -431,60 +469,92 @@ def _causal_mask(T: int, device: torch.device) -> torch.Tensor:
     return m
 
 
-def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True) -> State:
+def _shift_keys(k: torch.Tensor, shift: int) -> torch.Tensor:
+    """Shift leading ``shift`` channels of ``k`` ``[B, T, G, hd]`` right by 1 position (zeros at position 0)."""
+    if shift <= 0:
+        return k
+    k_prev = torch.cat([torch.zeros_like(k[:, :1, :, :shift]), k[:, :-1, :, :shift]], dim=1)
+    return torch.cat([k_prev, k[:, :, :, shift:]], dim=-1)
+
+
+def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | None = None) -> State:
     """A softmax-attention mixer ``at`` over documents ``x`` ``[B, T, d]`` (its input norm's output, padded at the end,
     which no earlier position sees), as the model runs it without RoPE, and the bases ``b`` (``basis``) on it.
-    With ``need_ov=False``, skips ``v``, ``o``, ``sg`` (set to None)."""
-    from neuron_lens import layers
+    Supports Daughter's shifted half-keys (``at.key_shift_dims``) and lag-only ``at.pos_bias``. With ``ov_basis``,
+    projects ``v`` and ``o`` into the fitted synthetic OV basis so ``q_feeds``, ``k_feeds`` and ``ov_drivers`` target
+    the synthetic OV neurons. With ``need_ov=False``, skips ``v``, ``o``, ``sg`` (set to None)."""
+    from neuron_lens import layers, ov_neurons
     from neuron_lens.rules import gate_proj
     B, T, _ = x.shape
     hd = at.head_dim
+    shift = int(getattr(at, "key_shift_dims", 0))
     xf = x.float()
     lin = lambda mod: torch.nn.functional.linear(xf, mod.weight.float())  # noqa: E731
     q, k = lin(at.q_proj).view(B, T, -1, hd), lin(at.k_proj).view(B, T, -1, hd)
     qn, rq, _ = layers._qk_normed(getattr(at, "q_norm", None), q)
     kn, rk, _ = layers._qk_normed(getattr(at, "k_norm", None), k)
     qn, kn = qn.float(), kn.float()
+    k_eff = _shift_keys(kn, shift)
     H, G = qn.shape[2], kn.shape[2]
     rep = H // G
     # Zero-copy GQA batched GEMM: [B, G, rep, T, hd] @ [B, G, 1, hd, T] -> [B, H, T, T].
     qn_g = qn.view(B, T, G, rep, hd).permute(0, 2, 3, 1, 4)
-    kn_g = kn.permute(0, 2, 3, 1).unsqueeze(2)
+    kn_g = k_eff.permute(0, 2, 3, 1).unsqueeze(2)
     logit = (qn_g @ kn_g).mul_(at.scaling).reshape(B, H, T, T)
+    if getattr(at, "pos_bias", None) is not None:
+        logit = logit + at.pos_bias[:, :T, :T].float().unsqueeze(0)
     p = logit.masked_fill(~_causal_mask(T, x.device), -torch.inf).softmax(-1)
     del logit
+    v_per_head = False
     if need_ov:
         v = lin(getattr(at, "v_proj", None) or at.k_proj).view(B, T, G, hd)
         v_g = v.permute(0, 2, 1, 3).unsqueeze(2)  # [B, G, 1, T, hd]
         o = (p.view(B, G, rep, T, T) @ v_g).permute(0, 3, 1, 2, 4).reshape(B, T, H, hd)
         gp = gate_proj(at)
         sg = None if gp is None else torch.sigmoid(lin(gp)).view(o.shape)
+        if ov_basis is not None:
+            v_h = v.repeat_interleave(rep, dim=2) if rep > 1 else v
+            v = ov_neurons.project(ov_basis, v_h)
+            o = ov_neurons.project(ov_basis, o)
+            v_per_head = True
     else:
         v = o = sg = None
-    K, Q = activations(b, kn, qn)
-    K, Q = K.view(kn.shape), Q.view(qn.shape)
-    lam, kap = cross(b, kn, qn, at.scaling)
+    K_raw, Q = activations(b, kn, qn)
+    K_raw, Q = K_raw.view(kn.shape), Q.view(qn.shape)
+    K = activations(b, k_eff, qn)[0].view(kn.shape) if shift > 0 else K_raw
+    lam, kap = cross(b, k_eff, qn, at.scaling)
     Kbar = K.cumsum(1) / torch.arange(1, T + 1, device=x.device)[None, :, None, None]
-    return State(qn, kn, rq, rk, p, v, sg, o, K, Q, lam, kap, Kbar, rep)
+    return State(qn, kn, rq, rk, p, v, sg, o, K, Q, lam, kap, Kbar, rep, K_raw, shift, v_per_head)
 
 
 def q_feeds(s: State, bi, t, h, c) -> torch.Tensor:
     """``[F, hd]``: Q neurons ``(h, c)`` at queries ``t`` of documents ``bi`` (each ``[F]``), each one's first-order part of
     its head's OV neurons there (module docstring), ``σ_ch(t) Q_c(t) Σ_s p_ts κ_c(s) (v_s,ch − ō_ch(t))``."""
     w = s.p[bi, h, t] * s.kap[bi, :, h, c] * s.Q[bi, t, h, c][:, None]  # [F, T]: the unit's terms, weighted by the attention
-    f = torch.einsum("fs,fsd->fd", w, s.v[bi, :, h // s.rep]) - w.sum(1, keepdim=True) * s.o[bi, t, h]
+    vh = h if s.v_per_head else h // s.rep
+    f = torch.einsum("fs,fsd->fd", w, s.v[bi, :, vh]) - w.sum(1, keepdim=True) * s.o[bi, t, h]
     return f if s.sg is None else f * s.sg[bi, t, h]
 
 
 def k_feeds(s: State, bi, t, g, c) -> torch.Tensor:
     """``[F, rep, hd]``: K neurons ``(g, c)`` at keys ``t`` of documents ``bi``, each one's first-order part of the OV
     neurons of every query head reading ``g``, summed over the later queries ``u`` (module docstring):
-    ``Σ_u σ_ch(u) p_ut λ_c(u) (K_c(t) − K̄_c(u)) (v_t,ch − ō_ch(u))``."""
+    ``Σ_u σ_ch(u) p_ut λ_c(u) (K_c(t) − K̄_c(u)) (v_t,ch − ō_ch(u))``. For shifted leading channels (``c < s.shift``),
+    the key produced at token ``t`` occupies key slot ``t + 1`` (empty when ``t + 1 == T``)."""
+    T = s.K.shape[1]
     hs = g[:, None] * s.rep + torch.arange(s.rep, device=g.device)  # [F, rep]
     b2 = bi[:, None]
-    w = s.p[b2, hs, :, t[:, None]] * s.lam[b2, :, hs, c[:, None]] * (s.K[bi, t, g, c][:, None] - s.Kbar[bi, :, g, c])[:, None]
+    is_prev = (c < s.shift) if s.shift > 0 else torch.zeros_like(c, dtype=torch.bool)
+    slot = torch.where(is_prev, t + 1, t)
+    valid = slot < T
+    slot_c = slot.clamp_max(T - 1)
+    w = s.p[b2, hs, :, slot_c[:, None]] * s.lam[b2, :, hs, c[:, None]] * (
+        s.K_raw[bi, t, g, c][:, None] - s.Kbar[bi, :, g, c])[:, None]
+    if not valid.all():
+        w = w * valid[:, None, None]
     gate = 1.0 if s.sg is None else s.sg[b2, :, hs]  # [F, rep, T, hd]
-    return torch.einsum("fru,frud->frd", w, gate * (s.v[bi, t, g][:, None, None] - s.o[b2, :, hs]))
+    v_slot = s.v[b2, slot_c[:, None], hs].unsqueeze(2) if s.v_per_head else s.v[bi, slot_c, g][:, None, None]
+    return torch.einsum("fru,frud->frd", w, gate * (v_slot - s.o[b2, :, hs]))
 
 
 def ov_drivers(s: State, bi, t, h, ch) -> tuple[torch.Tensor, torch.Tensor]:
@@ -493,7 +563,8 @@ def ov_drivers(s: State, bi, t, h, ch) -> tuple[torch.Tensor, torch.Tensor]:
     term_s (v_s,ch − ō_ch(t))``, ``term_s`` a Q neuron's ``Q_i(t) κ_i(s)`` or a K neuron's ``λ_j(t) K_j(s)``, the latter
     split over the keys where ``K_j`` is positive and negative (its poles)."""
     g = h // s.rep
-    w = s.p[bi, h, t] * (s.v[bi, :, g, ch] - s.o[bi, t, h, ch][:, None])  # [F, T]
+    vh = h if s.v_per_head else g
+    w = s.p[bi, h, t] * (s.v[bi, :, vh, ch] - s.o[bi, t, h, ch][:, None])  # [F, T]
     if s.sg is not None:
         w = w * s.sg[bi, t, h, ch][:, None]
     qp = s.Q[bi, t, h] * torch.einsum("fs,fsi->fi", w, s.kap[bi, :, h])

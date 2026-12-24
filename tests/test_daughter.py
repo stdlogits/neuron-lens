@@ -233,3 +233,106 @@ def test_copy_r_lens_matches_brute_force():
         for l in range(N_LAYERS):
             assert torch.allclose(acc.mean(name, "mid")[l], J_mid[l][a:b], atol=1e-4, rtol=1e-4), (name, "mid", l)
 
+
+def test_synthetic_kq_ov_exact_and_autograd():
+    """Shifted half-key K/Q bases + synthetic OV basis:
+    1. Block-diagonal ``fit_heads(..., split_at=D//2)`` keeps exact ``W @ A = I``, block-diagonal ``M``, and exact
+       bilinear logit split at every ``(t, s)`` including ``s = 0``;
+    2. Synthetic OV basis reconstructs ``o_proj`` output exactly (``W_O mu + (W_O A) o_ov == W_O o``);
+    3. ``q_feeds``, ``k_feeds`` (both shifted ``prev`` and unshifted ``cur`` channels), and ``ov_drivers`` match
+       exact first-order autograd of the synthetic OV activations wrt attention logits."""
+    from neuron_lens import kq_neurons, ov_neurons
+    model = tiny_model()
+    at = model.layers[0].self_attn
+    B, T, H, hd, shift = 2, 14, 2, D, D // 2
+    torch.manual_seed(7)
+    x = torch.randn(B, T, D)
+    q = at.q_proj(x).view(B, T, H, hd)
+    k = at.k_proj(x).view(B, T, H, hd)
+    v = at.v_proj(x).view(B, T, H, hd)
+    # Build random invertible block-diagonal K/Q bases and full OV basis
+    def rand_basis(block: int):
+        W_list, A_list, mu_list = [], [], []
+        for _ in range(H):
+            if block:
+                W = torch.zeros(hd, hd)
+                A = torch.zeros(hd, hd)
+                for a, b in ((0, block), (block, hd)):
+                    R = torch.randn(b - a, b - a) + 2.0 * torch.eye(b - a)
+                    W[a:b, a:b], A[a:b, a:b] = R, torch.linalg.inv(R)
+            else:
+                W = torch.randn(hd, hd) + 2.0 * torch.eye(hd)
+                A = torch.linalg.inv(W)
+            W_list.append(W)
+            A_list.append(A)
+            mu_list.append(torch.randn(hd) * 0.2)
+        return {"W": torch.stack(W_list), "A": torch.stack(A_list), "mu": torch.stack(mu_list)}
+
+    b_kq = {"k": rand_basis(shift), "q": rand_basis(shift)}
+    b_ov = rand_basis(0)
+    s = kq_neurons.attend(at, x, b_kq, need_ov=True, ov_basis=b_ov)
+
+    # 1. Exact bilinear logit identity for shifted half-keys (including s = 0!)
+    k_eff = kq_neurons._shift_keys(k, shift)
+    exact_logit = torch.einsum("bthd,bshd->bhts", q, k_eff) * at.scaling
+    M = at.scaling * b_kq["q"]["A"].mT @ b_kq["k"]["A"]  # [H, i, j]
+    # Off-diagonal prev/cur blocks of M must be identically zero
+    assert torch.allclose(M[:, :shift, shift:], torch.zeros_like(M[:, :shift, shift:]), atol=1e-6)
+    assert torch.allclose(M[:, shift:, :shift], torch.zeros_like(M[:, shift:, :shift]), atol=1e-6)
+    beta = at.scaling * torch.einsum("hdj,hd->hj", b_kq["k"]["A"], b_kq["q"]["mu"])
+    bilin = torch.einsum("hij,bthi,bshj->bhts", M, s.Q, s.K) + torch.einsum("hj,bshj->bhs", beta, s.K)[:, :, None, :]
+    # Difference must be constant over key s (depends only on query t)
+    diff = exact_logit - bilin
+    assert torch.allclose(diff, diff[..., :1].expand_as(diff), atol=1e-4), (diff - diff[..., :1]).abs().max().item()
+
+    # 2. Exact synthetic OV reconstruction of o_proj output
+    o_raw = torch.einsum("bhts,bshd->bthd", s.p, v)
+    Wo = at.o_proj.weight.view(D, H, hd)
+    y_raw = torch.einsum("dhc,bthc->btd", Wo, o_raw)
+    y_ov = torch.einsum("dhc,hc->d", Wo, b_ov["mu"]) + torch.einsum("dhc,hck,bthk->btd", Wo, b_ov["A"], s.o)
+    assert torch.allclose(y_raw, y_ov, atol=1e-5)
+
+    # 3. Exact first-order derivatives: q_feeds, k_feeds (prev & cur), ov_drivers vs autograd
+    # Compute Jacobian of o_ov[b, t, h, :] wrt attention logits L[b, h, t, :]
+    def o_ov_from_logits(logits_bh):
+        p_bh = logits_bh.masked_fill(~kq_neurons._causal_mask(T, x.device), -torch.inf).softmax(-1)
+        o_bh = torch.einsum("ts,sd->td", p_bh, v[0, :, 0])
+        return torch.einsum("td,cd->tc", o_bh - b_ov["mu"][0], b_ov["W"][0])
+
+    base_l = (exact_logit[0, 0] + at.pos_bias[0, :T, :T]).detach().requires_grad_(True)
+    # Check q_feeds at query t=10 for both prev (c=2) and cur (c=shift+3) channels
+    t_q = 10
+    for c in (2, shift + 3):
+        qf = kq_neurons.q_feeds(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([0]), torch.tensor([c]))[0]
+        # Autograd directional derivative along δl[t_q, s] = Q[0, t_q, 0, c] * kap[0, s, 0, c]
+        dl = torch.zeros_like(base_l)
+        dl[t_q, :t_q + 1] = s.Q[0, t_q, 0, c] * s.kap[0, :t_q + 1, 0, c]
+        _, jvp_out = torch.autograd.functional.jvp(o_ov_from_logits, (base_l.detach(),), (dl,))
+        assert torch.allclose(qf, jvp_out[t_q], atol=1e-5), (c, (qf - jvp_out[t_q]).abs().max().item())
+
+    # Check k_feeds at key token t_k=5 for both prev (c=1 -> slot 6) and cur (c=shift+2 -> slot 5) channels
+    t_k = 5
+    for c in (1, shift + 2):
+        kf = kq_neurons.k_feeds(s, torch.tensor([0]), torch.tensor([t_k]), torch.tensor([0]), torch.tensor([c]))[0, 0]
+        slot = t_k + 1 if c < shift else t_k
+        dl = torch.zeros_like(base_l)
+        # Sum over all queries u >= slot of δl[u, slot] = lam[0, u, 0, c] * (K_raw[0, t_k, 0, c] - Kbar[0, u, 0, c])
+        for u in range(slot, T):
+            dl[u, slot] = s.lam[0, u, 0, c] * (s.K_raw[0, t_k, 0, c] - s.Kbar[0, u, 0, c])
+        _, jvp_out = torch.autograd.functional.jvp(o_ov_from_logits, (base_l.detach(),), (dl,))
+        assert torch.allclose(kf, jvp_out[slot:].sum(0), atol=1e-5), (c, (kf - jvp_out[slot:].sum(0)).abs().max().item())
+
+    # Check ov_drivers: sum over Q + mean-query equals sum over K, and matches autograd wrt full bilinear logits!
+    ch = 3
+    qp, kp = kq_neurons.ov_drivers(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([0]), torch.tensor([ch]))
+    dl_full = torch.zeros_like(base_l)
+    dl_full[t_q, :t_q + 1] = bilin[0, 0, t_q, :t_q + 1]
+    _, jvp_full = torch.autograd.functional.jvp(o_ov_from_logits, (base_l.detach(),), (dl_full,))
+    assert torch.allclose(kp.sum(), jvp_full[t_q, ch], atol=1e-5), (kp.sum().item(), jvp_full[t_q, ch].item())
+    # Q parts + beta parts == K parts
+    dl_q = torch.zeros_like(base_l)
+    dl_q[t_q, :t_q + 1] = torch.einsum("ij,i,sj->s", M[0], s.Q[0, t_q, 0], s.K[0, :t_q + 1, 0])
+    _, jvp_q = torch.autograd.functional.jvp(o_ov_from_logits, (base_l.detach(),), (dl_q,))
+    assert torch.allclose(qp.sum(), jvp_q[t_q, ch], atol=1e-5), (qp.sum().item(), jvp_q[t_q, ch].item())
+
+
