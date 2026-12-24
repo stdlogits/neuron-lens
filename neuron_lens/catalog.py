@@ -67,7 +67,7 @@ def silent_floor(act_top, layer: int, model: str = MODEL, site: str = "mlp") -> 
 
     from neuron_lens.anatomy import layer_parts
     p = layer_parts(model, layer)
-    if site != "qk" and (p.post1 if site == "ov" else p.post2) is None:
+    if site in ("mlp", "ov") and (p.post1 if site == "ov" else p.post2) is None:
         return SILENT
     return SILENT * min(1.0, float(np.nanmedian(np.asarray(act_top, dtype=float))))
 
@@ -130,8 +130,8 @@ def corpus_doc_tokens(model: str = MODEL, seq_len: int | None = None) -> list[li
     return out
 
 
-SITES = {"mlp": "mlp_neurons", "ov": "ov_neurons", "qk": "qk_neurons"}  # a unit site's directory
-UNIT = {"mlp": "mlp", "ov": "ov", "qk": "qk"}  # a unit site's mark before its index, as the site's addresses (``L3 ov517``)
+SITES = {"mlp": "mlp_neurons", "ov": "ov_neurons", "qk": "qk_neurons", "k": "k_neurons", "q": "q_neurons"}  # a unit site's directory
+UNIT = {"mlp": "mlp", "ov": "ov", "qk": "qk", "k": "k", "q": "q"}  # a unit site's mark before its index, as the site's addresses (``L3 ov517``)
 
 
 def neuron_table(table: str, layer: int, model: str = MODEL, site: str = "mlp"):
@@ -232,11 +232,16 @@ def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp") -> di
     neurons have the ``+`` pole only: ``arch.n_poles``). A sparse layer's MLP neuron ``e · I + i`` is neuron ``i`` of
     expert ``e``, and its shared expert's come after its experts' (``neuron_lens.experts``). An OV neuron's table
     (``site`` ``ov``) adds its ``head`` and ``channel`` (``n = head · d_head + channel``), as a QK neuron's
-    (``qk``: its key head and channel)."""
+    (``qk``: its key head and channel), a K neuron's (``k``: its key-value head) and a Q neuron's (``q``: its query
+    head)."""
     s = site_signs(model, site)
     out = {"layer": pa.array([layer] * len(s) * f, pa.int16()), "neuron": pa.array(list(range(f)) * len(s), neuron_type(f)),
            "pole": pa.array([x for x in s for _ in range(f)], pa.int8())}
-    if site != "mlp":
+    if site in ("k", "q"):
+        from neuron_lens import kq_neurons
+        h, c = kq_neurons.head_channel(model, layer, site)
+        out |= {"head": pa.array(h.repeat(len(s)).numpy(), pa.int16()), "channel": pa.array(c.repeat(len(s)).numpy(), pa.int16())}
+    elif site != "mlp":
         from neuron_lens import ov_neurons, qk_neurons
         h, c = (ov_neurons if site == "ov" else qk_neurons).head_channel(model, layer)
         out |= {"head": pa.array(h.repeat(len(s)).numpy(), pa.int16()), "channel": pa.array(c.repeat(len(s)).numpy(), pa.int16())}
@@ -244,8 +249,8 @@ def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp") -> di
 
 
 def site_signs(model: str = MODEL, site: str = "mlp") -> tuple[int, ...]:
-    """A site's poles: the MLP's (``arch.signs``), or both signs for OV neurons and QK neurons, whose
-    activations are signed."""
+    """A site's poles: the MLP's (``arch.signs``), or both signs for OV, QK, K and Q neurons, whose activations are
+    signed."""
     from neuron_lens.arch import signs
     return signs(model) if site == "mlp" else (1, -1)
 
@@ -295,10 +300,16 @@ def gridded(x, model: str = MODEL, fill=float("nan")) -> torch.Tensor:
 def context(tok, ids, pos: int, src: int | None = None, after: int = CONTEXT_AFTER) -> str:
     """The text around ``pos`` with the token there in ``⟦ ⟧``, newlines as ``⏎``, ``after`` tokens
     after it. With ``src`` (a head's attended position), that token is in ``⟪ ⟫``; when it is more
-    than ``CONTEXT_BEFORE`` tokens back, its own few tokens come first, then `` … ``."""
+    than ``CONTEXT_BEFORE`` tokens back, its own few tokens come first, then `` … ``. A ``src`` after ``pos`` (a K
+    neuron's matching query) is marked the same way ahead of it, the text running on to it (`` … `` past
+    ``CONTEXT_BEFORE`` tokens), ``after`` tokens after it."""
     dec = lambda a, b: tok.decode(ids[max(0, a):max(0, b)].tolist() if hasattr(ids, "tolist") else [int(i) for i in ids[max(0, a):max(0, b)]])
     start = max(0, pos - CONTEXT_BEFORE)
     tail = f"⟦{dec(pos, pos + 1)}⟧{dec(pos + 1, pos + 1 + after)}"
+    if src is not None and src > pos:
+        mid = dec(pos + 1, src) if src - pos <= CONTEXT_BEFORE else f"{dec(pos + 1, pos + 3)} … {dec(src - 8, src)}"
+        text = f"{dec(start, pos)}⟦{dec(pos, pos + 1)}⟧{mid}⟪{dec(src, src + 1)}⟫{dec(src + 1, src + 1 + after)}"
+        return text.replace("\n", "⏎")
     if src is None or src == pos:
         text = dec(start, pos) + tail
     elif src >= start:
@@ -429,19 +440,21 @@ def head_edge_list(e: dict, side: str, k: int = 6, value: str = "push", mark: st
 
 
 def show(e: dict) -> None:
-    skip_prefix = ("top_", "src_pos", "src_share", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_", "v_out_", "q_out_", "k_out_",
-                   "o_in_", "r_in_", "o_out_", "r_out_", "o_driven_", "r_driven_", "mean_c")
+    skip_prefix = ("top_", "src_pos", "src_share", "match_pos", "match_head", "match_share", "match_partner",
+                   "pairs_", "feeds_", "in_", "out_", "driven_", "with_", "v_in_", "q_in_", "k_in_",
+                   "v_out_", "q_out_", "k_out_", "o_in_", "r_in_", "o_out_", "r_out_", "o_driven_", "r_driven_", "mean_c")
     for k, v in e.items():
         if k.endswith(("_ids", "_val")) or k.startswith(skip_prefix):
             continue
-        if k == "contexts" and "src_contexts" in e:  # an OV neuron's: the same contexts, the looked-at token marked
+        if k == "contexts" and ("src_contexts" in e or "match_contexts" in e):  # marked contexts supersede plain ones
             continue
-        if k in ("contexts", "src_contexts"):
+        if k in ("contexts", "src_contexts", "match_contexts"):
             for c in str(v).split(" ‖ "):
                 print(f"  {'context':14s} {c}")
         else:
             print(f"  {k:14s} {v:.4g}" if isinstance(v, float) else f"  {k:14s} {v}")
-    for side, value, name in (("in", "push", "in edges"), ("out", "push", "out edges"),
+    for side, value, name in (("pairs", "val", "pairs"), ("feeds", "share", "feeds"),
+                              ("in", "push", "in edges"), ("out", "push", "out edges"),
                               ("v_in", "push", "v in edges"), ("q_in", "push", "q in edges"), ("k_in", "push", "k in edges"),
                               ("o_in", "push", "o in edges"), ("r_in", "push", "r in edges"),
                               ("driven", "share", "driven by"), ("o_driven", "share", "o driven by"),
@@ -471,7 +484,7 @@ def main() -> None:
     ap.add_argument("--column", default="write_R_str")
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="mlp: MLP neurons; ov: a gated mixer's OV neurons; "
-                    "qk: a DeltaNet's QK neurons")
+                    "qk: a DeltaNet's QK neurons; k, q: a softmax attention's K or Q neurons")
     args = ap.parse_args()
     unit = UNIT[args.site]
     from neuron_lens import arch

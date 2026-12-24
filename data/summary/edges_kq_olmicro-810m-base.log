@@ -1,0 +1,5 @@
+K and Q neuron edges, allenai/Olmicro-810M-base: share of poles with an edge, median top |cos|
+  mlp_to_k         0.89   0.190
+  mlp_to_q         0.83   0.189
+  ov_to_k          0.93   0.193
+  ov_to_q          0.86   0.185

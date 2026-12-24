@@ -42,6 +42,13 @@ content), so it has no weight edges out; what it feeds is ``17_firings.py``'s ``
 - ``mlp_neurons/edges/L<layer>.parquet`` and ``ov_neurons/edges/L<layer>.parquet`` gain ``{k,q}_out_qk_*``, the later
   QK neurons' sides they push, a list naming the pole pushed as a value edge does.
 
+``--site kq`` adds a gated softmax attention's K and Q neurons (``neuron_lens.kq_neurons``) the same way: each a
+filter of its head's keys or queries after their norms, rank one at the mixer's input (``kq_neurons.read_rows``),
+signed by pole. Their writes are the attention they move, in context: ``17_firings.py``'s ``feeds_ov_*``.
+
+- ``k_neurons/edges/L<layer>.parquet`` and ``q_neurons/edges/L<layer>.parquet``: ``in_mlp_*`` and ``in_ov_*``;
+- ``mlp_neurons/edges/L<layer>.parquet`` and ``ov_neurons/edges/L<layer>.parquet`` gain ``out_k_*`` and ``out_q_*``.
+
 ``--site experts`` adds a sparse model's experts, read as heads are. An expert's mean map ``M_e = W_down,e (diag(cg)
 W_gate,e + diag(cu) W_up,e)`` (its MLP neurons' RelP factors averaged where it is routed, ``08_reads.py``'s) is factored as a
 head's OV is (``expert_ops``, full rank): a write factor with ``src srcᵀ = M S_in² Mᵀ`` and a receiving factor with
@@ -66,7 +73,7 @@ composition score ``cos = ‖B A‖_F / (‖B‖_F ‖A‖_F)``, a Haar-rotation
 ``SIGMAS`` upper-tail probability for each pair's effective ranks, and modeled RMS ``push = cos · a_t · gain / rms_t``.
 Per band into ``data/summary/edges_<model>.{log,json}``.
 
-    python scripts/16_edges.py [--device mps] [--site ov|qk|experts]
+    python scripts/16_edges.py [--device mps] [--site ov|qk|kq|experts]
 """
 import argparse
 import json
@@ -76,7 +83,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, heads as head_ops, metric, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, corpus, heads as head_ops, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -620,49 +627,53 @@ def ov_tables(e: dict) -> None:
     (SUMMARY / f"edges_ov_{STEM}.log").write_text("\n".join(lines) + "\n")
 
 
-def qk_units(layer: int, dev) -> tuple[dict, torch.Tensor]:
-    """A DeltaNet layer's QK neurons' rows, ``{"k": [n, d], "q": [n, d]}`` (as the ``+`` pole reads them), at unit length
+def read_units(kind: str, layer: int, dev) -> tuple[dict, torch.Tensor]:
+    """A layer's rank-one readers' rows by side, ``{"k": [n, d], "q": [n, d]}`` (as the ``+`` pole reads them; ``kind``
+    ``qk``: a DeltaNet layer's QK neurons' key and query sides, ``kq``: a softmax layer's K and Q neurons), at unit length
     in the metric at the mixer's input, and that metric."""
-    r, s2 = qk_neurons.read_rows(MODEL, layer, dev), metric.s2(MODEL, "in", layer, dev)
+    r = (qk_neurons if kind == "qk" else kq_neurons).read_rows(MODEL, layer, dev)
+    s2 = metric.s2(MODEL, "in", layer, dev)
     return {s: (r[s] / metric.cov_norm(r[s], s2).clamp_min(1e-30)).to(dev) for s in "kq"}, s2.to(dev)
 
 
-def compute_qk_edges(k: int, dev, stats: tuple) -> dict:
-    """Edges into QK neurons' sides, from MLP poles and OV neurons: per DeltaNet layer the QK neurons' lists,
-    per layer the MLP poles' new ones, per gated layer the OV neurons'."""
+def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
+    """Edges into rank-one readers (``read_units``: QK neurons' sides, or K and Q neurons), from MLP poles and OV neurons:
+    per target layer the readers' lists, per layer the MLP poles' new ones, per gated layer the OV neurons'."""
     if str(dev).startswith("cuda"):
         torch.set_float32_matmul_precision("high")
     rms_mid, rms_in, mlp_scale, scalars = stats
-    L, Q, A = len(rms_mid), qk_neurons.layers(MODEL), ov_neurons.layers(MODEL)
-    nq, na = qk_neurons.width(MODEL), ov_neurons.width(MODEL)  # the grids': a target's id layer · nq + unit
-    w = {t: qk_neurons.width(MODEL, t) for t in Q}
+    qk = kind == "qk"
+    L, Q, A = len(rms_mid), (qk_neurons if qk else kq_neurons).layers(MODEL), ov_neurons.layers(MODEL)
+    width = lambda s, t=None: qk_neurons.width(MODEL, t) if qk else kq_neurons.width(MODEL, s, t)  # noqa: E731
+    grid, na = {s: width(s) for s in "kq"}, ov_neurons.width(MODEL)  # the grids': a target's id layer · grid + unit
+    w = {s: {t: width(s, t) for t in Q} for s in "kq"}
     first = poles(0, dev)
     d, f = first[0].shape
     del first
     store = "cpu" if L * P * f * (k * 40 + d * 2) > STORE else dev
     to = lambda x, where: tuple(t.to(where) for t in x)
-    q_in = {s: {t: _empty(w[t], k, dev) for t in Q} for s in "kq"}       # units', from MLP poles
-    q_in_ov = {s: {t: _empty(w[t], k, dev) for t in Q} for s in "kq"}  # units', from OV neurons
+    q_in = {s: {t: _empty(w[s][t], k, dev) for t in Q} for s in "kq"}     # readers', from MLP poles
+    q_in_ov = {s: {t: _empty(w[s][t], k, dev) for t in Q} for s in "kq"}  # readers', from OV neurons
     n_out = {s: [_empty(P * f, k, store) for _ in range(L)] for s in "kq"}
     a_out = {s: {l: _empty(2 * ov_neurons.width(MODEL, l), k, dev) for l in A} for s in "kq"}
-    units = {t: qk_units(t, dev) for t in Q}
+    units = {t: read_units(kind, t, dev) for t in Q}
     ov = {l: ov_units(l, dev) for l in A}
     t0 = time.perf_counter()
     for m in range(L):
         w_m, act_m = write_poles(m, dev)
         outs = {s: to(n_out[s][m], dev) for s in "kq"}
-        for t in (t for t in Q if t > m):  # layer m's MLP poles into later QK neurons' sides (share w_m norm in s2)
+        for t in (t for t in Q if t > m):  # layer m's MLP poles into later readers (share w_m norm in s2)
             s2 = units[t][1]
             norm = metric.vec_norm(w_m.T, s2).squeeze(1)
             pre = (w_m / norm.clamp_min(1e-30), norm)
             gain = (mlp_scale[m] * scalars[m + 1:t].prod() / rms_in[t]).item()
             for s in "kq":
                 q_in[s][t], outs[s] = pair(units[t][0][s], w_m, act_m, SIGNS, s2, gain, q_in[s][t], outs[s],
-                                           m * P * f, t * nq, k, pre=pre)
+                                           m * P * f, t * grid[s], k, pre=pre)
         for s in "kq":
             n_out[s][m] = to(outs[s], store)
         del w_m, act_m, outs
-        if m in A:  # layer m's OV neurons into later QK neurons' sides
+        if m in A:  # layer m's OV neurons into later readers
             for t in (t for t in Q if t > m):
                 s2 = units[t][1]
                 norm = metric.vec_norm(ov[m][0].T, s2).squeeze(1)
@@ -670,44 +681,51 @@ def compute_qk_edges(k: int, dev, stats: tuple) -> dict:
                 gain = (scalars[m:t].prod() / rms_in[t]).item()
                 for s in "kq":
                     q_in_ov[s][t], a_out[s][m] = pair(units[t][0][s], ov[m][0], ov[m][1], (1, -1), s2,
-                                                      gain, q_in_ov[s][t], a_out[s][m], m * 2 * na, t * nq, k, na, pre=pre)
-        print(f"{time.strftime('%H:%M:%S')} QK neuron edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
+                                                      gain, q_in_ov[s][t], a_out[s][m], m * 2 * na, t * grid[s], k, na, pre=pre)
+        print(f"{time.strftime('%H:%M:%S')} {'QK' if qk else 'K and Q'} neuron edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
     cpu = lambda x: tuple(t.cpu() for t in x)
-    return {"nq": nq, "na": na, "w": w, "f": f,
+    return {"kind": kind, "grid": grid, "na": na, "w": w, "f": f,
             "q_in": {s: {t: cpu(v) for t, v in x.items()} for s, x in q_in.items()},
             "q_in_ov": {s: {t: cpu(v) for t, v in x.items()} for s, x in q_in_ov.items()},
             "n_out": {s: [cpu(v) for v in x] for s, x in n_out.items()},
             "a_out": {s: {l: cpu(v) for l, v in x.items()} for s, x in a_out.items()}}
 
 
-def qk_tables(e: dict) -> None:
-    """``qk_neurons/edges`` and the MLP and OV neuron tables' QK neuron columns from ``compute_qk_edges``."""
-    nq, na, f = e["nq"], e["na"], e["f"]
+def read_tables(e: dict) -> None:
+    """The readers' edge tables and the MLP and OV neuron tables' columns naming them, from ``compute_read_edges``:
+    ``qk_neurons/edges`` (``{k,q}_in_*``) and ``{k,q}_out_qk_*``, or ``k_neurons/edges`` and ``q_neurons/edges``
+    (``in_*``) and ``out_k_*``, ``out_q_*``."""
+    kind, grid, na, f = e["kind"], e["grid"], e["na"], e["f"]
+    qk = kind == "qk"
     by_pole = lambda x: tuple(torch.cat([t, -t if i >= 2 else t]) for i, t in enumerate(x))  # − reads −row
-    for t in qk_neurons.layers(MODEL):
-        cols = neuron_keys(t, e["w"][t], site="qk")
-        for s in "kq":  # a unit's in-lists on both its poles' rows, signed by the pole
-            columns(cols, f"{s}_in_mlp", by_pole(e["q_in"][s][t]), f)
-            columns(cols, f"{s}_in_ov", by_pole(e["q_in_ov"][s][t]), na, 2)
-        write(cols, neuron_table("edges", t, site="qk"))
-    gone = ("k_out_qk_", "q_out_qk_")
+    for t in (qk_neurons if qk else kq_neurons).layers(MODEL):
+        for site in (("qk",) if qk else ("k", "q")):
+            cols = neuron_keys(t, e["w"]["k" if qk else site][t], site=site)
+            for s in ("kq" if qk else site):  # a unit's in-lists on both its poles' rows, signed by the pole
+                pre = f"{s}_" if qk else ""
+                columns(cols, f"{pre}in_mlp", by_pole(e["q_in"][s][t]), f)
+                columns(cols, f"{pre}in_ov", by_pole(e["q_in_ov"][s][t]), na, 2)
+            write(cols, neuron_table("edges", t, site=site))
+    out = {s: f"{s}_out_qk" if qk else f"out_{s}" for s in "kq"}
+    gone = tuple(f"{n}_" for n in out.values())
     for site, layers, lists in (("mlp", range(len(e["n_out"]["k"])), lambda s, m: e["n_out"][s][m]),
                                 ("ov", ov_neurons.layers(MODEL), lambda s, m: e["a_out"][s][m])):
         for m in layers:
             t = pq.read_table(neuron_table("edges", m, site=site))
             cols = {c: t.column(c) for c in t.column_names if not c.startswith(gone)}
             for s in "kq":
-                unit_columns(cols, f"{s}_out_qk", lists(s, m), nq, "v")
+                unit_columns(cols, out[s], lists(s, m), grid[s], "v")
             write(cols, neuron_table("edges", m, site=site))
-    lines = [f"QK neuron edges, {MODEL}: share of QK neuron poles with an edge, median top |cos|"]
-    for name, lists in (("mlp_to_qk_key", e["q_in"]["k"]), ("mlp_to_qk_query", e["q_in"]["q"]),
-                        ("ov_to_qk_key", e["q_in_ov"]["k"]), ("ov_to_qk_query", e["q_in_ov"]["q"])):
-        s_, _, _, cs = (torch.cat([v[i] for v in lists.values()]) for i in range(4))
-        has = s_[:, 0] >= 0
-        lines.append(f"  {name:15s} {has.float().mean().item():5.2f}  "
-                     f"{cs[has, 0].abs().median().item() if has.any() else float('nan'):6.3f}")
+    names = {"k": "qk_key", "q": "qk_query"} if qk else {"k": "k", "q": "q"}
+    lines = [f"{'QK' if qk else 'K and Q'} neuron edges, {MODEL}: share of poles with an edge, median top |cos|"]
+    for src, key in (("mlp", "q_in"), ("ov", "q_in_ov")):
+        for s in "kq":
+            s_, _, _, cs = (torch.cat([v[i] for v in e[key][s].values()]) for i in range(4))
+            has = s_[:, 0] >= 0
+            lines.append(f"  {f'{src}_to_{names[s]}':15s} {has.float().mean().item():5.2f}  "
+                         f"{cs[has, 0].abs().median().item() if has.any() else float('nan'):6.3f}")
     print("\n".join(lines))
-    (SUMMARY / f"edges_qk_{STEM}.log").write_text("\n".join(lines) + "\n")
+    (SUMMARY / f"edges_{kind}_{STEM}.log").write_text("\n".join(lines) + "\n")
 
 
 def _chol(G: torch.Tensor) -> torch.Tensor:
@@ -1155,16 +1173,17 @@ def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, p
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
-    ap.add_argument("--site", choices=("mlp", "ov", "qk", "experts"), default="mlp",
-                    help="mlp: the MLP neurons' and heads' edges; ov: the OV neurons'; qk: the QK neurons'; experts: a "
-                         "sparse model's experts'; each after mlp (whose tables gain their columns), qk after ov")
+    ap.add_argument("--site", choices=("mlp", "ov", "qk", "kq", "experts"), default="mlp",
+                    help="mlp: the MLP neurons' and heads' edges; ov: the OV neurons'; qk: the QK neurons'; kq: the K "
+                         "and Q neurons'; experts: a sparse model's experts'; each after mlp (whose tables gain their "
+                         "columns), qk and kq after ov")
     args = ap.parse_args()
     stats = residual_stats(args.device) if args.site == "mlp" else load_stats(args.device)
     if args.site == "ov":
         ov_tables(compute_ov_edges(TOP, args.device, stats))
         return
-    if args.site == "qk":
-        qk_tables(compute_qk_edges(TOP, args.device, stats))
+    if args.site in ("qk", "kq"):
+        read_tables(compute_read_edges(args.site, TOP, args.device, stats))
         return
     if args.site == "experts":
         expert_edge_tables(compute_expert_edges(TOP, args.device, stats))

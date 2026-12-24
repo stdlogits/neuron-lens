@@ -56,7 +56,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import anatomy, arch, experts, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, experts, kq_neurons, ov_neurons, qk_neurons
 from neuron_lens.layers import delta_pattern_prefix, delta_pattern_suffix_key
 from neuron_lens.catalog import (
     MODEL,
@@ -190,8 +190,8 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--layers", default=None,
                     help="a-b: the MLP neurons of these layers alone (default all), the heads with the group from layer 0")
-    ap.add_argument("--only", choices=["qk"], default=None,
-                    help="qk: the QK neurons' drivers alone, with no MLP neuron, head, OV neuron or expert table")
+    ap.add_argument("--only", choices=["qk", "kq"], default=None,
+                    help="qk: the QK neurons' drivers alone; kq: the K and Q neurons' drivers alone")
     ap.add_argument("--tokens", type=int, default=None, help="a smoke test over the sweep's first N tokens")
     args = ap.parse_args()
     dev = args.device
@@ -201,9 +201,9 @@ def main() -> None:
     D = len(docs)
     L = arch.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
-    only = args.only == "qk"
+    only = args.only
     layers, heads = ([], False) if only else (list(range(lo, hi + 1)), lo == 0)
-    _, model = arch.load_model(MODEL, dev, eager=heads or only)  # eager attention when collecting heads (and their QK neurons)
+    _, model = arch.load_model(MODEL, dev, eager=heads or bool(only))  # eager attention when collecting heads (and their QK/KQ neurons)
     cfg = model.config
     P, signs = arch.n_poles(MODEL), arch.signs(MODEL)
     f, H, d = experts.stack_width(model), arch.max_heads(MODEL), cfg.hidden_size
@@ -217,14 +217,18 @@ def main() -> None:
         gram = []
     al = {l: i for i, l in enumerate(ov_neurons.layers(MODEL))} if heads else {}  # OV neurons, with the heads
     fa = ov_neurons.width(MODEL)  # on the grid, each layer's first (ov_neurons.width)
-    ql = {l: i for i, l in enumerate(qk_neurons.layers(MODEL))} if heads or only else {}  # QK neurons, with the heads
+    ql = {l: i for i, l in enumerate(qk_neurons.layers(MODEL))} if heads or only == "qk" else {}  # QK neurons, with the heads
     fq = qk_neurons.width(MODEL)  # each side on the grid, the key sides then the query sides
+    kl = {l: i for i, l in enumerate(kq_neurons.layers(MODEL))} if (heads or only == "kq") and kq_neurons.built(MODEL) else {}
+    fk, fqq = (kq_neurons.width(MODEL, "k"), kq_neurons.width(MODEL, "q")) if kl else (0, 0)
     xl = {l: i for i, l in enumerate(l for l, m in enumerate(model.layers) if anatomy.parts(m).sparse)} if heads else {}
     E = model.layers[next(iter(xl))].mlp.experts.num_experts if xl else 0  # experts, with the heads
     best = {k: torch.full(shape, -torch.inf, device=dev) for k, shape in
             (("at", (len(layers), P, f, TOP)), ("sum", (len(layers), P, f, TOP)), ("h_out", (L, H, TOP)), ("h_key", (L, H, TOP)))
             + ((("ov_at", (len(al), 2, fa, TOP)), ("ov_sum", (len(al), 2, fa, TOP))) if al else ())
             + ((("qk_at", (len(ql), 2, 2 * fq, TOP)), ("qk_sum", (len(ql), 2, 2 * fq, TOP))) if ql else ())
+            + ((("k_at", (len(kl), 2, fk, TOP)), ("k_sum", (len(kl), 2, fk, TOP)),
+                ("q_at", (len(kl), 2, fqq, TOP)), ("q_sum", (len(kl), 2, fqq, TOP))) if kl else ())
             + ((("x_out", (len(xl), E, TOP)), ("x_route", (len(xl), E, TOP))) if xl else ())}
     best_ids = {k: torch.zeros(v.shape, dtype=torch.int32, device=dev) for k, v in best.items()}
     cur, stash = {}, {}
@@ -235,7 +239,10 @@ def main() -> None:
         best[key][l] = v
 
     def drivers(l: int, reduced: dict, site: str = "mlp") -> None:
-        row, pre, sg = (nl[l], "", signs) if site == "mlp" else (al[l], "ov_", (1, -1)) if site == "ov" else (ql[l], "qk_", (1, -1))
+        row, pre, sg = {
+            "mlp": (nl.get(l), "", signs), "ov": (al.get(l), "ov_", (1, -1)),
+            "qk": (ql.get(l), "qk_", (1, -1)), "k": (kl.get(l), "k_", (1, -1)), "q": (kl.get(l), "q_", (1, -1)),
+        }[site]
         ids = cur["ids_i32"]
         for key, v in reduced.items():
             for p, sign in enumerate(sg):
@@ -292,6 +299,19 @@ def main() -> None:
             drivers(l, pole_drivers(act.unflatten(0, (D, -1))), "qk")
         return hook
 
+    def kq_hook(l: int, side: str, hd: int):
+        b = kq_neurons.basis(MODEL, l, dev)[side]
+        Wt = b["W"].mT.contiguous()  # [H, hd, hd]
+        bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)
+        nh = Wt.shape[0]
+
+        def hook(m, x, out):
+            N, T = out.shape[:2]
+            yf = out.reshape(N * T, nh, hd).float().transpose(0, 1)
+            a = torch.bmm(yf, Wt).transpose(0, 1).reshape(N, T, nh * hd) + bias
+            drivers(l, pole_drivers(a.unflatten(0, (D, -1))), side)
+        return hook
+
     def delta_hook(l: int):
         def hook(m, x, kw, out):
             x = x[0] if x else kw["hidden_states"]
@@ -324,6 +344,10 @@ def main() -> None:
                 anatomy.module(m, p.out).register_forward_pre_hook(out_hook(l))
             if heads and not p.deltanet:
                 attention(m).register_forward_hook(attention_hook(l))
+            if l in kl:
+                at = attention(m)
+                at.k_norm.register_forward_hook(kq_hook(l, "k", at.head_dim))
+                at.q_norm.register_forward_hook(kq_hook(l, "q", at.head_dim))
         full_cache = copy.deepcopy(prefix)
         repeat(full_cache, args.batch)
         snap = snapshot_cache(full_cache, prefix)
@@ -363,8 +387,16 @@ def main() -> None:
                 put_drivers(cols, f"{side}_{name}", torch.cat([best_ids[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu(),
                             torch.cat([best[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu())
         write(cols, neuron_table("drivers", l, site="qk"))
+    for l, i in kl.items():
+        for side in "kq":
+            w = kq_neurons.width(MODEL, side, l)
+            cols = neuron_keys(l, w, site=side)
+            for key, name in ((f"{side}_at", "drivers"), (f"{side}_sum", "drivers_sum")):
+                put_drivers(cols, name, torch.cat([best_ids[key][i, p, :w] for p in range(2)]).cpu(),
+                            torch.cat([best[key][i, p, :w] for p in range(2)]).cpu())
+            write(cols, neuron_table("drivers", l, site=side))
     if not heads:
-        what = "QK neurons" if only else f"L{lo}-L{hi}"
+        what = {"qk": "QK neurons", "kq": "K and Q neurons"}.get(only, f"L{lo}-L{hi}")
         print(f"{time.strftime('%H:%M:%S')} drivers of {what} written, {time.time() - t0:.0f}s", flush=True)
         return
     for l, i in al.items():
