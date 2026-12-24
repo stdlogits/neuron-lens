@@ -19,6 +19,7 @@ import time
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+from neuron_lens import device as dev_util
 from neuron_lens.arch import half_dtype
 
 from neuron_lens.corpus import lens_docs
@@ -37,10 +38,7 @@ from neuron_lens.transport import (
 
 
 def sync(device: str) -> None:
-    if device == "cuda":
-        torch.cuda.synchronize()
-    elif device == "mps":
-        torch.mps.synchronize()
+    dev_util.synchronize(device)
 
 
 def load(model_id: str, dtype, device: str, keep: int | None = None):
@@ -99,7 +97,7 @@ def rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--models", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--dim-batch", default="256")
     ap.add_argument("--lenses", default="R,S")
@@ -109,8 +107,7 @@ def main() -> None:
     ap.add_argument("--acc-device", default=None, help="where the sums live (default: the model's)")
     ap.add_argument("--offload", type=int, default=None, help="layers kept on the GPU; the rest stream from host memory")
     args = ap.parse_args()
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")  # as 02_fit.py runs
+    dev_util.enable_tf32(args.device)  # as 02_fit.py runs
     for model_id in args.models.split(","):
         dtype = torch.float32 if args.device == "cpu" else half_dtype(AutoConfig.from_pretrained(model_id))
         print(f"device {args.device}, {dtype}", flush=True)
@@ -126,19 +123,16 @@ def main() -> None:
         for lens in args.lenses.split(","):
             for b in (int(x) for x in args.dim_batch.split(",")):
                 fit_one(lens, model, ids, args.device, b, args.acc_device)  # warm-up
-                if args.device == "cuda":
-                    torch.cuda.reset_peak_memory_stats()
+                dev_util.reset_peak_memory(args.device)
                 acc_l, t = fit_one(lens, model, ids, args.device, b, args.acc_device)
                 est[lens] = {k: acc_l.mean(k).cpu() for k in sorted({t for t, _ in acc_l.sums})}
                 del acc_l
-                mem = f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB" \
-                    if args.device == "cuda" else ""
+                mem = dev_util.memory_report(args.device)
                 print(f"  {lens}-lens, dim_batch {b}: {t:.2f} s per document, "
                       f"{flops(model, len(row), lens) / t / 1e12:.0f} TFLOP/s{mem}", flush=True)
         if args.compare_fp32 and dtype != torch.float32:
             del model
-            if args.device == "cuda":
-                torch.cuda.empty_cache()
+            dev_util.empty_cache(args.device)
             model = load(model_id, torch.float32, args.device)
             for lens, means in est.items():
                 ref, _ = fit_one(lens, model, ids, args.device, int(args.dim_batch.split(",")[0]), acc_device="cpu")
@@ -149,10 +143,7 @@ def main() -> None:
                           f"{sorted(errs)[len(errs) // 2]:.1e}, max {max(errs):.1e}", flush=True)
                 del ref
         del model, est
-        if args.device == "cuda":
-            torch.cuda.empty_cache()
-        elif args.device == "mps":
-            torch.mps.empty_cache()
+        dev_util.empty_cache(args.device)
 
 
 if __name__ == "__main__":

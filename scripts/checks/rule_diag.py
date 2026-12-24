@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from media_lens import EPS, SLOTS, images, processed, sounds, stack, to  # noqa: E402
 from media_reads import MODEL, audio_reads, pixel_reads  # noqa: E402
 
+from neuron_lens import device as dev_util  # noqa: E402
 from neuron_lens.media import multimodal_embeds  # noqa: E402
 from neuron_lens.paths import DATA  # noqa: E402
 from neuron_lens.rules import _norm, relp_rules  # noqa: E402
@@ -44,7 +45,7 @@ def main():
     ap.add_argument("--layers", type=int, default=12)
     ap.add_argument("--docs", type=int, default=16)
     ap.add_argument("--test", type=int, default=16)
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--eps-scale", default="1", help="comma list: ε multipliers for the held-out test")
     args = ap.parse_args()
     dev, t0 = args.device, time.perf_counter()

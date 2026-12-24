@@ -26,27 +26,20 @@ import time
 import pyarrow as pa
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, TOP, catalog_dir, kept, put, tokenizer, write
+from neuron_lens import arch, device as dev_util
+from neuron_lens.catalog import MODEL, TOP, catalog_dir, put, tokenizer, write
 from neuron_lens.mlp_neurons import softcap
-from neuron_lens.readout import layer_reads, s_tops
-from neuron_lens.weights import tensors
+from neuron_lens.readout import layer_reads, load as load_readout, s_tops
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     dev, t0 = args.device, time.perf_counter()
-    keep = kept()
+    keep, U, g, emb_h = load_readout(MODEL, dev)
     n = arch.text_config(MODEL).num_hidden_layers
-    nm = arch.names(MODEL)
-    w = tensors(MODEL, sorted(set(nm.values())))
-    E = arch.embed_rows(MODEL, w[nm["embed"]][keep])
-    X = (E - E.mean(0)).to(dev)  # [V, d] the centred rows
-    U = w[nm["unembed"]][keep].to(dev, torch.float16)
-    del w, E
-    g = arch.final_scale(MODEL, dev).float()
+    X = emb_h.float()  # [V, d] the centred rows
     T = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])[n - 2].float().to(dev)  # embeddings → the penultimate output
     r = layer_reads((T @ X.T), U, g, None, signs=(1,), k=TOP, kz=TOP, softcap=softcap(MODEL),
                     centre=arch.centred(MODEL))
@@ -59,7 +52,7 @@ def main() -> None:
     del r
     P = arch.centre(U.float() * g, MODEL) @ T  # [V, d]: each kept token's covector, pulled back to the embeddings
     P = P / P.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    s = s_tops(P, X.half(), (1,), TOP)
+    s = s_tops(P, emb_h, (1,), TOP)
     put(cols, "read_S", keep[s["raw", 1][0]], s["raw", 1][1])
     put(cols, "read_S_z", keep[s["z", 1][0]], s["z", 1][1])
     path = catalog_dir() / "tokens" / "reads.parquet"

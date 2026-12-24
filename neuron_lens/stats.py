@@ -19,15 +19,53 @@ def null_p(stat: torch.Tensor, null: torch.Tensor) -> torch.Tensor:
     return (1 + ge) / (1 + len(null))
 
 
-def spearman(a: torch.Tensor, b: torch.Tensor) -> float:
-    ra, rb = (x.argsort().argsort().float() for x in (a, b))
+def _as_f64(x) -> torch.Tensor:
+    if isinstance(x, torch.Tensor):
+        return (x if x.is_cuda else x.cpu()).double()
+    return torch.as_tensor(x, dtype=torch.float64)
+
+
+def average_ranks(x) -> torch.Tensor:
+    """1D average midranks (1-based, fp64 on CUDA else CPU): ties share their mean rank."""
+    t = _as_f64(x)
+    n = len(t)
+    if n == 0:
+        return torch.empty(0, dtype=torch.float64, device=t.device)
+    vals, order = torch.sort(t)
+    lo = torch.searchsorted(vals, vals, right=False)
+    hi = torch.searchsorted(vals, vals, right=True) - 1
+    mid = 0.5 * (lo + hi).double() + 1.0
+    ranks = torch.empty(n, dtype=torch.float64, device=t.device)
+    ranks[order] = mid
+    return ranks
+
+
+def spearman(a, b) -> float:
+    """Tie-aware Spearman rank correlation of 1D sequences or tensors ``a`` and ``b``."""
+    ra, rb = average_ranks(a), average_ranks(b)
     return torch.corrcoef(torch.stack([ra, rb]))[0, 1].item()
 
 
-def auroc(score: torch.Tensor, pos: torch.Tensor) -> float:
-    r = score.argsort().argsort().float() + 1
-    n1, n0 = int(pos.sum()), int((~pos).sum())
-    return ((r[pos].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)).item() if n1 and n0 else float("nan")
+def auroc(score, pos) -> float:
+    """Tie-aware AUROC of ``score`` against boolean/0-1 labels ``pos`` (exact Mann-Whitney U with 0.5 tie credit)."""
+    s = _as_f64(score)
+    p = (pos.to(s.device) if isinstance(pos, torch.Tensor) else torch.as_tensor(pos, device=s.device)).bool()
+    n1, n0 = int(p.sum()), int((~p).sum())
+    if not (n1 and n0):
+        return float("nan")
+    r = average_ranks(s)
+    return ((r[p].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)).item()
+
+
+def auroc_groups(pos, neg) -> float:
+    """Tie-aware AUROC between pre-split positive and negative score arrays."""
+    p, n = _as_f64(pos), _as_f64(neg)
+    if not (len(p) and len(n)):
+        return float("nan")
+    scores = torch.cat([p, n])
+    labels = torch.cat([torch.ones(len(p), dtype=torch.bool, device=scores.device),
+                        torch.zeros(len(n), dtype=torch.bool, device=scores.device)])
+    return auroc(scores, labels)
 
 
 def pearson(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

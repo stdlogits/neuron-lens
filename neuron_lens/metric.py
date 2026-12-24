@@ -37,7 +37,7 @@ import functools
 
 import torch
 
-from neuron_lens import anatomy, arch
+from neuron_lens import anatomy, arch, device as _dev
 from neuron_lens.paths import FITS
 
 TINY = 1e-12
@@ -208,14 +208,15 @@ def readout_gram(model_id: str) -> torch.Tensor:
     from neuron_lens.weights import tensors
     name = arch.names(model_id)["unembed"]
     U = tensors(model_id, [name])[name][kept(model_id)]
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = _dev.default()
+    f64 = _dev.f64_device(dev)
     g = arch.final_scale(model_id, dev)
-    gram = torch.zeros(len(g), len(g), dtype=torch.float64, device=dev)
-    total = torch.zeros(len(g), dtype=torch.float64, device=dev)
+    gram = torch.zeros(len(g), len(g), dtype=torch.float64, device=f64)
+    total = torch.zeros(len(g), dtype=torch.float64, device=f64)
     for s in range(0, len(U), 16384):
         u = arch.centre(U[s:s + 16384].to(dev, torch.float32) * g, model_id)
-        gram += (u.T @ u).double()
-        total += u.double().sum(0)
+        gram += (u.T @ u).to(f64).double()
+        total += u.sum(0).to(f64).double()
     mean = total / len(U)
     return (gram - len(U) * torch.outer(mean, mean)).cpu()
 
@@ -226,7 +227,7 @@ def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tenso
     (``readout_gram``); ``S^½ Q S^½``'s eigenvalues are floored at ``FLOOR`` of their mean without the loudest one (the
     readout's offset, findings §21), and ``G`` is at unit mean diagonal."""
     dev = J.device
-    work = dev if dev.type == "cuda" else torch.device("cpu")  # fp64: not on MPS
+    work = _dev.f64_device(dev)  # fp64: not on MPS
     Jd = J.to(work).double()  # moved, then widened: MPS can't hold the fp64 copy
     Q = Jd.T @ readout_gram(model_id).to(work) @ Jd
     sh = s2.to(work).double().sqrt()
@@ -250,7 +251,7 @@ def polar(K: torch.Tensor) -> torch.Tensor:
     """``[d, d]`` (on ``K``'s device): ``(K Kᵀ)^-½`` for an S-lens ``K`` ``[d, d_in]``, its eigenvalues floored at
     ``FLOOR`` of their mean, at unit mean diagonal. Vectors ``w`` ``[n, d]`` read against the footprints as
     ``w @ polar(K) @ K`` (covectors on the embeddings) rather than ``w @ K``."""
-    work = K.device if K.is_cuda else torch.device("cpu")  # fp64: CUDA or CPU (not MPS)
+    work = _dev.f64_device(K.device)  # fp64: CUDA or CPU (not MPS)
     Kd = K.to(work).double()
     kap, U = torch.linalg.eigh(Kd @ Kd.T)
     kap = kap.clamp_min(0)

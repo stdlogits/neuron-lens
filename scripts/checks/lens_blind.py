@@ -61,7 +61,7 @@ from statistics import mean, median
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch
+from neuron_lens import arch, device as dev_util
 from neuron_lens.catalog import (
     MODEL,
     HELD_OUT,
@@ -81,10 +81,7 @@ def pole_id(l: int, n: int, s: int) -> str:
     return f"L{l} mlp{n} {'+' if s > 0 else '−'}"
 
 
-def auroc(p: list[float], truth: list[int]) -> float:
-    pos = [x for x, t in zip(p, truth) if t]
-    neg = [x for x, t in zip(p, truth) if not t]
-    return mean((a > b) + 0.5 * (a == b) for a in pos for b in neg)
+from neuron_lens.stats import auroc
 
 
 BANDS = arch.bands(MODEL)  # the depth bands (arch.depth_bands)
@@ -572,7 +569,7 @@ def grade(args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("cards", "measure", "prompt", "grade"))
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seed", type=int, default=20261030)
     args = ap.parse_args()

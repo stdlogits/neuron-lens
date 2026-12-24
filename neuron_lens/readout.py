@@ -12,6 +12,40 @@ import torch
 WHOLE = 2**32  # entries of the largest unembedding product ``layer_reads`` keeps whole (8 GB in fp16)
 
 
+def load(model_id: str, dev, *, with_null: bool = False, null_share: float = 0.01) -> tuple:
+    """Load the kept tokens' readout matrices on ``dev``: ``(keep, unembed, gamma, emb)`` (or with
+    ``with_null=True``, ``(keep, unembed, gamma, null, emb)``).
+
+    - ``keep``: ``catalog.kept(model_id)`` (CPU int64);
+    - ``unembed``: kept unembedding rows ``[V, d]`` in fp16 on ``dev``;
+    - ``gamma``: final norm scale ``[d]`` in fp32 on ``dev``;
+    - ``null`` (when ``with_null``): bottom ``null_share`` right-singular directions of ``W_U diag(γ)``
+      (Euclidean, as the final norm's rms takes a write's size);
+    - ``emb``: kept centred input embeddings ``[V, d]`` in fp16 on ``dev``."""
+    from neuron_lens import arch
+    from neuron_lens.catalog import kept
+    from neuron_lens.weights import tensors
+
+    keep = kept(model_id)
+    nm = arch.names(model_id)
+    head = tensors(model_id, sorted(set(nm.values())))
+    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
+    gamma = arch.final_scale(model_id, dev)
+    null = None
+    if with_null:
+        u_full = head[nm["unembed"]]
+        gram = torch.zeros(u_full.shape[1], u_full.shape[1], device=dev, dtype=torch.float32)
+        for s in range(0, u_full.shape[0], 16384):
+            uc = arch.centre(u_full[s:s + 16384].to(dev, torch.float32) * gamma, model_id)
+            gram.addmm_(uc.T, uc)
+        eig_dev = "cpu" if torch.device(dev).type == "mps" else dev  # MPS eigh falls back past 32 KB threadgroup limit
+        null = torch.linalg.eigh(gram.to(eig_dev))[1][:, :max(1, int(null_share * u_full.shape[1]))].to(dev)
+        del gram, u_full
+    emb = arch.embed_rows(model_id, head[nm["embed"]][keep])
+    emb = (emb - emb.mean(0)).to(dev, torch.float16)
+    return (keep, unembed, gamma, null, emb) if with_null else (keep, unembed, gamma, emb)
+
+
 def rms_norm_columns(t: torch.Tensor, gamma: torch.Tensor, eps: float = 1e-6, centre: bool = False) -> torch.Tensor:
     """The model's final norm applied to each column of ``t`` ``[d, n]``: an RMSNorm, or with ``centre`` a LayerNorm."""
     if centre:

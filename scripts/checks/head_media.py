@@ -43,7 +43,7 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoProcessor
 
-from neuron_lens import arch
+from neuron_lens import arch, device as dev_util
 from neuron_lens.stats import bh, spearman
 from neuron_lens.catalog import catalog_dir, head_keys, head_table, write_heads
 from neuron_lens.media import labelled_images, processed, slot_token, sounds
@@ -108,7 +108,7 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--layers", type=int, help="ablate only the first N layers (a smoke test)")
     args = ap.parse_args()
-    dev = "cuda"
+    dev = dev_util.default()
     lm, stack = arch.load_model(MODEL, dev)
     proc = AutoProcessor.from_pretrained(MODEL)
     tok = proc.tokenizer
@@ -270,7 +270,7 @@ def main() -> None:
         top = zcls_all["mid"].argmax(-1)  # [L, H, n]
         report[modality]["top_classes"] = {(l, h): [f"{labels[i]} → {classes[int(top[l, h, i])]}" for i in range(min(TOP, n))]
                                            for l in range(L) for h in range(H)}
-        torch.cuda.empty_cache()
+        dev_util.empty_cache(dev)
 
     out_dir = catalog_dir(MODEL) / "heads"
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -51,11 +51,11 @@ import zlib
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import metric
+from neuron_lens import device as dev_util, metric
 from neuron_lens.arch import half_dtype
 from neuron_lens.corpus import lens_docs, rows_sha256
 from neuron_lens.layers import offload
-from neuron_lens.paths import CORPUS_DIR, FITS, LOGS, ROOT
+from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
 from neuron_lens.transport import (
     DIM_BATCH,
     SKIP_FIRST,
@@ -81,9 +81,7 @@ def out_path(args):
 
 
 def load_model(args):
-    device = args.device
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = dev_util.default() if args.device == "auto" else args.device
     config = AutoConfig.from_pretrained(args.model, revision=args.revision)
     dtype = {"auto": torch.float32 if device == "cpu" else half_dtype(config),
              "fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16,
@@ -91,10 +89,10 @@ def load_model(args):
     use_fp8 = args.dtype == "fp8"
     if use_fp8 and (device != "cuda" or torch.cuda.get_device_capability() < (8, 9)):
         raise SystemExit("--dtype fp8 requires a CUDA GPU with FP8 support (compute capability >= 8.9)")
-    if device == "cuda" and dtype != torch.float32:
-        # fp32 products in the sweeps (DeltaNet's chunked ones) in TF32, which keeps more precision than the
+    if dtype != torch.float32:
+        # fp32 products in the sweeps (DeltaNet's chunked ones) in TF32 on CUDA, which keeps more precision than the
         # model's half products every tangent passes through; the primal sets full fp32 for itself
-        torch.set_float32_matmul_precision("high")
+        dev_util.enable_tf32(device)
     if args.layers is not None:  # only the first layers' weights load
         tc = config.get_text_config()
         tc.num_hidden_layers = args.layers
@@ -197,17 +195,15 @@ def fit(args, model, tok, device: str, dtype) -> None:
         acc, next_doc = Accumulator(layers, d, device=acc_device, d_in=None if basis is None else len(basis)), 0
 
     def save():
-        tmp = path.with_suffix(".tmp")
         state = {"sums": {k: v.cpu() for k, v in acc.sums.items()}, "n_docs": acc.n_docs,
                  **({} if basis is None else {"basis": basis})}
-        torch.save({"meta": meta, "state": state, "next_doc": next_doc}, tmp)
-        os.replace(tmp, path)
+        atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, path)
 
     mine = [i for i in range(next_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
     if args.lens == "scale":
         t0 = time.perf_counter()
-        scale_batch = 64 if device == "cuda" else 16
+        scale_batch = 64 if dev_util.is_accel(device) else 16
 
         def on_batch(done_count: int, n_toks: int) -> None:
             nonlocal next_doc, saved_at
@@ -229,8 +225,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
                 length = len(rows[i])
             else:
                 length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
-            if device == "cuda":
-                torch.cuda.synchronize()
+            dev_util.synchronize(device)
             next_doc = i + 1
             if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
                 save()
@@ -265,7 +260,7 @@ def main() -> None:
     ap.add_argument("--seq-len", type=int, default=128)
     ap.add_argument("--dim-batch", type=int, default=DIM_BATCH)
     ap.add_argument("--targets", default=None, help="targets (default: out,mid for R, mid,out for S)")
-    ap.add_argument("--device", default="auto", help="auto (cuda, else cpu), cuda, mps, cpu")
+    ap.add_argument("--device", default="auto", help="auto (cuda, else mps, else cpu), cuda, mps, cpu")
     ap.add_argument("--dtype", default="auto", choices=("auto", "fp32", "bf16", "fp16", "fp8"),
                     help="auto: fp32 on the CPU, else the checkpoint's half dtype (bf16; Pythia's fp16); "
                          "fp8: unbiased stochastic-rounded FP8 on Hopper+ GPUs (use_fast_accum=False)")
@@ -296,16 +291,7 @@ def main() -> None:
         args.layers = AutoConfig.from_pretrained(args.model, revision=args.revision).get_text_config() \
             .num_hidden_layers - 1
     if args.detach:
-        argv = [a for a in sys.argv[1:] if a != "--detach"]
-        LOGS.mkdir(exist_ok=True)
-        log = LOGS / f"fit_{args.lens.lower()}{'' if args.n_shards == 1 else f'_s{args.shard}'}.log"
-        cmd = [sys.executable, __file__, *argv]
-        if sys.platform == "darwin":
-            cmd = ["caffeinate", "-i", *cmd]
-        with open(log, "a") as out:  # the child keeps its own descriptor
-            p = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
-                                 start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        print(f"detached: pid {p.pid}, log {log}")
+        detach(__file__, f"fit_{args.lens.lower()}{'' if args.n_shards == 1 else f'_s{args.shard}'}.log")
         return
     if args.modality == "text":
         tok = AutoTokenizer.from_pretrained(args.model, revision=args.revision)

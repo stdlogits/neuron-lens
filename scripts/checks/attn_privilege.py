@@ -26,7 +26,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import anatomy, arch, ov_neurons
+from neuron_lens import anatomy, arch, device as dev_util, ov_neurons
 from neuron_lens.catalog import MODEL
 from neuron_lens.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
@@ -101,7 +101,7 @@ class Gate:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", type=int, default=128)
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(MODEL)
     docs = lens_docs(CORPUS_DIR / "act-dclm.jsonl", tok, args.docs, SEQ, 128)

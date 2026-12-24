@@ -32,7 +32,7 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch
+from neuron_lens import arch, device as dev_util
 from neuron_lens.catalog import lobe_signs
 from neuron_lens.mlp_neurons import poles
 from neuron_lens.paths import DATA, FITS
@@ -61,7 +61,7 @@ def rank_of(scores, own):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--r-fit", default=arch.fits(MODEL)[0], help="default the R-lens of record (arch.fits)")
     ap.add_argument("--s-fit", default=arch.fits(MODEL)[1], help="default the S-lens of record (arch.fits)")
     ap.add_argument("--min-z", type=float, default=0.0)

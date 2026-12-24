@@ -60,8 +60,7 @@ from typing import NamedTuple
 
 import torch
 
-from neuron_lens import anatomy, arch
-from neuron_lens.paths import FITS
+from neuron_lens import anatomy, arch, basis as _basis, device as _dev
 
 SIDES = ("k", "q")
 
@@ -126,7 +125,7 @@ def fastica(Z: torch.Tensor, seed: int = 0, max_iter: int = 400, tol: float = 1e
     decorrelation in fp64 (on CUDA when ``Z`` is on CUDA, else CPU)."""
     n, r = Z.shape
     Zf = Z.float()
-    f64_dev = Z.device if Z.device.type == "cuda" else torch.device("cpu")
+    f64_dev = _dev.f64_device(Z.device)
     R = _random_rotation(r, seed).to(f64_dev)
     tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -163,7 +162,7 @@ def fastica_batched(Zs: list[torch.Tensor], seeds: list[int], max_iter: int = 40
                 i = idxs[0]
                 out[i] = fastica(Zs[i], seeds[i], max_iter, tol)
                 continue
-            f64_dev = zdev if zdev.type == "cuda" else torch.device("cpu")
+            f64_dev = _dev.f64_device(zdev)
             # Keep peak [B_h, n, r] working set (Zf + g + temp) under ~2 GiB.
             chunk_h = max(1, (2 * 2**30) // max(1, n * r * 12))
             for s0 in range(0, len(idxs), chunk_h):
@@ -211,7 +210,7 @@ def _whiten(X: torch.Tensor, rank_tol: float, dev) -> tuple[torch.Tensor, torch.
     """Mean, eigenvalues/vectors (descending), live rank, and whitened ``Z`` ``[N, rank]`` (fp32 on ``dev``).
     Runs covariance and ``eigh`` in fp64 on CUDA when ``dev`` is CUDA, else on CPU."""
     dev = torch.device(dev)
-    f64_dev = dev if dev.type == "cuda" else torch.device("cpu")
+    f64_dev = _dev.f64_device(dev)
     Xd = X.to(f64_dev).double()
     mu = Xd.mean(0)
     Xc = Xd - mu
@@ -293,7 +292,7 @@ def finish(X: torch.Tensor, whole: dict, halves: list[dict], dev="cpu") -> dict:
     positive, the live components by ``stability`` (the mean over ``halves``' fits of its pattern's ``best_cos`` with
     theirs), the null space after. Adds ``live``, ``stability``, ``kurtosis`` and ``skew`` ``[d]`` (NaN past ``rank``)."""
     W, A, r = whole["filters"].clone(), whole["patterns"].clone(), whole["rank"]
-    f64_dev = torch.device(dev) if torch.device(dev).type == "cuda" else torch.device("cpu")
+    f64_dev = _dev.f64_device(dev)
     proj = (X.to(f64_dev).double() - whole["mean"].to(f64_dev)) @ W[:r].to(f64_dev).T
     kurt, skew = moments(proj)
     sign = torch.where(skew < 0, -1.0, 1.0).double()
@@ -310,37 +309,14 @@ def finish(X: torch.Tensor, whole: dict, halves: list[dict], dev="cpu") -> dict:
 
 def basis_path(model_id: str) -> Path:
     """Local fit file ``data/fits/kq_basis_<model>.pt``, released to ``rs-lenses-<family>/<model>/kq-basis.pt``."""
-    return FITS / f"kq_basis_{arch.stem(model_id)}.pt"
+    return _basis.path(model_id, "kq")
 
 
 def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k",
                 stride: int | None = None, positions: int | None = None) -> None:
     """Save layer ``layer``'s ``finish``ed ``side`` basis into ``data/fits/kq_basis_<model>.pt``, preserving other
     layers and the other side."""
-    path = basis_path(model_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = torch.load(path, weights_only=True, map_location="cpu") if path.exists() else {"model": model_id, "k": {}, "q": {}}
-    cat = lambda k: torch.cat([b[k] for b in heads])  # noqa: E731
-    entry = {
-        "W": torch.stack([b["filters"] for b in heads]).float().contiguous(),
-        "A": torch.stack([b["patterns"] for b in heads]).float().contiguous(),
-        "mu": torch.stack([b["mean"] for b in heads]).float().contiguous(),
-        "live": cat("live").bool().contiguous(),
-        "stability": cat("stability").float().contiguous(),
-        "kurtosis": cat("kurtosis").float().contiguous(),
-        "skew": cat("skew").float().contiguous(),
-    }
-    if "shifted" in heads[0]:
-        entry["shifted"] = cat("shifted").bool().contiguous()
-    data.setdefault(side, {})[int(layer)] = entry
-    data["layers"] = sorted({int(l) for s in SIDES for l in data.get(s, {})})
-    if stride is not None:
-        data["stride"] = int(stride)
-    if positions is not None:
-        data["positions"] = int(positions)
-    tmp = path.with_suffix(".pt.tmp")
-    torch.save(data, tmp)
-    tmp.replace(path)
+    _basis.write_layer(model_id, "kq", SIDES, side, layer, heads, stride=stride, positions=positions)
     _load_bases.cache_clear()
 
 
@@ -348,13 +324,7 @@ def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k",
 def _load_bases(model_id: str) -> dict:
     """Load the model's K/Q basis dict from ``data/fits/kq_basis_<model>.pt`` if present, else from its lens repo
     (``arch.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt``)."""
-    path = basis_path(model_id)
-    if path.exists():
-        return torch.load(path, weights_only=True, map_location="cpu")
-    from huggingface_hub import hf_hub_download
-    repo, _, rev = arch.homes(model_id)
-    return torch.load(hf_hub_download(repo, f"{arch.stem(model_id)}/kq-basis.pt", revision=rev),
-                      weights_only=True, map_location="cpu")
+    return _basis.load_file(model_id, "kq")
 
 
 def built(model_id: str) -> bool:

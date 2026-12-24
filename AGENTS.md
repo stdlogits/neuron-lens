@@ -25,24 +25,30 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
 - `neuron_lens/`, the package:
   - the estimator: `transport.py` (both lenses), `layers.py` (every model's decoder layers as RelP linear maps and their
     transposes, composed from components), `rules.py` (the same rules as autograd patches: the tests' reference),
-    `kernels.py` (Triton kernels, with `layers.py` as their reference);
+    `kernels.py` (Triton kernels on CUDA, with `layers.py` as their reference), `mps_kernels.py` (Metal shaders on
+    Apple Silicon MPS via `torch.mps.compile_shader`, matching `kernels.py`), `device.py` (shared CUDA/MPS/CPU device
+    selection, cache clearing, sync, fp64 fallback and memory sizing);
   - each model: `anatomy.py` (a layer's norms, mixer and MLP by attribute path), `arch.py` (geometry, weight names, fits
     of record, reading plans, depth bands), `mlp_neurons.py` (MLP poles' read and write directions), `metric.py` (the
     residual's metric), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the model),
     `olmicro.py` (Olmicro's modelling, rebuilt for current transformers and registered on import);
   - reading: `readout.py`, `heads.py`, `ov_neurons.py` (a gated mixer's output channels as units), `qk_neurons.py`
     (a Gated DeltaNet's key and query channels as units, the delta rule run exactly and its reads split over writers),
-    `lenses.py` (fits, released lenses, lens specs for the checks);
+    `kq_neurons.py` (fitted ICA bases for softmax K and Q channels), `basis.py` (shared fitted-basis persistence for
+    `kq_neurons` and `ov_neurons`), `lenses.py` (fits, released lenses, lens specs for the checks);
   - data: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.catalog` browses it),
-    `firings.py`, `sources.py`, `stats.py`, `known.py`, `media.py`, `media_sets.py`, `paths.py`.
+    `firings.py`, `sources/` (`fp32.py`, `stream.py`, `mlp.py`, `heads.py`, `ov.py`, `qk.py`; re-exported at
+    `neuron_lens.sources`), `stats.py`, `known.py`, `media.py`, `media_sets.py`, `paths.py` (paths plus `atomic_save`
+    and `detach`).
 - `scripts/NN_*.py`, the pipeline: `01`-`05` build corpora, fit and export lenses, count tokens; the catalog runs `06`
   activations, `17` firings and sources, `07` drivers, `08` reads, `checks/reads_at_firings.py`, `16` edges, `18`
-  tokens, then `10` labels; Gemma 4's media add `13`-`15`; `11` draws figures, `12` releases. The `*.sh` scripts set up
+  tokens, then `10` labels; Gemma 4's media add `13`-`15`; `11` draws figures, `12` releases (with Hub card rendering in
+  `scripts/_release_cards.py`). The `*.sh` scripts set up
   GPU boxes and queue runs. `scripts/prompts/` holds the labellers' prompts.
 - `scripts/checks/`: analyses, each behind a findings or design section. Most read the released tables, so they run
   from the Hub and the model's weights.
 - `tests/`: the estimators against brute-force Jacobians on tiny random models (a file per family, a case per
-  architecture) and the kernels against their torch references (skipped without CUDA). They cover only what a run
+  architecture) and the kernels against their torch references (`test_kernels.py` on CUDA, `test_mps_kernels.py` on MPS). They cover only what a run
   can't show, silent errors in hand-written derivatives and kernels; what fails loudly or reads wrong gets fixed when
   it shows up, and a test costs its upkeep, so one earns its place by catching what neither would. On a GPU box with
   `fla` and `causal-conv1d`, transformers' DeltaNet modelling calls their CUDA kernels on the CPU tests' tensors: run

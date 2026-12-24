@@ -36,7 +36,7 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 
-from neuron_lens import arch
+from neuron_lens import arch, device as dev_util
 from neuron_lens.catalog import MODEL, catalog_dir, write
 from neuron_lens.media import images, processed, slot_token, sounds
 from neuron_lens.paths import SUMMARY
@@ -71,7 +71,7 @@ def main() -> None:
     ap.add_argument("--test", type=int, default=8)
     ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--group", type=int, default=16, help="poles optimised together (each its own sequences)")
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--layers", default=None, help="a-b (default L0-L35)")
     ap.add_argument("--out", default=None, help="output file (default mlp_neurons/<modality>_optimised.parquet)")
     args = ap.parse_args()

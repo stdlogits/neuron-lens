@@ -46,7 +46,7 @@ import pyarrow as pa
 import torch
 from huggingface_hub import hf_hub_download
 
-from neuron_lens import arch
+from neuron_lens import arch, device as dev_util
 from neuron_lens.catalog import MODEL, TOP, catalog_dir, kept, lobe_signs, neuron_keys, put, vocab, write
 from neuron_lens.mlp_neurons import poles, softcap
 from neuron_lens.paths import DATA, SUMMARY
@@ -145,7 +145,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--modality", default="image,audio")
     ap.add_argument("--layers", default=None, help="a-b (default all)")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     dev = args.device
     keep, v = kept(), vocab()

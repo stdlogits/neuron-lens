@@ -50,7 +50,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import arch, metric, qk_neurons
+from neuron_lens import arch, device as dev_util, metric, qk_neurons
 from neuron_lens.catalog import MODEL
 from neuron_lens.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
@@ -335,22 +335,7 @@ def cards(args) -> None:
 
 # ---------------------------------------------------------------- score
 
-def auc(a, b) -> float:
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    return float((a[:, None] > b[None]).mean() + 0.5 * (a[:, None] == b[None]).mean())
-
-
-def rank(x) -> np.ndarray:
-    x = np.asarray(x, float)
-    r = np.empty(len(x))
-    r[x.argsort(kind="stable")] = np.arange(len(x))
-    for v in np.unique(x):
-        r[x == v] = r[x == v].mean()
-    return r
-
-
-def spearman(a, b) -> float:
-    return float(np.corrcoef(rank(a), rank(b))[0, 1])
+from neuron_lens.stats import auroc_groups as auc, spearman
 
 
 def score(args) -> None:
@@ -447,7 +432,7 @@ def main() -> None:
     ap.add_argument("--docs", type=int, default=192)
     ap.add_argument("--per", type=int, default=6, help="QK neurons (and as many rotated units) a card layer")
     ap.add_argument("--layers", type=int, default=8, help="spread DeltaNet layers")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--dir", default=str(OUT), help="score: the directory with key_*.json and ratings/")
     args = ap.parse_args()
     cards(args) if args.what == "cards" else score(args)

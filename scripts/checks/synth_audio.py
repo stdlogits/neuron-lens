@@ -21,6 +21,7 @@ import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoProcessor
 
+from neuron_lens import device as dev_util
 from neuron_lens.media import PROMPT, sounds
 from neuron_lens.paths import DATA
 from neuron_lens.transport import decoder_stack
@@ -41,7 +42,7 @@ def write(path, y, sr=16000):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--from-layer", type=int, default=24)
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--steps", type=int, default=120)

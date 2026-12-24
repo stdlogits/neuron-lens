@@ -71,7 +71,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import spearmanr
 
-from neuron_lens import anatomy, arch
+from neuron_lens import anatomy, arch, device as dev_util
 from neuron_lens.catalog import MODEL, SITES, catalog_dir, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.weights import tensors
@@ -451,7 +451,7 @@ def mlp_acts(model: str, layers: list[int], ids: torch.Tensor, dev: str, batch: 
     for h in hooks:
         h.remove()
     del lm, stack
-    (torch.mps if dev.startswith("mps") else torch.cuda).empty_cache()
+    dev_util.empty_cache(dev)
     return buf
 
 
@@ -840,7 +840,7 @@ def coact(dev: str, n_docs: int, group: int) -> tuple[list[str], dict, dict]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default="order,heads,map,channels,mlp")
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--docs", type=int, default=192)
     ap.add_argument("--group", type=int, default=12)
     args = ap.parse_args()

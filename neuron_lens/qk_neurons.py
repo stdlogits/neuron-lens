@@ -47,7 +47,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import arch
+from neuron_lens import arch, mps_kernels
 from neuron_lens import layers as _layers
 from neuron_lens.rules import delta_parts
 
@@ -276,7 +276,12 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a.float()) + la.dt_bias.float())
     gate = w.norm.weight.float() * F.silu(F.linear(x, w.z.float()).reshape(B, T, hv, dv))
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
-    rule = _layers.kernels.delta_sides if x.is_cuda and _layers.kernels is not None else _rule
+    if x.is_cuda and _layers.kernels is not None:
+        rule = _layers.kernels.delta_sides
+    elif x.is_mps and mps_kernels.available() and mps_kernels.supports_delta_sides(dk, dv):
+        rule = mps_kernels.delta_sides
+    else:
+        rule = _rule
     s0 = None if state is None else state[0]
     if s0 is not None and rule is _rule and s0.shape[0] != B:
         s0 = s0.repeat_interleave(B // s0.shape[0], 0)

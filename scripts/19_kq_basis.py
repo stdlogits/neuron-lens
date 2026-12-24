@@ -18,7 +18,7 @@ import time
 
 import torch
 
-from neuron_lens import anatomy, arch, corpus, kq_neurons, ov_neurons
+from neuron_lens import anatomy, arch, corpus, device as dev_util, kq_neurons, ov_neurons
 from neuron_lens.catalog import MODEL, documents
 from neuron_lens.paths import ROOT
 from neuron_lens.rules import attention
@@ -34,8 +34,7 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
     ov_layers = [l for l, g in enumerate(arch.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
     all_layers = sorted(set(layers) | set(ov_layers))
     docs = documents()[::stride]
-    if str(device).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(device)
     lm, stack = arch.load_model(MODEL, device, eager=False)
     out = {(side, l): [] for side in sides for l in (ov_layers if side == "ov" else layers)}
     parity, hooks = [], []
@@ -80,8 +79,7 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
     for h in hooks:
         h.remove()
     del lm, stack
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    dev_util.empty_cache(device)
     print(f"{time.strftime('%H:%M:%S')} {' and '.join(sides)} of {len(docs)} documents, {sum(len(p) for p in parity)} "
           f"positions, in {time.perf_counter() - t0:.0f}s", flush=True)
     return {key: torch.cat(v) for key, v in out.items()}, torch.cat(parity)
@@ -90,8 +88,9 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stride", type=int, default=32, help="fit on every stride-th activation document")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
-    default_batch = 64 if (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory >= 48 * 2**30) else 32
+    default_dev = dev_util.default()
+    ap.add_argument("--device", default=default_dev)
+    default_batch = 64 if (dev_util.total_memory(default_dev) or 0) >= 48 * 2**30 else 32
     ap.add_argument("--batch-docs", type=int, default=default_batch)
     ap.add_argument("--sides", default="k,q", help="k (keys), q (queries), ov (ungated attention outputs), comma-separated")
     args = ap.parse_args()

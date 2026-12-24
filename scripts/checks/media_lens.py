@@ -36,6 +36,7 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 sys.path.insert(0, str(Path(__file__).parent))
 from media_reads import MODEL, audio_reads, pixel_reads  # noqa: E402
 
+from neuron_lens import device as dev_util  # noqa: E402
 from neuron_lens.media import multimodal_embeds  # noqa: E402
 from neuron_lens.media import PROMPT, SIDE, images, processed, sounds  # noqa: E402,F401
 from neuron_lens.paths import DATA  # noqa: E402
@@ -57,7 +58,7 @@ def to(inputs, device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--fit", type=int, default=128)
     ap.add_argument("--test", type=int, default=32)
     ap.add_argument("--steps", type=int, default=24)

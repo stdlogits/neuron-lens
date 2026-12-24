@@ -193,8 +193,8 @@ def pearson(x: list[float], y: list[float]) -> float:
 
 
 def spearman(x: list[float], y: list[float]) -> float:
-    rank = lambda v: [sorted(v).index(a) + (sorted(v).count(a) - 1) / 2 for a in v]
-    return pearson(rank(x), rank(y))
+    from neuron_lens.stats import average_ranks
+    return pearson(average_ranks(x).tolist(), average_ranks(y).tolist())
 
 
 def last_object(text: str) -> dict | None:

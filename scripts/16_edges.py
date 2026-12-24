@@ -83,7 +83,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, heads as head_ops, kq_neurons, metric, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, corpus, device as dev_util, heads as head_ops, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -238,8 +238,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
     """Every layer's pole→pole in- and out-lists, ``(score, id, push, cos)`` each ``[P·f, k]``; ids are
     ``layer · P·f + row`` (rows in table order), scores ``|push|`` or −1 below the floor. And the null,
     ``[L, 2, P·f]``: each pole's largest |cos| with the layer before's writes, and with them rotated at random."""
-    if str(dev).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     rms, _rms_in, mlp_scale, scalars = residual_stats(dev) if stats is None else stats
     L = len(rms)
     first = poles(0, dev)
@@ -326,8 +325,7 @@ def _head_write_lengths(ops: list[dict], s2: torch.Tensor, h_out: torch.Tensor |
 def compute_head_edges(k: int, dev, stats: tuple) -> dict:
     """Direct weight edges involving attention heads: ``attn -> MLP``, ``MLP -> attn`` and ``attn -> attn``,
     using gauge-invariant effective head operators (``neuron_lens.heads.operators``) and Haar tail-matched floors."""
-    if str(dev).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars = stats
     geo = arch.layout(MODEL)
     L, H = len(geo), arch.max_heads(MODEL)
@@ -533,8 +531,7 @@ def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tupl
 def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
     """Edges into and out of OV neurons (MLP → OV, OV → MLP, OV → OV): per gated layer the OV neurons' lists, per
     layer the MLP poles' new ones."""
-    if str(dev).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars = stats
     L, A = len(rms_mid), ov_neurons.layers(MODEL)
     n = ov_neurons.width(MODEL)  # the grid's: ids layer · 2n + row as targets' (+ poles, then −), layer · n + unit
@@ -642,8 +639,7 @@ def read_units(kind: str, layer: int, dev) -> tuple[dict, torch.Tensor]:
 def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
     """Edges into rank-one readers (``read_units``: QK neurons' sides, or K and Q neurons), from MLP poles and OV neurons:
     per target layer the readers' lists, per layer the MLP poles' new ones, per gated layer the OV neurons'."""
-    if str(dev).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars = stats
     qk = kind == "qk"
     L, Q, A = len(rms_mid), (qk_neurons if qk else kq_neurons).layers(MODEL), ov_neurons.layers(MODEL)
@@ -735,7 +731,7 @@ def _chol(G: torch.Tensor) -> torch.Tensor:
     """``L`` with ``L Lᵀ = G`` for batched PSD ``[..., r, r]`` (fp64, jittered at 1e-10 of the largest diagonal so that a
     neuron contributing nothing still factors; eigenvalues where Cholesky fails): any factor serves, an edge's
     composition reading only ``L Lᵀ``."""
-    on = G.device if G.device.type == "cuda" else "cpu"
+    on = dev_util.f64_device(G.device)
     Gd = G.to(on, torch.float64)
     Gd = 0.5 * (Gd + Gd.mT)
     eps = 1e-10 * Gd.diagonal(dim1=-2, dim2=-1).amax(-1).clamp_min(1e-30)
@@ -823,8 +819,7 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
     channel (``o``, its mean map's receiving factor) and its router (``r``) from earlier poles, heads and experts; out of
     it (its write factor) into later poles, heads (``v``, ``q``, ``k``) and experts; with the reverse lists on the poles'
     and heads' rows."""
-    if str(dev).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars = stats
     geo = arch.layout(MODEL)
     L, H = len(geo), arch.max_heads(MODEL)
@@ -1175,7 +1170,7 @@ def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, p
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
+    ap.add_argument("--device", default=dev_util.default("mps"))
     ap.add_argument("--site", choices=("mlp", "ov", "qk", "kq", "experts"), default="mlp",
                     help="mlp: the MLP neurons' and heads' edges; ov: the OV neurons'; qk: the QK neurons'; kq: the K "
                          "and Q neurons'; experts: a sparse model's experts'; each after mlp (whose tables gain their "

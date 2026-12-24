@@ -158,7 +158,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, kq_neurons, metric, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, device as dev_util, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -188,7 +188,7 @@ from neuron_lens.mlp_neurons import (
     write_cosines,
 )
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.readout import _linear_stats, layer_logit_stats, layer_reads, rms_norm_columns, s_tops, transport, vocab_moments
+from neuron_lens.readout import _linear_stats, layer_logit_stats, layer_reads, load as load_readout, rms_norm_columns, s_tops, transport, vocab_moments
 from neuron_lens.stats import auroc, spearman
 from neuron_lens.weights import tensors
 
@@ -213,24 +213,7 @@ def readout(dev) -> tuple:
     """``(keep, unembed, gamma, null, emb)``: the kept tokens, their unembedding rows (fp16), the final norm's scale, the
     bottom ``NULL_SHARE`` of ``W_U diag(γ)``'s right-singular directions (``null_share``'s), and the kept tokens'
     centred embeddings as the residual takes them (fp16)."""
-    keep = kept()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted(set(nm.values())))
-    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    gamma = arch.final_scale(MODEL, dev)
-    # Euclidean, as the final norm's rms takes a write's size (an entropy neuron works through it); a LayerNorm's
-    # readout is W_U diag(γ) P, the constant direction in its null space. Chunked on dev to avoid a slow CPU GEMM.
-    u_full = head[nm["unembed"]]
-    gram = torch.zeros(u_full.shape[1], u_full.shape[1], device=dev, dtype=torch.float32)
-    for s in range(0, u_full.shape[0], 16384):
-        uc = arch.centre(u_full[s:s + 16384].to(dev, torch.float32) * gamma, MODEL)
-        gram.addmm_(uc.T, uc)
-    eig_dev = "cpu" if torch.device(dev).type == "mps" else dev  # MPS eigh falls back to CPU past 32 KB threadgroup limit
-    null = torch.linalg.eigh(gram.to(eig_dev))[1][:, :max(1, int(NULL_SHARE * u_full.shape[1]))].to(dev)  # ascending
-    del gram, u_full
-    emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])  # the residual's input (Gemma: × √d; Olmicro: normed)
-    emb = (emb - emb.mean(0)).to(dev, torch.float16)
-    return keep, unembed, gamma, null, emb
+    return load_readout(MODEL, dev, with_null=True, null_share=NULL_SHARE)
 
 
 def write_columns(cols: dict, wd: torch.Tensor, signs: tuple[int, ...], null: torch.Tensor, unembed: torch.Tensor,
@@ -259,8 +242,7 @@ def empty(cols: dict, name: str, n: int) -> None:
 
 def mlp_reads(layers: list[int], dev) -> None:
     """The MLP neurons' reads (``mlp_neurons/reads/L<layer>.parquet``)."""
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     keep, unembed, gamma, null, emb = readout(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)  # [L−1, d, d] (no Jacobian at the last layer), [L, d, d]
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)  # [L, d_out, d_in]
@@ -324,8 +306,7 @@ def mlp_reads(layers: list[int], dev) -> None:
 def ov_reads(layers: list[int], dev) -> None:
     """The OV neurons' reads (``ov_neurons/reads/L<layer>.parquet``), as the MLP neurons' are, at the attention's
     points: reads at its input (layer ``L − 1``'s output), the write at the MLP's input (``arch.head_write_lens``)."""
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     keep, unembed, gamma, null, emb = readout(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
@@ -386,8 +367,7 @@ def ov_reads(layers: list[int], dev) -> None:
 def qk_reads(layers: list[int], dev) -> None:
     """The QK neurons' reads (``qk_neurons/reads/L<layer>.parquet``): each side's row on the pole's sign, at the
     mixer's input (layer ``L − 1``'s output), as an OV neuron's value row."""
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     signs = (1, -1)
@@ -455,8 +435,7 @@ def kq_reads(layers: list[int], dev) -> None:
     pole's sign at the attention's input (layer ``L − 1``'s output), as a QK neuron's side, with its basis's stats and
     its partners through ``M`` (``kq_pair_lists``); a K neuron's ``beta``, its pull from the average query of the query
     heads reading it (their mean ``β``, signed by the pole)."""
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     signs = (1, -1)
@@ -536,8 +515,7 @@ def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool 
 
 
 def heads(dev) -> None:
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     geo = arch.layout(MODEL)
     L, H = len(geo), arch.max_heads(MODEL)  # a grid of heads, each layer's first (Qwen3.5's DeltaNet layers have more)
     grid = arch.head_grid(MODEL)
@@ -720,8 +698,7 @@ EXPERT_BLOCK = 2**31  # entries of an expert block's token maps, A and B ([V, ex
 
 def experts_reads(layers: list[int], dev) -> None:
     """``experts/reads.parquet`` (module docstring), the rows of ``layers`` in place of the file's rows for them."""
-    if torch.device(dev).type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     keep = kept()
     V = len(keep)
     nm = arch.names(MODEL)
@@ -866,10 +843,9 @@ def main() -> None:
                     help="mlp: the MLP neurons; ov: a gated mixer's OV neurons; qk: a Gated DeltaNet's QK neurons; "
                          "k, q: a softmax attention's K and Q neurons (both, from either); experts: a sparse model's")
     ap.add_argument("--layers", default=None, help="MLP neuron and expert layers, a-b (default all)")
-    ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
+    ap.add_argument("--device", default=dev_util.default("mps"))
     args = ap.parse_args()
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     parts = set(args.parts.split(","))
     n = arch.text_config(MODEL).num_hidden_layers
     lo, hi = (0, n - 1) if args.layers is None else map(int, args.layers.split("-"))

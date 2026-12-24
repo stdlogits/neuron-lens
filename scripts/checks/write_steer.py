@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from media_lens import images, processed, stack, to  # noqa: E402
 from media_reads import MODEL  # noqa: E402
 
+from neuron_lens import device as dev_util  # noqa: E402
 from neuron_lens.corpus import lens_docs  # noqa: E402
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS  # noqa: E402
 from neuron_lens.transport import SKIP_FIRST, Accumulator, decoder_stack  # noqa: E402
@@ -40,7 +41,7 @@ OUT = DATA / "summary" / "gemma4_media"
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--r-fit", default="r-gemma-4-12b-L48-dclm")
     ap.add_argument("--beta", type=float, default=0.5)
     ap.add_argument("--top", type=int, default=10)

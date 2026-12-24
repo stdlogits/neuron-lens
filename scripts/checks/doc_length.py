@@ -42,14 +42,13 @@ from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 
 from neuron_lens import arch
-from neuron_lens.catalog import MODEL, kept, vocab
+from neuron_lens.catalog import MODEL, vocab
 from neuron_lens.corpus import DOC_CHARS, lens_docs, rows_sha256
 from neuron_lens.lenses import load_fits, means
 from neuron_lens.mlp_neurons import directions, softcap
 from neuron_lens.paths import CORPUS_DIR, FITS, SUMMARY
-from neuron_lens.readout import layer_reads, s_tops
+from neuron_lens.readout import layer_reads, load as load_readout, s_tops
 from neuron_lens.transport import SKIP_FIRST
-from neuron_lens.weights import tensors
 
 STEM = arch.stem(MODEL)
 HOME = {"R_out": "r-lens/lens.pt", "R_mid": "r-lens/mid.pt", "S_out": "s-lens/out.pt", "S_mid": "s-lens/mid.pt"}
@@ -122,13 +121,8 @@ def agree(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
 
 
 def reads(R: list[Fit], S: list[Fit], layers: list[int], show: int | None, dev) -> tuple[dict, list[str]]:
-    keep = kept()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted({nm["unembed"], nm["embed"]}))
-    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])
-    emb = (emb - emb.mean(0)).to(dev, torch.float16)
-    gamma, cap, centre = arch.final_scale(MODEL, dev), softcap(MODEL), arch.centred(MODEL)
+    keep, unembed, gamma, emb = load_readout(MODEL, dev)
+    cap, centre = softcap(MODEL), arch.centred(MODEL)
     voc = vocab(MODEL)
     out, lines = {}, []
 

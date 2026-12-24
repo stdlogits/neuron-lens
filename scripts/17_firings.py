@@ -169,7 +169,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, corpus, experts, kq_neurons, metric, ov_neurons, qk_neurons
+from neuron_lens import arch, corpus, device as dev_util, experts, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -200,8 +200,8 @@ from neuron_lens.firings import (
     head_firing_plan,
 )
 from neuron_lens.mlp_neurons import softcap
-from neuron_lens.paths import DATA, LOGS, ROOT, SUMMARY
-from neuron_lens.readout import layer_reads, s_tops
+from neuron_lens.paths import DATA, SUMMARY, atomic_save, detach
+from neuron_lens.readout import layer_reads, load as load_readout, s_tops
 from neuron_lens.sources import (
     OVSources,
     ExpertSources,
@@ -227,15 +227,11 @@ def layer_plan(layer: int) -> tuple:
 
 
 def save(name: str, meta: dict, state: dict, next_doc: int) -> None:
-    STATES[name].parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATES[name].with_suffix(".tmp")
-    torch.save({"meta": meta, "state": state, "next_doc": next_doc}, tmp)
-    os.replace(tmp, STATES[name])
+    atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, STATES[name])
 
 
 def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumulator, Sources]:
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     cfg = stack.config
     acc = Accumulator({l: layer_plan(l) for l in layers}, arch.n_poles(MODEL) * experts.stack_width(stack), cfg.hidden_size,
@@ -282,7 +278,7 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
     acc.weights, acc.map, acc.scale = {}, {}, {}
     del stack
     gc.collect()
-    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    dev_util.empty_cache(args.device)
     return acc, src
 
 
@@ -296,16 +292,11 @@ def widen(x: torch.Tensor, fired: torch.Tensor, pad) -> torch.Tensor:
 def readout(dev) -> tuple:
     """``(keep, unembed, gamma, emb)``: the kept tokens, their unembedding rows, the final norm's scale and their
     centred embeddings, as the reads take them."""
-    keep = kept()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted(set(nm.values())))
-    unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    emb = arch.embed_rows(MODEL, head[nm["embed"]][keep])
-    return keep, unembed, arch.final_scale(MODEL, dev), (emb - emb.mean(0)).to(dev, torch.float16)
+    return load_readout(MODEL, dev)
 
 
 def tables(acc: Accumulator, layers: list[int], dev) -> None:
-    keep, unembed, gamma, emb = readout(dev)
+    rd = readout(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
     for l in layers:
@@ -317,19 +308,9 @@ def tables(acc: Accumulator, layers: list[int], dev) -> None:
         cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
         gains = acc.gains(l)
         cols["parallel"], cols["orthogonal"] = pa.array(gains[:, 0].numpy()), pa.array(gains[:, 1].numpy())
-        add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
-        for site, J, K in (("before", J_mid[l], K_mid[l]), ("mlp", J_out[l] if l < len(J_out) else None, K_out[l])):
-            r = layer_reads(m[site].T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=arch.centred(MODEL))
-            add(f"{site}_R", r["ids"][1], r["probs"][1])
-            add(f"{site}_R_z", r["zids"][1], r["z"][1])
-            K = K.to(dev)
-            cov = m[site] @ (metric.polar(K) @ K)  # a vector against the footprints' rotation (§29)
-            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
-            for kind, name in (("raw", f"{site}_S"), ("z", f"{site}_S_z")):
-                add(name, s[kind, 1][0], s[kind, 1][1])
-        r = layer_reads(m["pred"].T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
-        add("pred", r["ids"][1], r["probs"][1])
-        add("pred_z", r["zids"][1], r["z"][1])
+        read_means(cols, "before", m["before"], fired, J_mid[l], K_mid[l], rd)
+        read_means(cols, "mlp", m["mlp"], fired, J_out[l] if l < len(J_out) else None, K_out[l], rd)
+        read_means(cols, "pred", m["pred"], fired, None, None, rd)
         write(cols, neuron_table("firings", l))
         for site in acc.sum:
             acc.sum[site].pop(l, None)
@@ -390,8 +371,7 @@ def ov_through(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     columns empty, as ``--parts ov`` leaves them."""
     if not layers:
         return
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     src = OVSources(stack, args.device, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
@@ -427,8 +407,7 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     ``ov_neurons/sources/L<layer>.parquet``, what drives them: one pass for both."""
     if not layers:
         return
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     widths = {l: ov_neurons.width(MODEL, l) for l in layers}
     rows = {l: len(site_signs(MODEL, "ov")) * widths[l] for l in layers}  # each layer's own poles
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
@@ -437,15 +416,14 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
                           centred=arch.centred(MODEL), sites=("before", "attn", "pred"))
     src = OVSources(stack, args.device, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
+    dev_util.reset_peak_memory(args.device)
     src.run(docs, args.source_batch, acc=acc, acc_row=lambda m, j: (j // src.W) * widths[m] + (j % src.W))
-    peak = f", peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB" if torch.cuda.is_available() else ""
+    peak = dev_util.memory_report(args.device)
     remove_fp32(stack)
     del stack
     src.stack = src.flow = None
     gc.collect()
-    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    dev_util.empty_cache(args.device)
     print(f"{time.strftime('%H:%M:%S')} OV neurons: {int(src.count.sum())} firings' sources in {time.perf_counter() - t0:.0f}s{peak}", flush=True)
     summary = {M: v for M, v in src.summary().items() if M in layers}
     for M in sorted(summary)[::max(1, len(summary) // 8)]:
@@ -650,8 +628,7 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     (what drives them, ``feeds_ov_*``, and each firing's match, ``KQMatcher``), in one pass for ``--parts kq``."""
     if not layers:
         return
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     tops, rows_per = {}, {}
     for site in "kq":
         rows_per[site] = {}
@@ -675,7 +652,7 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     del stack
     src.stack = src.flow = None
     gc.collect()
-    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    dev_util.empty_cache(args.device)
     summary = {l: matcher.summary(l) | {"sources": v} for l, v in src.summary().items() if l in layers}
     for l, v in summary.items():
         print(f"L{l}: {v}", flush=True)
@@ -754,8 +731,7 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     both."""
     if not layers:
         return
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     QW, dev = qk_neurons.width(MODEL), args.device
     stack = load_fp32_stack(MODEL, dev, offload=args.offload, cast=True if args.cast else None)
     empty = (torch.empty(0, dtype=torch.int32),) * 4
@@ -769,7 +745,7 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     del stack
     src.stack = src.flow = None
     gc.collect()
-    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    dev_util.empty_cache(args.device)
     summary = {M: v for M, v in src.summary().items() if M in layers}
     for M in sorted(summary):
         print(f"L{M}: {summary[M]}", flush=True)
@@ -817,8 +793,7 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
 
 def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccumulator:
     """Collect ``before``, ``src``, ``attn`` and ``pred`` at every head's top firings over the unique documents that hold one."""
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     geo = arch.layout(MODEL)
     L = len(geo)
     t = pq.read_table(head_table("acts"), columns=["layer", "head", "top_doc", "top_pos", "src_pos", "top_val"])
@@ -851,79 +826,43 @@ def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccu
         remove_fp32(stack)
         del stack
         gc.collect()
-        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+        dev_util.empty_cache(args.device)
     return acc
 
 
 def head_firings_table(acc: HeadAccumulator, dev) -> None:
     """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses."""
     geo = arch.layout(MODEL)
-    L, H = len(geo), arch.max_heads(MODEL)
-    keep, unembed, gamma, emb = readout(dev)
+    rd = readout(dev)
     J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
-    NAMES = ("before_R", "before_R_z", "before_S", "before_S_z",
-             "src_R", "src_R_z", "src_S", "src_S_z",
-             "attn_R", "attn_R_z", "attn_S", "attn_S_z", "pred", "pred_z")
-    ids_out = {k: torch.full((L, H, TOP), -1, dtype=torch.int32) for k in NAMES}
-    val_out = {k: torch.full((L, H, TOP), float("nan"), dtype=torch.float32) for k in NAMES}
-    n_firings = torch.zeros((L, H), dtype=torch.int16)
+    out = []
     t0 = time.perf_counter()
     for l, g in enumerate(geo):
         Hl = g.q_heads
         cnt, scnt = acc.count[l].cpu(), acc.src_count[l].cpu()
-        n_firings[l, :Hl] = cnt.to(torch.int16)
         means = acc.means(l)
         fired, sfired = cnt > 0, scnt > 0
-
-        def store(name: str, mask: torch.Tensor, tok_ids: torch.Tensor, vals: torch.Tensor):
-            idx = mask.nonzero().squeeze(1)
-            ids_out[name][l, idx] = keep[tok_ids].to(torch.int32)
-            val_out[name][l, idx] = vals.float()
-
-        for site, mask in (("before", fired), ("src", sfired)):
-            if not mask.any():
-                continue
-            vec = means[site][mask].to(dev)
-            if l > 0:
-                r = layer_reads(vec.T, unembed, gamma, J_out[l - 1], signs=(1,), k=TOP, kz=TOP,
-                                softcap=CAP, centre=arch.centred(MODEL))
-                store(f"{site}_R", mask, r["ids"][1], r["probs"][1])
-                store(f"{site}_R_z", mask, r["zids"][1], r["z"][1])
-                K = K_out[l - 1].to(dev)
-                cov = vec @ (metric.polar(K) @ K)
-            else:
-                cov = vec
-            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
-            store(f"{site}_S", mask, s["raw", 1][0], s["raw", 1][1])
-            store(f"{site}_S_z", mask, s["z", 1][0], s["z", 1][1])
-        if fired.any():
-            vec = means["attn"][fired].to(dev)
-            r = layer_reads(vec.T, unembed, gamma, J_w[l], signs=(1,), k=TOP, kz=TOP,
-                            softcap=CAP, centre=arch.centred(MODEL))
-            store("attn_R", fired, r["ids"][1], r["probs"][1])
-            store("attn_R_z", fired, r["zids"][1], r["z"][1])
-            K = K_w[l].to(dev)
-            cov = vec @ (metric.polar(K) @ K)
-            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
-            store("attn_S", fired, s["raw", 1][0], s["raw", 1][1])
-            store("attn_S_z", fired, s["z", 1][0], s["z", 1][1])
-            r = layer_reads(means["pred"][fired].to(dev).T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP,
-                            softcap=CAP, renorm=False)
-            store("pred", fired, r["ids"][1], r["probs"][1])
-            store("pred_z", fired, r["zids"][1], r["z"][1])
-    cols = head_keys()
-    cols["n_firings"] = pa.array(n_firings.flatten().numpy())
-    for k in NAMES:
-        put(cols, k, ids_out[k].flatten(0, 1), val_out[k].flatten(0, 1))
-    write_heads(cols, head_table("firings"))
+        group = Hl // g.kv_heads
+        cols = {"layer": pa.array([l] * Hl, pa.int16()),
+                "head": pa.array(list(range(Hl)), pa.int16()),
+                "kv_head": pa.array([h // group for h in range(Hl)], pa.int16()),
+                "n_firings": pa.array(cnt.to(torch.int16).numpy())}
+        before = (J_out[l - 1], K_out[l - 1]) if l > 0 else (None, None)
+        read_means(cols, "before", means["before"][fired].to(dev), fired, *before, rd)
+        read_means(cols, "src", means["src"][sfired].to(dev), sfired, *before, rd)
+        read_means(cols, "attn", means["attn"][fired].to(dev), fired, J_w[l], K_w[l], rd)
+        read_means(cols, "pred", means["pred"][fired].to(dev), fired, None, None, rd)
+        out.append(pa.table(cols))
+    path = head_table("firings")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.concat_tables(out), path)
     print(f"{time.strftime('%H:%M:%S')} heads/firings written in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def head_sources(args, docs: list[torch.Tensor]) -> None:
     """``heads/sources.parquet`` and ``heads/firings.parquet``: what drives each head, and what the stream holds at its firings."""
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     acc = head_firings_collect(args, docs, stack=stack)
     src = HeadSources(stack, args.device, sum(len(d) for d in docs))
@@ -933,7 +872,7 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
     del stack
     src.stack = src.flow = None
     gc.collect()
-    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    dev_util.empty_cache(args.device)
     print(f"{time.strftime('%H:%M:%S')} heads: {int(src.count.sum())} firings in {time.perf_counter() - t0:.0f}s", flush=True)
     summary = src.summary()
     for M in sorted(summary)[::max(1, len(summary) // 8)]:
@@ -951,8 +890,7 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
 def expert_firings(args, docs: list[torch.Tensor]) -> None:
     """``experts/firings.parquet`` and ``experts/sources.parquet`` (module docstring), in one pass over the documents
     holding an expert's top firing; a smoke test (``--docs``) prints the sources' summary and writes nothing."""
-    if args.device == "cuda":
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(args.device)
     t = pq.read_table(expert_table("acts"), columns=["layer", "expert", "top_doc", "top_pos", "top_val"])
     lay = t.column("layer").to_numpy()
     E = int(t.column("expert").to_numpy().max()) + 1
@@ -1000,7 +938,7 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
     src.stack = src.flow = None
     del stack
     gc.collect()
-    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    dev_util.empty_cache(args.device)
     summary = {}
     for M in src.layers:
         d = src.dense[M]
@@ -1023,7 +961,7 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
 
 def expert_firings_table(acc: ExpertAccumulator, E: int, dev) -> None:
     """``experts/firings.parquet`` from ``ExpertAccumulator``'s means through the lenses, as ``tables`` reads a pole's."""
-    keep, unembed, gamma, emb = readout(dev)
+    rd = readout(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
     out = []
@@ -1032,20 +970,11 @@ def expert_firings_table(acc: ExpertAccumulator, E: int, dev) -> None:
         fired = cnt > 0
         m = {k: v[fired].to(dev) for k, v in acc.means(l).items()}
         cols = expert_keys([l], E) | {"n_firings": pa.array(cnt.to(torch.int16).numpy())}
-        add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
         J_o = J_out[l] if l < len(J_out) else None
-        for site, J, K in (("before", J_mid[l], K_mid[l]), ("mlp", J_o, K_out[l]), ("out", J_o, K_out[l])):
-            r = layer_reads(m[site].T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=arch.centred(MODEL))
-            add(f"{site}_R", r["ids"][1], r["probs"][1])
-            add(f"{site}_R_z", r["zids"][1], r["z"][1])
-            K = K.to(dev)
-            cov = m[site] @ (metric.polar(K) @ K)  # a vector against the footprints' rotation (§29)
-            s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
-            for kind, name in (("raw", f"{site}_S"), ("z", f"{site}_S_z")):
-                add(name, s[kind, 1][0], s[kind, 1][1])
-        r = layer_reads(m["pred"].T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
-        add("pred", r["ids"][1], r["probs"][1])
-        add("pred_z", r["zids"][1], r["z"][1])
+        read_means(cols, "before", m["before"], fired, J_mid[l], K_mid[l], rd)
+        read_means(cols, "mlp", m["mlp"], fired, J_o, K_out[l], rd)
+        read_means(cols, "out", m["out"], fired, J_o, K_out[l], rd)
+        read_means(cols, "pred", m["pred"], fired, None, None, rd)
         out.append(pa.table(cols))
     pq.write_table(pa.concat_tables(out), expert_table("firings"))
     print(f"{time.strftime('%H:%M:%S')} experts/firings written", flush=True)
@@ -1057,7 +986,7 @@ def main() -> None:
     ap.add_argument("--docs", type=int, default=None, help="a smoke test over the first N documents, writing no table")
     ap.add_argument("--batch-docs", type=int, default=32)
     ap.add_argument("--source-batch", type=int, default=8, help="documents a batch in the OV neurons' sources pass")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
@@ -1069,15 +998,7 @@ def main() -> None:
     args = ap.parse_args()
     parts = args.parts.split(",")
     if args.detach:
-        LOGS.mkdir(exist_ok=True)
-        log = LOGS / f"firings_{STEM}.log"
-        cmd = [sys.executable, __file__, *[a for a in sys.argv[1:] if a != "--detach"]]
-        if sys.platform == "darwin":
-            cmd = ["caffeinate", "-i", *cmd]
-        with open(log, "a") as out:
-            p = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
-                                 env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        print(f"detached: pid {p.pid}, log {log}")
+        detach(__file__, f"firings_{STEM}.log")
         return
     n = arch.text_config(MODEL).num_hidden_layers
     lo, hi = (0, n - 1) if args.layers is None else map(int, args.layers.split("-"))

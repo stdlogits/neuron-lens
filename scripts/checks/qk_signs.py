@@ -22,7 +22,7 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, qk_neurons
+from neuron_lens import arch, device as dev_util, qk_neurons
 from neuron_lens.catalog import MODEL, column, documents, neuron_table
 from neuron_lens.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
@@ -89,7 +89,7 @@ def main() -> None:
                     help="where the reads come from (default: the catalog where its query tables are)")
     ap.add_argument("--reads", type=int, default=16, help="top reads a QK neuron, one a document")
     ap.add_argument("--docs", type=int, default=192, help="fresh: DCLM documents")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     dev, layers = args.device, qk_neurons.layers(MODEL)
     source = args.source or ("catalog" if neuron_table("acts", layers[0], site="qk").exists() else "fresh")

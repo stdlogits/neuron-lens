@@ -28,6 +28,7 @@ from pathlib import Path
 
 import lens_blind as lb
 
+from neuron_lens import device as dev_util
 from neuron_lens.paths import DATA, SUMMARY
 
 HERE = Path(__file__).resolve().parent
@@ -123,7 +124,7 @@ def cards(args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=("cards", "measure", "prompt", "grade"))
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--seed", type=int, default=20261031)
     args = ap.parse_args()

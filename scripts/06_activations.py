@@ -105,7 +105,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, experts, kq_neurons, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, corpus, device as dev_util, experts, kq_neurons, mps_kernels, ov_neurons, qk_neurons
 from neuron_lens.layers import delta_pattern
 try:
     from neuron_lens import kernels
@@ -137,7 +137,7 @@ from neuron_lens.catalog import (
     write_heads,
 )
 from neuron_lens.corpus import act_docs, act_slices
-from neuron_lens.paths import LOGS, ROOT
+from neuron_lens.paths import atomic_save, detach
 from neuron_lens.rules import attention
 from neuron_lens.stats import modal_share
 from neuron_lens.transport import SKIP_FIRST
@@ -350,6 +350,8 @@ class Collector:
         xb = a[m]  # [P, f]
         if kernels is not None and xb.is_cuda and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
             kernels.stats_and_hist(xb, self.bins, self.edges, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
+        elif xb.is_mps and mps_kernels.available() and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            mps_kernels.stats_and_hist(xb, self.bins, self.edges, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
         else:
             for s in range(0, len(xb), CHUNK):
                 xc = xb[s:s + CHUNK].float()
@@ -409,6 +411,11 @@ class Collector:
                 scnt = torch.zeros(2, NB, sv.shape[1], dtype=cnt.dtype, device=sv.device)
                 kernels.stats_and_hist(sv, self.bins, self.edges, self.seg["sum"][li, E * I:],
                                        self.seg["sumsq"][li, E * I:], scnt)
+                cnt[:, :, E * I:] += scnt
+            elif sv.is_mps and mps_kernels.available() and sv.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                scnt = torch.zeros(2, NB, sv.shape[1], dtype=cnt.dtype, device=sv.device)
+                mps_kernels.stats_and_hist(sv, self.bins, self.edges, self.seg["sum"][li, E * I:],
+                                           self.seg["sumsq"][li, E * I:], scnt)
                 cnt[:, :, E * I:] += scnt
             else:
                 for s in range(0, len(sv), CHUNK):
@@ -848,8 +855,7 @@ def collect(args, docs: list) -> dict[str, dict]:
         pending.append(site)
     if not pending:
         return done_saved
-    if str(device).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(device)
     any_heads = any(specs[s][2] for s in pending)
     lm, model = arch.load_model(MODEL, device, eager=any_heads)  # eager attention only when collecting heads
     base_meta = {"model": MODEL, "slices": list(SLICES), "docs": len(rows), "seq_len": SEQ,
@@ -902,11 +908,7 @@ def collect(args, docs: list) -> dict[str, dict]:
         out = {"meta": metas[site], "state": col.state(), "next_batch": next_batches[site], "stage": stage, "tokens": flat,
                "doc_start": start, "slice_of": torch.tensor(slice_of, dtype=torch.int8),
                "line_of": torch.tensor([ln for _, ln, _ in docs], dtype=torch.int32)}
-        p = paths[site]
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        torch.save(out, tmp)
-        os.replace(tmp, p)
+        atomic_save(out, paths[site])
         return out
 
     hooks = [h for s in active for h in cols[s].hooks(model)]
@@ -949,7 +951,7 @@ def collect(args, docs: list) -> dict[str, dict]:
     pre = arch.bos(tok)  # Gemma's documents open with <bos>: the token comes after it
     with_pre = lambda x: torch.cat([torch.tensor(pre, dtype=x.dtype, device=x.device).expand(len(x), -1), x], 1)  # noqa: E731
     max_f = max(cols[s].f for s in active)
-    first_batch = min(2048, max(256, 2**24 // max(max_f, 1))) if str(device).startswith("cuda") else 256
+    first_batch = min(2048, max(256, 2**24 // max(max_f, 1))) if dev_util.is_accel(device) else 256
     for s in active:
         c = cols[s]
         c.mode = "first"
@@ -1318,10 +1320,10 @@ def main() -> None:
                     help="at most this many lines per slice (and the first 1,024 kept tokens alone): a smoke test of "
                          "the pass, which writes no tables")
     ap.add_argument("--batch-docs", type=int, default=32)
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--save-minutes", type=float, default=10)
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--table-workers", type=int, default=16 if torch.cuda.is_available() else 1,
+    ap.add_argument("--table-workers", type=int, default=min(16, os.cpu_count() or 1),
                     help="processes writing the unit tables, one layer each (forked)")
     ap.add_argument("--layers", default=None,
                     help="a-b: the MLP neurons of these layers alone (default all); the group from layer 0 also collects the heads")
@@ -1331,16 +1333,10 @@ def main() -> None:
                     help="with --docs, write the tables too (into the catalog: a smoke test on a scratch catalog)")
     args = ap.parse_args()
     if args.detach:
-        LOGS.mkdir(exist_ok=True)
-        log = LOGS / f"activations_{MODEL.split('/')[-1].lower()}.log"
-        cmd = [sys.executable, __file__, *[a for a in sys.argv[1:] if a != "--detach"]]
-        if sys.platform == "darwin":
-            cmd = ["caffeinate", "-i", *cmd]
-        with open(log, "a") as out:
-            p = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
-                                 env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        print(f"detached: pid {p.pid}, log {log}")
+        detach(__file__, f"activations_{MODEL.split('/')[-1].lower()}.log")
         return
+    if args.table_workers > 1:
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # avoid spawning Rust rayon pool before fork on macOS
     global ACTS
     if args.docs is not None:
         ACTS = ACTS.with_name(f"{ACTS.stem}-smoke{args.docs}.pt")

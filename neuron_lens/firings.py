@@ -25,7 +25,7 @@ weight ``ρ`` at the firing (its shared expert's gate, for a shared neuron), hel
 """
 import torch
 
-from neuron_lens import anatomy, arch, experts
+from neuron_lens import anatomy, arch, device as _dev, experts
 from neuron_lens.rules import final_norm, is_centred, mlp_act
 
 SITES = ("before", "mlp", "pred")
@@ -260,7 +260,7 @@ class HeadAccumulator:
         self.centred = centred
         self.sites = sites
         total_bytes = sum(heads_per_layer[l] * d * 4 for l in self.layers) * len(sites)
-        self.sum_dev = self.dev if (self.dev.type == "cuda" and total_bytes <= 2 * 2**30) else torch.device("cpu")
+        self.sum_dev = self.dev if (_dev.is_accel(self.dev) and total_bytes <= 2 * 2**30) else torch.device("cpu")
         self.sum = {site: {l: torch.zeros(heads_per_layer[l], d, device=self.sum_dev) for l in self.layers} for site in sites}
         self.count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.src_count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}

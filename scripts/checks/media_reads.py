@@ -46,9 +46,7 @@ OUT = DATA / "summary" / "gemma4_media"
 GRID, FRAMES, SLOTS = 8, 64, 64
 
 
-def auroc(pos, neg):
-    pos, neg = torch.as_tensor(pos, dtype=torch.float64), torch.as_tensor(neg, dtype=torch.float64)
-    return float((pos[:, None] > neg[None]).double().mean() + 0.5 * (pos[:, None] == neg[None]).double().mean())
+from neuron_lens.stats import auroc_groups as auroc
 
 
 def centre(v):

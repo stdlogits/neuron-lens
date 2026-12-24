@@ -1,0 +1,422 @@
+"""DeltaNet QK neuron and softmax K/Q neuron source decomposition (``QKSources``, ``KQSources``)."""
+import time
+from collections import defaultdict
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+
+from neuron_lens import anatomy, corpus, kq_neurons, layers, qk_neurons
+from neuron_lens.catalog import (
+    MODEL,
+    N_CONTEXTS,
+    TOP,
+    column,
+    neuron_keys,
+    neuron_table,
+)
+from neuron_lens.rules import attention, norm_weight
+from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
+from neuron_lens.sources.heads import HeadSources
+from neuron_lens.sources.ov import OVSources
+from neuron_lens.sources.stream import (
+    RANK,
+    _input_norm,
+    mean_top,
+    mixer_parts,
+    pole_list,
+    split,
+)
+
+
+class QKSources(OVSources):
+    """The ``qk_neurons/sources`` tables (``17_firings.py --parts qk``): what drives each QK neuron pole's two
+    sides at their first ``N_CONTEXTS`` top firings (``neuron_lens.qk_neurons``), each side through its own input
+    (channel ``x``): with SiLU's ratio, the head's L2 norm and the side's other factor held (``β̄``; the slot's size at the
+    read), its activation is its channel of the convolution, linear in the residual at the window's positions, as a
+    DeltaNet OV neuron's value is through its taps. A row of the grid is a pole's side (``qk_neurons.rows``).
+
+    At every top firing of a query side, what it read: the read split exactly over writers ``r ≤ t``
+    (``qk_neurons.writer_shares``), the writer with the largest share past the document's first position (``src_*``,
+    as an OV neuron's looked-at position), and over its first ``N_CONTEXTS`` the OV neurons its part goes
+    to (``feeds_ov_*``: each OV neuron's share of the part's squared norm, in the pole the part pushes it toward).
+    At every top firing of either side, its write (``write``, a sum per row on the scale of the residual entering the
+    layer), through the output projection, exactly: a read's part, and a key's term in every later read of its slot in the
+    document (``qk_neurons.key_writes``); ``wcard``, the same over the first ``N_CONTEXTS``, which a card may show."""
+    channels = ("x",)
+    what = "QK neuron"
+
+    def __init__(self, stack, dev, positions: int, layers: list[int]):
+        self.setup(stack, dev, positions)
+        self.layers = layers
+        self.W = self.flow.ov_width  # OV neurons' grid (the feeds_ov lists)
+        self.QW = QW = qk_neurons.width(MODEL)
+        plans = []
+        for l in layers:  # every top firing of each side, with its rank, on the grid
+            t = pq.read_table(neuron_table("acts", l, site="qk"), columns=[f"{s}_top_{x}" for s in "kq" for x in ("doc", "pos", "val")])
+            doc, pos, val = (qk_neurons.sided(t, f"top_{x}").flatten(0, 2) for x in ("doc", "pos", "val"))
+            r, k = (val > 0).nonzero(as_tuple=True)
+            plans.append((doc.long()[r, k], pos.long()[r, k], qk_neurons.rows(MODEL, l).flatten()[r], k))
+        doc, pos, row, rank = (torch.cat(x) for x in zip(*plans))
+        order = doc.argsort(stable=True)
+        self.doc, self.pos, self.row, self.rank = doc[order], pos[order], row[order], rank[order]
+        self.accumulators(4 * QW)
+        self.src_pos = torch.full((self.L * 4 * QW, TOP), -1, dtype=torch.int32)
+        self.src_share = torch.full((self.L * 4 * QW, TOP), float("nan"))
+        self.looked = torch.zeros(self.L, 4, device=dev)  # per layer: reads, by their own position, 1-3 back, shares' sum
+        self.feeds = defaultdict(list)  # per layer: (rows, OV neuron pole ids, shares)
+        d = self.flow.all_heads.shape[0]
+        self.write = {l: torch.zeros(4 * QW, d) for l in layers}  # per layer and row, the writes' sum
+        self.wcard = {l: torch.zeros(4 * QW, d) for l in layers}  # ... over the first N_CONTEXTS firings, the cards'
+        self.docs, self.buf, self.wbuf = None, [], []
+        self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
+
+    def prepare(self, m: int, bs: list[int], cap: dict):
+        lay = self.flow.layers[m]
+        return qk_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer),
+                                      layers._normed(_input_norm(lay), cap["y", m][bs])[0])
+
+    def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
+        """The batch's documents at once (a document at a time, the per-document launches were most of the pass's time):
+        ``(bi [F], firings, y [B, T, d], inv [B, T, 1])``, each firing's document's index in ``bs``."""
+        b = torch.tensor(bs, device=self.dev)
+        y = cap["y", m][b]
+        yield torch.searchsorted(b, fb[at]), at, y, self.input_scale(y, m)
+
+    def doc_reads(self, m: int, prep, bi: torch.Tensor, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
+        """Per firing (its document ``bi`` among ``y``'s, ``[B, T, d]``), its side's channel of the convolution as a read of
+        the residual at the window's positions: ``{"x": (r [F, d], w [F, T], own [F], wt [F])}``, the weights summing the
+        reads to the side's SiLU output."""
+        lay = self.flow.layers[m]
+        mix = anatomy.module(lay, anatomy.parts(lay).mixer)
+        ln = _input_norm(lay)
+        gamma = 1.0 if ln is None else norm_weight(ln).float()
+        side, n = (j // self.QW) % 2, j % self.QW
+        col = torch.where(side == 0, mix.key_dim + n, n)  # the convolution's channels: queries, keys, values
+        F_ = len(j)
+        c = prep.c[bi, t, col]
+        sv = torch.sigmoid(c)  # SiLU's ratio, held
+        cw = mix.conv1d.weight.squeeze(1)[col].float()  # [F, K]
+        K = cw.shape[-1]
+        pos_k = t[:, None] - torch.arange(K, device=self.dev)[None, :]
+        ok = pos_k >= 0
+        pos_c = pos_k.clamp_min(0)
+        # Causal conv transpose of a delta at t: tap lag d = 0..K-1 reads t - d with weight cw[:, K - 1 - d].
+        wt_k = (sv[:, None] * cw.flip(-1) * ok) * inv[bi[:, None], pos_c, 0] / (sv * c)[:, None]
+        r = layers.delta_parts(mix).qkv[col].float() * gamma
+        r = r - r.mean(-1, keepdim=True) if self.flow.centred else r
+        one = torch.ones(F_, device=self.dev)
+        return {"x": (r, (pos_c, wt_k), torch.zeros(F_, device=self.dev), one)}
+
+    def look(self, m: int, prep, bi: torch.Tensor, rows: torch.Tensor, t: torch.Tensor, rank: torch.Tensor, reads: dict,
+             y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """At the batch's firings (their documents ``bi`` among ``y``'s): each read's top writer ``(position, share)`` (−1
+        for keys), the OV neurons the reads split into sources feed, and every firing's write."""
+        j = rows % self.per_layer
+        side, n = (j // self.QW) % 2, j % self.QW
+        at, sh = torch.full_like(t, -1), torch.full(t.shape, float("nan"), device=self.dev)
+        a0 = 0 if m == 0 else self.flow.head_end[m - 1]
+        Wo = self.flow.all_heads[:, a0:self.flow.head_end[m]]  # [d, Hv · dv]: the output projection's columns
+        yt = y[bi, t]
+        yc = yt - yt.mean(-1, keepdim=True) if self.flow.centred else yt
+        rms = yc.pow(2).mean(-1).sqrt().clamp_min(1e-12)  # the writes on the scale of the residual entering the layer
+        vec = torch.zeros(len(t), Wo.shape[0], device=self.dev)
+        q = side == 1
+        if q.any():
+            coef, part = qk_neurons.read_parts(prep, bi[q], t[q], n[q])
+            share = qk_neurons.writer_shares(prep, bi[q], t[q], coef, part)
+            share[:, 0] = torch.where(t[q] > 0, -torch.inf, share[:, 0])  # past the first, as an OV neuron's
+            a = share.argmax(1)
+            at[q], sh[q] = a, share.gather(1, a[:, None])[:, 0]
+            back = t[q] - a
+            self.looked[m] += torch.stack([torch.ones_like(back), back == 0, (back > 0) & (back <= 3), sh[q]], 1).float().sum(0)
+            flat = part.flatten(1)  # [F, Hv · dv]: OV neurons
+            vec[q] = flat @ Wo.T
+            keep = rank[q] < N_CONTEXTS
+            if keep.any():
+                p2 = flat[keep].pow(2)
+                v, i = (p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)).topk(min(RANK, p2.shape[1]), dim=1)
+                ids = m * 2 * self.W + i + self.W * (flat[keep].gather(1, i) < 0)
+                self.buf.append((self.feeds[m], rows[q][keep], ids, v))
+        k = ~q
+        if k.any():
+            vec[k] = qk_neurons.key_writes(prep, bi[k], t[k], n[k]).flatten(1) @ Wo.T
+        self.wbuf.append((m, j, vec / rms[:, None], rank < N_CONTEXTS))
+        return at, sh
+
+    def flush(self) -> None:
+        super().flush()
+        for m, j, v, card in self.wbuf:
+            j, v, card = j.cpu(), v.cpu(), card.cpu()
+            self.write[m].index_add_(0, j, v)
+            self.wcard[m].index_add_(0, j[card], v[card])
+        self.wbuf = []
+
+    def table(self, layer: int, extra: dict | None = None) -> dict:
+        """A layer's rows, a pole each: per side the sources' columns (``columns``; ``k_*``, ``q_*``) and ``extra``'s (columns
+        over the layer's rows of the grid), and the query side's top writers (``q_src_*``, as an OV neuron's
+        looked-at position) and feeds (``q_feeds_ov_*``)."""
+        lo = layer * self.per_layer
+        cols = self.columns([layer]) | (extra or {})
+        ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
+        pole_list(cols, "feeds_ov", ids, values, "share", self.W, P=2)
+        R = qk_neurons.rows(MODEL, layer) - lo  # [2, 2, n]: the layer's rows
+        out = neuron_keys(layer, qk_neurons.width(MODEL, layer), site="qk")
+        for s, side in enumerate("kq"):
+            take = pa.array(R[:, s].flatten().numpy())
+            out |= {f"{side}_{k.removeprefix('x_')}": v.take(take) for k, v in cols.items() if side == "q" or not k.startswith("feeds_")}
+        t = pq.read_table(neuron_table("acts", layer, site="qk"), columns=["q_top_doc", "q_top_pos"])
+        rq = lo + R[:, 1].flatten()
+        return out | self.looked_columns(column(t, "q_top_doc").long(), column(t, "q_top_pos").long(),
+                                         self.src_pos[rq].long(), self.src_share[rq], prefix="q_")
+
+    def means(self, layer: int, count: torch.Tensor, card: bool = False) -> torch.Tensor:
+        """``[4W, d]``: the layer's mean writes (``card``: over the first ``N_CONTEXTS`` firings), ``count`` ``[4W]`` each
+        row's firings."""
+        return (self.wcard if card else self.write)[layer] / count.clamp_min(1)[:, None]
+
+
+class KQSources(OVSources):
+    """The sources and feeds of the ``k_neurons/sources`` and ``q_neurons/sources`` tables (``17_firings.py --parts
+    kq``), at each K and Q neuron pole's first ``N_CONTEXTS`` top firings (``neuron_lens.kq_neurons``).
+
+    - **What drives it** (the channel ``x``, its prefix dropped): a K or Q neuron is a filter of its head's keys or
+      queries after their norms; with the norms' scales held (the input norm's and the q/k norm's, per head or over the
+      whole projection) it is linear in the residual at its own position, its row (``kq_neurons.read_rows``) less the
+      constant ``w · mean``. Its parts are signed by its sign at the firing and weighed by its size, as an OV neuron's
+      gate's are, so a firing near the head's mean weighs what it moves.
+    - **What it moves** (``feeds_ov_*``): its first-order parts of the OV neurons it reaches (``kq_neurons.q_feeds``,
+      ``k_feeds``), a Q neuron's in its head at its query, a K neuron's in the heads reading its key, summed over the
+      later queries; each OV neuron's share of the parts' squared norm, in the pole the part pushes it toward, as a QK
+      neuron's query side's.
+
+    A layer's rows are its K neuron poles, then its Q neuron poles, ``+`` poles first, each side on its grid
+    (``kq_neurons.width``)."""
+    channels = ("x",)
+    what = "K and Q neuron"
+    summary = HeadSources.summary
+
+    def __init__(self, stack, dev, positions: int, layers: list[int]):
+        self.setup(stack, dev, positions)
+        self.layers = layers
+        self.W = self.flow.ov_width  # OV neurons' grid (the feeds_ov lists)
+        self.QW, self.kq, self.kq_layers, self.bases = 0, False, set(layers), {}
+        self.nw = {s: kq_neurons.width(MODEL, s) for s in "kq"}
+        self.off = {"k": 0, "q": 2 * self.nw["k"]}
+        per = 2 * (self.nw["k"] + self.nw["q"])
+        self.read, self.const = {}, {}
+        plans = []
+        for l in layers:  # every top firing of each side, with its rank (the first N_CONTEXTS are split into sources)
+            for s in "kq":
+                t = pq.read_table(neuron_table("acts", l, site=s), columns=["top_doc", "top_pos", "top_val"])
+                r, k = (column(t, "top_val") > 0).nonzero(as_tuple=True)
+                plans.append((column(t, "top_doc").long()[r, k], column(t, "top_pos").long()[r, k],
+                              self.grid_rows(l, s)[r] + l * per, k))
+        doc, pos, row, rank = (torch.cat(x) for x in zip(*plans))
+        order = doc.argsort(stable=True)
+        self.doc, self.pos, self.row, self.rank = doc[order], pos[order], row[order], rank[order]
+        self.accumulators(per)
+        self.feeds = defaultdict(list)  # per layer: (rows, OV neuron pole ids, shares)
+        self.docs, self.buf = None, []
+        self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
+        self.at = None
+
+    def grid_rows(self, layer: int, side: str) -> torch.Tensor:
+        """``[2 f]``: a side's table rows (``+`` poles first) as rows of the layer's grid."""
+        f = kq_neurons.width(MODEL, side, layer)
+        r = torch.arange(2 * f)
+        return self.off[side] + r % f + self.nw[side] * (r // f)
+
+    def unit(self, j: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rows ``j`` of a layer's grid as ``(is a Q neuron, unit)``."""
+        q = j >= self.off["q"]
+        n = torch.where(q, (j - self.off["q"]) % self.nw["q"], j % self.nw["k"])
+        return q, n
+
+    def doc_reads(self, m: int, prep: kq_neurons.State, bi: torch.Tensor, j: torch.Tensor, t: torch.Tensor,
+                  y: torch.Tensor, inv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per firing (its document ``bi`` among ``y``'s, ``[B, T, d]``), its unit as a 1-hot read of the residual at
+        its own position: ``(r [F, d], wt_pos [F], own [F], wt [F])``, signed by the unit's sign there and weighed by
+        its size."""
+        if m not in self.read:
+            r, b = kq_neurons.read_rows(MODEL, m, self.dev), self.bases[m]
+            self.read[m] = r
+            self.const[m] = {s: -torch.einsum("gcd,gd->gc", b[s]["W"], b[s]["mu"]).flatten() for s in "kq"}  # −w · mean
+        q, n = self.unit(j)
+        hd = prep.K.shape[-1]
+        hk, hq, c = torch.where(q, 0, n // hd), torch.where(q, n // hd, 0), n % hd
+        r = torch.where(q[:, None], self.read[m]["q"][torch.where(q, n, 0)], self.read[m]["k"][torch.where(q, 0, n)])
+        own = torch.where(q, self.const[m]["q"][torch.where(q, n, 0)], self.const[m]["k"][torch.where(q, 0, n)])
+        pre = torch.where(q, prep.Q[bi, t, hq, c], prep.K_raw[bi, t, hk, c])
+        side_rms = lambda x, h: 1.0 if x is None else (x[bi, t, h, 0] if x.dim() == 4 else x[bi, t, 0])  # noqa: E731
+        rms = torch.where(q, side_rms(prep.rq, hq), side_rms(prep.rk, hk))
+        sg = torch.where(pre < 0, -1.0, 1.0)
+        return r, inv[bi, t, 0] * rms * sg, own * sg, pre.abs()
+
+    def look(self, m: int, prep: kq_neurons.State, bi: torch.Tensor, rows: torch.Tensor, t: torch.Tensor) -> None:
+        """The OV neurons each split firing moves (``feeds_ov_*``)."""
+        q, n = self.unit(rows % self.per_layer)
+        hd, dev = prep.o.shape[-1], self.dev
+        units = torch.arange(hd, device=dev)
+        for side in (True, False):
+            at = (q == side).nonzero().squeeze(1)
+            if not len(at):
+                continue
+            u, b_, t_ = n[at], bi[at], t[at]
+            if side:
+                f = kq_neurons.q_feeds(prep, b_, t_, u // hd, u % hd)  # [F, hd]: the head's OV neurons
+                ids = (u // hd * hd)[:, None] + units
+            else:
+                f = kq_neurons.k_feeds(prep, b_, t_, u // hd, u % hd).flatten(1)  # [F, rep · hd]: the heads reading it
+                heads = (u // hd)[:, None] * prep.rep + torch.arange(prep.rep, device=dev)
+                ids = ((heads * hd)[..., None] + units).flatten(1)
+            p2 = f.pow(2)
+            self.buf.append((self.feeds[m], rows[at], m * 2 * self.W + ids + self.W * (f < 0),
+                             p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+
+    @torch.inference_mode()
+    def run(self, docs: list[torch.Tensor], batch_docs: int = 32, accs: dict | None = None, matcher=None) -> None:
+        """Single forward pass over the unique documents holding any K/Q top firing: accumulates ``before``/``pred``
+        means (``accs``), exact pairings (``matcher``), and 1-hot source splits + ``feeds_ov`` for the first
+        ``N_CONTEXTS`` firings, sharing one ``kq_neurons.attend`` per softmax layer per batch. Captures upstream
+        activations only at unique split-firing positions ``self.at`` (tiny memory, allowing large ``batch_docs``)."""
+        cap, per, dev = {}, self.per_layer, self.dev
+        self.docs = docs
+        keep = self.doc < len(docs)
+        doc, pos, row, rank = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long(), self.rank[keep]
+        uniq = doc.unique_consecutive()
+        if not len(uniq):
+            return
+        pick = lambda h: h[self.at].unsqueeze(0)  # [1, U, ...]: 1-hot positions only
+        hooks = self.flow.hooks(cap, pick)
+        for l in self.layers:
+            lay = self.flow.layers[l]
+            ln = _input_norm(lay)
+            hooks.append(ln.register_forward_pre_hook(lambda mod, a, l=l: cap.__setitem__(("y", l), a[0].float())) if ln is not None
+                         else lay.register_forward_pre_hook(lambda mod, a, kw, l=l: cap.__setitem__(
+                             ("y", l), (a[0] if a else kw["hidden_states"]).float()), with_kwargs=True))
+        if accs is not None:
+            hooks += accs["k"].hooks(self.stack) + accs["q"].hooks(self.stack)
+        widths = {s: {l: kq_neurons.width(MODEL, s, l) for l in self.layers} for s in "kq"}
+        empty_idx = (torch.empty(0, dtype=torch.long, device=dev), torch.empty(0, dtype=torch.long, device=dev))
+        t0 = time.perf_counter()
+        for i in range(0, len(uniq), batch_docs):
+            ds = uniq[i:i + batch_docs]
+            lens_list = [len(docs[d]) for d in ds.tolist()]
+            ids, mask = corpus.batch([docs[d] for d in ds.tolist()])
+            B, T = ids.shape
+            lens = torch.tensor(lens_list, device=dev)
+            lo, hi = int(torch.searchsorted(doc, ds[0])), int(torch.searchsorted(doc, ds[-1], right=True))
+            fb = torch.searchsorted(ds, doc[lo:hi]).to(dev)
+            ft, fr, fk = pos[lo:hi].to(dev), row[lo:hi].to(dev), rank[lo:hi].to(dev)
+            fM = fr // per
+            order = fM.argsort(stable=True)
+            fb, ft, fr, fM, fk = fb[order], ft[order], fr[order], fM[order], fk[order]
+            split = fk < N_CONTEXTS
+            if split.any():
+                keys = fb[split] * T + ft[split]
+                u_keys, u_inv = keys.unique(return_inverse=True)
+                self.at = (u_keys // T, u_keys % T)
+                u_of = torch.full_like(fb, -1)
+                u_of[split] = u_inv
+            else:
+                self.at = empty_idx
+                u_of = None
+            if accs is not None:
+                bk, bq = {}, {}
+                for m in fM.unique().tolist():
+                    at_m = (fM == m).nonzero().squeeze(1)
+                    j_m = fr[at_m] % per
+                    is_q = j_m >= self.off["q"]
+                    if (~is_q).any():
+                        ik = at_m[~is_q]
+                        jk = j_m[~is_q]
+                        rk = (jk // self.nw["k"]) * widths["k"][m] + (jk % self.nw["k"])
+                        bk[m] = (fb[ik], ft[ik], torch.full_like(ft[ik], -1), rk.long())
+                    if is_q.any():
+                        iq = at_m[is_q]
+                        jq = j_m[is_q] - self.off["q"]
+                        rq = (jq // self.nw["q"]) * widths["q"][m] + (jq % self.nw["q"])
+                        bq[m] = (fb[iq], ft[iq], torch.full_like(ft[iq], -1), rq.long())
+                accs["k"].set_batch(bk)
+                accs["q"].set_batch(bq)
+            cap.clear()
+            try:
+                self.stack(input_ids=ids.to(dev), attention_mask=mask.to(dev), use_cache=False)
+            finally:
+                restore_fp32(self.stack)
+            if accs is not None:
+                accs["k"].flush()
+                accs["q"].flush()
+            R, Wpos, own, wts, Ms, Upos, Fr_s = [], [], [], [], [], [], []
+            for m in fM.unique().tolist():
+                at_m = (fM == m).nonzero().squeeze(1)
+                bs = fb[at_m].unique()
+                has_split = bool(split[at_m].any())
+                if m not in self.bases:
+                    self.bases[m] = kq_neurons.basis(MODEL, m, dev)
+                lay = self.flow.layers[m]
+                with fp32_layer(self.stack, m, mixer_parts(lay)):
+                    y_b = cap["y", m][bs]
+                    prep = kq_neurons.attend(attention(lay), layers._normed(_input_norm(lay), y_b)[0],
+                                             self.bases[m], need_ov=has_split)
+                    if matcher is not None:
+                        bi_all = torch.searchsorted(bs, fb[at_m])
+                        matcher.match_state(m, prep, lens[bs], bi_all, ft[at_m], fr[at_m] % per, fk[at_m],
+                                            self.off["q"], self.nw["k"], self.nw["q"])
+                    if has_split:
+                        idx = at_m[split[at_m]]
+                        bi_s = torch.searchsorted(bs, fb[idx])
+                        inv_b = self.input_scale(y_b, m)
+                        rr, wp, oo, wt = self.doc_reads(m, prep, bi_s, fr[idx] % per, ft[idx], y_b, inv_b)
+                        self.look(m, prep, bi_s, fr[idx], ft[idx])
+                        R.append(rr), Wpos.append(wp), own.append(oo), wts.append(wt)
+                        Ms.append(torch.full_like(idx, m)), Upos.append(u_of[idx]), Fr_s.append(fr[idx])
+            self.flush()
+            if not R:
+                if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
+                    print(f"{time.strftime('%H:%M:%S')} {self.what} sources: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "
+                          f"{hi} firings, {time.perf_counter() - t0:.0f}s", flush=True)
+                continue
+            R, Wpos, own, wts, Ms, Upos, Fr_s = (torch.cat(x) for x in (R, Wpos, own, wts, Ms, Upos, Fr_s))
+            Fs = len(Ms)
+            z_db = torch.zeros(Fs, dtype=torch.long, device=dev)
+            s = self.split_rows(cap, Ms, R, z_db, (Ms, z_db, Upos),
+                                sparse=(torch.arange(Fs, device=dev), Upos[:, None], Wpos[:, None]))
+            total = s["emb"] + s["const"] + own + s["heads"].sum(1) + s["mlp"]
+            rows_c, Mc = Fr_s.cpu(), Ms.cpu()
+            wts_c, err_c = wts.cpu(), (total - wts).abs().cpu()
+            dd = self.dense["x"]
+            self.weight["x"].index_add_(0, rows_c, wts_c)
+            dd["emb"].index_add_(0, rows_c, s["emb"].cpu())
+            dd["mlp"].index_add_(0, rows_c, s["mlp"].cpu())
+            dd["const"].index_add_(0, rows_c, (s["const"] + own).cpu())
+            dd["heads"].index_add_(0, rows_c, s["heads"].cpu())
+            self.err["x"].scatter_reduce_(0, Mc, err_c, "amax")
+            ni_c, nv_c = s["ntop"][0].cpu().int(), s["ntop"][1].cpu()
+            ai_c, av_c = s["atop"][0].cpu().int(), s["atop"][1].cpu()
+            for m in Mc.unique().tolist():
+                at_m = Mc == m
+                self.sparse["x"][m].append((rows_c[at_m], ni_c[at_m], nv_c[at_m]))
+                self.ov["x"][m].append((rows_c[at_m], ai_c[at_m], av_c[at_m]))
+            self.count.index_add_(0, rows_c, torch.ones(Fs))
+            wid, wl = s["with"]
+            n_w, j_w = (wl > 0).nonzero(as_tuple=True)
+            for m in Ms[n_w].unique().tolist():
+                at_m = Ms[n_w] == m
+                self.sparse["with"][m].append((Fr_s[n_w][at_m].cpu(), wid[n_w, j_w][at_m].int().cpu()))
+            if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
+                print(f"{time.strftime('%H:%M:%S')} {self.what} sources: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "
+                      f"{hi} firings, {time.perf_counter() - t0:.0f}s", flush=True)
+        for x in hooks:
+            x.remove()
+
+    def table(self, layer: int, side: str) -> dict:
+        """A side's rows of a layer (``+`` poles first): the sources' columns (``columns``, the channel's prefix dropped)
+        and ``feeds_ov_*``."""
+        lo = layer * self.per_layer
+        cols = self.columns([layer])
+        ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
+        pole_list(cols, "feeds_ov", ids, values, "share", self.W, P=2)
+        take = pa.array(self.grid_rows(layer, side).numpy())
+        return {k.removeprefix("x_"): v.take(take) for k, v in cols.items()}

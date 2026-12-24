@@ -37,6 +37,7 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 
+from neuron_lens import device as dev_util
 from neuron_lens.catalog import TOP
 from neuron_lens.media import processed, slot_token
 from neuron_lens.media_sets import SHORT, audio_collection, image_collection
@@ -56,7 +57,7 @@ def auroc_rows(acts, pos):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--scale", type=float, default=1.0, help="multiplies every source's item count")
     ap.add_argument("--top-labels", type=int, default=TOP)
     ap.add_argument("--top-docs", type=int, default=TOP)
@@ -111,7 +112,7 @@ def main():
         mm_paths = {s: Path(tmp.name) / f"{s}.fp16" for s in stats}
         acts = {s: torch.from_numpy(np.memmap(mm_paths[s], dtype=np.float16, mode="w+", shape=(n, F))) for s in stats}
         sid = slot_token(proc, modality)
-        while args.wait_free_gb and torch.cuda.mem_get_info(dev)[0] / 2 ** 30 < args.wait_free_gb:  # a shared GPU
+        while args.wait_free_gb and torch.device(dev).type == "cuda" and torch.cuda.mem_get_info(dev)[0] / 2 ** 30 < args.wait_free_gb:  # a shared GPU
             time.sleep(15)
         for start in range(0, n, args.batch):
             batch = list(pool.map(lambda x: processed(proc, modality, x), items[start:start + args.batch]))

@@ -32,39 +32,18 @@ from pathlib import Path
 
 import torch
 
-from neuron_lens import anatomy, arch, metric
-from neuron_lens.paths import FITS
+from neuron_lens import anatomy, arch, basis as _basis, metric
 
 
 def basis_path(model_id: str) -> Path:
     """Local fit file ``data/fits/ov_basis_<model>.pt``, released to ``rs-lenses-<family>/<model>/ov-basis.pt``."""
-    return FITS / f"ov_basis_{arch.stem(model_id)}.pt"
+    return _basis.path(model_id, "ov")
 
 
 def write_basis(model_id: str, layer: int, heads: list[dict], stride: int | None = None,
                 positions: int | None = None) -> None:
     """Save layer ``layer``'s ``kq_neurons.finish``ed synthetic OV basis into ``data/fits/ov_basis_<model>.pt``."""
-    path = basis_path(model_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = torch.load(path, weights_only=True, map_location="cpu") if path.exists() else {"model": model_id, "ov": {}}
-    cat = lambda k: torch.cat([b[k] for b in heads])  # noqa: E731
-    data.setdefault("ov", {})[int(layer)] = {
-        "W": torch.stack([b["filters"] for b in heads]).float().contiguous(),
-        "A": torch.stack([b["patterns"] for b in heads]).float().contiguous(),
-        "mu": torch.stack([b["mean"] for b in heads]).float().contiguous(),
-        "live": cat("live").bool().contiguous(),
-        "stability": cat("stability").float().contiguous(),
-        "kurtosis": cat("kurtosis").float().contiguous(),
-        "skew": cat("skew").float().contiguous(),
-    }
-    data["layers"] = sorted(int(l) for l in data["ov"])
-    if stride is not None:
-        data["stride"] = int(stride)
-    if positions is not None:
-        data["positions"] = int(positions)
-    tmp = path.with_suffix(".pt.tmp")
-    torch.save(data, tmp)
-    tmp.replace(path)
+    _basis.write_layer(model_id, "ov", ("ov",), "ov", layer, heads, stride=stride, positions=positions)
     _load_bases.cache_clear()
     width.cache_clear()
 
@@ -73,16 +52,7 @@ def write_basis(model_id: str, layer: int, heads: list[dict], stride: int | None
 def _load_bases(model_id: str) -> dict | None:
     """Load the model's synthetic OV basis dict from ``data/fits/ov_basis_<model>.pt`` if present, else from its lens
     repo (``rs-lenses-<family>/<model>/ov-basis.pt``), or ``None`` if the model has none."""
-    path = basis_path(model_id)
-    if path.exists():
-        return torch.load(path, weights_only=True, map_location="cpu")
-    try:
-        from huggingface_hub import hf_hub_download
-        repo, _, rev = arch.homes(model_id)
-        return torch.load(hf_hub_download(repo, f"{arch.stem(model_id)}/ov-basis.pt", revision=rev),
-                          weights_only=True, map_location="cpu")
-    except Exception:
-        return None
+    return _basis.load_file(model_id, "ov", optional=True)
 
 
 def fitted(model_id: str, layer: int) -> bool:

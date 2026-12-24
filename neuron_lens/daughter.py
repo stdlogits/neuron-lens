@@ -28,6 +28,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
+from neuron_lens import device as dev_util
 from safetensors.torch import load_file
 from torch import nn
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer, GenerationMixin
@@ -413,7 +414,7 @@ def build_corpora(model_id: str = DAUGHTER_REPO, lens_docs: int = 1000, slice_do
     import time
     from neuron_lens.paths import CORPUS_DIR
 
-    dev = device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+    dev = device or dev_util.default()
     tok = load_tokenizer(model_id)
     lm = load_pretrained(model_id).to(dev).eval()
     CORPUS_DIR.mkdir(parents=True, exist_ok=True)

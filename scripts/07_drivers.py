@@ -56,7 +56,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import anatomy, arch, experts, kq_neurons, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, device as dev_util, experts, kq_neurons, ov_neurons, qk_neurons
 from neuron_lens.layers import delta_pattern_prefix, delta_pattern_suffix_key
 from neuron_lens.catalog import (
     MODEL,
@@ -187,7 +187,7 @@ def expert_drivers(mlp, r: experts.Routed, D: int, B: int) -> tuple[torch.Tensor
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch", type=int, default=64, help="tokens per pass, each in every document")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--layers", default=None,
                     help="a-b: the MLP neurons of these layers alone (default all), the heads with the group from layer 0")
     ap.add_argument("--only", choices=["qk", "kq", "ov", "synthetic"], default=None,
@@ -195,8 +195,7 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=None, help="a smoke test over the sweep's first N tokens")
     args = ap.parse_args()
     dev = args.device
-    if str(dev).startswith("cuda"):
-        torch.set_float32_matmul_precision("high")
+    dev_util.enable_tf32(dev)
     docs = documents(dev)
     D = len(docs)
     L = arch.text_config(MODEL).num_hidden_layers
@@ -365,8 +364,7 @@ def main() -> None:
                 model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
                 del full_cache, snap
-                if torch.device(dev).type == "cuda":
-                    torch.cuda.empty_cache()
+                dev_util.empty_cache(dev)
                 batch = docs[:, None, AT:].repeat(1, len(ids), 1)
                 batch[:, :, 0] = ids
                 cache = copy.deepcopy(prefix)

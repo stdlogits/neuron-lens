@@ -43,7 +43,7 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, metric, qk_neurons
+from neuron_lens import arch, device as dev_util, metric, qk_neurons
 from neuron_lens.catalog import MODEL
 from neuron_lens.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
@@ -311,7 +311,7 @@ def thirds(res: dict) -> list[dict]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", type=int, default=192)
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     res = census(args)
     third = thirds(res["layers"])

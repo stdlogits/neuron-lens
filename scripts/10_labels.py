@@ -1010,10 +1010,7 @@ def boot(xs: list[float], n: int = 2000) -> tuple[float, float]:
     return ms[int(0.025 * n)], ms[int(0.975 * n)]
 
 
-def auroc(p: list[float], truth: list[int]) -> float:
-    pos = [x for x, t in zip(p, truth) if t]
-    neg = [x for x, t in zip(p, truth) if not t]
-    return sum((a > b) + 0.5 * (a == b) for a in pos for b in neg) / (len(pos) * len(neg))
+from neuron_lens.stats import auroc
 
 
 CARD = {  # what the summary says each side's labels and cards hold

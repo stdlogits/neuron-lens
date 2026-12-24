@@ -115,9 +115,10 @@ from neuron_lens.rules import (
     norm_weight,
 )
 
+from neuron_lens import mps_kernels
 try:
     from neuron_lens import kernels
-except ImportError:  # no Triton (macOS): the cores run in torch
+except ImportError:  # no Triton (macOS): the cores run in torch (or Metal on MPS)
     kernels = None
 
 CHUNK = 32  # DeltaNet's chunk length (positions) for the derivative's chunked passes
@@ -464,12 +465,39 @@ def _decay_mask(gc1, gc, S):
 
 def _unit_tril_inv(L: torch.Tensor) -> torch.Tensor:
     """Invert batched unit lower-triangular matrices ``L`` ``[..., T, T]``: by block doubling on CUDA
-    (``kernels.unit_tril_inv``, full fp32), ``torch.linalg.solve_triangular`` elsewhere."""
+    (``kernels.unit_tril_inv``, full fp32) and MPS (``mps_kernels.unit_tril_inv``),
+    ``torch.linalg.solve_triangular`` on CPU."""
     if kernels is not None and L.is_cuda:
         return kernels.unit_tril_inv(L)
+    if L.is_mps and mps_kernels.available():
+        return mps_kernels.unit_tril_inv(L)
     T = L.shape[-1]
     return torch.linalg.solve_triangular(L, torch.eye(T, device=L.device, dtype=L.dtype).expand_as(L),
                                          upper=False, unitriangular=True)
+
+
+def _conv_eager(x: torch.Tensor, wc: torch.Tensor, tail: torch.Tensor | None = None) -> torch.Tensor:
+    """Causal depthwise convolution ``[B, T, C]`` for eager DeltaNet passes (``delta_pattern`` and
+    prefix/suffix helpers): Triton on CUDA, native ``F.conv1d`` on MPS (3.9× faster than shifted sums),
+    shifted sums on CPU (where ``F.conv1d`` takes a slow FFT path). ``tail``: optional ``[D, K-1, C]``
+    prefix tail broadcast document-major to ``B``."""
+    if kernels is not None and x.is_cuda:
+        return kernels.causal_conv1d_ntc(x, wc, tail)
+    xf = x.float()
+    K, S = wc.shape[-1], xf.shape[1]
+    if tail is not None:
+        D = tail.shape[0]
+        if D != xf.shape[0]:
+            tail = tail[:, None].expand(D, xf.shape[0] // D, K - 1, -1).reshape(xf.shape[0], K - 1, -1)
+        xp = torch.cat((tail.float(), xf), 1)
+    else:
+        xp = None
+    if xf.is_mps:
+        inp = (F.pad(xf.transpose(1, 2), (K - 1, 0)) if xp is None else xp.transpose(1, 2))
+        return F.conv1d(inp, wc.unsqueeze(1), groups=wc.shape[0]).transpose(1, 2)
+    if xp is None:
+        return _conv(xf, wc)
+    return sum(wc[:, j] * xp[:, j:j + S] for j in range(K))
 
 
 def _delta_primal(la, x, S):
@@ -542,7 +570,7 @@ def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True, need_u: bool =
     w = delta_parts(la)
     wc = la.conv1d.weight.squeeze(1).float()
     mixed = F.linear(x, w.qkv)
-    c = kernels.causal_conv1d_ntc(mixed, wc) if kernels is not None and x.is_cuda else _conv(mixed.float(), wc)  # [B, T, C]
+    c = _conv_eager(mixed, wc)  # [B, T, C]
     q0, k0, v = F.silu(c).split([la.key_dim, la.key_dim, la.value_dim], -1)
     q0, k0 = q0.view(B, T, hk, dk), k0.view(B, T, hk, dk)
     beta = (w.beta * torch.sigmoid(F.linear(x, w.b).float())).transpose(1, 2)  # [B, Hv, T]
@@ -552,6 +580,8 @@ def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True, need_u: bool =
     qk, kk = qh @ kh.mT, kh @ kh.mT  # [B, Hk, T, T]
     if kernels is not None and x.is_cuda:
         L, W = kernels.delta_lw(qk, kk, gc, beta, w_dtype=torch.float32)
+    elif x.is_mps and mps_kernels.available():
+        L, W = mps_kernels.delta_lw(qk, kk, gc, beta)
     else:
         rep = hv // hk
         gam, strict = _decay_mask(gc, gc, 0)  # [B, Hv, T, T]
@@ -615,7 +645,7 @@ def delta_pattern_prefix(la, x_pre: torch.Tensor) -> dict:
     wc_qk = la.conv1d.weight.squeeze(1)[:2 * kd].float().contiguous()
     K = wc_qk.shape[-1]
     mixed_p = F.linear(x_pre, w_qk).float()  # [D, P, 2·kd]
-    c_p = kernels.causal_conv1d_ntc(mixed_p, wc_qk) if (kernels is not None and x_pre.is_cuda) else _conv(mixed_p, wc_qk)
+    c_p = _conv_eager(mixed_p, wc_qk)
     k0_p = F.silu(c_p)[..., kd:].view(D, P, hk, dk)
     kh_p = _l2(k0_p)[0].transpose(1, 2)  # [D, Hk, P, dk]
     beta_p = (w.beta * torch.sigmoid(F.linear(x_pre, w.b).float())).transpose(1, 2)  # [D, Hv, P]
@@ -640,12 +670,7 @@ def delta_pattern_suffix_key(la, pre: dict, x_suf: torch.Tensor) -> torch.Tensor
     wc_qk, w = pre["wc_qk"], pre["w"]
     K = wc_qk.shape[-1]
     mixed_s = F.linear(x_suf, pre["w_qk"])  # [DB, S, 2·kd]
-    if kernels is not None and x_suf.is_cuda:
-        c_s = kernels.causal_conv1d_ntc(mixed_s, wc_qk, pre["conv_tail"])
-    else:
-        tail = pre["conv_tail"][:, None].expand(D, B, K - 1, -1).reshape(DB, K - 1, -1)
-        xp = torch.cat((tail, mixed_s.float()), 1)
-        c_s = sum(wc_qk[:, j] * xp[:, j:j + S] for j in range(K))
+    c_s = _conv_eager(mixed_s, wc_qk, pre["conv_tail"])
     q0_s, k0_s = F.silu(c_s).split([la.key_dim, la.key_dim], -1)
     qh_s = (_l2(q0_s.view(DB, S, hk, dk))[0] * dk ** -0.5).transpose(1, 2)  # [DB, Hk, S, dk]
     kh_s = _l2(k0_s.view(DB, S, hk, dk))[0].transpose(1, 2)
@@ -935,8 +960,9 @@ def offload(model, device, keep: int):
             layer.to(dev)
             continue
         ts = [*layer.parameters(), *layer.buffers()]
-        for t in ts:
-            t.data = t.data.pin_memory()
+        if dev.type == "cuda":
+            for t in ts:
+                t.data = t.data.pin_memory()
         host[i] = [(t, t.data) for t in ts]
     stream = torch.cuda.Stream(dev) if dev.type == "cuda" else None
     model._offload = _Offload(dev, keep, host, stream=stream)
