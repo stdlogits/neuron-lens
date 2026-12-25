@@ -67,7 +67,7 @@ def test_delta_kernels_match_reference(dk, dv, T):
     assert rel(torch.compile(kernels.delta_jvp)(m, dq, dkk, dvv, db, dg), do) < 1e-5
     assert rel(torch.compile(kernels.delta_vjp)(m, go)[1], g[1]) < 1e-5
     # the whole mixer, convolution and norms included, against the torch path
-    xn = torch.randn(b, N, m.w_qkv.shape[1], device="cuda")
+    xn = torch.randn(b, N, m.w_qkv.shape[1] + (m.rx is not None), device="cuda")
     G = torch.randn(b, N, m.w_out.shape[0], device="cuda")
     got = layers._delta_jvp(m, xn), layers._delta_vjp(m, G)
     layers.kernels = None

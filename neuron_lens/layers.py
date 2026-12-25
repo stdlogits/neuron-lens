@@ -25,20 +25,20 @@ the tests' reference):
   centres first and adds a bias) take the LN rule, their rsqrt held (a LayerNorm's centring is
   linear and stays); ``rules="true"`` keeps their true derivative, and the dense MLP's (media fits);
 - **activations** ``x · g(x)`` (SiLU, GELU-tanh, GELU) take the identity rule, ``g(x) dx``;
-- **elementwise gates**, a vector of gates on a vector of features, take the half rule: SwiGLU's,
-  DeltaNet's ``norm(o) · silu(z)``, gated attention's ``o · σ(gate)`` (σ's true derivative);
-- **scalar weights** that decide how much of a value or a module passes keep their true
-  derivative: softmax attention's, DeltaNet's ``A`` (through q, k, β and the decay), a router's
-  weights over its chosen experts, a shared expert's sigmoid gate (a router for one expert); so do
-  q/k norms, a value norm and DeltaNet's L2 norms.
+- **elementwise feature products**, two feature-like factors multiplied elementwise, take the
+  half rule: SwiGLU's ``act(g) · up`` and DeltaNet's ``norm(o) · silu(z)``;
+- **scalar/sigmoid gates and mixing weights** keep their true derivative: softmax attention's,
+  gated attention's ``o · σ(gate)`` (true product rule and σ's true derivative), DeltaNet's ``A``
+  (through q, k, β and the decay), a router's weights over its chosen experts, a shared expert's
+  sigmoid gate (a router for one expert); so do per-head/score norms: q/k norms, a value norm,
+  DeltaNet's L2 norms and DeltaNet's per-head output norm.
 - **the scores' input norm:** the LN rule holds a norm's scale so that what reads it linearly decomposes the
-  forward pass (``f(x) = A x``); softmax attention's scores, which keep their true derivative, read the queries and
-  keys, and a held scale makes them quadratic in the residual where the model's are scale-free. Their true
-  derivative then answers to a rescaling the model ignores (its radial part), and through deep stacks that compounds
-  (Pythia-1.4B's R-lens gained 400× on one direction over the true Jacobian, its write reads all alike). So the
-  queries and keys read the input norm's true derivative, ``a (I − x̂x̂ᵀ/d)``, while the values keep the LN rule.
-  With q/k norms (Qwen3, Gemma 4, Qwen3.5) the scores are already scale-free, their norms' true derivative removes the
-  same radial part, and nothing changes; it applies where they are absent (GPT-NeoX): ``Attention.rx``.
+  forward pass (``f(x) = A x``); un-normed mixing controls that keep their true derivative — softmax attention's
+  queries and keys without q/k norms (GPT-NeoX), and DeltaNet's ``a_proj``/``b_proj`` (decay and write strength) —
+  would otherwise answer to a radial rescaling the model ignores, which in Pythia-1.4B compounded 400× through the
+  stack. So those controls read the input norm's true derivative, ``a (I − x̂x̂ᵀ/d)``, while the values and feature
+  paths keep the LN rule (``Attention.rx``, ``DeltaNet.rx``). With q/k norms (Qwen3, Gemma 4, Qwen3.5) the scores
+  are already scale-free, their norms' true derivative removes the same radial part, and nothing changes there.
 
 Mixers:
 
@@ -200,9 +200,13 @@ class DeltaNet(NamedTuple):
     kh: torch.Tensor
     db: torch.Tensor  # [N, Hv]: σ'(b), dβ/db
     dga: torch.Tensor  # [N, Hv]: dg/da
-    zo: torch.Tensor  # [N, Hv, dv]: ½ · the output norm's scaling (LN rule) · silu(z): o's way to y
+    oh: torch.Tensor  # [N, Hv, dv]: o · r (unit-rms output before the output norm's scale), for o_norm's true derivative
+    zo: torch.Tensor  # [N, Hv, dv]: ½ · r · w_norm · silu(z): o's way to y (after o_norm's projection)
     zg: torch.Tensor  # [N, Hv, dv]: ½ · norm(o) · σ(z): z's way (half rule; identity rule for silu)
     s0: int
+    rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input (the scores' norm for a and b)
+    bu: torch.Tensor | None = None  # [N, Hv]: w_b (a x̂ r), the radial part subtracted from w_b x_n
+    au: torch.Tensor | None = None  # [N, Hv]: w_a (a x̂ r), the radial part subtracted from w_a x_n
 
 
 class MoE(NamedTuple):
@@ -529,7 +533,8 @@ def _delta_primal(la, x, S):
     L = torch.eye(T, device=x.device) + beta[..., None] * Cm
     u = torch.linalg.solve_triangular(L, beta[..., None] * vh, upper=False, unitriangular=True)
     o = W @ u  # [Hv, T, dv]
-    on, ao = _gated_norm(w.norm, o.transpose(0, 1))
+    o_t = o.transpose(0, 1)
+    on, ao = _gated_norm(w.norm, o_t)
     y = (on * F.silu(z)).reshape(T, -1).to(dt)
     out = F.linear(y, w.out)
     tp = -(-T // CHUNK) * CHUNK
@@ -542,9 +547,21 @@ def _delta_primal(la, x, S):
               q=pad(qh), k=pad(kh), u=pad(u), vmc=pad(vh - Cm @ u), beta=bp, gc=gp,
               **_chunks(gp, pad(qh), pad(kh), pad(u), bp),
               db=(w.beta * sb * (1 - sb))[S:], dga=-la.A_log.float().exp() * torch.sigmoid(a + la.dt_bias.float())[S:],
+              oh=(o_t[S:] * ao[S:]).contiguous(),
               zo=(HALF_RULE_BETA * ao[S:] * w.norm.weight.float() * F.silu(z[S:])).contiguous(),
               zg=(HALF_RULE_BETA * on[S:] * torch.sigmoid(z[S:])).contiguous(), s0=S)
     return out, m
+
+
+def _delta_scores_norm(m: DeltaNet, norm, h: torch.Tensor, r: torch.Tensor, S: int) -> DeltaNet:
+    """The scores' input norm for DeltaNet's un-normed mixing controls (``w_a``, ``w_b``): as ``_scores_norm``,
+    their tangents lose ``W u (x · dx / d)`` with ``u = a x r²``."""
+    w = norm_weight(norm)
+    x = h[S:].float()
+    if is_centred(norm):
+        x = x - x.mean(-1, keepdim=True)
+    u = (1 if w is None else w.float()) * x * r[S:].float().pow(3)
+    return m._replace(rx=x, bu=F.linear(u, m.w_b.float()), au=F.linear(u, m.w_a.float()))
 
 
 class DeltaPattern(NamedTuple):
@@ -859,6 +876,8 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
             if exact:
                 raise ValueError("true derivatives are not written out for DeltaNet")
             a, mix = _delta_primal(layer.linear_attn, x.to(dt), S)
+            if n1 is not None:
+                mix = _delta_scores_norm(mix, n1, h, r1, S)
         else:
             at = attention(layer)
             key = types[i] if by_type else None
@@ -1067,8 +1086,8 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
     do = (torch.bmm(dp.reshape(hk, b * gn, tp), m.vc).view(hk, b, gn, hd)
           + torch.bmm(m.p[..., keys], dv_t).view(hk, gn, b, hd).transpose(1, 2))
     do = do.view(hk, b, g, N, hd).permute(1, 3, 0, 2, 4).reshape(b, N, -1)
-    if m.sg is not None:  # the output gate, half rule
-        do = HALF_RULE_BETA * (do.float() * m.sg + m.o * m.dsg * dgate)
+    if m.sg is not None:  # the output gate, true product rule
+        do = do.float() * m.sg + m.o * m.dsg * dgate
     return _lin(do.to(dt), m.wo, w8("wo"), seed).float()
 
 
@@ -1083,8 +1102,8 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     gy = _lin(G.to(dt), m.wo.T, w8("wo_t"), seed)  # [b, N, Hq·hd]
     if m.sg is not None:
         gy = gy.float()
-        ggate = HALF_RULE_BETA * gy * m.o * m.dsg
-        gy = HALF_RULE_BETA * gy * m.sg
+        ggate = gy * m.o * m.dsg
+        gy = gy * m.sg
     go = gy.to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
     keys = slice(m.s0, m.s0 + N)
     tp = m.kr.shape[1]
@@ -1226,9 +1245,13 @@ def _delta_core_vjp(m: DeltaNet, go: torch.Tensor):
 
 
 def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
-    """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32. With ``fp8_w``
-    (``quantize_mix_fp8``), the input, gate and output projections run as stochastic-rounded FP8 products."""
+    """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32. Where ``a`` and ``b``
+    read the input norm's true derivative (``m.rx``), ``xn`` carries one more channel, ``x · dx / d`` (``mix_jvp``).
+    With ``fp8_w`` (``quantize_mix_fp8``), the input, gate and output projections run as stochastic-rounded FP8 products."""
     dt = m.w_qkv.dtype
+    c = None
+    if m.rx is not None:
+        xn, c = xn[..., :-1], xn[..., -1:].float()  # [b, N, 1]
     b, N, _ = xn.shape
     hv, dv = m.u.shape[0], m.u.shape[-1]
     hk, dk = m.q0.shape[1:]
@@ -1245,15 +1268,21 @@ def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
         dq0, dk0, dvv = dc.split([hk * dk, hk * dk, hv * dv], -1)
         dq = _l2_jvp(dq0.view(b, N, hk, dk), m.q0, m.rq0) * dk ** -0.5
         dkk = _l2_jvp(dk0.view(b, N, hk, dk), m.k0, m.rk0)
-    db = m.db * F.linear(xn, m.w_b).float()  # [b, N, Hv]
-    dg = (m.dga * F.linear(xn, m.w_a).float()).cumsum(1)
+    lb = F.linear(xn, m.w_b).float()
+    la = F.linear(xn, m.w_a).float()
+    if c is not None:
+        lb, la = lb - c * m.bu, la - c * m.au
+    db = m.db * lb  # [b, N, Hv]
+    dg = (m.dga * la).cumsum(1)
     do = (kernels.delta_jvp if cuda else _delta_core_jvp)(m, dq, dkk, dvv.view(b, N, hv, dv), db, dg)
+    do = do - (m.oh * do).mean(-1, keepdim=True) * m.oh  # o_norm's true derivative
     dy = do * m.zo + z.view(b, N, hv, dv) * m.zg  # the output norm and gate
     return _lin(dy.reshape(b, N, -1).to(dt), m.w_out, None if fp8_w is None else fp8_w["w_out"], seed).float()
 
 
 def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
-    """Cotangents at the mixer's output to cotangents at its (normed) input (FP8 products as ``_delta_jvp``'s)."""
+    """Cotangents at the mixer's output to cotangents at its (normed) input (FP8 products as ``_delta_jvp``'s);
+    where ``m.rx``, one more channel: the cotangent of ``x · dx / d`` (``mix_vjp`` turns it into the input's)."""
     dt = m.w_qkv.dtype
     b, N, _ = G.shape
     hv, dv = m.u.shape[0], m.u.shape[-1]
@@ -1261,17 +1290,23 @@ def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     w8 = (lambda name: None if fp8_w is None else fp8_w[name])
     gy = _lin(G.to(dt), m.w_out.T, w8("w_out_t"), seed).view(b, N, hv, dv)
     gx = _lin((gy * m.zg).reshape(b, N, -1).to(dt), m.w_z.T, w8("w_z_t"), seed).float()
+    go = gy * m.zo
+    go = go - (m.oh * go).mean(-1, keepdim=True) * m.oh  # o_norm's true derivative
     cuda = kernels is not None and G.is_cuda and kernels.supports(dk, dv)
-    gdq, gdk, gdv, gbeta, gdgc = (kernels.delta_vjp if cuda else _delta_core_vjp)(m, gy * m.zo)
+    gdq, gdk, gdv, gbeta, gdgc = (kernels.delta_vjp if cuda else _delta_core_vjp)(m, go)
     gdg = gdgc.flip(1).cumsum(1).flip(1)
-    gx = gx + ((gbeta * m.db).to(dt) @ m.w_b + (gdg * m.dga).to(dt) @ m.w_a).float()
+    gb, ga = gbeta * m.db, gdg * m.dga
+    gx = gx + (gb.to(dt) @ m.w_b + ga.to(dt) @ m.w_a).float()
+    e = None if m.rx is None else -((gb * m.bu).sum(-1) + (ga * m.au).sum(-1))[..., None]  # [b, N, 1]
     if cuda:  # the L2 norms and the convolution in one kernel
-        return gx + _lin(kernels.delta_conv_out(m, gdq, gdk, gdv, dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
+        gx = gx + _lin(kernels.delta_conv_out(m, gdq, gdk, gdv, dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
+        return gx if e is None else torch.cat((gx, e), -1)
     unheads = lambda x: x.unflatten(2, (hk, hv // hk)).sum(3)  # value heads → their key head
     gq0 = _l2_jvp(unheads(gdq) * dk ** -0.5, m.q0, m.rq0).reshape(b, N, -1)
     gk0 = _l2_jvp(unheads(gdk), m.k0, m.rk0).reshape(b, N, -1)
     gc = torch.cat((gq0, gk0, gdv.reshape(b, N, -1)), -1) * m.sc
-    return gx + _lin(_conv_t(gc, m.wc).to(dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
+    gx = gx + _lin(_conv_t(gc, m.wc).to(dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
+    return gx if e is None else torch.cat((gx, e), -1)
 
 
 # --------------------------------------------------------------------------------- the MLPs
@@ -1530,7 +1565,7 @@ def mix_jvp(m: Layer, X: torch.Tensor, fp8_w: dict | None = None, seed: torch.Te
     dt = _dtype(m)
     rescale = dt == torch.float16
     xn = _nj(m.n1, X)
-    if isinstance(m.mix, Attention) and m.mix.rx is not None:  # x · dx / d for the scores' input norm, x centred
+    if m.mix.rx is not None:  # x · dx / d for the scores' input norm, x centred
         xn = torch.cat((xn, (m.mix.rx * X).mean(-1, keepdim=True)), -1)
     a = _scaled(lambda x: _attn_jvp(m.mix, x, fp8_w, seed) if isinstance(m.mix, Attention)
                 else _delta_jvp(m.mix, x, fp8_w, seed), xn, dt, rescale=rescale)
@@ -1541,9 +1576,8 @@ def mix_vjp(m: Layer, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Te
     """Pull cotangents ``G`` (``[b, N, d]``, fp32) back through a layer's mixer (``post1``, mixer, ``n1``)."""
     rescale = _dtype(m) == torch.float16
     g = G if m.post1 is None else _nt(m.post1, G)
-    if not isinstance(m.mix, Attention):
-        return _nt(m.n1, _scaled(lambda x: _delta_vjp(m.mix, x, fp8_w, seed), g, rescale=rescale))
-    gx = _scaled(lambda x: _attn_vjp(m.mix, x, fp8_w, seed), g, rescale=rescale)
+    gx = _scaled(lambda x: (_attn_vjp if isinstance(m.mix, Attention) else _delta_vjp)(m.mix, x, fp8_w, seed),
+                 g, rescale=rescale)
     if m.mix.rx is None:
         return _nt(m.n1, gx)
     return _nt(m.n1, gx[..., :-1]) + gx[..., -1:] * m.mix.rx / m.mix.rx.shape[-1]

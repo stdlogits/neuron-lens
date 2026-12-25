@@ -99,11 +99,13 @@ outputs. A read anywhere else extrapolates, and the catalog ships none.
   an even and an odd half.
 - **Summed over offsets,** as in the J-lens: a read mixes "this token" with "an earlier token". The
   far offsets are noisy but may hold interesting behaviour, and the sum keeps them at no extra cost.
-- **RelP's rules** (Rezaei Jafari et al. 2025) instead of the true derivative: decoder RMSNorms hold
+- **RelP's rules** (Rezaei Jafari et al. 2025) instead of the true derivative: decoder residual RMSNorms hold
   their `rsqrt` constant (LN rule), `silu(g)` is linearized as `sigmoid(g)·dg` (identity rule), and
-  `silu(g)·up` passes half of each factor's change (half rule, β = 0.5). Attention, the q/k norms and
-  RoPE keep their true derivative; where attention has no q/k norms (Pythia), its queries and keys read their input
-  norm's true derivative (below). RelP matched or beat the true derivative wherever they were
+  elementwise feature products (`silu(g)·up`, DeltaNet's `norm(o)·silu(z)`) pass half of each factor's change (half
+  rule, β = 0.5). Attention, gated attention's `o·σ(gate)`, per-head/score norms (q/k norms, Gemma 4's value norm,
+  DeltaNet's L2 norms and per-head output norm) and RoPE keep their true derivative; un-normed mixing controls
+  (attention queries/keys without q/k norms in Pythia, and DeltaNet's `a_proj`/`b_proj`) read their input norm's true
+  derivative (below). RelP matched or beat the true derivative wherever they were
   compared: the R-lens leads the J-lens at predicting steering from L4 to L23 (the J-lens leads at L0,
   they tie at L1-L3; §3), and on the input side RelP halves the S-lens's noise and fits footprints
   better from L1 (§1, §7).
@@ -642,22 +644,20 @@ been run on a full model yet.
   kernel, and the kernels against the torch passes. The width-4 causal convolution is linear and
   exact.
 - **Rules, by operation.** RelP's rules are applied to every operation of their kind, wherever it
-  sits: norms take the LN rule (the residual norms and DeltaNet's per-head output norm);
-  activations of the form `x · g(x)` the identity rule (SiLU in the experts, after the convolution
-  and in DeltaNet's `silu(z)`). Gates split by shape. Elementwise gates, a vector of gates on a
-  vector of features, take the half rule: SwiGLU's, DeltaNet's `norm(o) · silu(z)` and the attention
-  output's `o · σ(gate)` (with σ's true derivative), the same output-gating role in both mixers.
-  Scalar weights that decide how much of a value or a module passes keep their true derivative, as
-  softmax attention's do in every lens here: DeltaNet's `A` (through q, k, β and the decay), the
-  router's weights over its chosen experts, and the shared expert's gate `σ(s)`, a router for one
-  expert. q/k norms and DeltaNet's L2 norms keep theirs. Holding `A` and the router (as MambaLRP
-  holds Mamba's input-dependent parameters) was weighed and set aside, so that DeltaNet and softmax
-  layers are read alike and the lens keeps the routing paths the model uses. Under conservation (LRP's principle, behind the half rule) the half rule is exact for
-  `norm(o) · silu(z)`, whose factors are both linear under the LN and identity rules, as SwiGLU's
-  are; the sigmoid of the attention output gate is not, so there the rule extends by analogy. A true
-  sigmoid derivative adds `g(1 − σ(g))` times the output's relevance: nothing for an open gate,
-  about −5 times it at `g = −5`, which is why the elementwise gates, sparse in gated attention, keep
-  the half rule.
+  sits: residual-stream norms take the LN rule; activations of the form `x · g(x)` take the identity
+  rule (SiLU in the experts, after the convolution and in DeltaNet's `silu(z)`). Elementwise products
+  of two feature-like factors take the half rule (`β = 0.5`): SwiGLU's `act(g) · up` and DeltaNet's
+  `norm(o) · silu(z)`. Scalar/sigmoid gates and mixing weights keep their true derivative: softmax
+  attention's weights, gated attention's `o · σ(gate)` (true product rule, avoiding `0.5^L` cross-layer
+  attenuation on a `(0, 1)` gate, matching the shared expert's gate), DeltaNet's `A` (through q, k, β
+  and the decay), the router's weights over its chosen experts, and the shared expert's gate `σ(s)`.
+  Per-head/score norms keep their true derivative too: q/k norms, Gemma 4's value norm, DeltaNet's L2
+  norms and DeltaNet's per-head output norm (`o_norm`, which removes radial scale inside each head as
+  q/k/v norms do). Un-normed mixing controls (`a_proj`/`b_proj` in DeltaNet, like Pythia's un-normed
+  queries and keys) read the input norm's true derivative (`_scores_norm`) so radial residual
+  perturbations cannot leak into `α`/`β`. Holding `A` and the router (as MambaLRP holds Mamba's
+  input-dependent parameters) was weighed and set aside, so that DeltaNet and softmax layers are read
+  alike and the lens keeps the routing paths the model uses.
 - **Against the published R-lens** (Blank, Bhatia and Nanda; its rules are in the J++ code's
   `lrp.py`, preset `r+moe`, for Qwen3.6-35B-A3B, the same architecture). Its estimator reads the
   penultimate layer from 25 Pile prompts, skipping 4 positions, with an `out` target only; ours
@@ -668,17 +668,16 @@ been run on a full model yet.
   | operation | published R-lens | here |
   |---|---|---|
   | residual norms; SwiGLU in routed and shared experts | LN; identity and half | the same |
-  | softmax attention, q/k norms; DeltaNet's `A` | true derivative | the same |
+  | softmax attention, q/k norms, gated attention `o · σ(gate)`; DeltaNet's `A` and `o_norm` | true derivative | the same |
+  | DeltaNet's `a_proj`/`b_proj` input norm | LN rule | true derivative (`_scores_norm`) |
   | DeltaNet's convolution SiLU | true derivative | identity rule |
-  | DeltaNet's output norm | true derivative | LN rule |
   | DeltaNet's `norm(o) · silu(z)` | true derivative | identity and half rules |
-  | attention output gate `o · σ(gate)` | true derivative | half rule |
   | router weights over the chosen experts | held | true derivative |
   | shared expert's gate | held, and its branch's backward pass ×4 (swept) | true derivative |
 
-  The first three new rows apply RelP's own rules to operations its module scope left out; the
-  last three are choices made here (the attention gate under the elementwise-gate rule, as
-  DeltaNet's; the router and the shared gate read as attention's weights are; no swept scale).
+  The DeltaNet SiLU and `norm(o) · silu(z)` rows apply RelP's own rules to operations the published
+  module scope left out; the `_scores_norm`, router and shared-gate rows keep the mixing and routing
+  paths active without radial leakage or swept scales.
 - **Precedent.** AttnLRP keeps the router's path with a half rule, which its Mixtral test found more
   faithful than constant routing; MambaLRP holds Mamba's input-dependent parameters and puts the
   half rule on its output gate, which it found more faithful than holding the gate. None of the
