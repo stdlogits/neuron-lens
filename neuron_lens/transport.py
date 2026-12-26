@@ -51,8 +51,7 @@ DIM_BATCH = 256
 class Accumulator:
     """Position-weighted sums of per-document estimates, ``[layer, d_out, d_in]`` per target, in
     two halves (even and odd documents). The fit format is ``{"meta", "state", "next_doc"}`` with
-    ``state = {"sums": {(target, half): tensor}, "n_docs": [even, odd], "weights": [even, odd]}``
-    (older fits without ``weights`` default to ``n_docs``, equal weight per document)."""
+    ``state = {"sums": {(target, half): tensor}, "n_docs": [even, odd], "weights": [even, odd]}``."""
 
     def __init__(self, layers: dict[str, int], d: int, device="cpu", d_in: int | None = None):
         """``d_in``: the S-lens's source width when it is seeded in a subspace (``basis``)."""
@@ -60,7 +59,6 @@ class Accumulator:
                      for t, n in layers.items() for h in (0, 1)}
         self.n_docs = [0, 0]
         self.weights = [0.0, 0.0]
-        self.weighted = True
 
     def mean(self, target: str, half: int | None = None) -> torch.Tensor:
         halves = (0, 1) if half is None else (half,)
@@ -78,24 +76,20 @@ class Accumulator:
                 for l in range(a.shape[0])]
 
     def merge(self, other: "Accumulator") -> None:
-        if self.weighted != other.weighted:
-            raise ValueError("cannot merge position-weighted and legacy document-weighted accumulators")
         for key, tensor in other.sums.items():
             self.sums[key] += tensor.to(self.sums[key].device)
         self.n_docs = [a + b for a, b in zip(self.n_docs, other.n_docs)]
         self.weights = [a + b for a, b in zip(self.weights, other.weights)]
 
     def state(self) -> dict:
-        s = {"sums": self.sums, "n_docs": list(self.n_docs)}
-        return s | {"weights": list(self.weights)} if self.weighted else s
+        return {"sums": self.sums, "n_docs": list(self.n_docs), "weights": list(self.weights)}
 
     @classmethod
     def from_state(cls, state: dict, device=None) -> "Accumulator":
         acc = cls.__new__(cls)
         acc.sums = {k: v if device is None else v.to(device) for k, v in state["sums"].items()}
         acc.n_docs = list(state["n_docs"])
-        acc.weighted = "weights" in state
-        acc.weights = [float(w) for w in state.get("weights", acc.n_docs)]
+        acc.weights = [float(w) for w in state["weights"]]
         return acc
 
 

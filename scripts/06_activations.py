@@ -255,9 +255,7 @@ class Collector:
         return {"total": self.total, "top": {k: v.cpu() for k, v in self.top.items()}, "extra": self.extra}
 
     def load(self, state: dict) -> None:
-        for k, v in state["total"].items():
-            if k in self.total:
-                self.total[k] = v
+        self.total = state["total"]
         self.top = {k: v.to(self.dev) for k, v in state["top"].items()}
         self.extra = state["extra"]
 

@@ -6,7 +6,7 @@ from neuron_lens import firings, kq_neurons, qk_neurons, readout, stats
 from neuron_lens.transport import Accumulator
 
 
-def test_accumulator_weighted_vs_legacy_merge():
+def test_accumulator_weighted_merge_roundtrip():
     a = Accumulator({"mid": 2}, 4)
     b = Accumulator({"mid": 2}, 4)
     x = torch.ones(2, 4, 4)
@@ -16,19 +16,12 @@ def test_accumulator_weighted_vs_legacy_merge():
     b.sums[("mid", 1)] += 30.0 * (2 * x)
     b.n_docs[1] += 1
     b.weights[1] += 30.0
-    assert a.weighted and "weights" in a.state()
+    assert "weights" in a.state()
 
     merged = Accumulator.from_state(a.state())
     merged.merge(b)
-    assert merged.weighted and merged.weights == [10.0, 30.0]
+    assert merged.weights == [10.0, 30.0]
     assert torch.allclose(merged.mean("mid"), torch.full((2, 4, 4), 1.75))
-
-    legacy = Accumulator.from_state({"sums": a.sums, "n_docs": a.n_docs})
-    assert not legacy.weighted and "weights" not in legacy.state()
-    with pytest.raises(ValueError, match="legacy"):
-        legacy.merge(b)
-    with pytest.raises(ValueError, match="legacy"):
-        a.merge(legacy)
 
 
 def test_readout_linear_and_softcap_ignore_dead_and_nan_columns():

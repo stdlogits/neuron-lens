@@ -672,7 +672,7 @@ def heads(dev) -> None:
         del Kv
         Qv = torch.einsum("hij,vhj->vhi", Aq, query(Xu).view(V, Hl, kd))
         q_mean = (st["q"][layer, :Hl, :kd] / n_q).float().to(dev)
-        if g.deltanet and "qk_sign" in st:
+        if g.deltanet:
             q_mean = q_mean * torch.where(st["qk_sign"][layer, :Hl].to(dev) < 0, -1.0, 1.0)[:, None]
         a = torch.einsum("vhi,hi->vh", Kr, q_mean)
         z["qk_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()

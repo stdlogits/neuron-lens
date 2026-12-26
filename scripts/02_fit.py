@@ -209,15 +209,10 @@ def fit(args, model, tok, device: str, dtype) -> None:
     if path.exists():
         saved = torch.load(path, weights_only=False, map_location="cpu")
         loose = ("docs", "rows_sha256", "dim_batch")  # dim_batch changes speed, not the estimate
-        older = {"modality": "text", "basis": None, "rules": "relp",
-                 "revision": "main", "source": 0, "seq_lens": None}  # fits saved before these fields
-        same = all(saved["meta"].get(k, older.get(k)) == v for k, v in meta.items() if k not in loose)
-        if not same:
+        if any(saved["meta"].get(k) != v for k, v in meta.items() if k not in loose):
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
         kind = metric.Sums if args.lens == "cov" else Accumulator
         acc, next_doc = kind.from_state(saved["state"], acc_device), saved["next_doc"]
-        if args.lens != "cov" and not acc.weighted and next_doc < len(rows):
-            raise SystemExit(f"{path} is a legacy unweighted fit; delete or move it before fitting more docs")
     elif args.lens == "cov":
         acc, next_doc = metric.Sums(n, d, device=acc_device), 0
     else:
@@ -271,7 +266,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lens", choices=("R", "S", "cov", "scale"), required=True)
+    ap.add_argument("--lens", choices=("R", "S", "cov"), required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--revision", default="main", help="the model repo's branch or commit: a training checkpoint")
     ap.add_argument("--layers", type=int, default=None,
@@ -308,8 +303,6 @@ def main() -> None:
         raise SystemExit("--offload is for text fits")
     if args.source and (args.lens != "S" or args.modality != "text"):
         raise SystemExit("--source moves a text S-lens's seed")
-    if args.lens == "scale":
-        args.lens = "cov"
     if args.lens == "cov" and args.modality != "text":
         raise SystemExit("the covariance is the text lenses': a pole's read direction is one for every modality")
     from neuron_lens.arch import lens_corpus

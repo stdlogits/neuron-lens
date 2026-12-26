@@ -62,7 +62,7 @@ LABELLER = {"daughter": "Gemini 4 Neon"}
 def labeller(fam: str) -> str:
     return LABELLER.get(fam, "Claude Haiku 5.5")
 DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
-PARTS = ("lenses", "r", "s", "cov", "scale", "kq", "ov", "catalog")
+PARTS = ("lenses", "r", "s", "cov", "kq", "ov", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
 FIGURES = ROOT / "docs" / "figures"
@@ -538,15 +538,9 @@ def lens_files_table(fam: str, f: dict) -> str:
             "| `<folder>/r-lens/mid.pt` | R, `J[L]` | layer `L`'s MLP input → the penultimate layer's output; `J[n − 1]` is the "
             "identity (the last block's MLP input, which the logit lens reads) |",
             "| `<folder>/s-lens/mid.pt` | S, `K[L]` | token embeddings → layer `L`'s MLP input |",
-            "| `<folder>/s-lens/out.pt` | S, `K[L]` | token embeddings → layer `L`'s output |"]
-    has_cov = any(x.get("scale", {}).get("cov") for x in f.values())
-    has_diag = any(x.get("scale") and not x["scale"].get("cov") for x in f.values())
-    if has_cov:
-        rows.append("| `<folder>/cov.pt` | the residual's full covariance, `in`, `mid` | `Cov(x / rms)` at every norm's "
-                    "input: `in[L]` layer `L`'s input (`in[n]` the final norm's), `mid[L]` its MLP input, `[d, d]` each |")
-    if has_diag or not has_cov:
-        rows.append("| `<folder>/scale.pt` | the residual's scale, `in`, `mid` | σ per coordinate at every norm's input: `in[L]` layer "
-                    "`L`'s input (`in[n]` the final norm's), `mid[L]` its MLP input, `[d]` each |")
+            "| `<folder>/s-lens/out.pt` | S, `K[L]` | token embeddings → layer `L`'s output |",
+            "| `<folder>/cov.pt` | the residual's full covariance, `in`, `mid` | `Cov(x / rms)` at every norm's "
+            "input: `in[L]` layer `L`'s input (`in[n]` the final norm's), `mid[L]` its MLP input, `[d, d]` each |"]
     if any((FITS / f"kq_basis_{arch.stem(m)}.pt").exists() or config_rows(x, "k-neurons-reads") for m, x in f.items()):
         rows.append("| `<folder>/kq-basis.pt` | synthetic K and Q ICA bases | per-head whitening and `logcosh` FastICA "
                     "bases (`k`, `q`) fitted on key and query activations (block-diagonal across shifted/unshifted "
@@ -893,7 +887,7 @@ inputs and attention outputs.
 what a unit applies to the residual). The raw basis carries a unit per coordinate (Gemma 4's coordinate scales span
 80-1,600×, Qwen3-8B's 3-6×), so a covector fed to the R-lens as it is lands on the few coordinates where the residual
 barely moves (§29). The catalog reads a read row `c` through the R-lens as `v = (S # Q⁻¹) c`: the lens's polar factor in
-the residual's metric, with {("`S = D_|γ|⁻¹ (D_|γ| Σ D_|γ|)^½ D_|γ|⁻¹` from `cov.pt` (Σ the residual's full covariance where the norm with weight `γ` reads it; reducing to `diag(σ / |γ|)` for legacy `scale.pt`)" if any(v.get("scale", {}).get("cov") for v in f.values()) else "`S = diag(σ / |γ|)` from `scale.pt` (σ the residual's scale where the norm with weight `γ` reads it)")}, `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄` the kept tokens' centred unembedding rows times the final
+the residual's metric, with `S = D_|γ|⁻¹ (D_|γ| Σ D_|γ|)^½ D_|γ|⁻¹` from `cov.pt` (Σ the residual's full covariance where the norm with weight `γ` reads it), `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄` the kept tokens' centred unembedding rows times the final
 norm's weight) and `#` the matrix geometric mean. Cosines between a write and a read row, and the catalog's edges, use
 `S` alone (`v = S c`). A vector set against the S-lens's token footprints meets them through the lens's polar factor:
 with `K = (K Kᵀ)^½ U`, the read is `w · U ē`, which asks which input token would put the vector there (§29).
@@ -944,7 +938,8 @@ r = torch.load(hf_hub_download("{lrepo}", "{x['dir']}/r-lens/lens.pt"), weights_
 J = r["J"][{mid}]           # [{x['d_model']}, {x['d_model']}]: layer {mid}'s output -> the penultimate layer's output
 s = torch.load(hf_hub_download("{lrepo}", "{x['dir']}/s-lens/mid.pt"), weights_only=True)
 K = s["K"][{mid}]           # token embeddings -> layer {mid}'s MLP input
-{('cov = torch.load(hf_hub_download("' + lrepo + '", "' + x['dir'] + '/cov.pt"), weights_only=True)\nSigma = cov["mid"][' + str(mid) + ']  # [d, d]: the residual\'s covariance at layer ' + str(mid) + '\'s MLP input') if x.get("scale", {}).get("cov") else ('scale = torch.load(hf_hub_download("' + lrepo + '", "' + x['dir'] + '/scale.pt"), weights_only=True)\nsigma = scale["mid"][' + str(mid) + ']  # the residual\'s scale at layer ' + str(mid) + '\'s MLP input')}{media_load}
+cov = torch.load(hf_hub_download("{lrepo}", "{x['dir']}/cov.pt"), weights_only=True)
+Sigma = cov["mid"][{mid}]  # [d, d]: the residual's covariance at layer {mid}'s MLP input{media_load}
 ```
 
 ## Notes

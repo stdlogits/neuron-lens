@@ -221,12 +221,8 @@ def load_stats(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Ten
     p = SUMMARY / f"edges_{STEM}.json"
     if p.exists():
         d = json.loads(p.read_text())
-        if all(k in d for k in ("rms", "rms_in", "mlp_scale", "scalars")):
-            has_post1 = any(anatomy.layer_parts(MODEL, l).post1 is not None for l in range(len(d["rms"])))
-            if "attn_scale" in d or not has_post1:
-                ascale = d.get("attn_scale", [1.0] * len(d["rms"]))
-                return (*tuple(torch.tensor(d[k], dtype=torch.float32) for k in ("rms", "rms_in", "mlp_scale", "scalars")),
-                        torch.tensor(ascale, dtype=torch.float32))
+        if all(k in d for k in ("rms", "rms_in", "mlp_scale", "scalars", "attn_scale")):
+            return tuple(torch.tensor(d[k], dtype=torch.float32) for k in ("rms", "rms_in", "mlp_scale", "scalars", "attn_scale"))
     return residual_stats(dev)
 
 

@@ -113,8 +113,7 @@ def test_estimates_match_brute_force(moe):
 
 def test_position_weighted_accumulator_and_stratified_docs(tmp_path):
     """Variable-length documents weight by valid position count across both contracted and uncontracted sweeps,
-    ``from_state`` stays backward-compatible with equal-weighted states without ``weights``, and stratified
-    ``lens_docs`` is pair-balanced across halves and prefix-stable for resume."""
+    and stratified ``lens_docs`` is pair-balanced across halves and prefix-stable for resume."""
     import json
     from neuron_lens.corpus import lens_docs
 
@@ -136,12 +135,9 @@ def test_position_weighted_accumulator_and_stratified_docs(tmp_path):
             for t in targets:
                 want = (na * a.mean(t) + nb * b.mean(t)) / (na + nb)
                 assert torch.allclose(both.mean(t), want, atol=1e-5)
-            # Merge & legacy state without ``weights``
             merged = Accumulator.from_state(a.state())
             merged.merge(b)
             assert merged.weights == both.weights and torch.allclose(merged.mean("mid"), both.mean("mid"))
-            legacy = Accumulator.from_state({"sums": a.sums, "n_docs": a.n_docs})
-            assert legacy.weights == [1.0, 0.0]
 
     # Stratified bucket selection: pair-balanced halves, exact bucket lengths, pending reuse, prefix stability.
     p = tmp_path / "toy.jsonl"
