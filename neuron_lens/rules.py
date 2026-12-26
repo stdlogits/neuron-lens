@@ -14,7 +14,10 @@ operation, wherever the operation sits:
   ``φ = (1 + tanh(√(2/π)(g + 0.044715 g³)))/2`` for tanh-GELU (Gemma 4), ``φ = Φ``, the normal
   CDF, for GELU (GPT-NeoX's ungated MLP);
 - **half rule:** an elementwise product of two feature-like factors passes half of each factor's
-  change (β = 0.5): SwiGLU's ``act(g)·up`` and DeltaNet's ``norm(o)·silu(z)``.
+  change (β = 0.5): SwiGLU's ``act(g)·up``; DeltaNet's ``norm(o)·silu(z)`` takes β_o = 0.5 on
+  ``norm(o)`` (damping the recurrent-state Jacobian) and β_z = 1.0 on ``silu(z)`` (preserving Euler
+  degree-1 conservation, since ``norm(o)`` is degree 0 and ``silu(z)`` under the identity rule is
+  degree 1).
 
 Scalar/sigmoid gates and mixing weights keep their true derivative: softmax attention's weights,
 gated attention's ``o·σ(gate)`` (Qwen3.5's gate from ``q_proj``'s rows, Olmicro's from its own
@@ -25,11 +28,11 @@ per-head output norm.
 
 Un-normed mixing and routing controls read their input norm's true derivative: where softmax
 attention has no q/k norms (GPT-NeoX), the queries and keys read the input norm's own output, true
-derivative and all, and the values the LN rule's; likewise a DeltaNet's un-normed
-``a_proj``/``b_proj`` (decay and write strength) and a sparse MLP's router and shared-expert gate
-read their input norm's true derivative while the feature paths keep the LN rule
-(``_scores_norm``, ``neuron_lens.layers``' docstring has why). With q/k norms the two agree on
-queries and keys, so nothing extra is patched there.
+derivative and all, and the values the LN rule's; likewise gated attention's output gate, a
+DeltaNet's un-normed ``a_proj``/``b_proj`` (decay and write strength), and a sparse MLP's router
+and shared-expert gate read their input norm's true derivative while the feature paths keep the LN
+rule (``_scores_norm``, ``neuron_lens.layers``' docstring has why). With q/k norms the two agree on
+queries and keys, so nothing extra is patched for them.
 
 Each rule is written as ``value.detach() + (lin - lin.detach())``: the value is the module's
 own output, unchanged, while the derivative is that of ``lin``. Both forward-mode tangents
@@ -224,13 +227,16 @@ def _proj_scores(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_values=None, **kwargs):
-    """Gated attention with q/k norms, RoPE where the layer has it (Olmicro's has none), true product rule on its gate."""
+    """Gated attention with q/k norms, RoPE where the layer has it (Olmicro's has none), true product rule on its
+    gate, and the input norm's true derivative feeding the gate (``_scores_norm``)."""
     apply_rotary_pos_emb, eager_attention_forward = _hf(self, "apply_rotary_pos_emb"), _hf(self, "eager_attention_forward")
     shape = hidden_states.shape[:-1]
+    scores_in = self._scores_norm._scores_in if hasattr(self, "_scores_norm") else hidden_states
     if gate_in_q(self):
-        q, gate = torch.chunk(self.q_proj(hidden_states).view(*shape, -1, self.head_dim * 2), 2, dim=-1)
+        q = self.q_proj(hidden_states).view(*shape, -1, self.head_dim * 2)[..., :self.head_dim]
+        gate = self.q_proj(scores_in).view(*shape, -1, self.head_dim * 2)[..., self.head_dim:]
     else:
-        q, gate = self.q_proj(hidden_states), gate_proj(self)(hidden_states)
+        q, gate = self.q_proj(hidden_states), gate_proj(self)(scores_in)
     heads = (*shape, -1, self.head_dim)
     normed = lambda norm, x: (norm(x.reshape(heads)) if norm.weight.numel() == self.head_dim  # noqa: E731
                               else norm(x.reshape(*shape, -1)).view(heads))  # per head, or over the whole projection
@@ -285,7 +291,9 @@ def _delta(self, hidden_states, cache_params=None, attention_mask=None, **kwargs
     o, _ = torch_chunk_gated_delta_rule(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
     o = o.float()
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon)
-    y = _half(w.norm.weight.float() * o * r, _silu_id(z.float()))
+    on = w.norm.weight.float() * o * r
+    sz = _silu_id(z.float())
+    y = (on * sz).detach() + HALF_RULE_BETA * (on - on.detach()) * sz.detach() + on.detach() * (sz - sz.detach())
     return F.linear(y.reshape(B, T, -1).to(hidden_states.dtype), w.out)
 
 
@@ -330,7 +338,13 @@ def relp_rules(model):
                 layer.linear_attn._scores_norm = n1
             patched.append((layer.linear_attn, _delta))
         elif is_gated(attention(layer)):
-            patched.append((layer.self_attn, _gated_attn))
+            at = attention(layer)
+            p = anatomy.parts(layer)
+            n1 = None if p.n1 is None else anatomy.module(layer, p.n1)
+            if n1 is not None:
+                patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm)]
+                at._scores_norm = n1
+            patched.append((at, _gated_attn))
         elif getattr(attention(layer), "q_norm", None) is None:  # the scores' input norm
             at, n1 = attention(layer), layer.input_layernorm
             patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm)]

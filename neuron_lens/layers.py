@@ -26,7 +26,10 @@ the tests' reference):
   linear and stays); ``rules="true"`` keeps their true derivative, and the dense MLP's (media fits);
 - **activations** ``x · g(x)`` (SiLU, GELU-tanh, GELU) take the identity rule, ``g(x) dx``;
 - **elementwise feature products**, two feature-like factors multiplied elementwise, take the
-  half rule: SwiGLU's ``act(g) · up`` and DeltaNet's ``norm(o) · silu(z)``;
+  half rule: SwiGLU's ``act(g) · up`` (β = 0.5 on both); DeltaNet's ``norm(o) · silu(z)`` takes
+  β_o = 0.5 on ``norm(o)`` (damping the recurrent-state Jacobian) and β_z = 1.0 on ``silu(z)``
+  (exact Euler degree-1 conservation, since ``norm(o)`` is degree 0 and ``silu(z)`` under the
+  identity rule is degree 1);
 - **scalar/sigmoid gates and mixing weights** keep their true derivative: softmax attention's,
   gated attention's ``o · σ(gate)`` (true product rule and σ's true derivative), DeltaNet's ``A``
   (through q, k, β and the decay), a router's weights over its chosen experts, a shared expert's
@@ -34,12 +37,13 @@ the tests' reference):
   DeltaNet's L2 norms and DeltaNet's per-head output norm.
 - **the scores' input norm:** the LN rule holds a norm's scale so that what reads it linearly decomposes the
   forward pass (``f(x) = A x``); un-normed mixing and routing controls that keep their true derivative — softmax
-  attention's queries and keys without q/k norms (GPT-NeoX), DeltaNet's ``a_proj``/``b_proj`` (decay and write
-  strength), and a sparse MLP's router and shared-expert gate — would otherwise answer to a radial rescaling the model
-  ignores, which in Pythia-1.4B compounded 400× through the stack. So those controls read their input norm's true
-  derivative, ``a (I − x̂x̂ᵀ/d)``, while the values and feature paths keep the LN rule (``Attention.rx``,
-  ``DeltaNet.rx``, ``MoE.rx``). With q/k norms (Qwen3, Gemma 4, Qwen3.5) the scores are already scale-free, their
-  norms' true derivative removes the same radial part, and nothing changes there.
+  attention's queries and keys without q/k norms (GPT-NeoX), gated attention's output gate (Qwen3.5, Olmicro),
+  DeltaNet's ``a_proj``/``b_proj`` (decay and write strength), and a sparse MLP's router and shared-expert gate —
+  would otherwise answer to a radial rescaling the model ignores, which in Pythia-1.4B compounded 400× through the
+  stack. So those controls read their input norm's true derivative, ``a (I − x̂x̂ᵀ/d)``, while the values and feature
+  paths keep the LN rule (``Attention.rx``, ``DeltaNet.rx``, ``MoE.rx``). With q/k norms (Qwen3, Gemma 4, Qwen3.5)
+  the scores are already scale-free, their norms' true derivative removes the same radial part, and nothing extra is
+  needed for queries and keys.
 
 Mixers:
 
@@ -166,9 +170,10 @@ class Attention(NamedTuple):
     dsg: torch.Tensor | None
     scale: float
     s0: int
-    rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input, where the scores have no q/k norms
+    rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input (scores' norm: q/k without q/k norms, or output gate)
     qu: torch.Tensor | None = None  # [N, Hq, hd], [N, Hk, hd]: the projections of the input norm's radial direction
     ku: torch.Tensor | None = None  # (a x̂ r, no bias); the queries' and keys' tangents lose it (the scores' norm)
+    gu: torch.Tensor | None = None  # [N, Hq·hd]: the output gate's radial direction (gated attention)
     key_shift: int = 0  # first key_shift dims of each key come from position t − 1 (Daughter)
 
 
@@ -203,7 +208,7 @@ class DeltaNet(NamedTuple):
     dga: torch.Tensor  # [N, Hv]: dg/da
     oh: torch.Tensor  # [N, Hv, dv]: o · r (unit-rms output before the output norm's scale), for o_norm's true derivative
     zo: torch.Tensor  # [N, Hv, dv]: ½ · r · w_norm · silu(z): o's way to y (after o_norm's projection)
-    zg: torch.Tensor  # [N, Hv, dv]: ½ · norm(o) · σ(z): z's way (half rule; identity rule for silu)
+    zg: torch.Tensor  # [N, Hv, dv]: norm(o) · σ(z): z's way (β_z = 1 for Euler degree 1; identity rule for silu)
     s0: int
     rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input (the scores' norm for a and b)
     bu: torch.Tensor | None = None  # [N, Hv]: w_b (a x̂ r), the radial part subtracted from w_b x_n
@@ -423,20 +428,28 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
 
 def _scores_norm(m: Attention, norm, h: torch.Tensor, r: torch.Tensor, S: int) -> Attention:
     """The scores' input norm (module docstring): its true derivative is the LN rule's map less a rank-one part per
-    position, ``u (x · dx) / d`` with ``u = a x r²`` (``x`` the centred input, ``a`` the scale times ``r``), so the queries'
-    and keys' tangents lose ``W_q u``, ``W_k u`` times ``x · dx / d``."""
+    position, ``u (x · dx) / d`` with ``u = a x r²`` (``x`` the centred input, ``a`` the scale times ``r``), so
+    un-normed queries/keys (without q/k norms) and/or gated attention's output gate lose ``W u · (x · dx / d)``."""
     w = norm_weight(norm)
     x = h[S:].float()
     if is_centred(norm):
         x = x - x.mean(-1, keepdim=True)
     rr = r[S:].float()
     u = (1 if w is None else w.float()) * x * rr.pow(3)
-    N, hk, gn, hd = len(x), m.qr.shape[0], m.qr.shape[1], m.qr.shape[2]
-    if m.wqkv is not None:
-        qu, ku = F.linear(u, m.wqkv.float()).view(N, hk, 3, hd)[:, :, :2].unbind(2)
-    else:
-        qu, ku = F.linear(u, m.wq.float()).view(N, -1, hd), F.linear(u, m.wk.float()).view(N, hk, hd)
-    return m._replace(rx=x, qu=qu, ku=ku)
+    N, hk, _, hd = len(x), m.qr.shape[0], m.qr.shape[1], m.qr.shape[2]
+    qu = ku = gu = None
+    if m.wqn is None:
+        if m.wqkv is not None:
+            qu, ku = F.linear(u, m.wqkv.float()).view(N, hk, 3, hd)[:, :, :2].unbind(2)
+        elif m.sg is None:
+            qu, ku = F.linear(u, m.wq.float()).view(N, -1, hd), F.linear(u, m.wk.float()).view(N, hk, hd)
+        else:
+            qgu = F.linear(u, m.wq.float()).view(N, -1, 2 * hd)
+            qu, gu = qgu[..., :hd], qgu[..., hd:].reshape(N, -1)
+            ku = F.linear(u, m.wk.float()).view(N, hk, hd)
+    elif m.sg is not None:
+        gu = F.linear(u, m.wq.float()).view(N, -1, 2 * hd)[..., hd:].reshape(N, -1)
+    return m._replace(rx=x, qu=qu, ku=ku, gu=gu)
 
 
 def attention_map(model, i: int, x: torch.Tensor) -> Attention:
@@ -553,7 +566,7 @@ def _delta_primal(la, x, S):
               db=(w.beta * sb * (1 - sb))[S:], dga=-la.A_log.float().exp() * torch.sigmoid(a + la.dt_bias.float())[S:],
               oh=(o_t[S:] * ao[S:]).contiguous(),
               zo=(HALF_RULE_BETA * ao[S:] * w.norm.weight.float() * F.silu(z[S:])).contiguous(),
-              zg=(HALF_RULE_BETA * on[S:] * torch.sigmoid(z[S:])).contiguous(), s0=S)
+              zg=(on[S:] * torch.sigmoid(z[S:])).contiguous(), s0=S)
     return out, m
 
 
@@ -910,7 +923,7 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
                     mask = mask.masked_fill(both, 0.0)
                 mask = mask.masked_fill(s_idx <= t_idx - window, float("-inf"))
             a, mix = _attention(at, x, *tables[key], mask, S, exact)
-            if mix.wqn is None and n1 is not None and not exact:
+            if (mix.wqn is None or mix.sg is not None) and n1 is not None and not exact:
                 mix = _scores_norm(mix, n1, h, r1, S)
         a_in = a = a.float()
         if post1 is not None:
@@ -1063,7 +1076,7 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
     dt = m.wo.dtype
     c = None
     if m.rx is not None:
-        xn, c = xn[..., :-1], xn[..., -1:, None].float()  # [b, N, 1, 1]
+        xn, c = xn[..., :-1], xn[..., -1:].float()  # [b, N, 1]
     b, N, _ = xn.shape
     hk, gn, hd = m.qr.shape
     g = gn // N
@@ -1081,7 +1094,10 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
         dk = (_lin8(x8, sx, fp8_w["wk"], dt) if fp8_w is not None else F.linear(xn, m.wk)).view(b, N, hk, hd).float()
         dv = dk if m.wv is None else (_lin8(x8, sx, fp8_w["wv"], dt) if fp8_w is not None else F.linear(xn, m.wv)).view(b, N, hk, hd).float()
     if c is not None:  # the scores' input norm's radial part (_scores_norm)
-        dq, dk = dq - c * m.qu, dk - c * m.ku
+        if m.qu is not None:
+            dq, dk = dq - c[..., None] * m.qu, dk - c[..., None] * m.ku
+        if m.gu is not None:
+            dgate = dgate - c * m.gu
     if m.key_shift:
         dk = torch.cat((F.pad(dk[:, :-1, :, :m.key_shift], (0, 0, 0, 0, 1, 0)), dk[:, :, :, m.key_shift:]), -1)
     if m.wqn is not None:
@@ -1143,7 +1159,12 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
         gk = torch.cat((F.pad(gk[:, 1:, :, :m.key_shift], (0, 0, 0, 0, 0, 1)), gk[:, :, :, m.key_shift:]), -1)
     if m.rv is not None:
         gv = _norm_vjp(gv, m.v, m.rv, 1.0)
-    e = None if m.rx is None else -((gq * m.qu).sum((-2, -1)) + (gk * m.ku).sum((-2, -1)))[..., None]  # [b, N, 1]
+    e = None
+    if m.rx is not None:
+        e = -(ggate * m.gu).sum(-1, keepdim=True) if m.qu is None else \
+            -((gq * m.qu).sum((-2, -1)) + (gk * m.ku).sum((-2, -1)))[..., None]
+        if m.qu is not None and m.gu is not None:
+            e = e - (ggate * m.gu).sum(-1, keepdim=True)
     if m.wqkv is not None:  # the fused projection's rows: per head the query, key, value
         gx = _lin(torch.stack((gq, gk, gv), 3).to(dt).reshape(b, N, -1), m.wqkv.T, w8("wqkv_t"), seed).float()
         return gx if e is None else torch.cat((gx, e), -1)
