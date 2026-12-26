@@ -233,3 +233,137 @@ def test_edges_unit_columns_sign_grid_and_imports():
     cos = cols["v_out_ov_cos"].to_pylist()[0]
     assert poles == [1, -1, 1, 0]
     assert torch.allclose(torch.tensor(cos), torch.tensor([0.5, 0.6, 0.7, -0.8]))
+
+
+def test_full_covariance_metric_invariants():
+    from neuron_lens import metric
+
+    torch.manual_seed(7)
+    d = 12
+    # 1. Sums full-covariance accumulation matches exact centred covariance
+    acc = metric.Sums(n_layers=2, d=d)
+    x0 = torch.randn(40, d) * torch.linspace(0.5, 5.0, d)
+    x1 = torch.randn(40, d) * torch.linspace(0.5, 5.0, d)
+    acc.add("in", 0, x0, 0)
+    acc.add("in", 0, x1, 1)
+    acc.sums["n"][0] += len(x0)
+    acc.sums["n"][1] += len(x1)
+    v_all = torch.cat([x0, x1])
+    v_all = v_all * torch.rsqrt(v_all.pow(2).mean(-1, keepdim=True))
+    vc = v_all - v_all.mean(0)
+    want_cov = (vc.T @ vc) / len(v_all)
+    got_cov = acc.cov()["in"][0]
+    assert torch.allclose(got_cov, want_cov, atol=1e-5)
+    assert torch.allclose(acc.sigma()["in"][0], want_cov.diagonal().sqrt(), atol=1e-5)
+    assert len(acc.split_half("in")) == 3 and acc.split_half("in")[0] > 0
+
+    # 2. Diagonal covariance reduces to s2 = sigma / |gamma| (with COV_FLOOR on Σ_y)
+    sigma = torch.linspace(0.5, 4.0, d)
+    gamma = torch.linspace(0.5, 3.0, d)
+    S_diag, L_d, Li_d = metric.from_cov(torch.diag(sigma.pow(2)), gamma)
+    lam_d = (sigma * gamma).pow(2)
+    want_s2 = (lam_d + metric.COV_FLOOR * lam_d.mean()).sqrt() / gamma.pow(2)
+    assert torch.allclose(S_diag.diagonal(), want_s2, atol=1e-5)
+    assert (S_diag - torch.diag(S_diag.diagonal())).abs().max() < 1e-6
+
+    # 3. Correlated covariance + Gemma-4-style 10^4x coordinate rescaling covariance
+    A = torch.randn(d, d)
+    cov = A @ A.T / d + 0.1 * torch.eye(d)
+    S, L, L_inv = metric.from_cov(cov, gamma)
+    S._metric_pack = (L, L_inv)
+    assert torch.allclose(L @ L.T, S, atol=1e-4)
+    assert torch.allclose(L_inv @ L, torch.eye(d), atol=1e-4)
+    c = torch.randn(5, d)
+    v = torch.randn(5, d)
+    assert torch.allclose(metric.vector(metric.covector(v, S), S), v, atol=1e-4)
+    assert torch.allclose(metric.cov_norm(c, S).pow(2), ((c @ S) * c).sum(-1, keepdim=True), atol=1e-4)
+    assert torch.allclose(metric.whiten_cov(c, S) @ metric.whiten_vec(v.T, S, dim=0), c @ v.T, atol=1e-4)
+
+    # Coordinate rescaling x -> K x, gamma -> K^-1 gamma (spanning 10^4x!), both cached and unpacked fallback
+    K = torch.logspace(-2, 2, d)
+    cov_k = K[:, None] * cov * K[None, :]
+    S_k, L_k, Li_k = metric.from_cov(cov_k, gamma / K)
+    S_k_raw = S_k.clone()  # without _metric_pack: tests scale-covariant _unpack fallback
+    S_k._metric_pack = (L_k, Li_k)
+    for Sk in (S_k, S_k_raw):
+        assert torch.allclose(metric.cov_norm(c / K, Sk), metric.cov_norm(c, S), rtol=1e-3, atol=1e-4)
+        assert torch.allclose(metric.vec_norm(v * K, Sk), metric.vec_norm(v, S), rtol=1e-3, atol=1e-4)
+
+    if torch.backends.mps.is_available():
+        acc_m = metric.Sums(n_layers=1, d=d, device="mps")
+        acc_m.add("in", 0, x0.to("mps"), 0)
+        acc_m.add("in", 0, x1.to("mps"), 1)
+        acc_m.sums["n"][0] += len(x0)
+        acc_m.sums["n"][1] += len(x1)
+        assert torch.allclose(acc_m.cov()["in"][0].cpu(), want_cov, atol=1e-4)
+        assert acc_m.split_half("in")[0] > 0
+
+    # 4. Exact rotation covariance when gamma = 1
+    R = torch.linalg.qr(torch.randn(d, d))[0]
+    S_1, _, _ = metric.from_cov(cov, torch.ones(d))
+    S_r, _, _ = metric.from_cov(R @ cov @ R.T, torch.ones(d))
+    assert torch.allclose(S_r, R @ S_1 @ R.T, atol=1e-4)
+
+
+def test_ngrams_exact_corpus_counts_and_dedup():
+    import numpy as np
+    from neuron_lens import ngrams
+
+    # 3 short documents with deliberate boundary tokens to verify zero cross-doc bleed
+    docs = [
+        [10, 20, 30, 40, 20, 30, 50],
+        [30, 40, 10, 20, 30, 99],
+        [40, 10, 20, 30, 77, 88, 10, 20, 30],
+    ]
+    flat = np.array([t for d in docs for t in d], dtype=np.int32)
+    lens = [len(d) for d in docs]
+    start = np.array([0, *np.cumsum(lens)], dtype=np.int64)
+    vocab = 128
+
+    # Brute-force per-doc counts for all 5 patterns
+    brute = {pat: {} for pat in ngrams.PATTERNS}
+    for d in docs:
+        for p in range(len(d)):
+            for pat in ngrams.PATTERNS:
+                if p >= max(pat):
+                    key = tuple(d[p - lag] for lag in pat)
+                    pk = int(ngrams._pack([np.array([x]) for x in key], vocab)[0])
+                    brute[pat][pk] = brute[pat].get(pk, 0) + 1
+
+    cand_sets = {pat: set(brute[pat].keys()) for pat in ngrams.PATTERNS}
+    # Force tiny chunk_tokens=5 so chunks split inside and across doc boundaries
+    got_counts, got_total = ngrams.corpus_counts(flat, start, cand_sets, vocab, chunk_tokens=5)
+    for pat in ngrams.PATTERNS:
+        assert got_total[pat] == sum(max(0, L - max(pat)) for L in lens)
+        assert got_counts[pat] == brute[pat]
+
+    # End-to-end mine_pass + format_layer: pole 0 fires on (10, 20, 30) 3 times, pole 1 is silent
+    saved = {
+        "tokens": torch.from_numpy(flat),
+        "doc_start": torch.from_numpy(start),
+        "state": {
+            "top": {
+                "val": torch.tensor([[[[5.0, -1.0], [4.0, -1.0], [3.0, -1.0]]]]),  # [nl=1, P=1, K=3, f=2]
+                "doc": torch.tensor([[[[0, 0], [1, 0], [2, 0]]]], dtype=torch.int32),
+                "pos": torch.tensor([[[[2, 0], [4, 0], [3, 0]]]], dtype=torch.int16),
+            }
+        },
+    }
+    mined = ngrams.mine_pass(saved, [0], [(2, np.arange(2))], vocab)
+    dec = lambda i: f"t{i}"
+    dec_seq = lambda seq: "+".join(f"t{i}" for i in seq)
+    texts, modes, lifts = ngrams.format_layer(mined["per_layer"][0], mined["corp"], mined["total"], mined["v_stride"], dec, dec_seq)
+    assert "t10+t20+t30" in texts[0] and "×3" in texts[0]
+    # Sub-grams (20,30), (10,20), (10,30) should be deduplicated out once trigram (10,20,30) wins
+    assert "'t20+t30'" not in texts[0] and "'t10+t20'" not in texts[0] and "'t10'…'t30'" not in texts[0]
+    assert "'t40'……'t30'×2" in texts[0]
+    assert abs(float(modes[0]) - 1.0) < 1e-6 and float(lifts[0]) > 1.0
+    assert texts[1] == "" and float(modes[1]) == 0.0 and np.isnan(lifts[1])
+
+    # Empty corpus edge case
+    empty_saved = {"tokens": torch.zeros(0, dtype=torch.int32), "doc_start": torch.tensor([0], dtype=torch.int64),
+                   "state": {"top": {"val": torch.full((1, 1, 2, 2), -1.0), "doc": torch.zeros((1, 1, 2, 2), dtype=torch.int32),
+                                     "pos": torch.zeros((1, 1, 2, 2), dtype=torch.int16)}}}
+    em = ngrams.mine_pass(empty_saved, [0], [(2, np.arange(2))], vocab)
+    et, emo, eli = ngrams.format_layer(em["per_layer"][0], em["corp"], em["total"], em["v_stride"], dec, dec_seq)
+    assert et == ["", ""] and (emo == 0).all() and np.isnan(eli).all()

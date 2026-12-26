@@ -105,7 +105,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, device as dev_util, experts, kq_neurons, mps_kernels, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, corpus, device as dev_util, experts, kq_neurons, mps_kernels, ngrams, ov_neurons, qk_neurons
 from neuron_lens.layers import delta_pattern
 try:
     from neuron_lens import kernels
@@ -1070,22 +1070,40 @@ def head_modes(saved: dict) -> dict:
             "src_mode": modal_share(att, att >= 0).flatten()}
 
 
+def _layer_own(saved: dict, li: int) -> tuple[int, torch.Tensor]:
+    """``(f, own)`` for the pass's ``li``-th layer (units of this layer inside the grid buffer)."""
+    layer, site = neuron_layers(saved)[li], saved["meta"].get("site", "mlp")
+    fb = saved["state"]["top"]["val"].shape[-1]
+    f = {"mlp": lambda: fb, "ov": lambda: ov_neurons.width(MODEL, layer),
+         "qk": lambda: 2 * qk_neurons.width(MODEL, layer), "k": lambda: kq_neurons.width(MODEL, "k", layer),
+         "q": lambda: kq_neurons.width(MODEL, "q", layer)}[site]()
+    own = torch.arange(f) if site != "qk" else torch.cat([torch.arange(f // 2), fb // 2 + torch.arange(f // 2)])
+    return f, own
+
+
 def neuron_tables(saved: dict, workers: int = 1) -> None:
     """One ``mlp_neurons/acts`` table per layer of the pass (``neuron_layers``; an OV pass's: ``ov_neurons/acts``, a QK
     pass's ``qk_neurons/acts``);
     with ``workers`` > 1, layers in forked processes (the per-pole contexts are Python string work, ~45 s a layer for
     Gemma 4's 30,720 poles)."""
     L = len(neuron_layers(saved))
+    t0 = time.perf_counter()
+    widths = [(f, own.numpy()) for f, own in (_layer_own(saved, i) for i in range(L))]
+    _SAVED["ng"] = ngrams.mine_pass(saved, list(range(L)), widths, arch.text_config(MODEL).vocab_size)
+    print(f"{time.strftime('%H:%M:%S')} mined multi-token triggers across {L} layers in {time.perf_counter() - t0:.1f}s", flush=True)
     _SAVED["s"] = saved
-    if workers <= 1:
-        for i in range(L):
-            _neuron_layer(i)
-        return
-    import multiprocessing as mp
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    with mp.get_context("fork").Pool(min(workers, L)) as pool:
-        for _ in pool.imap_unordered(_neuron_layer, range(L)):
-            pass
+    try:
+        if workers <= 1:
+            for i in range(L):
+                _neuron_layer(i)
+            return
+        import multiprocessing as mp
+        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+        with mp.get_context("fork").Pool(min(workers, L)) as pool:
+            for _ in pool.imap_unordered(_neuron_layer, range(L)):
+                pass
+    finally:
+        _SAVED.clear()
 
 
 def _neuron_layer(li: int) -> None:
@@ -1098,19 +1116,14 @@ def _neuron_layer(li: int) -> None:
     tok = tokenizer()
     dec = functools.cache(lambda i: tok.decode([i]))
     dec_r = functools.cache(lambda i: repr(dec(i)))
+    dec_seq = functools.cache(lambda seq: tok.decode(list(seq)))
     st, extra = saved["state"]["total"], saved["state"]["extra"]
     flat, start = saved["tokens"], saved["doc_start"]
     flat_np, start_np = flat.numpy(), start.numpy()
     n_s = st["n"].double()
     n = n_s.sum()
     grid = torch.cat([-EDGES[1:].flip(0), EDGES]).double()
-    # an OV or QK pass's buffers are the grid's width, a layer's own units their first (ov_neurons.width;
-    # a QK pass's: its QK neurons' key sides then their query sides, each the grid's width W, qk_neurons.width)
-    fb = saved["state"]["top"]["val"].shape[-1]
-    f = {"mlp": lambda: fb, "ov": lambda: ov_neurons.width(MODEL, layer),
-         "qk": lambda: 2 * qk_neurons.width(MODEL, layer), "k": lambda: kq_neurons.width(MODEL, "k", layer),
-         "q": lambda: kq_neurons.width(MODEL, "q", layer)}[site]()
-    own = torch.arange(f) if site != "qk" else torch.cat([torch.arange(f // 2), fb // 2 + torch.arange(f // 2)])
+    f, own = _layer_own(saved, li)
     top_keys = ("val", "doc", "pos", "gate") if "gate" in saved["state"]["top"] else ("val", "doc", "pos")
     top = {k: saved["state"]["top"][k][li][..., own] for k in top_keys}
     t0 = time.perf_counter()
@@ -1188,6 +1201,11 @@ def _neuron_layer(li: int) -> None:
             idx += cnt
     for k, v in acc.items():
         cols[k] = pa.array(v) if isinstance(v[0], str) else pa.array(torch.cat(v).float().numpy())
+    ng = _SAVED["ng"]
+    ng_str, ng_mode, ng_lift = ngrams.format_layer(ng["per_layer"][li], ng["corp"], ng["total"], ng["v_stride"], dec, dec_seq)
+    cols["peak_ngrams"] = pa.array(ng_str)
+    cols["ngram_mode"] = pa.array(ng_mode)
+    cols["ngram_lift"] = pa.array(ng_lift)
     none = torch.cat([top["val"][p].T for p in range(P)]) == -torch.inf  # a shorter list's padding
     for k in ("doc", "pos", "val") + (("gate",) if "gate" in top else ()):  # K, Q and ungated synthetic OV have no gate
         x = torch.cat([top[k][p].T for p in range(P)])
