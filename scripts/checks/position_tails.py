@@ -68,7 +68,7 @@ def covariates(lm, ids: torch.Tensor) -> dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def doc_stats(stack, ids, S, BS, sq, b: int) -> dict[str, torch.Tensor]:
+def doc_stats(stack, ids, S, BS, s2s, b: int) -> dict[str, torch.Tensor]:
     """``[SOURCES, N]`` stats per source layer and valid position. ``S`` ``[1 + m, d]``: the readout's loudest row,
     then ``m`` rows whose Gram is the readout's (``R`` itself, or a sketch of it); ``BS`` ``[SOURCES, m, d]``: the lens
     under the same ``m`` rows."""
@@ -80,7 +80,7 @@ def doc_stats(stack, ids, S, BS, sq, b: int) -> dict[str, torch.Tensor]:
         for layer in range(TARGET - 1, 0, -1):  # pull back through layer ``layer``: g lands on layer − 1's output
             g, _, _ = layers.vjp(maps[layer], g)
             src = layer - 1
-            gw = g * sq[src][None, None, :]
+            gw = metric.whiten_cov(g, s2s[src])
             lo = 1 if start == 0 else 0
             if start == 0:
                 top[src] += gw[0].pow(2).sum(-1)
@@ -102,8 +102,8 @@ def run(args):
     stack = decoder_stack(lm)
     R = readout_root(dev)
     J = arch.lens(MODEL, "R_out", arch.fits(MODEL)[0])
-    sq = torch.stack([metric.s2(MODEL, "out", l).sqrt() for l in range(SOURCES)]).to(dev)
-    B = torch.stack([(R @ J[l].float().to(dev)) * sq[l][None, :] for l in range(SOURCES)])  # [L, d, d]
+    s2s = [metric.s2(MODEL, "out", l, dev) for l in range(SOURCES)]
+    B = torch.stack([metric.whiten_cov(R @ J[l].float().to(dev), s2s[l]) for l in range(SOURCES)])  # [L, d, d]
     jbar2 = B.pow(2).sum((1, 2)).cpu()
     if args.sketch:  # Gaussian rows with E[ΩᵀΩ] = I: unbiased estimates of n2 and ip, relative error ~√(2/k)
         g = torch.Generator().manual_seed(0)
@@ -118,7 +118,7 @@ def run(args):
     t0, last = time.time(), time.time()
     for i in range(start, len(rows)):
         ids = torch.tensor(rows[i], device=dev)
-        st = {k: v.cpu() for k, v in doc_stats(stack, ids, S, BS, sq, args.dim_batch).items()}
+        st = {k: v.cpu() for k, v in doc_stats(stack, ids, S, BS, s2s, args.dim_batch).items()}
         cov = {k: v.cpu() for k, v in covariates(lm, ids).items()}
         N = st["n2"].shape[1]
         pos = torch.arange(SKIP_FIRST, SKIP_FIRST + N)

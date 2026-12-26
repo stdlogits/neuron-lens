@@ -20,7 +20,7 @@ source .venv/bin/activate
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
 DOCS="${DOCS:-512}"
-LENSES="${LENSES:-scale R S}"  # which fits to run (a model whose other lenses are released: LENSES=R)
+LENSES="${LENSES:-cov R S}"  # which fits to run (a model whose other lenses are released: LENSES=R)
 DROP_GB="${DROP_GB:-10}"
 NGPU="${NGPU:-$(nvidia-smi -L | wc -l)}"
 UPLOAD="${UPLOAD:-0}"
@@ -96,14 +96,14 @@ for i in "${!specs[@]}"; do
         fetch_pid=$!
     fi
     if [ "$NGPU" -ge 2 ]; then
-        { fit 0 scale "$model" "$stem" --revision "$rev" && fit 0 R "$model" "$stem" --revision "$rev" "${flags[@]}"; } &
+        { fit 0 cov "$model" "$stem" --revision "$rev" && fit 0 R "$model" "$stem" --revision "$rev" "${flags[@]}"; } &
         r=$!
         fit 1 S "$model" "$stem" --revision "$rev" "${flags[@]}" &
         s=$!
         wait $r; ok_r=$?
         wait $s; ok_s=$?
     else
-        fit 0 scale "$model" "$stem" --revision "$rev" && fit 0 R "$model" "$stem" --revision "$rev" "${flags[@]}"
+        fit 0 cov "$model" "$stem" --revision "$rev" && fit 0 R "$model" "$stem" --revision "$rev" "${flags[@]}"
         ok_r=$?
         fit 0 S "$model" "$stem" --revision "$rev" "${flags[@]}"
         ok_s=$?

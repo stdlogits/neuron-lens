@@ -1,6 +1,6 @@
-"""Fit an R-lens or an S-lens (``neuron_lens.transport``) over a lens corpus, or the residual's scale (``--lens scale``,
-``neuron_lens.metric``: forward passes only, the per-coordinate σ of ``x / rms`` at every norm's input, which turns
-a covector into a vector for the R-lens; text only, minutes per 1,000 documents).
+"""Fit an R-lens or an S-lens (``neuron_lens.transport``) over a lens corpus, or the residual's full covariance
+(``--lens cov``, ``neuron_lens.metric``: forward passes only, the ``[d, d]`` covariance of ``x / rms`` at every norm's
+input, which gives the residual's metric ``S`` for the R-lens and edges; text only).
 
 Both lenses sum over offsets and take RelP derivatives. Documents are the first ``--docs`` rows
 of a corpus JSONL in ``data/corpus/``, read as Drowse reads them. Document ``i`` goes to half
@@ -119,7 +119,7 @@ def load_model(args):
     lm = AutoModelForCausalLM.from_pretrained(args.model, config=config, dtype=dtype,
                                               revision=args.revision).eval().requires_grad_(False)
     if args.modality == "text":  # the decoder stack alone
-        if args.offload is not None and args.lens != "scale":  # the scale's forward pass is the model's own
+        if args.offload is not None and args.lens != "cov":  # the covariance pass is the model's own forward
             stack = offload(decoder_stack(lm), device, args.offload)
         else:
             stack = decoder_stack(lm).to(device)
@@ -175,8 +175,16 @@ def media_doc(args, model, proc, doc: dict, acc: Accumulator, half: int, basis) 
 def fit(args, model, tok, device: str, dtype) -> None:
     path = out_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
-    acc_device = device if args.acc_device == "auto" else args.acc_device
     d, n = model.config.hidden_size, len(model.layers)
+    if args.acc_device == "auto":
+        if args.lens == "cov":
+            mem = dev_util.total_memory(device) or 0
+            cov_bytes = 2 * (2 * n + 1) * d * d * 4
+            acc_device = "cpu" if (mem and cov_bytes > mem // 4) else device
+        else:
+            acc_device = device
+    else:
+        acc_device = args.acc_device
     basis = None
     if args.modality == "text":
         spec = args.seq_lens if len(args.seq_lens) > 1 else args.seq_lens[0]
@@ -206,11 +214,11 @@ def fit(args, model, tok, device: str, dtype) -> None:
         same = all(saved["meta"].get(k, older.get(k)) == v for k, v in meta.items() if k not in loose)
         if not same:
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
-        kind = metric.Sums if args.lens == "scale" else Accumulator
+        kind = metric.Sums if args.lens == "cov" else Accumulator
         acc, next_doc = kind.from_state(saved["state"], acc_device), saved["next_doc"]
-        if args.lens != "scale" and not acc.weighted and next_doc < len(rows):
+        if args.lens != "cov" and not acc.weighted and next_doc < len(rows):
             raise SystemExit(f"{path} is a legacy unweighted fit; delete or move it before fitting more docs")
-    elif args.lens == "scale":
+    elif args.lens == "cov":
         acc, next_doc = metric.Sums(n, d, device=acc_device), 0
     else:
         layers = {t: target_layers(args.lens, t, n) for t in args.targets}
@@ -224,7 +232,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
 
     mine = [i for i in range(next_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
-    if args.lens == "scale":
+    if args.lens == "cov":
         t0 = time.perf_counter()
         scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
 
@@ -263,7 +271,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lens", choices=("R", "S", "scale"), required=True)
+    ap.add_argument("--lens", choices=("R", "S", "cov", "scale"), required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--revision", default="main", help="the model repo's branch or commit: a training checkpoint")
     ap.add_argument("--layers", type=int, default=None,
@@ -300,8 +308,10 @@ def main() -> None:
         raise SystemExit("--offload is for text fits")
     if args.source and (args.lens != "S" or args.modality != "text"):
         raise SystemExit("--source moves a text S-lens's seed")
-    if args.lens == "scale" and args.modality != "text":
-        raise SystemExit("the scale is the text lenses': a pole's read direction is one for every modality")
+    if args.lens == "scale":
+        args.lens = "cov"
+    if args.lens == "cov" and args.modality != "text":
+        raise SystemExit("the covariance is the text lenses': a pole's read direction is one for every modality")
     from neuron_lens.arch import lens_corpus
     args.targets = tuple(args.targets.split(",")) if args.targets else TARGETS.get(args.lens, ("in", "mid"))
     args.corpus = args.corpus or {"text": f"{lens_corpus(args.model)}.jsonl", "image": "coco", "audio": "esc50"}[args.modality]

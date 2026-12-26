@@ -285,7 +285,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
         wm, am, read, s2 = poles(m, dev)
         units[m] = to((wm, am), store)
         del wm, am
-        s = s2.sqrt()
+        read_w = metric.whiten_cov(read, s2)
         in_m = to(ins[m], dev)
         for l in range(m):
             w, norm = unit(units[l][0].to(dev), s2)
@@ -300,7 +300,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
                 ac = c.abs()
                 if l == m - 1:
                     near[0] = torch.maximum(near[0], ac.amax(1))
-                    near[1] = torch.maximum(near[1], ((read * s) @ (rot @ (w[:, c0:c1] / s[:, None]))).abs().amax(1))
+                    near[1] = torch.maximum(near[1], (read_w @ (rot @ metric.whiten_vec(w[:, c0:c1], s2, dim=0))).abs().amax(1))
                 ok = ac >= floor
                 # Out-edges: for each source neuron n, |push[i, p·f+n]| = |c[i, n]| · size[p·f+n] · g_scale is
                 # monotone in |c[i, n]| across all target rows i, so both poles share one contiguous dim=1 topk.
@@ -339,14 +339,13 @@ def _head_write_lengths(ops: list[dict], s2: torch.Tensor, h_out: torch.Tensor |
                         out_top: torch.Tensor, geo: list, l: int) -> torch.Tensor:
     """``[Hl]``: each head's typical high-firing write length in the receiving metric ``s2``."""
     Hl = geo[l].q_heads
-    s = s2.sqrt()
     if h_out is not None:
-        o = h_out[l, :Hl, :TYPICAL].to(s.device, torch.float32)  # [Hl, TYPICAL, d]
-        return (o / s[None, None, :]).norm(dim=-1).median(dim=-1).values
+        o = h_out[l, :Hl, :TYPICAL].to(s2.device, torch.float32)  # [Hl, TYPICAL, d]
+        return metric.whiten_vec(o, s2).norm(dim=-1).median(dim=-1).values
     src = ops[l]["src"]  # [Hl, d, hd]
     raw_f = src.flatten(1).norm(dim=1).clamp_min(1e-30)
-    met_f = (src / s[None, :, None]).flatten(1).norm(dim=1)
-    return out_top[l, :Hl].to(s.device) * (met_f / raw_f)
+    met_f = metric.whiten_vec(src, s2, dim=1).flatten(1).norm(dim=1)
+    return out_top[l, :Hl].to(s2.device) * (met_f / raw_f)
 
 
 def compute_head_edges(k: int, dev, stats: tuple) -> dict:
@@ -385,14 +384,11 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
     # 1. attn -> MLP: heads of layer l <= m - par into poles of layer m.
     for m in range(par, L):
         _, _, read, s2 = poles(m, dev)  # [P·f, d]
-        s = s2.sqrt()
         in_m = to(n_in_head[m], dev)
         for l in range(m - par + 1):
             Hl, hd = geo[l].q_heads, geo[l].head_dim
             src = ops[l]["src"]  # [Hl, d, hd]
-            U = src / s[None, :, None]
-            unorm = U.flatten(1).norm(dim=1).clamp_min(1e-30)  # [Hl]
-            p2 = (U.mT @ U).flatten(1).pow(2).sum(1) / unorm.pow(4)  # [Hl]
+            unorm, p2 = _factor_stats(src, s2)
             num = (read @ src.permute(1, 0, 2).reshape(d, Hl * hd)).view(P * f, Hl, hd).norm(dim=-1)  # [P·f, Hl]
             cos = num / unorm[None, :]
             fl = cos_floor(p2, 1.0, d, SIGMAS)[None, :]
@@ -414,20 +410,19 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
 
     # 2. MLP -> attn and attn -> attn: precompute per-layer receiving head factors once, then iterate source layer l
     # outer so n_writes[l] and n_out_head[c][l] cross PCIe once instead of L - l times.
-    recvs, s2_ins, s_ins = {}, {}, {}
+    recvs, s2_ins = {}, {}
+    s2_store = "cpu" if L * 3 * d * d * 4 > STORE else dev
     for m in range(1, L):
         Hm = geo[m].q_heads
-        s2_ins[m] = metric.s2(MODEL, "in", m, dev)
-        s_ins[m] = s2_ins[m].sqrt()
+        s2_m = metric.s2(MODEL, "in", m, dev)
         recvs[m] = {}
         for c in CHANNELS:
             R = ops[m][c]  # [Hm, r, d]
             r = R.shape[1]
-            Rs = R * s_ins[m][None, None, :]
-            rnorm = Rs.flatten(1).norm(dim=1).clamp_min(1e-30)  # [Hm]
-            q2 = (Rs @ Rs.mT).flatten(1).pow(2).sum(1) / rnorm.pow(4)  # [Hm]
+            rnorm, q2 = _recv_stats(R, s2_m)
             fl_mlp = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [Hm, 1]
             recvs[m][c] = (R.reshape(Hm * r, d), r, rnorm, q2, fl_mlp)
+        s2_ins[m] = metric.to(s2_m, s2_store)
     for l in range(L - 1):
         # 2a. MLP[l] -> attn[m > l]
         w_l = n_writes[l].to(dev)
@@ -435,7 +430,7 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
         out_l = {c: to(n_out_head[c][l], dev) for c in CHANNELS}
         p_ids = l * P * f + torch.arange(P * f, device=dev)
         for m in range(l + 1, L):
-            Hm, s2, rm = geo[m].q_heads, s2_ins[m], rms_in[m].item()
+            Hm, s2, rm = geo[m].q_heads, metric.to(s2_ins[m], dev), rms_in[m].item()
             h_rows_m = m * H + torch.arange(Hm, device=dev)
             wnorm = metric.vec_norm(w_l.T, s2).squeeze(1).clamp_min(1e-30)
             w_u = w_l / wnorm[None, :]
@@ -467,11 +462,9 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
         src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd1)
         h_rows_l = l * H + torch.arange(Hl, device=dev)
         for m in range(l + 1, L):
-            Hm, s2, s, rm = geo[m].q_heads, s2_ins[m], s_ins[m], rms_in[m].item()
+            Hm, s2, rm = geo[m].q_heads, metric.to(s2_ins[m], dev), rms_in[m].item()
             h_rows_m = m * H + torch.arange(Hm, device=dev)
-            U = src / s[None, :, None]
-            unorm = U.flatten(1).norm(dim=1).clamp_min(1e-30)  # [Hl]
-            p2 = (U.mT @ U).flatten(1).pow(2).sum(1) / unorm.pow(4)  # [Hl]
+            unorm, p2 = _factor_stats(src, s2)
             a_t = _head_write_lengths(ops, s2, h_out, out_top, geo, l)
             gain_h = scalars[l:m].prod().item()
             for c in CHANNELS:
@@ -814,9 +807,9 @@ def expert_ops(layer: int, dev, cg: torch.Tensor, cu: torch.Tensor) -> dict:
     W_eff = cg[:, :, None] * w["gate"][:E * I].view(E, I, d) + cu[:, :, None] * w["up"][:E * I].view(E, I, d)
     W_down = w["write"][:, :E * I].view(d, E, I).permute(1, 0, 2)
     del w
-    Ws = W_eff * metric.s2(MODEL, "mid", layer, dev).sqrt()
+    Ws = metric.whiten_cov(W_eff, metric.s2(MODEL, "mid", layer, dev))
     L_in = _chol(Ws @ Ws.mT)
-    Ds = W_down / metric.s2(MODEL, "out", layer, dev).sqrt()[None, :, None]
+    Ds = metric.whiten_vec(W_down, metric.s2(MODEL, "out", layer, dev), dim=1)
     o = _chol(Ds.mT @ Ds).mT @ W_eff
     del Ws, Ds, W_eff, W_down
     lay = arch.layout(MODEL)[layer]
@@ -826,31 +819,31 @@ def expert_ops(layer: int, dev, cg: torch.Tensor, cu: torch.Tensor) -> dict:
     return {"L_in": L_in, "o": o, "r": r - r.mean(0)}
 
 
-def _factor_stats(src: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """A write factor ``[n, d, r]`` in the receiving metric: each unit's Frobenius length and ``p2 = ‖UᵀU‖²_F / ‖U‖⁴_F``
-    (one over its effective rank), ``U = src / s``."""
-    U = src / s[None, :, None]
+def _factor_stats(src: torch.Tensor, s2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A write factor ``[n, d, r]`` in the receiving metric ``s2``: each unit's Frobenius length and
+    ``p2 = ‖UᵀU‖²_F / ‖U‖⁴_F`` (one over its effective rank), ``U = whiten_vec(src, s2, dim=1)``."""
+    U = metric.whiten_vec(src, s2, dim=1)
     unorm = U.flatten(1).norm(dim=1).clamp_min(1e-30)
     return unorm, (U.mT @ U).flatten(1).pow(2).sum(1) / unorm.pow(4)
 
 
-def _recv_stats(R: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """A receiving factor ``[n, r, d]`` in the metric: each unit's Frobenius length and ``q2``, as ``_factor_stats``."""
-    Rs = R * s[None, None, :]
+def _recv_stats(R: torch.Tensor, s2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A receiving factor ``[n, r, d]`` in the metric ``s2``: each unit's Frobenius length and ``q2``."""
+    Rs = metric.whiten_cov(R, s2)
     rnorm = Rs.flatten(1).norm(dim=1).clamp_min(1e-30)
     return rnorm, (Rs @ Rs.mT).flatten(1).pow(2).sum(1) / rnorm.pow(4)
 
 
 def _expert_write_lengths(e_out: torch.Tensor | None, e_val: torch.Tensor | None, out_top: torch.Tensor,
-                          src: torch.Tensor, s: torch.Tensor, l: int) -> torch.Tensor:
-    """``[E]``: each expert's typical high-firing write length in the receiving metric (its top ``TYPICAL`` outputs'
-    median, from ``06_activations.py``'s state), 0 for an expert never routed to."""
+                          src: torch.Tensor, s2: torch.Tensor, l: int) -> torch.Tensor:
+    """``[E]``: each expert's typical high-firing write length in the receiving metric ``s2`` (its top ``TYPICAL``
+    outputs' median, from ``06_activations.py``'s state), 0 for an expert never routed to."""
     if e_out is not None:
-        o = e_out[l, :, :TYPICAL].to(s.device, torch.float32)  # [E, TYPICAL, d]
-        n = (o / s).norm(dim=-1).masked_fill(~torch.isfinite(e_val[l, :, :TYPICAL]).to(s.device), float("nan"))
+        o = e_out[l, :, :TYPICAL].to(s2.device, torch.float32)  # [E, TYPICAL, d]
+        n = metric.whiten_vec(o, s2).norm(dim=-1).masked_fill(~torch.isfinite(e_val[l, :, :TYPICAL]).to(s2.device), float("nan"))
         return n.nanmedian(-1).values.nan_to_num(0.0)
     raw = src.flatten(1).norm(dim=1).clamp_min(1e-30)
-    return (out_top.to(s.device) * (src / s[None, :, None]).flatten(1).norm(dim=1) / raw).nan_to_num(0.0)
+    return (out_top.to(s2.device) * metric.whiten_vec(src, s2, dim=1).flatten(1).norm(dim=1) / raw).nan_to_num(0.0)
 
 
 def _into(lists: tuple, rows: torch.Tensor, new: tuple, k: int) -> None:
@@ -918,19 +911,18 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
     t0 = time.perf_counter()
     for m in range(L):
         s2_mid, s2_in = metric.s2(MODEL, "mid", m, dev), metric.s2(MODEL, "in", m, dev)
-        s_mid, s_in = s2_mid.sqrt(), s2_in.sqrt()
         if m in X:
             out_top[m] = torch.from_numpy(acts.column("out_top").to_numpy()[at == m].copy()).float()
             alive[m] = out_top[m].isfinite().to(dev)
             x = expert_ops(m, dev, sub(m, "mean_cg").float(), sub(m, "mean_cu").float())
             I = x["L_in"].shape[-1]
             src = torch.bmm(n_writes[m][:, :E * I].to(dev).view(d, E, I).permute(1, 0, 2), x["L_in"]) * alive[m][:, None, None]
-            eff[m] = (1 / _factor_stats(src, metric.s2(MODEL, "out", m, dev).sqrt())[1])[alive[m]].cpu()
+            eff[m] = (1 / _factor_stats(src, metric.s2(MODEL, "out", m, dev))[1])[alive[m]].cpu()
             del src
             if m < L - 1:
                 L_in_cache[m] = x["L_in"].to(store)
             o_flat = x["o"].reshape(E * I, d)
-            rnorm, q2 = _recv_stats(x["o"], s_mid)
+            rnorm, q2 = _recv_stats(x["o"], s2_mid)
             r_unit = x["r"] / metric.cov_norm(x["r"], s2_mid).clamp_min(1e-30)
             fl_o1 = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [E, 1]: o from a rank-one write
             del x
@@ -962,7 +954,7 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
             for l in range(m - par + 1):
                 Hl, hd = geo[l].q_heads, geo[l].head_dim
                 src = ops[l]["src"]
-                unorm, p2 = _factor_stats(src, s_mid)
+                unorm, p2 = _factor_stats(src, s2_mid)
                 a_t = _head_write_lengths(ops, s2_mid, h_out, h_top, geo, l)
                 gain = (scalars[l:m].prod() / rms_mid[m]).item()
                 src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd)
@@ -985,7 +977,7 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
         Hm = geo[m].q_heads
         for c in CHANNELS:
             R = ops[m][c]
-            heads_m[c] = (R.reshape(-1, d), R.shape[1], *_recv_stats(R, s_in))
+            heads_m[c] = (R.reshape(-1, d), R.shape[1], *_recv_stats(R, s2_in))
         h_rows_m = m * H + torch.arange(Hm, device=dev)
         n_in = to(n_in_expert[m], dev)
         for l in sources:
@@ -996,8 +988,8 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
             src_flat = src.permute(1, 0, 2).reshape(d, E * I)
             gain = (mlp_scale[l] * scalars[l + 1:m].prod()).item()
             src_ids = l * E + torch.arange(E, device=dev)
-            unorm, p2 = _factor_stats(src, s_mid)
-            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s_mid, l)
+            unorm, p2 = _factor_stats(src, s2_mid)
+            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_mid, l)
             # 3a. into the experts of m
             if m in X:
                 cos = {"o": torch.empty(E, E, device=dev),
@@ -1026,8 +1018,8 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
                       torch.arange(e0, e1, device=dev), k)
                 del cos, push, score
             # 3c. into the heads of m
-            unorm, p2 = _factor_stats(src, s_in)
-            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s_in, l)
+            unorm, p2 = _factor_stats(src, s2_in)
+            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_in, l)
             for c in CHANNELS:
                 R_flat, r, hnorm, hq2 = heads_m[c]
                 cos = torch.empty(Hm, E, device=dev)

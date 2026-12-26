@@ -155,11 +155,19 @@ def write(layers: list[int], r_fits: dict) -> None:
         P = K.double() @ K.double().T
         eP = eig(P)
         eP_f = (eP[0] + floor_of(eP[0]), eP[1])
-        rs = metric.s2(MODEL, "out", layer).double().rsqrt()  # S^-½
-        Ms = {"polar (catalog)": metric.polar(K).cpu(),
-              "w ⊘ s² (σ⊙w mirror)": torch.diag(rs.pow(2)).float(),
-              "polar in s² (S⁻¹ # P⁻¹)": unit_diag(rs[:, None] * metric.polar((rs[:, None] * K.double()).float()).cpu().double()
-                                                  * rs[None, :])}
+        s2_out = metric.s2(MODEL, "out", layer)
+        if s2_out.dim() == 1:
+            rs = s2_out.double().rsqrt()  # S^-½
+            Ms = {"polar (catalog)": metric.polar(K).cpu(),
+                  "w ⊘ s² (σ⊙w mirror)": torch.diag(rs.pow(2)).float(),
+                  "polar in s² (S⁻¹ # P⁻¹)": unit_diag(rs[:, None] * metric.polar((rs[:, None] * K.double()).float()).cpu().double()
+                                                      * rs[None, :])}
+        else:
+            _, L_inv = metric._unpack(s2_out)
+            Li = L_inv.double()
+            Ms = {"polar (catalog)": metric.polar(K).cpu(),
+                  "S⁻¹": (Li.T @ Li).float(),
+                  "polar in S (S⁻¹ # P⁻¹)": unit_diag(Li.T @ metric.polar((Li @ K.double()).float()).cpu().double() @ Li)}
         for tag, J_out in J_outs.items():
             Q = readout_gram(J_out[layer])
             kq, Uq = eig(Q)
@@ -218,7 +226,14 @@ def read(layers: list[int], r_fits: dict, floors: tuple[str, ...] = ()) -> None:
         eP = eig(P)
         P_half = unit_diag(fn(eP[0] + floor_of(eP[0]), eP[1], 0.5))  # the inverse of metric.polar's (P + floor)^-½
         s2 = metric.s2(MODEL, "mid", layer, DEV)
-        sh = s2.cpu().double().sqrt()  # S^½
+        if s2.dim() == 1:
+            sh = s2.cpu().double().sqrt()  # S^½
+            to_qs = lambda Q_: sh[:, None] * Q_ * sh[None, :]
+            from_qs = lambda M_: sh[:, None] * M_ * sh[None, :]
+        else:
+            Lm = metric._unpack(s2)[0].cpu().double()
+            to_qs = lambda Q_: Lm.T @ Q_ @ Lm
+            from_qs = lambda M_: Lm @ M_ @ Lm.T
         maps = {}
         for tag, J_mid in J_mids.items():
             Q = readout_gram(J_mid[layer])
@@ -232,14 +247,14 @@ def read(layers: list[int], r_fits: dict, floors: tuple[str, ...] = ()) -> None:
             maps[f"balanced · {tag}"] = (unit_diag(Ginv).to(DEV), J)
             maps[f"P½ (write_S polar) · {tag}"] = (P_half.to(DEV), J)
             maps[f"Q⁻½ (R polar) · {tag}"] = (unit_diag(fn(*eQ_f, -0.5)).to(DEV), J)
-            Qs = sh[:, None] * Q * sh[None, :]  # Q in the residual's metric
+            Qs = to_qs(Q)  # Q in the residual's metric
             kqs, Uqs = eig(Qs)
             maps[f"R polar in s² (S # Q⁻¹) · {tag}"] = (
-                unit_diag(sh[:, None] * fn(kqs + floor_of(kqs, skip_top=1), Uqs, -0.5) * sh[None, :]).to(DEV), J)
+                unit_diag(from_qs(fn(kqs + floor_of(kqs, skip_top=1), Uqs, -0.5))).to(DEV), J)
             for f in floors:
                 share = FLOOR * 10 ** (layer / (n_layers - 1)) if f == "ramp" else float(f)
                 maps[f"S # Q⁻¹ f={f} · {tag}"] = (
-                    unit_diag(sh[:, None] * fn(kqs + floor_of(kqs, 1, share), Uqs, -0.5) * sh[None, :]).to(DEV), J)
+                    unit_diag(from_qs(fn(kqs + floor_of(kqs, 1, share), Uqs, -0.5))).to(DEV), J)
         w = directions(MODEL, layer, DEV)
         ca, cb = w["gate"], w["up"]
         lobe = lobe_signs(layer)

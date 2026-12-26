@@ -88,8 +88,8 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
         qk = arch.qk(model_id, lay, dev)
         qk["Wv"], qk["Wo"] = arch.ov(model_id, lay, dev)
         n_q = n_k = None
-    s_in = metric.s2(model_id, "in", lay.index, dev).sqrt()
-    s_w = metric.s2(model_id, "out" if arch.parallel(model_id) else "mid", lay.index, dev).sqrt()
+    s2_in = metric.s2(model_id, "in", lay.index, dev)
+    s2_w = metric.s2(model_id, "out" if arch.parallel(model_id) else "mid", lay.index, dev)
     Wv = qk["Wv"].view(lay.v_heads, hd, -1)
     if st is not None and "v_r" in st and float(st["v_r"][lay.index, :kvh].abs().sum()) > 0:
         Av = norm_derivative(torch.ones(hd, device=dev), st["v_r"][lay.index, :kvh].float().to(dev),
@@ -97,9 +97,9 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
         Wv = torch.einsum("gij,gjd->gid", Av, Wv)
     V = Wv.repeat_interleave(Hl // lay.v_heads, dim=0)  # [H, hd, d]
     O = qk["Wo"].view(-1, Hl, hd).permute(1, 0, 2)  # [H, d, hd]
-    Vs = V * s_in[None, None, :]
+    Vs = metric.whiten_cov(V, s2_in)
     src = O @ _sym_sqrt(Vs @ Vs.mT)
-    Os = O / s_w[None, :, None]
+    Os = metric.whiten_vec(O, s2_w, dim=1)
     R_v = _sym_sqrt(Os.mT @ Os) @ V
     Wq, Wk = qk["Wq"].view(Hl, kd, -1), qk["Wk"].view(kvh, kd, -1)
     if st is not None:

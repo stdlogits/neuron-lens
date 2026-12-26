@@ -158,9 +158,14 @@ def side_facts(fs, root: str, side: str) -> dict:
 
 
 def scale_facts(fs, path: str) -> dict:
-    """What ``write_scale`` records of a ``scale.pt`` (local or on the Hub); empty where there is none."""
+    """What ``write_scale`` records of a ``cov.pt`` or legacy ``scale.pt`` (local or on the Hub); empty where absent."""
     h = header(fs, path)
-    return {"docs": h["n_prompts"], "split": spread(h["split_half"]["in"] + h["split_half"]["mid"])} if h else {}
+    if not h:
+        return {}
+    out = {"docs": h["n_prompts"], "split": spread(h["split_half"]["in"] + h["split_half"]["mid"])}
+    if path.endswith("/cov.pt") or path == "cov.pt":
+        out["cov"] = True
+    return out
 
 
 def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> dict:
@@ -260,21 +265,36 @@ def carry(model: str, files: list[str], out: Path) -> bool:
     return True
 
 
-def write_scale(model: str, out: Path) -> dict:
-    """Write ``out / "scale.pt"`` from the model's scale fit (as released, where it was not fitted here); return
-    what the card says about it."""
+def write_scale(model: str, out: Path) -> tuple[dict, str]:
+    """Write ``out / "cov.pt"`` from the model's full-covariance fit (or legacy ``scale.pt`` if only a diagonal fit or
+    release exists); return ``(card facts, filename)``."""
     from neuron_lens import metric
-    if not (FITS / f"{metric.fit_name(model)}.pt").exists():
-        carry(model, ["scale.pt"], out)
-        return scale_facts(LocalFileSystem(), str(out / "scale.pt")) or {"carried": True}
-    saved = torch.load(FITS / f"{metric.fit_name(model)}.pt", weights_only=False, map_location="cpu")
-    acc = metric.Sums.from_state(saved["state"])
-    sigma = acc.sigma()
-    out.mkdir(parents=True, exist_ok=True)
-    torch.save({"in": sigma["in"], "mid": sigma["mid"], "n_prompts": sum(acc.n_docs), "positions": int(acc.sums["n"].sum()),
-                "split_half": {p: acc.split_half(p) for p in ("in", "mid")}}, out / "scale.pt")
-    print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} scale written", flush=True)
-    return {"docs": sum(acc.n_docs), "split": spread(acc.split_half("in") + acc.split_half("mid"))}
+    cov_fit = FITS / f"{metric.fit_name(model)}.pt"
+    leg_fit = FITS / f"{metric.legacy_fit_name(model)}.pt"
+    if cov_fit.exists():
+        saved = torch.load(cov_fit, weights_only=False, map_location="cpu")
+        acc = metric.Sums.from_state(saved["state"])
+        cov = acc.cov()
+        out.mkdir(parents=True, exist_ok=True)
+        torch.save({"in": cov["in"], "mid": cov["mid"], "n_prompts": sum(acc.n_docs),
+                    "positions": int(acc.sums["n"].sum()),
+                    "split_half": {p: acc.split_half(p) for p in ("in", "mid")}}, out / "cov.pt")
+        print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} cov written", flush=True)
+        return {"docs": sum(acc.n_docs), "split": spread(acc.split_half("in") + acc.split_half("mid")), "cov": True}, "cov.pt"
+    if leg_fit.exists():
+        saved = torch.load(leg_fit, weights_only=False, map_location="cpu")
+        acc = metric.Sums.from_state(saved["state"])
+        sigma = acc.sigma()
+        out.mkdir(parents=True, exist_ok=True)
+        torch.save({"in": sigma["in"], "mid": sigma["mid"], "n_prompts": sum(acc.n_docs),
+                    "positions": int(acc.sums["n"].sum()),
+                    "split_half": {p: acc.split_half(p) for p in ("in", "mid")}}, out / "scale.pt")
+        print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} scale written", flush=True)
+        return {"docs": sum(acc.n_docs), "split": spread(acc.split_half("in") + acc.split_half("mid"))}, "scale.pt"
+    if carry(model, ["cov.pt"], out):
+        return scale_facts(LocalFileSystem(), str(out / "cov.pt")) or {"carried": True, "cov": True}, "cov.pt"
+    carry(model, ["scale.pt"], out)
+    return scale_facts(LocalFileSystem(), str(out / "scale.pt")) or {"carried": True}, "scale.pt"
 
 
 def write_kq_basis(model: str, out: Path) -> bool:
@@ -406,8 +426,9 @@ def hub_facts(model: str) -> dict:
     lroot, root = f"{lens_repo}{at}/{stem}", f"datasets/{dataset}{at}/{stem}"
     fs = HfFileSystem()
     with ThreadPoolExecutor(3) as pool:
-        r, s, scale = pool.map(lambda job: job(), (lambda: side_facts(fs, lroot, "r"), lambda: side_facts(fs, lroot, "s"),
-                                                  lambda: scale_facts(fs, f"{lroot}/scale.pt")))
+        r, s, scale = pool.map(lambda job: job(), (
+            lambda: side_facts(fs, lroot, "r"), lambda: side_facts(fs, lroot, "s"),
+            lambda: scale_facts(fs, f"{lroot}/cov.pt") or scale_facts(fs, f"{lroot}/scale.pt")))
     try:
         held = fs.exists(f"{root}/docs.parquet")
     except Exception:  # a family repo not made yet
@@ -508,12 +529,12 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     shutil.rmtree(out, ignore_errors=True)
     lens_sides = tuple(s for s in sides if s in ("r", "s"))
     facts = write_lenses(model, out, sides=lens_sides) if lens_sides else {}
-    scale = write_scale(model, out) if "scale" in sides else None
+    scale, scale_file = write_scale(model, out) if any(s in sides for s in ("cov", "scale")) else (None, None)
     has_kq = write_kq_basis(model, out) if "kq" in sides else False
     has_ov = write_ov_basis(model, out) if "kq" in sides or "ov" in sides else False
     pats = ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in sides else []) + \
            ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + \
-           ([f"{stem}/scale.pt"] if "scale" in sides else []) + \
+           ([f"{stem}/{scale_file}"] if scale_file else []) + \
            ([f"{stem}/kq-basis.pt"] if has_kq else []) + \
            ([f"{stem}/ov-basis.pt"] if has_ov else [])
     if not pats:
@@ -584,7 +605,7 @@ def main() -> None:
     ap.add_argument("--branch", default=None, help="the branch of the family's repos to upload to (default: the home's)")
     ap.add_argument("--tables", default=None, help="only these catalog tables (or all), to the model's home "
                                                    "(homes; --branch overrides), without the cards")
-    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, scale, kq, ov), to the model's home, without the cards")
+    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, cov, scale, kq, ov), to the model's home, without the cards")
     ap.add_argument("--dry-run", action="store_true", help="build the files and cards, list what the upload would delete or change, upload nothing")
     ap.add_argument("--from-branch", default=None, help="release the model's folders as this branch of the family's repos holds "
                                                         "them, not this machine's: copied on the Hub")
@@ -607,7 +628,7 @@ def main() -> None:
     parts = set(filter(None, args.parts.split(",")))
     if parts - set(PARTS):
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")
-    if args.from_branch and parts & {"r", "s", "scale", "kq", "ov"}:
+    if args.from_branch and parts & {"r", "s", "cov", "scale", "kq", "ov"}:
         raise ValueError("--from-branch copies whole folders: --parts lenses, catalog or both")
     fam, stem = arch.family(MODEL), arch.stem(MODEL)
     if MODEL not in FAMILY_MODELS[fam]:
@@ -624,14 +645,16 @@ def main() -> None:
         if sides:
             shutil.rmtree(lens_root / stem, ignore_errors=True)
             record(MODEL, lenses=write_lenses(MODEL, lens_root / stem, sides=sides))
-        if parts & {"lenses", "scale"}:
-            record(MODEL, scale=write_scale(MODEL, lens_root / stem))
+        scale_file = None
+        if parts & {"lenses", "cov", "scale"}:
+            sc_facts, scale_file = write_scale(MODEL, lens_root / stem)
+            record(MODEL, scale=sc_facts)
         has_kq = write_kq_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq"} else False
         has_ov = write_ov_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq", "ov"} else False
         lens_files = ([f"{stem}/**"] if "lenses" in parts else
                       ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in parts else []) +
                       ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in parts else []) +
-                      ([f"{stem}/scale.pt"] if "scale" in parts else []) +
+                      ([f"{stem}/{scale_file}"] if scale_file else []) +
                       ([f"{stem}/kq-basis.pt"] if has_kq else []) +
                       ([f"{stem}/ov-basis.pt"] if has_ov else []))
     built = []
@@ -655,7 +678,7 @@ def main() -> None:
     if not parts and not args.hub_facts:
         record(MODEL)  # its geometry, for a model new to the cards
     f = family_facts(fam)
-    sent = ({"lenses"} if parts & {"lenses", "r", "s", "scale", "kq", "ov"} else set()) | ({"catalog"} if "catalog" in parts else set())
+    sent = ({"lenses"} if parts & {"lenses", "r", "s", "cov", "scale", "kq", "ov"} else set()) | ({"catalog"} if "catalog" in parts else set())
     if sent:  # what this run sends, its home holds once it is done
         f[MODEL]["held"] = f[MODEL].get("held", {}) | dict.fromkeys(sent, True)
     f_lens, f_cat = on_card(f, "lenses"), on_card(f, "catalog")
@@ -693,7 +716,7 @@ def main() -> None:
         copy_branch(lens_repo, "model", stem, args.from_branch, branch, dry_run=False)
     api.upload_folder(repo_id=lens_repo, folder_path=lens_root, revision=branch, allow_patterns=["README.md", "figures/*"] + lens_files,
                       delete_patterns=["figures/*"] + ([f"{stem}/**"] if "lenses" in parts and not args.from_branch else []),
-                      commit_message=f"{stem}: {', '.join(sorted(parts & {'lenses', 'r', 's', 'scale', 'kq', 'ov'}))}, cards and figures"
+                      commit_message=f"{stem}: {', '.join(sorted(parts & {'lenses', 'r', 's', 'cov', 'scale', 'kq', 'ov'}))}, cards and figures"
                       if lens_files else "Cards and figures")
     lens_rev = api.repo_info(lens_repo, revision=branch).sha[:10]
     print(f"{time.strftime('%H:%M:%S')} {lens_repo}@{branch or 'main'} at {lens_rev}", flush=True)
