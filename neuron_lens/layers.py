@@ -862,7 +862,8 @@ def rows(maps: list) -> tuple[int, int, torch.device]:
     return *n.a.shape, n.a.device
 
 
-def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: str = "relp"):
+def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: str = "relp",
+         cov_acc=None, half: int = 0):
     """The primal over a document: each layer's map, and the last layer's output ``[T, d]``."""
     from neuron_lens.transport import SKIP_FIRST, valid_positions
 
@@ -903,6 +904,8 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
         p = anatomy.parts(layer)
         n1, post1, n2, post2 = (anatomy.module(layer, n) for n in (p.n1, p.post1, p.n2, p.post2))
         parallel = p.parallel
+        if cov_acc is not None:
+            cov_acc.add("in", i, h[S:], half, n1 is not None and is_centred(n1))
         x, r1 = _normed(n1, h)
         if p.deltanet:
             if exact:
@@ -932,6 +935,8 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
         if post1 is not None:
             a, rp1 = _normed(post1, a_in)
         h_mid = h if parallel else h + a  # the residual the MLP reads
+        if cov_acc is not None:
+            cov_acc.add("mid", i, h_mid[S:], half, n2 is not None and is_centred(n2))
         x2, r2 = _normed(n2, h_mid)
         if p.sparse:
             if exact:
@@ -958,12 +963,18 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
             s=None if scalar is None else scalar.float().reshape(()), parallel=parallel,
             fp8=bool(getattr(model, "_fp8", False))))
         h = h_out
+    if cov_acc is not None:
+        from neuron_lens.rules import final_norm
+        fn = final_norm(model)
+        cov_acc.add("in", len(model.layers), h[S:], half, fn is not None and is_centred(fn))
+        cov_acc.sums["n"][half] += T - S
+        cov_acc.n_docs[half] += 1
     return maps, h
 
 
 @torch.no_grad()
 def linearize(model, ids: torch.Tensor, embeds: torch.Tensor | None = None, block: torch.Tensor | None = None,
-              first: int | None = None, rules: str = "relp") -> list[Layer]:
+              first: int | None = None, rules: str = "relp", cov_acc=None, half: int = 0) -> list[Layer]:
     """Run the primal over a document and keep each layer's linear map.
 
     ``embeds`` (``[len(ids), d]``) replaces the token embeddings, for documents with image or
@@ -973,11 +984,12 @@ def linearize(model, ids: torch.Tensor, embeds: torch.Tensor | None = None, bloc
     one that carries a tangent. ``first`` (default ``SKIP_FIRST``) moves the first valid position
     later: rows before it carry no tangent or cotangent (exact when every seed and read is at or
     after it), which saves their work. ``rules="true"`` keeps every norm's and the dense MLP's
-    true derivative (audio documents read better so)."""
+    true derivative (audio documents read better so). With ``cov_acc`` (``metric.Sums``), also
+    accumulates the residual's full covariance at every norm's input from the same primal pass."""
     was = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")  # the primal at full fp32 (TF32 moved Pythia-1.4B's R-lens by 20%)
     try:
-        return _run(model, ids, embeds, block, first, rules)[0]
+        return _run(model, ids, embeds, block, first, rules, cov_acc=cov_acc, half=half)[0]
     finally:
         torch.set_float32_matmul_precision(was)
 

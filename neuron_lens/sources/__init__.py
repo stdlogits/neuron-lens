@@ -40,6 +40,7 @@ are the earlier layers'. Where the norms are LayerNorms, the reads are centred a
 """
 
 from neuron_lens.sources.fp32 import Fp32Cast, fp32_layer, load_fp32_stack, remove_fp32, restore_fp32
+from neuron_lens.sources.fused import run_fused
 from neuron_lens.sources.heads import HeadSources
 from neuron_lens.sources.mlp import ExpertSources, Sources
 from neuron_lens.sources.ov import OVSources, acts_at, keep_top
@@ -76,5 +77,5 @@ __all__ = [
     "QKSources", "Sources", "Stream",
     "acts_at", "acts_column", "by_id", "fires_with", "fp32_layer", "head_list",
     "joined", "keep_top", "load_fp32_stack", "mean_top", "merged", "mixer_parts",
-    "pole_list", "ranked", "remove_fp32", "restore_fp32", "split", "times", "top_by_row",
+    "pole_list", "ranked", "remove_fp32", "restore_fp32", "run_fused", "split", "times", "top_by_row",
 ]

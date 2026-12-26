@@ -83,8 +83,8 @@ class OVSources(HeadSources):
     channels = ("v", "g")
     what = "OV neuron"
 
-    def __init__(self, stack, dev, positions: int, layers: list[int]):
-        self.setup(stack, dev, positions)
+    def __init__(self, stack, dev, positions: int, layers: list[int], flow=None):
+        self.setup(stack, dev, positions, flow=flow)
         self.layers = layers
         self.channels = ("v",) if all(ov_neurons.fitted(MODEL, l) for l in layers) else ("v", "g")
         self.W = W = self.flow.ov_width
@@ -139,8 +139,10 @@ class OVSources(HeadSources):
         a time, ``(bi, firings, y [T, d], inv [T, 1])``, its index in ``bs``, its firings, the residual entering the mixer
         and the norm's scale."""
         for bi, b in enumerate(bs):
-            y = cap["y", m][b, :lens[b]]
-            yield bi, at[fb[at] == b], y, self.input_scale(y, m)
+            idx = at[fb[at] == b]
+            if len(idx):
+                y = cap["y", m][b, :lens[b]]
+                yield bi, idx, y, self.input_scale(y, m)
 
     def doc_reads(self, m: int, prep, bi: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
         """``neuron_reads`` at one document's firings (``bi`` in the batch ``prepare`` saw)."""

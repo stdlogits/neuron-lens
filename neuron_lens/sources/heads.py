@@ -58,15 +58,15 @@ class HeadSources:
 
     channels = CHANNELS
 
-    def __init__(self, stack, dev, positions: int):
-        self.setup(stack, dev, positions)
+    def __init__(self, stack, dev, positions: int, flow=None):
+        self.setup(stack, dev, positions, flow=flow)
         t = pq.read_table(head_table("acts"), columns=["top_doc", "top_pos", "top_val"])
         self.doc, self.pos, row = firing_plan(column(t, "top_doc", N_CONTEXTS).long(), column(t, "top_pos", N_CONTEXTS).long(), column(t, "top_val", N_CONTEXTS))
         self.row = head_rows()[row.long()]  # the table's rows on the grid
         self.accumulators(self.H)
 
-    def setup(self, stack, dev, positions: int) -> None:
-        self.stack, self.dev, self.flow = stack, dev, Stream(stack)
+    def setup(self, stack, dev, positions: int, flow=None) -> None:
+        self.stack, self.dev, self.flow = stack, dev, (Stream(stack) if flow is None else flow)
         self.ov_width = self.flow.ov_width  # (the flow goes with the stack, before the tables)
         self.L, self.f, self.H = len(stack.layers), self.flow.f, self.flow.n_heads  # f: a sparse layer's experts' and shared
         # expert's neurons (the config's is a dense MLP's); heads on the grid

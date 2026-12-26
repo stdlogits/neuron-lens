@@ -595,3 +595,222 @@ def test_kq_rope_exact_attend_feeds_drivers_and_pairs():
         dl_kc[t_q] = (q_rot_h[t_q] @ k_c_rot.T) * s.scale
         _, jvp_kc = torch.autograd.functional.jvp(ov_from_logits, (base_logits,), (dl_kc,))
         assert torch.allclose(kp.sum(), jvp_kc[t_q, ch], atol=1e-4, rtol=1e-4), (name, "ov_drivers K")
+
+
+def test_joint_rs_cov_matches_separate_passes():
+    """Joint ``transport.rs_lens_doc`` (sharing one ``layers.linearize`` for cov + penultimate R + full S)
+    matches separate ``metric.scale_docs``, ``r_lens_doc``, and ``s_lens_doc`` to fp32 precision on both
+    RMSNorm hybrid (Qwen3.5) and parallel LayerNorm (GPT-NeoX) stacks."""
+    from transformers import GPTNeoXConfig, GPTNeoXModel, Qwen3_5TextConfig, Qwen3_5TextModel
+    from neuron_lens import metric, transport
+
+    torch.manual_seed(19)
+    models = [
+        ("qwen35", Qwen3_5TextModel(Qwen3_5TextConfig(
+            vocab_size=64, hidden_size=24, intermediate_size=48, num_hidden_layers=3,
+            num_attention_heads=2, num_key_value_heads=2, head_dim=12,
+            linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=12, linear_value_head_dim=12,
+            linear_conv_kernel_dim=4, layer_types=["linear_attention", "full_attention", "linear_attention"],
+        )).eval()),
+        ("pythia", GPTNeoXModel(GPTNeoXConfig(
+            vocab_size=64, hidden_size=24, intermediate_size=48, num_hidden_layers=3,
+            num_attention_heads=2, rotary_pct=0.25,
+        )).eval()),
+    ]
+    docs = [torch.randint(0, 64, (20,)), torch.randint(0, 64, (24,))]
+
+    for name, stack in models:
+        d, n = stack.config.hidden_size, len(stack.layers)
+        r_n = n - 1
+        # Joint pass
+        cov_j = metric.Sums(n, d)
+        acc_r_j = transport.Accumulator({t: transport.target_layers("R", t, r_n) for t in ("out", "mid")}, d)
+        acc_s_j = transport.Accumulator({t: transport.target_layers("S", t, n) for t in ("mid", "out")}, d)
+        for i, ids in enumerate(docs):
+            transport.rs_lens_doc(stack, ids, i % 2, acc_r=acc_r_j, acc_s=acc_s_j, acc_cov=cov_j, r_layers=r_n)
+
+        # Separate passes
+        cov_s = metric.Sums(n, d)
+        metric.scale_docs(stack, docs, [i % 2 for i in range(len(docs))], cov_s, transport.SKIP_FIRST, batch_docs=2)
+        acc_r_s = transport.Accumulator({t: transport.target_layers("R", t, r_n) for t in ("out", "mid")}, d)
+        acc_s_s = transport.Accumulator({t: transport.target_layers("S", t, n) for t in ("mid", "out")}, d)
+        # Cut stack for standalone R-lens
+        orig_layers = stack.layers
+        try:
+            stack.layers = orig_layers[:r_n]
+            for i, ids in enumerate(docs):
+                transport.r_lens_doc(stack, ids, acc_r_s, i % 2)
+        finally:
+            stack.layers = orig_layers
+        for i, ids in enumerate(docs):
+            transport.s_lens_doc(stack, ids, acc_s_s, i % 2)
+
+        for k in acc_r_j.sums:
+            assert torch.allclose(acc_r_j.sums[k], acc_r_s.sums[k], atol=1e-5), (name, "R", k)
+        for k in acc_s_j.sums:
+            assert torch.allclose(acc_s_j.sums[k], acc_s_s.sums[k], atol=1e-5), (name, "S", k)
+        for pt in ("in", "mid"):
+            assert torch.allclose(cov_j.cov()[pt], cov_s.cov()[pt], atol=1e-4), (name, "cov", pt)
+
+
+def test_run_fused_matches_standalone_sources(monkeypatch):
+    """``sources.run_fused`` sharing one forward pass + one ``attend`` / ``unrolled`` across ``ov``, ``qk``, ``kq``
+    and ``heads`` produces identical accumulators, source splits, writes, and matches as standalone passes."""
+    from types import SimpleNamespace
+    from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
+    from neuron_lens import arch, sources
+    from neuron_lens.sources import fused as fused_mod, heads as heads_mod, ov as ov_mod, qk as qk_mod, stream as stream_mod
+
+    torch.manual_seed(23)
+    cfg = Qwen3_5TextConfig(
+        vocab_size=64, hidden_size=24, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=12,
+        linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=12, linear_value_head_dim=12,
+        linear_conv_kernel_dim=4, layer_types=["linear_attention", "full_attention"],
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+    )
+    stack = Qwen3_5TextModel(cfg).eval().requires_grad_(False)
+    docs = [torch.randint(0, 64, (14,)) for _ in range(6)]
+    geo = [
+        arch.Layer(2, 2, 12, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=12, gated=True),
+        arch.Layer(2, 2, 12, False, "full_attention", "layers.1.", 1, deltanet=False, gated=True),
+    ]
+    W_k = torch.stack([torch.eye(12) for _ in range(2)])
+    kq_b = {"k": {"W": W_k, "A": W_k, "mu": torch.zeros(2, 12)},
+            "q": {"W": W_k, "A": W_k, "mu": torch.zeros(2, 12)}}
+    fake_id = "test/tiny-qwen35"
+
+    # Patch catalog/arch helpers to point at our tiny synthetic 2-layer hybrid stack
+    for mod in (fused_mod, heads_mod, ov_mod, qk_mod, stream_mod):
+        if hasattr(mod, "MODEL"):
+            monkeypatch.setattr(mod, "MODEL", fake_id)
+    monkeypatch.setattr(arch, "layout", lambda m: geo)
+    monkeypatch.setattr(arch, "n_poles", lambda m: 2)
+    monkeypatch.setattr(arch, "centred", lambda m: False)
+    monkeypatch.setattr(arch, "max_heads", lambda m: 2)
+    monkeypatch.setattr(arch, "qk", lambda m, g, dev="cpu": {
+        "Wq": stack.layers[1].self_attn.q_proj.weight.view(2, 24, -1)[:, :12].reshape(24, -1).float(),
+        "Wk": stack.layers[1].self_attn.k_proj.weight.float(),
+        "q_norm": (1 + stack.layers[1].self_attn.q_norm.weight.float()).expand(2, 12),
+        "k_norm": (1 + stack.layers[1].self_attn.k_norm.weight.float()).expand(2, 12),
+    })
+    monkeypatch.setattr(kq_neurons, "layers", lambda m: [1])
+    monkeypatch.setattr(kq_neurons, "built", lambda m: True)
+    monkeypatch.setattr(kq_neurons, "width", lambda m, side, layer=None: 0 if layer == 0 else 24)
+    monkeypatch.setattr(kq_neurons, "basis", lambda m, layer, dev="cpu": {
+        s: {k: v.to(dev) for k, v in kq_b[s].items()} for s in ("k", "q")
+    })
+    monkeypatch.setattr(qk_neurons, "layers", lambda m: [0])
+    monkeypatch.setattr(qk_neurons, "width", lambda m, layer=None: 0 if layer == 1 else 24)
+    from neuron_lens import ov_neurons
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [0, 1])
+    monkeypatch.setattr(ov_neurons, "has_ov", lambda m, layer: True)
+    monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: False)
+    monkeypatch.setattr(ov_neurons, "width", lambda m, layer=None: 24)
+    monkeypatch.setattr(heads_mod, "acts_column", lambda l, col: torch.ones(64))
+    monkeypatch.setattr(ov_mod, "acts_column", lambda l, col: torch.ones(64)) if hasattr(ov_mod, "acts_column") else None
+
+    def make_ov_src(flow=None):
+        s = sources.OVSources.__new__(sources.OVSources)
+        s.setup(stack, "cpu", sum(len(d) for d in docs), flow=flow)
+        s.layers = [0, 1]
+        s.channels = ("v", "g")
+        s.W, s.QW = 24, 24
+        s.by_qk, s.by_k, s.by_q = __import__("collections").defaultdict(list), __import__("collections").defaultdict(list), __import__("collections").defaultdict(list)
+        s.kq, s.kq_layers, s.KW, s.NQ = True, {1}, 24, 24
+        s.q_mean = torch.zeros(2 * 48)
+        s.bases = {}
+        s.doc = torch.tensor([0, 1, 2, 4, 5])
+        s.pos = torch.tensor([4, 6, 5, 7, 8])
+        s.row = torch.tensor([3, 48 + 5, 10, 48 + 2, 48 + 25])
+        s.rank = torch.tensor([0, 0, 1, 0, 1])
+        s.accumulators(48)
+        s.src_pos = torch.full((96, 64), -1, dtype=torch.int32)
+        s.src_share = torch.full((96, 64), float("nan"))
+        s.v_pos = torch.zeros(96)
+        s.v_tot = torch.zeros(96)
+        s.looked = torch.zeros(2, 4)
+        s.docs, s.buf = None, []
+        s.sc = torch.cat([torch.ones(1), s.flow.scalars.cumprod(0)])
+        return s
+
+    def make_qk_src(flow=None):
+        s = sources.QKSources.__new__(sources.QKSources)
+        s.setup(stack, "cpu", sum(len(d) for d in docs), flow=flow)
+        s.layers = [0]
+        s.W, s.QW = 24, 24
+        s.doc = torch.tensor([0, 2, 3, 5])
+        s.pos = torch.tensor([5, 6, 7, 8])
+        s.row = torch.tensor([2, 24 + 3, 48 + 4, 72 + 1])
+        s.rank = torch.tensor([0, 0, 1, 0])
+        s.accumulators(96)
+        s.src_pos = torch.full((192, 64), -1, dtype=torch.int32)
+        s.src_share = torch.full((192, 64), float("nan"))
+        s.looked = torch.zeros(2, 4)
+        s.feeds = __import__("collections").defaultdict(list)
+        s.write = {0: torch.zeros(96, 24)}
+        s.wcard = {0: torch.zeros(96, 24)}
+        s.docs, s.buf, s.wbuf = None, [], []
+        s.sc = torch.cat([torch.ones(1), s.flow.scalars.cumprod(0)])
+        return s
+
+    def make_kq_src(flow=None):
+        s = sources.KQSources.__new__(sources.KQSources)
+        s.setup(stack, "cpu", sum(len(d) for d in docs), flow=flow)
+        s.layers = [1]
+        s.W = 24
+        s.QW, s.kq, s.kq_layers, s.bases = 0, False, {1}, {}
+        s.nw = {"k": 24, "q": 24}
+        s.off = {"k": 0, "q": 48}
+        per = 96
+        s.read, s.const, s.const_pre = {}, {}, {}
+        s.doc = torch.tensor([1, 2, 4, 5])
+        s.pos = torch.tensor([5, 6, 7, 9])
+        s.row = torch.tensor([per + 3, per + 48 + 4, per + 24 + 1, per + 48 + 24 + 2])
+        s.rank = torch.tensor([0, 0, 1, 0])
+        s.accumulators(per)
+        s.feeds = __import__("collections").defaultdict(list)
+        s.docs, s.buf = None, []
+        s.sc = torch.cat([torch.ones(1), s.flow.scalars.cumprod(0)])
+        s.at = None
+        return s
+
+    def make_head_src(flow=None):
+        s = sources.HeadSources.__new__(sources.HeadSources)
+        s.setup(stack, "cpu", sum(len(d) for d in docs), flow=flow)
+        s.doc = torch.tensor([0, 3, 4])
+        s.pos = torch.tensor([5, 6, 8])
+        s.row = torch.tensor([0, 2, 3])
+        s.accumulators(2)
+        return s
+
+    # Standalone runs
+    ov_solo, qk_solo, kq_solo, hd_solo = make_ov_src(), make_qk_src(), make_kq_src(), make_head_src()
+    ov_solo.run(docs, batch_docs=2)
+    qk_solo.run(docs, batch_docs=2)
+    kq_solo.run(docs, batch_docs=2)
+    hd_solo.run(docs, batch_docs=2)
+
+    # Fused run sharing ONE Stream and ONE forward pass
+    flow = sources.Stream(stack)
+    ov_f, qk_f, kq_f, hd_f = make_ov_src(flow), make_qk_src(flow), make_kq_src(flow), make_head_src(flow)
+    empty = (torch.empty(0, dtype=torch.int32),) * 4
+    hd_acc = firings.HeadAccumulator({0: empty, 1: empty}, {0: 2, 1: 2}, 24, "cpu")
+    hd_plan = {0: (torch.tensor([0]), torch.tensor([5]), torch.tensor([2]), torch.tensor([0])),
+               1: (torch.tensor([3, 4]), torch.tensor([6, 8]), torch.tensor([1, -1]), torch.tensor([0, 1]))}
+    sources.run_fused(docs, 2, stack, "cpu",
+                      ov={"src": ov_f}, qk={"src": qk_f}, kq={"src": kq_f},
+                      heads={"src": hd_f, "acc": hd_acc, "plan": hd_plan})
+
+    # Assert exact parity across all four consumers!
+    for name, solo, fused_s in (("ov", ov_solo, ov_f), ("qk", qk_solo, qk_f), ("kq", kq_solo, kq_f), ("heads", hd_solo, hd_f)):
+        assert torch.equal(solo.count, fused_s.count), name
+        for ch in solo.channels:
+            assert torch.allclose(solo.weight[ch], fused_s.weight[ch], atol=1e-5), (name, ch, "weight")
+            for k in ("emb", "mlp", "const", "heads"):
+                assert torch.allclose(solo.dense[ch][k], fused_s.dense[ch][k], atol=1e-5), (name, ch, k)
+    assert torch.equal(ov_solo.src_pos, ov_f.src_pos)
+    assert torch.allclose(ov_solo.q_mean, ov_f.q_mean, atol=1e-5)
+    assert torch.equal(qk_solo.src_pos, qk_f.src_pos)
+    assert torch.allclose(qk_solo.write[0], qk_f.write[0], atol=1e-5)
+    assert hd_acc.count[0][0] == 1 and hd_acc.count[1].sum() == 2 and hd_acc.src_count[1][0] == 1 and hd_acc.src_count[1][1] == 0

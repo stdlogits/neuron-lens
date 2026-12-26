@@ -65,6 +65,7 @@ from neuron_lens.transport import (
     decoder_stack,
     lens_doc,
     r_lens_doc,
+    rs_lens_doc,
     s_lens_doc,
     target_layers,
 )
@@ -86,9 +87,11 @@ def parse_seq_lens(spec: str | None, default: tuple[int, ...]) -> tuple[int, ...
     return vals
 
 
-def out_path(args):
+def out_path(args, lens: str | None = None, n_layers: int | None = None):
+    lens = lens or args.lens
+    n_layers = args.n_layers if n_layers is None else n_layers
     model = args.model.split("/")[-1].lower() + ("" if args.revision == "main" else f"-{args.revision}")
-    stem = "-".join([args.lens.lower(), model, f"L{args.n_layers}", *([f"from{args.source}"] if args.source else []),
+    stem = "-".join([lens.lower(), model, f"L{n_layers}", *([f"from{args.source}"] if (lens == "S" and args.source) else []),
                      args.corpus.removesuffix(".jsonl")])
     if args.seq_lens != args.default_seq_lens:
         stem += f"-T{'-'.join(map(str, args.seq_lens))}"
@@ -119,7 +122,7 @@ def load_model(args):
     lm = AutoModelForCausalLM.from_pretrained(args.model, config=config, dtype=dtype,
                                               revision=args.revision).eval().requires_grad_(False)
     if args.modality == "text":  # the decoder stack alone
-        if args.offload is not None and args.lens != "cov":  # the covariance pass is the model's own forward
+        if args.offload is not None and args.lenses != ["cov"]:  # the standalone covariance pass is the model's own forward
             stack = offload(decoder_stack(lm), device, args.offload)
         else:
             stack = decoder_stack(lm).to(device)
@@ -264,9 +267,103 @@ def fit(args, model, tok, device: str, dtype) -> None:
               + " ".join(f"{x:.2f}" for x in split), flush=True)
 
 
+def fit_joint(args, model, tok, device: str, dtype) -> None:
+    """Fit any combination of ``cov``, ``R``, and ``S`` in one pass per document, sharing ``layers.linearize``
+    and writing each lens's standard ``.pt`` file independently for full resume/release compatibility."""
+    d, n = model.config.hidden_size, len(model.layers)
+    r_layers = args.r_layers
+    spec = args.seq_lens if len(args.seq_lens) > 1 else args.seq_lens[0]
+    rows = lens_docs(CORPUS_DIR / args.corpus, tok, args.docs, spec, SKIP_FIRST + 2)
+    rsha = rows_sha256(rows)
+    mem = dev_util.total_memory(device) or 0
+
+    def pick_acc_dev(lens_name: str, nl: int) -> str:
+        if args.acc_device != "auto":
+            return args.acc_device
+        if not mem or args.offload is not None:
+            return "cpu" if lens_name == "cov" else device
+        est_bytes = (2 * (2 * nl + 1) if lens_name == "cov" else 4 * nl) * d * d * 4
+        # Keep cov on CPU when joint accumulators would exceed ~35% of VRAM
+        if lens_name == "cov" and est_bytes * len(args.lenses) > int(mem * 0.35):
+            return "cpu"
+        return device
+
+    jobs = {}
+    for lens_name in args.lenses:
+        nl = r_layers if lens_name == "R" else n
+        targets = TARGETS.get(lens_name, ("in", "mid"))
+        path = out_path(args, lens=lens_name, n_layers=nl)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"lens": lens_name, "model": args.model, "revision": args.revision, "layers": nl,
+                "model_layers": args.model_layers, "corpus": args.corpus, "modality": args.modality,
+                "basis": None, "rules": args.rules, "corpus_spec": f"file:{args.corpus}",
+                "rows_sha256": rsha, "docs": len(rows), "seq_len": max(args.seq_lens),
+                "seq_lens": list(args.seq_lens) if len(args.seq_lens) > 1 else None,
+                "dim_batch": args.dim_batch, "targets": list(targets),
+                "source": args.source if lens_name == "S" else 0,
+                "shard": [args.shard, args.n_shards], "dtype": str(dtype).removeprefix("torch.")}
+        adev = pick_acc_dev(lens_name, nl)
+        if path.exists():
+            saved = torch.load(path, weights_only=False, map_location="cpu")
+            loose = ("docs", "rows_sha256", "dim_batch")
+            if any(saved["meta"].get(k) != v for k, v in meta.items() if k not in loose):
+                raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
+            kind = metric.Sums if lens_name == "cov" else Accumulator
+            acc, next_doc = kind.from_state(saved["state"], adev), saved["next_doc"]
+        elif lens_name == "cov":
+            acc, next_doc = metric.Sums(nl, d, device=adev), 0
+        else:
+            layers_map = {t: target_layers(lens_name, t, nl) for t in targets}
+            acc, next_doc = Accumulator(layers_map, d, device=adev), 0
+        jobs[lens_name] = {"path": path, "meta": meta, "acc": acc, "next_doc": next_doc, "targets": targets}
+
+    def save_all(touched: set[str]):
+        for name in touched:
+            j = jobs[name]
+            st = j["acc"].state()
+            state = {**st, "sums": {k: v.cpu() for k, v in st["sums"].items()}}
+            atomic_save({"meta": j["meta"], "state": state, "next_doc": j["next_doc"]}, j["path"])
+
+    start_doc = min(j["next_doc"] for j in jobs.values())
+    mine = [i for i in range(start_doc, len(rows)) if i % args.n_shards == args.shard]
+    saved_at = time.monotonic()
+    dirty: set[str] = set()
+    tag = "+".join(args.lenses)
+    for count, i in enumerate(mine, 1):
+        need = {name for name, j in jobs.items() if i >= j["next_doc"]}
+        if not need:
+            continue
+        t0 = time.perf_counter()
+        rs_lens_doc(
+            model, torch.tensor(rows[i]), i % 2,
+            acc_r=jobs["R"]["acc"] if "R" in need else None,
+            acc_s=jobs["S"]["acc"] if "S" in need else None,
+            acc_cov=jobs["cov"]["acc"] if "cov" in need else None,
+            r_layers=r_layers, dim_batch=args.dim_batch, source=args.source,
+        )
+        dev_util.synchronize(device)
+        for name in need:
+            jobs[name]["next_doc"] = i + 1
+        dirty |= need
+        if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
+            save_all(dirty)
+            dirty.clear()
+            saved_at = time.monotonic()
+        print(f"{time.strftime('%H:%M:%S')} [{tag}] {args.model.split('/')[-1].lower()} doc {i + 1}/{len(rows)} "
+              f"({len(rows[i])} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
+    if dirty:
+        save_all(dirty)
+    for name, j in jobs.items():
+        for target in j["targets"]:
+            split = j["acc"].split_half(target)
+            print(f"[{name}] split-half {target} by layer (‖even − odd‖ / ‖mean‖): "
+                  + " ".join(f"{x:.2f}" for x in split), flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lens", choices=("R", "S", "cov"), required=True)
+    ap.add_argument("--lens", required=True,
+                    help="R, S, cov, or comma-separated (e.g. cov,R,S) to share one linearize pass per text doc")
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--revision", default="main", help="the model repo's branch or commit: a training checkpoint")
     ap.add_argument("--layers", type=int, default=None,
@@ -299,14 +396,23 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=10)
     ap.add_argument("--detach", action="store_true")
     args = ap.parse_args()
+    lenses = list(dict.fromkeys(x.strip() for x in args.lens.split(",") if x.strip()))
+    if not lenses or any(x not in ("R", "S", "cov") for x in lenses):
+        raise SystemExit(f"invalid --lens {args.lens!r} (expected comma-separated values from R, S, cov)")
+    args.lenses = lenses
+    joint = len(lenses) > 1
+    if joint and args.modality != "text":
+        raise SystemExit("joint --lens (e.g. cov,R,S) is for text fits")
+    if joint and args.targets is not None:
+        raise SystemExit("--targets cannot be combined with joint --lens")
     if args.offload is not None and args.modality != "text":
         raise SystemExit("--offload is for text fits")
-    if args.source and (args.lens != "S" or args.modality != "text"):
+    if args.source and ("S" not in lenses or args.modality != "text"):
         raise SystemExit("--source moves a text S-lens's seed")
-    if args.lens == "cov" and args.modality != "text":
+    if "cov" in lenses and args.modality != "text":
         raise SystemExit("the covariance is the text lenses': a pole's read direction is one for every modality")
     from neuron_lens.arch import lens_corpus
-    args.targets = tuple(args.targets.split(",")) if args.targets else TARGETS.get(args.lens, ("in", "mid"))
+    args.targets = tuple(args.targets.split(",")) if args.targets else TARGETS.get(lenses[0], ("in", "mid"))
     args.corpus = args.corpus or {"text": f"{lens_corpus(args.model)}.jsonl", "image": "coco", "audio": "esc50"}[args.modality]
     # Held-out tests (checks/rule_diag.py, on clips without silent frames) favour RelP for every
     # modality: on audio, true derivatives read worse (0.64 against 0.81 at L0-L11) and their
@@ -318,10 +424,17 @@ def main() -> None:
     cfg = AutoConfig.from_pretrained(args.model, revision=args.revision)
     args.default_seq_lens = default_seq_lens(args.modality, cfg)
     args.seq_lens = parse_seq_lens(args.seq_len, args.default_seq_lens)
-    if args.layers is None and args.lens == "R":  # the R-lens of record ends at the penultimate layer's output
-        args.layers = cfg.get_text_config().num_hidden_layers - 1
+    model_layers = cfg.get_text_config().num_hidden_layers
+    args.r_layers = args.layers if args.layers is not None else model_layers - 1
+    if not joint:
+        args.lens = lenses[0]
+        if args.layers is None and args.lens == "R":  # the R-lens of record ends at the penultimate layer's output
+            args.layers = model_layers - 1
+    else:
+        args.layers = None  # joint pass loads full stack; R uses the first r_layers of maps
     if args.detach:
-        detach(__file__, f"fit_{args.lens.lower()}{'' if args.n_shards == 1 else f'_s{args.shard}'}.log")
+        tag = "_".join(x.lower() for x in lenses)
+        detach(__file__, f"fit_{tag}{'' if args.n_shards == 1 else f'_s{args.shard}'}.log")
         return
     if args.modality == "text":
         tok = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
@@ -330,8 +443,11 @@ def main() -> None:
         tok = AutoProcessor.from_pretrained(args.model, revision=args.revision)
     model, device, dtype = load_model(args)
     args.n_layers = len(model.layers)
-    args.model_layers = cfg.get_text_config().num_hidden_layers
-    fit(args, model, tok, device, dtype)
+    args.model_layers = model_layers
+    if joint:
+        fit_joint(args, model, tok, device, dtype)
+    else:
+        fit(args, model, tok, device, dtype)
 
 
 if __name__ == "__main__":

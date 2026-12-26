@@ -290,7 +290,7 @@ def _fp8_seed(model, device) -> torch.Tensor:
 def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                dim_batch: int = DIM_BATCH, basis: torch.Tensor | None = None,
                source_rows: torch.Tensor | None = None, target_rows: torch.Tensor | None = None,
-               source: int = 0, **linearize_kw) -> None:
+               source: int = 0, maps: list | None = None, consume: bool = True, **linearize_kw) -> None:
     """Add one document's S-lens estimate to ``acc`` (targets ``mid`` and ``out``, as present):
     tangents seeded at the embeddings, pushed up through every layer. ``source`` > 0 seeds them
     at that layer's input instead (the output of layer ``source − 1``) and leaves the layers below
@@ -303,7 +303,8 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     hold ``K_L Bᵀ`` (``acc`` made with ``d_in=k``): exact for inputs in the span of ``B`` (audio
     frames reach a 640-dimensional subspace); ``linearize_kw`` goes to the model's ``linearize``."""
     from neuron_lens import layers
-    maps = layers.linearize(model, ids, **linearize_kw)
+    if maps is None:
+        maps = layers.linearize(model, ids, **linearize_kw)
     N, d, dev = _rows(maps)
     kinds = {t for t, _ in acc.sums}
     k = d if basis is None else basis.shape[0]
@@ -409,7 +410,8 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
             if out_acc is not None:
                 s = acc.sums[("out", half)]
                 s[layer] += out_acc.mT.to(s.device)
-        maps[layer] = None
+        if consume:
+            maps[layer] = None
     acc.n_docs[half] += 1
     acc.weights[half] += w_doc
 
@@ -417,7 +419,8 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
 @torch.no_grad()
 def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                dim_batch: int = DIM_BATCH, seed_rows: torch.Tensor | None = None,
-               read_rows: torch.Tensor | None = None, **linearize_kw) -> None:
+               read_rows: torch.Tensor | None = None, maps: list | None = None,
+               consume: bool = True, **linearize_kw) -> None:
     """Add one document's R-lens estimate to ``acc`` (sources ``out``, the outputs of layers
     ``0 .. n−2``, and ``mid``, the MLP inputs of layers ``0 .. n−1``, as present; the target is
     the output of layer ``n−1``): cotangents seeded at the target, pulled down through the
@@ -427,7 +430,8 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     positions) restricts the target positions ``t'`` seeded, and ``read_rows`` the source
     positions ``t`` averaged; ``linearize_kw`` goes to the model's ``linearize``."""
     from neuron_lens import layers
-    maps = layers.linearize(model, ids, **linearize_kw)
+    if maps is None:
+        maps = layers.linearize(model, ids, **linearize_kw)
     N, d, dev = _rows(maps)
     kinds = {t for t, _ in acc.sums}
     last = 0 if "mid" in kinds else 1  # layer 0's map matters only for its mid
@@ -533,9 +537,27 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 if out_acc is not None:
                     s = acc.sums[("out", half)]
                     s[layer - 1] += out_acc.to(s.device)
-        maps[layer] = None
+        if consume:
+            maps[layer] = None
     acc.n_docs[half] += 1
     acc.weights[half] += w_doc
+
+
+@torch.no_grad()
+def rs_lens_doc(model, ids: torch.Tensor, half: int, *, acc_r: Accumulator | None = None,
+                acc_s: Accumulator | None = None, acc_cov=None, r_layers: int | None = None,
+                dim_batch: int = DIM_BATCH, source: int = 0, **linearize_kw) -> None:
+    """One document into any combination of ``acc_cov``, ``acc_r``, and ``acc_s``, sharing a single
+    ``layers.linearize`` primal pass (and accumulating full covariance directly inside it). ``acc_r``
+    uses the first ``r_layers`` (default ``len(maps)``) of the shared maps, running top-down first so
+    ``acc_s`` can consume and free ``maps`` on the way back up."""
+    from neuron_lens import layers
+    maps = layers.linearize(model, ids, cov_acc=acc_cov, half=half, **linearize_kw)
+    if acc_r is not None:
+        r_n = len(maps) if r_layers is None else r_layers
+        r_lens_doc(model, ids, acc_r, half, dim_batch=dim_batch, maps=maps[:r_n], consume=(acc_s is None))
+    if acc_s is not None:
+        s_lens_doc(model, ids, acc_s, half, dim_batch=dim_batch, source=source, maps=maps, consume=True)
 
 
 @torch.no_grad()

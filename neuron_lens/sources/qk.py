@@ -46,8 +46,8 @@ class QKSources(OVSources):
     channels = ("x",)
     what = "QK neuron"
 
-    def __init__(self, stack, dev, positions: int, layers: list[int]):
-        self.setup(stack, dev, positions)
+    def __init__(self, stack, dev, positions: int, layers: list[int], flow=None):
+        self.setup(stack, dev, positions, flow=flow)
         self.layers = layers
         self.W = self.flow.ov_width  # OV neurons' grid (the feeds_ov lists)
         self.QW = QW = qk_neurons.width(MODEL)
@@ -196,8 +196,8 @@ class KQSources(OVSources):
     what = "K and Q neuron"
     summary = HeadSources.summary
 
-    def __init__(self, stack, dev, positions: int, layers: list[int]):
-        self.setup(stack, dev, positions)
+    def __init__(self, stack, dev, positions: int, layers: list[int], flow=None):
+        self.setup(stack, dev, positions, flow=flow)
         self.layers = layers
         self.W = self.flow.ov_width  # OV neurons' grid (the feeds_ov lists)
         self.QW, self.kq, self.kq_layers, self.bases = 0, False, set(layers), {}
