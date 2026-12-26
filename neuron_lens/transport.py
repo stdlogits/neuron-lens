@@ -35,8 +35,9 @@ so nothing seeded there reaches an earlier position, and nothing at an earlier p
 read), and the final position is dropped before the primal, since no valid position attends
 to it.
 
-**Documents** weigh equally (per-document means) and alternate between two halves, even and
-odd, for split-half checks.
+**Documents** are weighted by their valid position count (per-position means, matching
+``metric.Sums``; equal per-document weight when all documents share a length) and alternate
+between two halves, even and odd, for split-half checks.
 """
 import functools
 
@@ -48,43 +49,48 @@ DIM_BATCH = 256
 
 
 class Accumulator:
-    """Sums of per-document estimates, ``[layer, d_out, d_in]`` per target, in two halves
-    (even and odd documents). The fit format is ``{"meta", "state", "next_doc"}`` with ``state = {"sums": {(target, half): tensor}, "n_docs": [even, odd]}``."""
+    """Position-weighted sums of per-document estimates, ``[layer, d_out, d_in]`` per target, in
+    two halves (even and odd documents). The fit format is ``{"meta", "state", "next_doc"}`` with
+    ``state = {"sums": {(target, half): tensor}, "n_docs": [even, odd], "weights": [even, odd]}``
+    (older fits without ``weights`` default to ``n_docs``, equal weight per document)."""
 
     def __init__(self, layers: dict[str, int], d: int, device="cpu", d_in: int | None = None):
         """``d_in``: the S-lens's source width when it is seeded in a subspace (``basis``)."""
         self.sums = {(t, h): torch.zeros(n, d, d if d_in is None else d_in, device=device)
                      for t, n in layers.items() for h in (0, 1)}
         self.n_docs = [0, 0]
+        self.weights = [0.0, 0.0]
 
     def mean(self, target: str, half: int | None = None) -> torch.Tensor:
         halves = (0, 1) if half is None else (half,)
-        n = sum(self.n_docs[h] for h in halves)
-        return sum(self.sums[(target, h)] for h in halves) / n
+        w = sum(self.weights[h] for h in halves)
+        return sum(self.sums[(target, h)] for h in halves) / w
 
     def split_half(self, target: str) -> list[float]:
         """Per layer, ``‖mean_even − mean_odd‖ / ‖mean‖``: how differently the two halves of
         the corpus read (``nan`` while a half is empty)."""
         a, b = (self.sums[(target, h)] for h in (0, 1))
-        n0, n1 = self.n_docs
-        if not (n0 and n1):
+        w0, w1 = self.weights
+        if not (w0 and w1):
             return [float("nan")] * a.shape[0]
-        return [((a[l] / n0 - b[l] / n1).norm() / ((a[l] + b[l]) / (n0 + n1)).norm()).item()
+        return [((a[l] / w0 - b[l] / w1).norm() / ((a[l] + b[l]) / (w0 + w1)).norm()).item()
                 for l in range(a.shape[0])]
 
     def merge(self, other: "Accumulator") -> None:
         for key, tensor in other.sums.items():
             self.sums[key] += tensor.to(self.sums[key].device)
         self.n_docs = [a + b for a, b in zip(self.n_docs, other.n_docs)]
+        self.weights = [a + b for a, b in zip(self.weights, other.weights)]
 
     def state(self) -> dict:
-        return {"sums": self.sums, "n_docs": self.n_docs}
+        return {"sums": self.sums, "n_docs": list(self.n_docs), "weights": list(self.weights)}
 
     @classmethod
     def from_state(cls, state: dict, device=None) -> "Accumulator":
         acc = cls.__new__(cls)
         acc.sums = {k: v if device is None else v.to(device) for k, v in state["sums"].items()}
         acc.n_docs = list(state["n_docs"])
+        acc.weights = [float(w) for w in state.get("weights", acc.n_docs)]
         return acc
 
 
@@ -155,7 +161,7 @@ def _tangent_dtype(maps: list) -> torch.dtype:
 def _s_full_step(m, X, w):
     from neuron_lens.layers import jvp
     X, mid = jvp(m, X)
-    return X, *((t.mean(1) if w is None else (t * w).sum(1)) for t in (mid, X))
+    return X, *((t.sum(1) if w is None else (t * w).sum(1)) for t in (mid, X))
 
 
 def _s_mix_step(m, X, rw, fp8_w=None, seed=None):
@@ -304,7 +310,8 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     kinds = {t for t, _ in acc.sums}
     k = d if basis is None else basis.shape[0]
     src = None if source_rows is None else source_rows.to(dev).float()[None, :, None]
-    w = None if target_rows is None else (target_rows.to(dev).float() / target_rows.sum())[None, :, None]
+    w_doc = float(N) if target_rows is None else float(target_rows.sum().item())
+    w = None if target_rows is None else target_rows.to(dev).float()[None, :, None]
     blocks = _blocks(k, dim_batch)
     if not _contracts(maps, k, d):
         if getattr(model, "_offload", None) is not None:
@@ -324,9 +331,10 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                         s = acc.sums[(kind, half)]
                         s[layer, :, start:start + b] += e.mT.to(s.device)
         acc.n_docs[half] += 1
+        acc.weights[half] += w_doc
         return
 
-    rw = torch.full((N,), 1.0 / N, device=dev) if target_rows is None else (target_rows.to(dev).float() / target_rows.sum())
+    rw = torch.ones(N, device=dev) if target_rows is None else target_rows.to(dev).float()
     tdt = _tangent_dtype(maps)
     X = _seed(d, N, d, 0, dev, tdt) if basis is None else basis.to(dev, tdt)[:, None].expand(d, N, d).contiguous()
     if src is not None:
@@ -396,6 +404,7 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 s = acc.sums[("out", half)]
                 s[layer] += out_acc.mT.to(s.device)
     acc.n_docs[half] += 1
+    acc.weights[half] += w_doc
 
 
 @torch.no_grad()
@@ -416,7 +425,8 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     kinds = {t for t, _ in acc.sums}
     last = 0 if "mid" in kinds else 1  # layer 0's map matters only for its mid
     seeds = None if seed_rows is None else seed_rows.to(dev).float()[None, :, None]
-    row_w = None if read_rows is None else read_rows.to(dev).float() / read_rows.sum()
+    w_doc = float(N) if read_rows is None else float(read_rows.sum().item())
+    row_w = torch.ones(N, device=dev) if read_rows is None else read_rows.to(dev).float()
     blocks = _blocks(d, dim_batch)
     order = list(range(len(maps) - 1, last - 1, -1))
     if not _contracts(maps, d, d):
@@ -436,9 +446,10 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                     s = acc.sums[("out", half)]
                     s[layer - 1, start:start + b] += est.to(s.device)
         acc.n_docs[half] += 1
+        acc.weights[half] += w_doc
         return
 
-    rw = torch.full((N,), 1.0 / N, device=dev) if row_w is None else row_w
+    rw = row_w
     tdt = _tangent_dtype(maps)
     G = _seed(d, N, d, 0, dev, tdt)
     if seeds is not None:
@@ -507,6 +518,7 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                         s = acc.sums[("out", half)]
                         s[layer - 1, start:start + b] += est.to(s.device)
     acc.n_docs[half] += 1
+    acc.weights[half] += w_doc
 
 
 @torch.no_grad()

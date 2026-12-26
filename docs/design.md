@@ -646,33 +646,37 @@ been run on a full model yet.
 - **Rules, by operation.** RelP's rules are applied to every operation of their kind, wherever it
   sits: residual-stream norms take the LN rule; activations of the form `x · g(x)` take the identity
   rule (SiLU in the experts, after the convolution and in DeltaNet's `silu(z)`). Elementwise products
-  of two feature-like factors take the half rule (`β = 0.5`): SwiGLU's `act(g) · up` and DeltaNet's
-  `norm(o) · silu(z)`. Scalar/sigmoid gates and mixing weights keep their true derivative: softmax
-  attention's weights, gated attention's `o · σ(gate)` (true product rule, avoiding `0.5^L` cross-layer
-  attenuation on a `(0, 1)` gate, matching the shared expert's gate), DeltaNet's `A` (through q, k, β
-  and the decay), the router's weights over its chosen experts, and the shared expert's gate `σ(s)`.
-  Per-head/score norms keep their true derivative too: q/k norms, Gemma 4's value norm, DeltaNet's L2
-  norms and DeltaNet's per-head output norm (`o_norm`, which removes radial scale inside each head as
-  q/k/v norms do). Un-normed mixing and routing controls (`a_proj`/`b_proj` in DeltaNet, MoE routers
-  and shared-expert gates, like Pythia's un-normed queries and keys) read their input norm's true
-  derivative (`_scores_norm`) so radial residual perturbations cannot leak into `α`/`β` or routing
-  weights. Holding `A` and the router (as MambaLRP holds Mamba's input-dependent parameters) was
-  weighed and set aside, so that DeltaNet and softmax layers are read alike and the lens keeps the
-  routing paths the model uses.
+  of two feature-like factors take the half rule (`β = 0.5`): SwiGLU's `act(g) · up`; DeltaNet's
+  `norm(o) · silu(z)` takes `β_o = 0.5` on `norm(o)` (damping the recurrent-state Jacobian) and
+  `β_z = 1.0` on `silu(z)` (preserving Euler degree-1 conservation, since `norm(o)` is degree 0 and
+  `silu(z)` under the identity rule is degree 1). Scalar/sigmoid gates and mixing weights keep their
+  true derivative: softmax attention's weights, gated attention's `o · σ(gate)` (true product rule,
+  avoiding `0.5^L` cross-layer attenuation on a `(0, 1)` gate, matching the shared expert's gate),
+  DeltaNet's `A` (through q, k, β and the decay), the router's weights over its chosen experts, and
+  the shared expert's gate `σ(s)`. Per-head/score norms keep their true derivative too: q/k norms,
+  Gemma 4's value norm, DeltaNet's L2 norms and DeltaNet's per-head output norm (`o_norm`, which
+  removes radial scale inside each head as q/k/v norms do). Un-normed mixing and routing controls
+  (gated attention's output gate, `a_proj`/`b_proj` in DeltaNet, MoE routers and shared-expert gates,
+  like Pythia's un-normed queries and keys) read their input norm's true derivative (`_scores_norm`)
+  so radial residual perturbations cannot leak into gates, `α`/`β`, or routing weights. Holding `A`
+  and the router (as MambaLRP holds Mamba's input-dependent parameters) was weighed and set aside, so
+  that DeltaNet and softmax layers are read alike and the lens keeps the routing paths the model uses.
 - **Against the published R-lens** (Blank, Bhatia and Nanda; its rules are in the J++ code's
   `lrp.py`, preset `r+moe`, for Qwen3.6-35B-A3B, the same architecture). Its estimator reads the
   penultimate layer from 25 Pile prompts, skipping 4 positions, with an `out` target only; ours
-  reads the same layer from 1,000 DCLM documents of 128 tokens, skipping 16, with `out` and `mid`
+  reads the same layer from 512 DCLM documents stratified across 128, 256 and 384 tokens (earlier
+  releases: 1,000 of 128 tokens), skipping 16, weighted by valid position count, with `out` and `mid`
   targets and an S-lens. Its rule scope is by module: the token mixers (softmax attention and
   DeltaNet, everything inside them) keep plain autograd. The rules then differ in:
 
   | operation | published R-lens | here |
   |---|---|---|
   | residual norms; SwiGLU in routed and shared experts | LN; identity and half | the same |
-  | softmax attention, q/k norms, gated attention `o · σ(gate)`; DeltaNet's `A` and `o_norm` | true derivative | the same |
+  | softmax attention, q/k norms; DeltaNet's `A` and `o_norm` | true derivative | the same |
+  | gated attention's `o · σ(gate)` and gate input norm | true derivative; LN rule | true derivative; true derivative (`_scores_norm`) |
   | DeltaNet's `a_proj`/`b_proj` input norm | LN rule | true derivative (`_scores_norm`) |
   | DeltaNet's convolution SiLU | true derivative | identity rule |
-  | DeltaNet's `norm(o) · silu(z)` | true derivative | identity and half rules |
+  | DeltaNet's `norm(o) · silu(z)` | true derivative | identity rule; `β_o = 0.5`, `β_z = 1.0` |
   | router weights over the chosen experts | held | true derivative (`_scores_norm`) |
   | shared expert's gate | held, and its branch's backward pass ×4 (swept) | true derivative (`_scores_norm`) |
 
@@ -683,11 +687,12 @@ been run on a full model yet.
   faithful than constant routing; MambaLRP holds Mamba's input-dependent parameters and puts the
   half rule on its output gate, which it found more faithful than holding the gate. None of the
   published lenses tested a rule for DeltaNet.
-- **Document length.** Qwen3.5's lenses take the first 128 tokens of each document, as every family's do. A lens
-  depends on the length beyond its sampling error, but Qwen3.5-0.8B's moves less with it than Qwen3-0.6B's, and its
-  change sits in the late softmax layers rather than the DeltaNet ones (findings §33): the DeltaNet layers give no
-  reason for longer documents than the other families use. A fit's cost per document grows linearly with length in the 0.8B, and
-  five times from 128 to 512 tokens in Qwen3-0.6B.
+- **Document length.** Text lenses default to 512 DCLM documents stratified across 128, 256 and 384
+  tokens (`LENS_SEQ_LENS`, pair-balanced across even/odd halves and weighted by valid position count,
+  matching `metric.Sums`). All three bucket sizes are multiples of DeltaNet's `CHUNK = 32` and stay
+  under `torch.compile`'s 8-shape cache limit. Earlier releases used 1,000 documents of 128 tokens;
+  findings §33 measures length dependence across 128-512 tokens. A fit's cost per document grows
+  linearly with length in Qwen3.5-0.8B, and five times from 128 to 512 tokens in Qwen3-0.6B.
 - **DeltaNet heads in the catalog.** A head is a value head: its block of the output projection, its own value rows
   and its key head's query and key (Qwen3.5 has two value heads per key head, Olmo Hybrid one). DeltaNet layers have
   twice the heads of Qwen3.5's attention layers, so the stages keep heads in a grid of `arch.max_heads` a layer and

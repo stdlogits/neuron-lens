@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The text lenses of a list of models on a machine with one or two GPUs, at the lenses of record's settings (the first
-# DOCS documents of data/corpus/dclm.jsonl, 128 tokens): per model the scale, then the R-lens, on GPU 0, and the S-lens
+# The text lenses of a list of models on a machine with one or two GPUs, at the lenses of record's settings (DOCS
+# documents of data/corpus/dclm.jsonl, stratified across 128/256/384 tokens): per model the scale, then the R-lens, on GPU 0, and the S-lens
 # on GPU 1 (with one GPU, NGPU=1 or one found, all three in turn on GPU 0). Each model downloads when its turn comes and, past DROP_GB of weights, is deleted from the cache after its
 # fits (the catalog stages download it again). Fits save every 10 minutes and resume when rerun; a finished one leaves
 # logs/fit_<lens>_<model>.done and is skipped. A failed fit is logged, keeps its model, and the queue moves on.
@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 source .venv/bin/activate
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
-DOCS="${DOCS:-1000}"
+DOCS="${DOCS:-512}"
 LENSES="${LENSES:-scale R S}"  # which fits to run (a model whose other lenses are released: LENSES=R)
 DROP_GB="${DROP_GB:-10}"
 NGPU="${NGPU:-$(nvidia-smi -L | wc -l)}"

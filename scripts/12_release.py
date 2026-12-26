@@ -200,7 +200,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
                 corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
                 info |= {"corpus": corpus_rec.get("repo", f"{model} (generated poems)"),
                          "revision": corpus_rec.get("revision", "generated"),
-                         "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"]}
+                         "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"],
+                         **({"seq_lens": r["meta"]["seq_lens"]} if r["meta"].get("seq_lens") else {})}
         copy_fit = FITS / f"copy-{stem}-L{n_layers}-{corpus}.pt"
         if sub == "" and copy_fit.exists():
             from neuron_lens.daughter_reads import CopyAccumulator

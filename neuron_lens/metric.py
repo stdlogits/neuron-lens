@@ -57,6 +57,9 @@ class Sums:
                      "mid_sq": z(2, n_layers, d), "n": z(2)}
         self.n_docs = [0, 0]
 
+    def state(self) -> dict:
+        return {"sums": self.sums, "n_docs": list(self.n_docs)}
+
     @classmethod
     def from_state(cls, state: dict, device="cpu"):
         self = cls.__new__(cls)

@@ -6,6 +6,7 @@ from pathlib import Path
 from neuron_lens.paths import CORPUS_DIR
 
 DOC_CHARS = 4000  # Drowse's per-document character cap
+LENS_SEQ_LENS = (128, 256, 384)  # default stratified document lengths for text lens fits (all multiples of DeltaNet's CHUNK=32)
 BATCH_MULTIPLE = 64  # a batch's length is rounded up to this (``batch``)
 ACT_SLICES = ("dclm", "zh", "code", "chat")  # 05_act_corpus.py's slices, in the activation files' order
 DAUGHTER_SLICES = ("free", "prompted", "dialogue")  # Daughter's Chinese poetry slices
@@ -43,11 +44,46 @@ def _rows(path: Path, tok, seq_len: int):
                 yield tok(text[:chars])["input_ids"][:seq_len]
 
 
-def lens_docs(path: Path, tok, n: int, seq_len: int, min_len: int, full: bool = False) -> list[list[int]]:
+def lens_docs(path: Path, tok, n: int, seq_len: int | tuple[int, ...] | list[int], min_len: int,
+              full: bool = False) -> list[list[int]]:
     """Token rows of the first ``n`` documents of ``path``, each cut to ``DOC_CHARS``
     characters (more for ``seq_len`` past 500) and ``seq_len`` tokens; rows shorter than
     ``min_len`` tokens are dropped. ``full``: the first ``n`` documents that fill ``seq_len``
-    tokens, all of one length (one compiled shape)."""
+    tokens, all of one length (one compiled shape).
+
+    When ``seq_len`` is a sequence of bucket lengths (e.g. ``(128, 256, 384)``), documents are
+    assigned to those exact lengths in pair-balanced round-robin order (``(i // 2) % len(buckets)``,
+    so even and odd halves carry matching length distributions and every prefix is independent of
+    ``n`` for resuming); documents shorter than the current bucket but at least ``min(buckets)``
+    are held in order for the next bucket they fit, keeping the compiled shape count fixed at
+    ``len(buckets)``."""
+    if not isinstance(seq_len, int):
+        buckets = tuple(seq_len)
+        if len(buckets) > 1:
+            lo, hi = min(buckets), max(buckets)
+            if lo < min_len:
+                raise ValueError(f"shortest bucket {lo} is below min_len {min_len}")
+            out, pending = [], []
+            it = iter(_rows(path, tok, hi))
+            while len(out) < n:
+                target = buckets[(len(out) // 2) % len(buckets)]
+                picked = None
+                for idx, r in enumerate(pending):
+                    if len(r) >= target:
+                        picked = pending.pop(idx)[:target]
+                        break
+                if picked is None:
+                    for r in it:
+                        if len(r) >= target:
+                            picked = r[:target]
+                            break
+                        if len(r) >= lo:
+                            pending.append(r)
+                if picked is None:
+                    break
+                out.append(picked)
+            return out
+        seq_len = buckets[0]
     rows = []
     for r in _rows(path, tok, seq_len):
         if full and len(r) < seq_len:

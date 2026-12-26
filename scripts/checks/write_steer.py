@@ -78,7 +78,7 @@ def main():
         for i, (L, _, _) in enumerate(poles):
             w = W[i]
             if kind == "R" and L < n_layers - 1:
-                J = sum(acc.sums[("out", h)][L].float() for h in (0, 1)) / sum(n_docs)  # [d_out, d_in]
+                J = sum(acc.sums[("out", h)][L].float() for h in (0, 1)) / sum(acc.weights)  # [d_out, d_in]
                 w = J @ w
             V.append(w)
         logits = torch.stack(V).to(dev) @ U.T  # [P, keep]

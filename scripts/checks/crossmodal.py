@@ -115,8 +115,8 @@ def main():
         if (FITS / f"{args.s_fit}.pt").exists():
             s_acc = Accumulator.from_state(torch.load(FITS / f"{args.s_fit}.pt", map_location="cpu", weights_only=False, mmap=True)["state"])
             r_acc = Accumulator.from_state(torch.load(FITS / f"{args.r_fit}.pt", map_location="cpu", weights_only=False, mmap=True)["state"])
-            K_of = lambda l: (s_acc.sums[("mid", 0)][l] + s_acc.sums[("mid", 1)][l]).float() / sum(s_acc.n_docs)
-            J_of = lambda l: (r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.n_docs)
+            K_of = lambda l: (s_acc.sums[("mid", 0)][l] + s_acc.sums[("mid", 1)][l]).float() / sum(s_acc.weights)
+            J_of = lambda l: (r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.weights)
         else:  # the released lenses (12_release.py): fp32 means
             from huggingface_hub import hf_hub_download
             Ks = torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{STEM}/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]

@@ -7,7 +7,7 @@ of a corpus JSONL in ``data/corpus/``, read as Drowse reads them. Document ``i``
 ``i % 2``. The fit is saved every ``--save-minutes`` and at the end to
 ``data/fits/<lens>-<model>[-<revision>]-L<layers>-<corpus>[-T<len>].pt`` (``{"meta", "state", "next_doc"}``;
 ``-<revision>`` for a checkpoint, ``--revision`` other than ``main``, as Pythia's ``step1000``; ``-T<len>``
-for a ``--seq-len`` other than 128), and a rerun resumes from it, also with a larger ``--docs``. At the end it prints each layer's
+for a non-default ``--seq-len``), and a rerun resumes from it, also with a larger ``--docs``. At the end it prints each layer's
 split-half difference, how differently the two halves of the corpus read. The sums live on the
 model's device unless ``--acc-device`` says otherwise (Qwen3-8B: 9.5 GB for the R-lens and 9.7 GB
 for the S-lens, each with two targets; ``--targets`` fits one). Export R-lenses to Drowse with
@@ -24,12 +24,13 @@ Several GPUs: one process per GPU with ``--shard i/n`` (documents ``i, i + n, ..
 export) adds them up.
 
     python scripts/02_fit.py --lens S --model Qwen/Qwen3-0.6B --layers 16 --docs 12 --detach
-    python scripts/02_fit.py --lens R --model Qwen/Qwen3-8B --docs 1000 --device cuda --detach
-    python scripts/02_fit.py --lens R --model Qwen/Qwen3.5-35B-A3B --docs 1000 --dim-batch 128 --device cuda --detach
+    python scripts/02_fit.py --lens R --model Qwen/Qwen3-8B --docs 512 --device cuda --detach
+    python scripts/02_fit.py --lens R --model Qwen/Qwen3.5-35B-A3B --docs 512 --dim-batch 128 --device cuda --detach
 
-Every model's lenses of record take the first 128 tokens of each document, Qwen3.5's too: a DeltaNet model's lenses move
-less with the documents' length than a softmax model's (findings §33). On CUDA in bf16, fp32 matrix products run in
-TF32, as DeltaNet's kernels do (``neuron_lens.kernels``).
+Text lenses of record take 512 documents stratified across 128, 256 and 384 tokens (``LENS_SEQ_LENS``, multiples of
+DeltaNet's ``CHUNK = 32``, keeping ``torch.compile`` to three shapes and weighting documents by their valid position
+count); shorter-context models (Daughter, 128 tokens) default to their own maximum length. On CUDA in bf16, fp32 matrix
+products run in TF32, as DeltaNet's kernels do (``neuron_lens.kernels``).
 
 A model whose layers don't fit on the GPU beside the fit's working set keeps the first ``--offload``
 layers there and streams the others from pinned host memory (``layers.offload``): Qwen3-32B on an
@@ -53,7 +54,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util, metric
 from neuron_lens.arch import half_dtype
-from neuron_lens.corpus import lens_docs, rows_sha256
+from neuron_lens.corpus import LENS_SEQ_LENS, lens_docs, rows_sha256
 from neuron_lens.layers import offload
 from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
 from neuron_lens.transport import (
@@ -69,12 +70,28 @@ from neuron_lens.transport import (
 )
 
 
+def default_seq_lens(modality: str, config) -> tuple[int, ...]:
+    if modality != "text":
+        return (128,)
+    max_pos = getattr(config.get_text_config(), "max_position_embeddings", None)
+    return LENS_SEQ_LENS if max_pos is None or max_pos >= max(LENS_SEQ_LENS) else (min(128, max_pos),)
+
+
+def parse_seq_lens(spec: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
+    if spec is None:
+        return default
+    vals = tuple(int(x.strip()) for x in spec.split(",") if x.strip())
+    if not vals or any(v <= SKIP_FIRST + 1 for v in vals):
+        raise SystemExit(f"invalid --seq-len {spec!r}")
+    return vals
+
+
 def out_path(args):
     model = args.model.split("/")[-1].lower() + ("" if args.revision == "main" else f"-{args.revision}")
     stem = "-".join([args.lens.lower(), model, f"L{args.n_layers}", *([f"from{args.source}"] if args.source else []),
                      args.corpus.removesuffix(".jsonl")])
-    if args.seq_len != 128:
-        stem += f"-T{args.seq_len}"
+    if args.seq_lens != args.default_seq_lens:
+        stem += f"-T{'-'.join(map(str, args.seq_lens))}"
     if args.n_shards > 1:
         stem += f"-s{args.shard}of{args.n_shards}"
     return FITS / f"{stem}.pt"
@@ -161,7 +178,8 @@ def fit(args, model, tok, device: str, dtype) -> None:
     d, n = model.config.hidden_size, len(model.layers)
     basis = None
     if args.modality == "text":
-        rows = lens_docs(CORPUS_DIR / args.corpus, tok, args.docs, args.seq_len, SKIP_FIRST + 2)
+        spec = args.seq_lens if len(args.seq_lens) > 1 else args.seq_lens[0]
+        rows = lens_docs(CORPUS_DIR / args.corpus, tok, args.docs, spec, SKIP_FIRST + 2)
         docs = None
     else:
         docs = media_docs(args, tok)  # tok is the processor here
@@ -174,7 +192,8 @@ def fit(args, model, tok, device: str, dtype) -> None:
             "basis": None if basis is None else f"{args.modality}:{len(basis)}", "rules": args.rules,
             "corpus_spec": f"file:{args.corpus}" if args.modality == "text" else f"hf:{args.corpus}",
             "rows_sha256": rows_sha256(rows),
-            "docs": len(rows), "seq_len": args.seq_len,
+            "docs": len(rows), "seq_len": max(args.seq_lens),
+            "seq_lens": list(args.seq_lens) if (args.modality == "text" and len(args.seq_lens) > 1) else None,
             "dim_batch": args.dim_batch,
             "targets": list(args.targets), "source": args.source, "shard": [args.shard, args.n_shards],
             "dtype": str(dtype).removeprefix("torch.")}
@@ -182,7 +201,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
         saved = torch.load(path, weights_only=False, map_location="cpu")
         loose = ("docs", "rows_sha256", "dim_batch")  # dim_batch changes speed, not the estimate
         older = {"modality": "text", "basis": None, "rules": "relp",
-                 "revision": "main", "source": 0}  # fits saved before these fields
+                 "revision": "main", "source": 0, "seq_lens": None}  # fits saved before these fields
         same = all(saved["meta"].get(k, older.get(k)) == v for k, v in meta.items() if k not in loose)
         if not same:
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
@@ -195,7 +214,8 @@ def fit(args, model, tok, device: str, dtype) -> None:
         acc, next_doc = Accumulator(layers, d, device=acc_device, d_in=None if basis is None else len(basis)), 0
 
     def save():
-        state = {"sums": {k: v.cpu() for k, v in acc.sums.items()}, "n_docs": acc.n_docs,
+        st = acc.state()
+        state = {**st, "sums": {k: v.cpu() for k, v in st["sums"].items()},
                  **({} if basis is None else {"basis": basis})}
         atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, path)
 
@@ -257,7 +277,9 @@ def main() -> None:
                     help="image or audio: documents of one input each (neuron_lens.media), seeds and reads at its "
                          "slots, the S-lens seeded in the subspace the embedder reaches")
     ap.add_argument("--docs", type=int, default=12)
-    ap.add_argument("--seq-len", type=int, default=128)
+    ap.add_argument("--seq-len", default=None,
+                    help="document length or comma-separated stratified buckets (default: 128,256,384; capped to "
+                         "max_position_embeddings for shorter models)")
     ap.add_argument("--dim-batch", type=int, default=DIM_BATCH)
     ap.add_argument("--targets", default=None, help="targets (default: out,mid for R, mid,out for S)")
     ap.add_argument("--device", default="auto", help="auto (cuda, else mps, else cpu), cuda, mps, cpu")
@@ -287,9 +309,11 @@ def main() -> None:
     if args.rules != "relp" and args.modality == "text":
         raise SystemExit("text fits use the RelP rules")
     args.shard, args.n_shards = (int(x) for x in args.shard.split("/"))
+    cfg = AutoConfig.from_pretrained(args.model, revision=args.revision)
+    args.default_seq_lens = default_seq_lens(args.modality, cfg)
+    args.seq_lens = parse_seq_lens(args.seq_len, args.default_seq_lens)
     if args.layers is None and args.lens == "R":  # the R-lens of record ends at the penultimate layer's output
-        args.layers = AutoConfig.from_pretrained(args.model, revision=args.revision).get_text_config() \
-            .num_hidden_layers - 1
+        args.layers = cfg.get_text_config().num_hidden_layers - 1
     if args.detach:
         detach(__file__, f"fit_{args.lens.lower()}{'' if args.n_shards == 1 else f'_s{args.shard}'}.log")
         return
@@ -300,7 +324,7 @@ def main() -> None:
         tok = AutoProcessor.from_pretrained(args.model, revision=args.revision)
     model, device, dtype = load_model(args)
     args.n_layers = len(model.layers)
-    args.model_layers = AutoConfig.from_pretrained(args.model, revision=args.revision).get_text_config().num_hidden_layers
+    args.model_layers = cfg.get_text_config().num_hidden_layers
     fit(args, model, tok, device, dtype)
 
 

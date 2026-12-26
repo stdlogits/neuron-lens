@@ -109,3 +109,47 @@ def test_estimates_match_brute_force(moe):
         for layer in range(1, N_LAYERS):  # seeded at layer 1's input: mean_t Σ_s ∂h_L(t)/∂h_0(s)
             K = exact_from(model, ids, 0, lambda outs, layer=layer: outs[layer][0, valid].mean(0))
             assert torch.allclose(s1.mean("out")[layer], K[:, valid].sum(1), atol=1e-4), ("from 1", layer)
+
+
+def test_position_weighted_accumulator_and_stratified_docs(tmp_path):
+    """Variable-length documents weight by valid position count across both contracted and uncontracted sweeps,
+    ``from_state`` stays backward-compatible with equal-weighted states without ``weights``, and stratified
+    ``lens_docs`` is pair-balanced across halves and prefix-stable for resume."""
+    import json
+    from neuron_lens.corpus import lens_docs
+
+    # Position weighting: two documents of different valid lengths must equal their valid-position-weighted average
+    # on both the contracted (dense) and uncontracted (MoE) sweeps.
+    ids_a = torch.randint(0, 50, (SKIP_FIRST + 5,))   # N = 4 valid positions
+    ids_b = torch.randint(0, 50, (SKIP_FIRST + 13,))  # N = 12 valid positions
+    na, nb = len(valid_positions(len(ids_a))), len(valid_positions(len(ids_b)))
+    for moe in (False, True):
+        model = realistic_model(moe=moe)
+        for fn, targets in ((r_lens_doc, {"out": N_LAYERS - 1, "mid": N_LAYERS}),
+                            (s_lens_doc, {"mid": N_LAYERS, "out": N_LAYERS})):
+            a, b, both = Accumulator(targets, D), Accumulator(targets, D), Accumulator(targets, D)
+            fn(model, ids_a, a, 0, dim_batch=7)
+            fn(model, ids_b, b, 1, dim_batch=7)
+            fn(model, ids_a, both, 0, dim_batch=7)
+            fn(model, ids_b, both, 1, dim_batch=7)
+            assert both.n_docs == [1, 1] and both.weights == [float(na), float(nb)]
+            for t in targets:
+                want = (na * a.mean(t) + nb * b.mean(t)) / (na + nb)
+                assert torch.allclose(both.mean(t), want, atol=1e-5)
+            # Merge & legacy state without ``weights``
+            merged = Accumulator.from_state(a.state())
+            merged.merge(b)
+            assert merged.weights == both.weights and torch.allclose(merged.mean("mid"), both.mean("mid"))
+            legacy = Accumulator.from_state({"sums": a.sums, "n_docs": a.n_docs})
+            assert legacy.weights == [1.0, 0.0]
+
+    # Stratified bucket selection: pair-balanced halves, exact bucket lengths, pending reuse, prefix stability.
+    p = tmp_path / "toy.jsonl"
+    lengths = [400, 150, 400, 140, 200, 400, 400, 50, 280, 400, 400, 400, 400, 400]
+    p.write_text("\n".join(json.dumps({"text": "x " * L}) for L in lengths) + "\n")
+    tok = lambda s: {"input_ids": list(range(len(s.split())))}  # noqa: E731
+    rows12 = lens_docs(p, tok, 12, (128, 256, 384), SKIP_FIRST + 2)
+    rows6 = lens_docs(p, tok, 6, (128, 256, 384), SKIP_FIRST + 2)
+    assert len(rows12) == 12 and rows6 == rows12[:6]
+    assert [len(r) for r in rows12] == [128, 128, 256, 256, 384, 384, 128, 128, 256, 256, 384, 384]
+    assert sorted(len(r) for r in rows12[0::2]) == sorted(len(r) for r in rows12[1::2])
