@@ -74,7 +74,7 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
                   kc=kc.to(dt), vc=vc.to(dt), p=p[:, :, S:].reshape(hk, -1, tp).to(dt),
                   o=None if sg is None else o[S:], sg=part(sg),
                   dsg=None if sg is None else sg[S:] * (1 - sg[S:]), scale=float(at.scaling), s0=S,
-                  key_shift=ks)
+                  key_shift=ks, p_valid=p[:, :, S:, S:T].reshape(hk, -1, T - S).to(dt).contiguous())
     return out, m
 
 
@@ -124,12 +124,12 @@ def attention_map(model, i: int, x: torch.Tensor) -> Attention:
 
 
 
-def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
+def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None,
+              c: torch.Tensor | None = None) -> torch.Tensor:
     """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32. Where the scores read the
-    input norm's true derivative (``m.rx``), ``xn`` carries one more channel, ``x · dx / d`` (``jvp``)."""
+    input norm's true derivative (``m.rx``), ``c`` carries ``x · dx / d`` (or, if omitted, the last channel of ``xn``)."""
     dt = m.wo.dtype
-    c = None
-    if m.rx is not None:
+    if m.rx is not None and c is None:
         xn, c = xn[..., :-1], xn[..., -1:].float()  # [b, N, 1]
     b, N, _ = xn.shape
     hk, gn, hd = m.qr.shape
@@ -166,22 +166,24 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
     dv_t = dv.to(dt).permute(2, 1, 0, 3).reshape(hk, N, b * hd)  # [Hk, N, b·hd]
     keys = slice(m.s0, m.s0 + N)  # the valid positions, as keys
     tp = m.kr.shape[1]
-    # Hk-batched BMMs: one huge GEMM per KV head across all b tangents
-    ds = (torch.bmm(dq, m.kc.mT).view(hk, b, gn, tp).float()
-          + F.pad(torch.bmm(m.qr, dk_t).view(hk, gn, b, N).transpose(1, 2).float(), (m.s0, tp - m.s0 - N)))
+    pv = m.p[..., keys] if m.p_valid is None else m.p_valid
+    # Hk-batched BMMs: one huge GEMM per KV head across all b tangents; in-place slice add avoids a full-tp pad alloc
+    ds = torch.bmm(dq, m.kc.mT).view(hk, b, gn, tp).float()
+    ds[..., keys] += torch.bmm(m.qr, dk_t).view(hk, gn, b, N).transpose(1, 2).float()
     p = m.p[:, None]
     dp = (p * m.scale * (ds - (p * ds).sum(-1, keepdim=True))).to(dt)
     do = (torch.bmm(dp.reshape(hk, b * gn, tp), m.vc).view(hk, b, gn, hd)
-          + torch.bmm(m.p[..., keys], dv_t).view(hk, gn, b, hd).transpose(1, 2))
+          + torch.bmm(pv, dv_t).view(hk, gn, b, hd).transpose(1, 2))
     do = do.view(hk, b, g, N, hd).permute(1, 3, 0, 2, 4).reshape(b, N, -1)
     if m.sg is not None:  # the output gate, true product rule
         do = do.float() * m.sg + m.o * m.dsg * dgate
     return _lin(do.to(dt), m.wo, w8("wo"), seed).float()
 
 
-def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
-    """Cotangents at the mixer's output to cotangents at its (normed) input; where ``m.rx``, one more channel: the
-    cotangent of ``x · dx / d`` (``vjp`` turns it into the input's)."""
+def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None,
+              split_rx: bool = False):
+    """Cotangents at the mixer's output to cotangents at its (normed) input; where ``m.rx``, returns ``(gx, e)``
+    when ``split_rx=True`` (avoiding a full ``[b, N, d+1]`` concat copy) else concatenated ``[b, N, d+1]``."""
     dt = m.wo.dtype
     b, N, _ = G.shape
     hk, gn, hd = m.qr.shape
@@ -195,6 +197,7 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     go = gy.to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
     keys = slice(m.s0, m.s0 + N)
     tp = m.kr.shape[1]
+    pv = m.p[..., keys] if m.p_valid is None else m.p_valid
     gp = torch.bmm(go, m.vc.mT).view(hk, b, gn, tp).float()  # [Hk, b, g·N, Tp]
     p = m.p[:, None]
     gs = (p * (gp - (p * gp).sum(-1, keepdim=True)) * m.scale).to(dt)
@@ -202,7 +205,7 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     gs_k = gs[..., keys].transpose(2, 3).reshape(hk, b * N, gn)
     gk = torch.bmm(gs_k, m.qr).view(hk, b, N, hd).permute(1, 2, 0, 3)  # [b, N, Hk, hd]
     go_t = go.view(hk, b, gn, hd).transpose(1, 2).reshape(hk, gn, b * hd)
-    gv = torch.bmm(m.p[..., keys].mT, go_t).view(hk, N, b, hd).permute(2, 1, 0, 3).float()
+    gv = torch.bmm(pv.mT, go_t).view(hk, N, b, hd).permute(2, 1, 0, 3).float()
     gq = _rope(gq.float(), m.cos, -m.sin)
     if m.wqn is not None:
         gq = _qk_vjp(gq, m.q, m.rq, m.wqn)
@@ -221,15 +224,17 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
             e = e - (ggate * m.gu).sum(-1, keepdim=True)
     if m.wqkv is not None:  # the fused projection's rows: per head the query, key, value
         gx = _lin(torch.stack((gq, gk, gv), 3).to(dt).reshape(b, N, -1), m.wqkv.T, w8("wqkv_t"), seed).float()
-        return gx if e is None else torch.cat((gx, e), -1)
-    if m.sg is not None:
-        gq = torch.cat((gq, ggate.view(b, N, hk * g, hd)), -1)
-    gx = _lin(gq.to(dt).reshape(b, N, -1), m.wq.T, w8("wq_t"), seed).float()
-    if m.wv is None:  # the value is the raw key: both cotangents reach k_proj
-        gx = gx + _lin((gk + gv).to(dt).reshape(b, N, -1), m.wk.T, w8("wk_t"), seed).float()
     else:
-        gx = gx + _lin(gk.to(dt).reshape(b, N, -1), m.wk.T, w8("wk_t"), seed).float() \
-            + _lin(gv.to(dt).reshape(b, N, -1), m.wv.T, w8("wv_t"), seed).float()
+        if m.sg is not None:
+            gq = torch.cat((gq, ggate.view(b, N, hk * g, hd)), -1)
+        gx = _lin(gq.to(dt).reshape(b, N, -1), m.wq.T, w8("wq_t"), seed).float()
+        if m.wv is None:  # the value is the raw key: both cotangents reach k_proj
+            gx = gx + _lin((gk + gv).to(dt).reshape(b, N, -1), m.wk.T, w8("wk_t"), seed).float()
+        else:
+            gx = gx + _lin(gk.to(dt).reshape(b, N, -1), m.wk.T, w8("wk_t"), seed).float() \
+                + _lin(gv.to(dt).reshape(b, N, -1), m.wv.T, w8("wv_t"), seed).float()
+    if split_rx:
+        return gx, e
     return gx if e is None else torch.cat((gx, e), -1)
 
 

@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
 # Dynamic LPT (longest-processing-time-first) multi-GPU work-stealing queue across all GPUs on a box.
-# Sorts models largest-first (MoEs -> 12B/14B -> 7B/9B -> medium -> small) so big models start immediately
+# Sorts models largest-first (MoEs -> 27B/32B -> 12B/14B -> 7B/9B -> medium -> small) so big models start immediately
 # and small models backfill the tail, keeping every GPU busy right to the end.
+# Note: Sauers/daughter-eim1 is excluded from --all (it uses its own daughter_reads.py flow and runs in ~1 min on CPU).
 #
 # Usage:
 #   FIT="cov R S" FRESH=1 UPLOAD=1 DROP=1 bash scripts/ops/multi_gpu_queue.sh --all
 #   FIT="cov R S" FRESH=1 GPUS="0 1 2 3" bash scripts/ops/multi_gpu_queue.sh Qwen/Qwen3-8B google/gemma-4-12B ...
 #
+# Before launching GPU workers, ensures data/corpus/dclm.jsonl (when FIT is set) and every queued model's chat slice
+# and token counts are built (preventing concurrent tokenizer cache races when DROP=1 deletes weights).
 # Each worker pops one model at a time from logs/work_queue.txt under flock and runs scripts/ops/catalog_queue.sh
-# with CUDA_VISIBLE_DEVICES=$gpu, NGPU=1, and SKIP_GPU_FREE=1. Resume after interruption by re-running; already-done
-# stages are skipped via logs/*.done.
+# with CUDA_VISIBLE_DEVICES=$gpu, NGPU=1, SKIP_GPU_FREE=1, and NO_WAIT_UPLOADS=1 (so GPUs immediately claim the next
+# model while Hub uploads finish in the background). A lightweight background prefetcher keeps the next queued model's
+# weights warm on disk. Resume after interruption by re-running; already-done stages and uploaded models are skipped.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source .venv/bin/activate
-mkdir -p logs
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
+mkdir -p logs logs/upload_active
 
 QUEUE="logs/work_queue.txt"
 LOCK="logs/work_queue.lock"
+SKIP=(--exclude '*.bin' --exclude '*.pt' --exclude '*.pth' --exclude '*.h5' --exclude '*.msgpack' --exclude '*.onnx' --exclude '*.gguf' --exclude 'original/*')
+stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 
 if [ "${1:-}" = "--all" ]; then
     shift
@@ -29,13 +36,22 @@ rows = []
 for p in sorted(glob.glob("data/summary/release_*.json")):
     d = json.load(open(p))
     m = d["model"]
-    # Estimate relative cost: layers * (d_model^2) * MoE factor
+    if "daughter" in m.lower():
+        continue
     L = int(d.get("layers") or 12)
     dm = int(d.get("d_model") or 2048)
     mlp = int(d.get("mlp_neurons") or 0)
     is_moe = "a3b" in m.lower() or "experts" in d
-    score = (1 if is_moe else 0, L * (dm ** 2) + mlp * 10)
-    spec = f"{m}:--dim-batch 128" if "35b-a3b" in m.lower() else m
+    is_hybrid = any(x in m.lower() for x in ("qwen3.5", "hybrid", "olmicro"))
+    cost = L * (dm * dm + (3 * dm * mlp) // 4) * (1.8 if is_hybrid else 1.0)
+    score = (1 if is_moe else 0, cost)
+    ml = m.lower()
+    if "35b-a3b" in ml or "30b-a3b" in ml:
+        spec = f"{m}:--offload 24 --dim-batch 128"
+    elif "32b" in ml or "27b" in ml:
+        spec = f"{m}:--offload 24"
+    else:
+        spec = m
     rows.append((score, spec))
 for _, spec in sorted(rows, key=lambda x: x[0], reverse=True):
     print(spec)
@@ -46,6 +62,69 @@ elif [ $# -gt 0 ]; then
 else
     echo "usage: $0 --all | <model[:fit_flags]> ..." >&2
     exit 1
+fi
+
+UPLOAD="${UPLOAD:-0}"
+# Clean stale upload markers from any previously killed run before launching workers.
+for _f in logs/upload_active/*; do
+    [ -e "$_f" ] || continue
+    _pid="$(cat "$_f" 2>/dev/null || true)"
+    if [ -z "$_pid" ] || [ "$_pid" = "pending" ] || ! kill -0 "$_pid" 2>/dev/null; then
+        rm -f "$_f"
+    fi
+done
+
+# Drop models already fully uploaded (when UPLOAD=1 and APPEND is unset) before queuing.
+todo=()
+for spec in "${specs[@]}"; do
+    m="${spec%%:*}"
+    s="$(stem "$m")"
+    if [ "$UPLOAD" = 1 ] && [ -z "${APPEND:-}" ] && [ -e "logs/upload_all_$s.done" ] && \
+       { [ -z "${FIT:-}" ] || [ -e "logs/upload_lenses_$s.done" ]; } && \
+       { [ ! -e "logs/kq_basis_$s.done" ] || [ -e "logs/upload_kq_basis_$s.done" ]; }; then
+        echo "$(date '+%F %T') skipping $m (already uploaded)"
+        continue
+    fi
+    todo+=("$spec")
+done
+if [ "${#todo[@]}" -eq 0 ]; then
+    echo "$(date '+%F %T') nothing to do (all models already uploaded)"
+    exit 0
+fi
+specs=("${todo[@]}")
+
+# Ensure lens corpus exists before workers start FIT.
+if [ -n "${FIT:-}" ]; then
+    if [ ! -s data/corpus/dclm.jsonl ] || [ "$(wc -l < data/corpus/dclm.jsonl)" -lt 1000 ]; then
+        echo "$(date '+%F %T') building data/corpus/dclm.jsonl (1000 docs)"
+        python scripts/pipeline/lens_corpus.py --docs 1000
+    fi
+fi
+
+# Pre-build missing shared slices, chat slices, and token counts in parallel on CPU before GPU workers start
+# (avoids concurrent tokenizer cache races when DROP=1 removes weights of a base/chat sibling).
+if [ "${PREBUILD_INPUTS:-1}" = 1 ]; then
+    build_shared() {
+        local name="$1" n="$2" file="$3"
+        [ -s "$file" ] && [ "$(wc -l < "$file")" -ge "$n" ] || \
+            NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/pipeline/act_corpus.py --docs "$name=$n"
+    }
+    build_shared dclm 40000 data/corpus/act-dclm.jsonl
+    build_shared zh 8000 data/corpus/act-zh.jsonl
+    build_shared code 8000 data/corpus/act-code.jsonl
+    prep_jobs="${PREP_JOBS:-8}"
+    echo "$(date '+%F %T') checking chat slices & token counts for ${#specs[@]} models (jobs=$prep_jobs)"
+    printf '%s\n' "${specs[@]}" | cut -d: -f1 | xargs -P "$prep_jobs" -I{} bash -c '
+        m="$1"
+        s="$(tr "[:upper:]" "[:lower:]" <<< "${m##*/}")"
+        f="data/corpus/act-chat-$s.jsonl"
+        { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } || \
+            NEURON_LENS_MODEL="$m" python scripts/pipeline/act_corpus.py --docs chat=8000 >> "logs/inputs_$s.log" 2>&1 || \
+            { echo "FAILED inputs (chat) $m: see logs/inputs_$s.log" >&2; exit 1; }
+        [ -s "data/token_counts-$s.pt" ] || \
+            NEURON_LENS_MODEL="$m" python scripts/pipeline/token_counts.py >> "logs/inputs_$s.log" 2>&1 || \
+            { echo "FAILED inputs (counts) $m: see logs/inputs_$s.log" >&2; exit 1; }
+    ' _ {}
 fi
 
 if [ -n "${GPUS:-}" ]; then
@@ -59,8 +138,33 @@ fi
 printf '%s\n' "${specs[@]}" > "$QUEUE"
 echo "$(date '+%F %T') queued ${#specs[@]} models across ${#gpu_list[@]} GPUs (${gpu_list[*]}): head=${specs[0]}"
 
+# Background weight prefetcher: keeps the next queued model's weights warm while GPUs are busy.
+prefetch_loop() {
+    local last=""
+    while true; do
+        local nxt=""
+        exec 7> "$LOCK"
+        flock 7
+        if [ -s "$QUEUE" ]; then
+            IFS= read -r nxt < "$QUEUE" || true
+        fi
+        flock -u 7
+        exec 7>&-
+        [ -n "$nxt" ] || break
+        local m="${nxt%%:*}"
+        if [ "$m" != "$last" ]; then
+            last="$m"
+            hf download "$m" "${SKIP[@]}" > /dev/null 2>&1 || true
+        else
+            sleep 5
+        fi
+    done
+}
+prefetch_loop &
+prefetch_pid=$!
+
 worker() {
-    local gpu="$1"
+    local gpu="$1" w_fail=0
     while true; do
         local spec=""
         exec 8> "$LOCK"
@@ -73,11 +177,15 @@ worker() {
         exec 8>&-
         [ -n "$spec" ] || break
         echo "$(date '+%F %T') [GPU $gpu] claimed $spec"
-        CUDA_VISIBLE_DEVICES="$gpu" NGPU=1 SKIP_GPU_FREE=1 \
-            bash scripts/ops/catalog_queue.sh "$spec" >> "logs/worker_gpu${gpu}.log" 2>&1 || \
+        if ! CUDA_VISIBLE_DEVICES="$gpu" NGPU=1 SKIP_GPU_FREE=1 NO_WAIT_UPLOADS=1 \
+            TABLE_WORKERS="${TABLE_WORKERS:-4}" FIRINGS_SAVE_MINUTES="${FIRINGS_SAVE_MINUTES:-0}" \
+            bash scripts/ops/catalog_queue.sh "$spec" >> "logs/worker_gpu${gpu}.log" 2>&1; then
             echo "$(date '+%F %T') [GPU $gpu] FAILED $spec (see logs/worker_gpu${gpu}.log)"
+            w_fail=1
+        fi
     done
     echo "$(date '+%F %T') [GPU $gpu] finished"
+    return $w_fail
 }
 
 pids=()
@@ -85,7 +193,47 @@ for g in "${gpu_list[@]}"; do
     worker "$g" &
     pids+=($!)
 done
+failed=0
 for p in "${pids[@]}"; do
-    wait "$p"
+    wait "$p" || failed=1
 done
-echo "$(date '+%F %T') ALL WORKERS DONE"
+kill "$prefetch_pid" 2>/dev/null || true
+wait "$prefetch_pid" 2>/dev/null || true
+
+# Drain any background Hub uploads launched with NO_WAIT_UPLOADS=1.
+echo "$(date '+%F %T') waiting for background uploads to finish..."
+while true; do
+    active=0
+    for f in logs/upload_active/*; do
+        [ -e "$f" ] || continue
+        pid="$(cat "$f" 2>/dev/null || true)"
+        if [ -z "$pid" ] || [ "$pid" = "pending" ] || kill -0 "$pid" 2>/dev/null; then
+            active=1
+        else
+            rm -f "$f"
+        fi
+    done
+    [ "$active" = 0 ] && break
+    sleep 5
+done
+# Verify every queued model's background uploads succeeded (otherwise fail non-zero so the box isn't torn down).
+if [ "$UPLOAD" = 1 ] && [ -z "${APPEND:-}" ]; then
+    for spec in "${specs[@]}"; do
+        m="${spec%%:*}"
+        s="$(stem "$m")"
+        if [ ! -e "logs/upload_all_$s.done" ]; then
+            echo "$(date '+%F %T') FAILED upload_all_$s (see logs/upload_all_$s.log)"
+            failed=1
+        fi
+        if [ -n "${FIT:-}" ] && [ ! -e "logs/upload_lenses_$s.done" ]; then
+            echo "$(date '+%F %T') FAILED upload_lenses_$s (see logs/upload_lenses_$s.log)"
+            failed=1
+        fi
+        if [ -e "logs/kq_basis_$s.done" ] && [ ! -e "logs/upload_kq_basis_$s.done" ]; then
+            echo "$(date '+%F %T') FAILED upload_kq_basis_$s (see logs/upload_kq_basis_$s.log)"
+            failed=1
+        fi
+    done
+fi
+echo "$(date '+%F %T') ALL WORKERS AND UPLOADS DONE$([ $failed = 0 ] || echo ', with failures')"
+exit $failed

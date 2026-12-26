@@ -114,10 +114,11 @@ def rho(a, b) -> float:
 
 
 def acts(model: str, layer: int) -> dict:
-    """Per neuron: RMS activation (both poles' rows carry the same moments), and near-silent: both poles' ``act_top`` under ``SILENT``."""
-    a = pq.read_table(neuron_table("acts", layer, model), columns=["std", "mean", "act_top"]).to_pandas()
-    n = len(a) // 2
-    top = np.fmax(a.act_top.values[:n], a.act_top.values[n:])
+    """Per neuron: RMS activation (both poles' rows carry the same moments), and near-silent: all poles' ``act_top`` under ``SILENT``."""
+    a = pq.read_table(neuron_table("acts", layer, model), columns=["pole", "std", "mean", "act_top"]).to_pandas()
+    p = 2 if (a["pole"].values < 0).any() else 1
+    n = len(a) // p
+    top = np.fmax(a.act_top.values[:n], a.act_top.values[n:]) if p == 2 else a.act_top.values[:n]
     return {"rms": np.hypot(a["std"].values[:n], a["mean"].values[:n]), "dead": top < SILENT}
 
 
@@ -457,15 +458,24 @@ def mlp_acts(model: str, layers: list[int], ids: torch.Tensor, dev: str, batch: 
 
 
 def zscores(x: torch.Tensor, dev: str, ranks: bool, chunk: int = 512) -> torch.Tensor:
-    """Each column standardized (``ranks``: its ranks), so their products averaged over positions are Pearson's r
-    (Spearman's ρ)."""
+    """Each column standardized (``ranks``: tie-aware midranks), so their products averaged over positions are
+    Pearson's r (Spearman's ρ)."""
     x = x.to(dev)
     out = torch.empty(x.shape, device=dev)
     pos = torch.arange(len(x), device=dev, dtype=out.dtype)[:, None].expand(len(x), chunk).contiguous() if ranks else None
     for c in range(0, x.shape[1], chunk):
         col = x[:, c:c + chunk]
-        if ranks:  # each value's rank: the inverse of the sorting permutation
-            col = torch.empty(col.shape, device=dev).scatter_(0, col.argsort(0), pos[:, :col.shape[1]])
+        if ranks:  # tie-aware midranks along dim 0
+            vals, order = col.sort(0)
+            m, k = vals.shape
+            p = pos[:, :k]
+            is_start = torch.ones((m, k), dtype=torch.bool, device=dev)
+            is_start[1:] = vals[1:] != vals[:-1]
+            lo = torch.where(is_start, p, torch.zeros_like(p)).cummax(0).values
+            is_end = torch.ones((m, k), dtype=torch.bool, device=dev)
+            is_end[:-1] = vals[:-1] != vals[1:]
+            hi = torch.where(is_end, p, torch.full_like(p, m - 1)).flip(0).cummin(0).values.flip(0)
+            col = torch.empty((m, k), device=dev, dtype=out.dtype).scatter_(0, order, 0.5 * (lo + hi))
         out[:, c:c + chunk] = col.float()
     out -= out.mean(0)
     return out / out.std(0).clamp_min(1e-12)
@@ -686,8 +696,10 @@ def lineage_tables() -> tuple[list[str], dict]:
             counts["child"][k] += int((status == k).sum())
             counts["parent"][k] += int((cstat == k).sum())
 
-        kid = {**neuron_keys(layer, F), **side_cols(layer, parent, status, by, "parent"), **side_cols(layer, None, None, None, "child", F)}
-        mom = {**neuron_keys(layer, PF), **side_cols(layer, None, None, None, "parent", PF), **side_cols(layer, child, cstat, cby, "child")}
+        kid = {**neuron_keys(layer, F), **side_cols(layer, parent, status, by, "parent", width=PF),
+               **side_cols(layer, None, None, None, "child", F, width=F)}
+        mom = {**neuron_keys(layer, PF), **side_cols(layer, None, None, None, "parent", PF, width=PF),
+               **side_cols(layer, child, cstat, cby, "child", width=F)}
         for model, cols in ((MODEL, kid), (MODEL + "-Base", kid), (PARENT, mom), (PARENT + "-Base", mom)):
             write(cols, neuron_table("lineage", layer, model))
         print(f"lineage L{layer:2d}: " + ", ".join(f"{k} {(status == k).sum()}" for k in STATUS[:4])
@@ -702,7 +714,7 @@ def lineage_tables() -> tuple[list[str], dict]:
     return lines, counts
 
 
-def side_cols(layer: int, idx, stat, by, own: str, n: int | None = None) -> dict:
+def side_cols(layer: int, idx, stat, by, own: str, n: int | None = None, width: int | None = None) -> dict:
     """A lineage table's columns for one side (``own``: ``parent`` or ``child``), two rows per unit (+ poles, then −
     poles): ``idx`` the counterpart's index in ``layer`` (−1 for none), pole for pole, with its ``stat`` and ``by``; with
     ``idx`` None, ``n`` units without that side (−1, pole 0, empty)."""
@@ -711,8 +723,10 @@ def side_cols(layer: int, idx, stat, by, own: str, n: int | None = None) -> dict
         idx, stat, by = np.full(n, -1), [""] * n, [[] for _ in range(n)]
     some = idx >= 0
     pole = np.concatenate([np.where(some, 1, 0), np.where(some, -1, 0)])
+    span = width if width is not None else max(len(idx), int(np.max(idx)) + 1 if len(idx) else 0)
+    nt = pa.int32() if span > 32767 else pa.int16()
     return {f"{own}_layer": pa.array(np.tile(np.where(some, layer, -1), 2), pa.int16()),
-            f"{own}_neuron": pa.array(np.tile(idx, 2), pa.int16()), f"{own}_pole": pa.array(pole, pa.int8()),
+            f"{own}_neuron": pa.array(np.tile(idx, 2), nt), f"{own}_pole": pa.array(pole, pa.int8()),
             f"{own}_status": pa.array(list(stat) * 2, pa.string()), f"{own}_by": pa.array(list(by) * 2, pa.list_(pa.string()))}
 
 
@@ -761,8 +775,8 @@ def unit_tables(ch: dict) -> tuple[list[str], dict]:
             by = [[k for k, x in zip(names, r[:, i]) if x == 0] for i in range(w)]
             status = np.where((r == 0).any(0), "identified", np.where((r < 4).any(0), "supported", "provisional")).astype(object)
             idx = np.arange(w)
-            kid = side_cols(layer, idx, status, by, "parent") | side_cols(layer, None, None, None, "child", w)
-            mom = side_cols(layer, None, None, None, "parent", w) | side_cols(layer, idx, status, by, "child")
+            kid = side_cols(layer, idx, status, by, "parent", width=w) | side_cols(layer, None, None, None, "child", w, width=w)
+            mom = side_cols(layer, None, None, None, "parent", w, width=w) | side_cols(layer, idx, status, by, "child", width=w)
             for model, cols in ((MODEL, kid), (MODEL + "-Base", kid), (PARENT, mom), (PARENT + "-Base", mom)):
                 write(neuron_keys(layer, w, model, site) | cols, neuron_table("lineage", layer, model, site))
             c["flipped"] += int(flipped.sum())

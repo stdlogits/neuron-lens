@@ -72,6 +72,13 @@ class Sums:
         self.n_docs = list(state["n_docs"])
         return self
 
+    def merge(self, other: "Sums") -> "Sums":
+        for k, v in other.sums.items():
+            self.sums[k] += v.to(self.sums[k].device)
+        for h in (0, 1):
+            self.n_docs[h] += other.n_docs[h]
+        return self
+
     def add(self, point: str, layer: int, x: torch.Tensor, half: int, centre: bool = False) -> None:
         v = x.float()
         if centre:  # a LayerNorm reads the centred residual
@@ -81,16 +88,27 @@ class Sums:
         self.sums[point][half, layer] += v.sum(0).to(dev)
         self.sums[point + "_xx"][half, layer] += (v.T @ v).to(dev)
 
-    def cov(self, halves=(0, 1)) -> dict:
-        """``{"in": [L + 1, d, d], "mid": [L, d, d]}`` centred covariance in fp32 (computed in fp64)."""
-        n = float(self.sums["n"][list(halves)].sum().item())
+    def cov(self, halves=(0, 1), points=("in", "mid")) -> dict:
+        """``{"in": [L + 1, d, d], "mid": [L, d, d]}`` centred covariance in fp32 (computed layer by layer in fp64
+        so peak memory stays O(d²) instead of O(L·d²))."""
+        h_list = list(halves)
+        n = float(self.sums["n"][h_list].sum().item())
         out = {}
-        for p in ("in", "mid"):
-            work = _dev.f64_device(self.sums[p].device)
-            m = self.sums[p][list(halves)].to(work).double().sum(0) / n  # [L, d]
-            xx = self.sums[p + "_xx"][list(halves)].to(work).double().sum(0) / n  # [L, d, d]
-            C = xx - m[:, :, None] * m[:, None, :]
-            out[p] = (0.5 * (C + C.mT)).float()
+        for p in points:
+            src_m, src_xx = self.sums[p], self.sums[p + "_xx"]
+            work = _dev.f64_device(src_m.device)
+            L, d = src_m.shape[1], src_m.shape[2]
+            res = torch.empty(L, d, d, dtype=torch.float32, device=src_m.device)
+            if n <= 0:
+                res.fill_(float("nan"))
+                out[p] = res
+                continue
+            for l in range(L):
+                m = src_m[h_list, l].to(work).double().sum(0) / n
+                xx = src_xx[h_list, l].to(work).double().sum(0) / n
+                C = xx - torch.outer(m, m)
+                res[l] = (0.5 * (C + C.T)).float().to(src_m.device)
+            out[p] = res
         return out
 
     def sigma(self, halves=(0, 1)) -> dict:
@@ -98,9 +116,28 @@ class Sums:
         return {p: c[p].diagonal(dim1=-2, dim2=-1).clamp_min(0).sqrt() for p in ("in", "mid")}
 
     def split_half(self, point: str) -> list[float]:
-        """Per layer, ``‖C_even − C_odd‖_F / ‖C‖_F``."""
-        a, b, m = self.cov((0,))[point], self.cov((1,))[point], self.cov()[point]
-        return ((a - b).flatten(1).norm(dim=1) / m.flatten(1).norm(dim=1).clamp_min(TINY)).tolist()
+        """Per layer, ``‖C_even − C_odd‖_F / ‖C‖_F`` (computed one layer at a time in fp64 to avoid GPU OOM)."""
+        n0 = float(self.sums["n"][0].item())
+        n1 = float(self.sums["n"][1].item())
+        src_m, src_xx = self.sums[point], self.sums[f"{point}_xx"]
+        L = src_m.shape[1]
+        if not (n0 > 0 and n1 > 0):
+            return [float("nan")] * L
+        work = _dev.f64_device(src_m.device)
+        n = n0 + n1
+        out = []
+        for l in range(L):
+            m0 = src_m[0, l].to(work).double() / n0
+            m1 = src_m[1, l].to(work).double() / n1
+            mm = (src_m[0, l].to(work).double() + src_m[1, l].to(work).double()) / n
+            c0 = src_xx[0, l].to(work).double() / n0 - torch.outer(m0, m0)
+            c1 = src_xx[1, l].to(work).double() / n1 - torch.outer(m1, m1)
+            cm = (src_xx[0, l].to(work).double() + src_xx[1, l].to(work).double()) / n - torch.outer(mm, mm)
+            c0 = 0.5 * (c0 + c0.T)
+            c1 = 0.5 * (c1 + c1.T)
+            cm = 0.5 * (cm + cm.T)
+            out.append(float(((c0 - c1).norm() / cm.norm().clamp_min(TINY)).item()))
+        return out
 
 
 @torch.no_grad()
@@ -222,9 +259,11 @@ def from_cov(cov: torch.Tensor, g: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return S.float().cpu(), L.float().cpu(), L_inv.float().cpu()
 
 
-@functools.lru_cache(maxsize=8)
+@functools.lru_cache(maxsize=128)
 def _build_factors(model_id: str, point: str, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return from_cov(covs(model_id)[point][layer], norm_weight(model_id, point, layer))
+    S, L, L_inv = from_cov(covs(model_id)[point][layer], norm_weight(model_id, point, layer))
+    S._metric_pack = (L, L_inv)
+    return S, L, L_inv
 
 
 def _unpack(s2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -263,7 +302,8 @@ def s2(model_id: str, point: str, layer: int, dev="cpu") -> torch.Tensor:
         point, layer = "in", layer + 1
     S, L, L_inv = _build_factors(model_id, point, layer)
     out = S.to(dev)
-    out._metric_pack = (L.to(dev), L_inv.to(dev))
+    if out is not S:
+        out._metric_pack = (L.to(dev), L_inv.to(dev))
     return out
 
 
@@ -328,7 +368,7 @@ def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tenso
     """``[d, d]`` (fp32, on ``J``'s device): ``G = S # Q⁻¹`` for covectors read through the R-lens ``J`` ``[d_target, d]``
     at a point whose metric is ``s2`` ``[d, d]``, ``v = c @ G``. ``Q = Jᵀ W̄ᵀ W̄ J`` (``readout_gram``); ``Lᵀ Q L``'s
     eigenvalues are floored at ``FLOOR`` of their mean without the loudest one (the readout's offset, findings §21),
-    and ``G`` is at unit mean diagonal."""
+    and ``G`` is at unit median diagonal."""
     dev = J.device
     work = _dev.f64_device(dev)  # fp64: not on MPS
     Jd = J.to(work).double()  # moved, then widened: MPS can't hold the fp64 copy
@@ -337,15 +377,13 @@ def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tenso
     Qs = L.T @ Q @ L
     kap, U = torch.linalg.eigh((Qs + Qs.T) / 2)
     kap = kap.clamp_min(0)
-    floor = FLOOR * kap[:-1].mean()
+    floor = (FLOOR * kap[:-1].mean()).clamp_min(TINY)
     G = L @ ((U * (kap + floor).rsqrt()) @ U.T) @ L.T
-    return (G / G.diagonal().mean()).float().to(dev)
+    return (G / G.diagonal().median().clamp_min(TINY)).float().to(dev)
 
 
 def to_vector(c: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
-    """Covectors ``[n, d]`` to unit vectors for the R-lens through ``read_metric``'s ``G``, each row first at unit length
-    in ``G``; a zero row stays zero."""
-    c = c / ((c @ G) * c).sum(-1, keepdim=True).clamp_min(1e-30).sqrt()
+    """Covectors ``[n, d]`` to unit vectors for the R-lens through ``read_metric``'s ``G``; a zero row stays zero."""
     v = c @ G
     return v / v.norm(dim=-1, keepdim=True).clamp_min(1e-30)
 
@@ -358,5 +396,6 @@ def polar(K: torch.Tensor) -> torch.Tensor:
     Kd = K.to(work).double()
     kap, U = torch.linalg.eigh(Kd @ Kd.T)
     kap = kap.clamp_min(0)
-    M = (U * (kap + FLOOR * kap.mean()).rsqrt()) @ U.T
-    return (M / M.diagonal().mean()).float().to(K.device)
+    floor = (FLOOR * kap.mean()).clamp_min(TINY)
+    M = (U * (kap + floor).rsqrt()) @ U.T
+    return (M / M.diagonal().mean().clamp_min(TINY)).float().to(K.device)

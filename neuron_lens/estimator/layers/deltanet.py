@@ -382,13 +382,13 @@ def _delta_core_vjp(m: DeltaNet, go: torch.Tensor):
     return rows(0), rows(1), rows(3), rows(4), rows(2)
 
 
-def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
+def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None,
+               c: torch.Tensor | None = None) -> torch.Tensor:
     """Tangents at the mixer's (normed) input to tangents at its output, ``[b, N, d]`` fp32. Where ``a`` and ``b``
-    read the input norm's true derivative (``m.rx``), ``xn`` carries one more channel, ``x · dx / d`` (``mix_jvp``).
-    With ``fp8_w`` (``quantize_mix_fp8``), the input, gate and output projections run as stochastic-rounded FP8 products."""
+    read the input norm's true derivative (``m.rx``), ``c`` carries ``x · dx / d`` (or, if omitted, the last channel
+    of ``xn``). With ``fp8_w`` (``quantize_mix_fp8``), the input, gate and output projections run as SR-FP8 products."""
     dt = m.w_qkv.dtype
-    c = None
-    if m.rx is not None:
+    if m.rx is not None and c is None:
         xn, c = xn[..., :-1], xn[..., -1:].float()  # [b, N, 1]
     b, N, _ = xn.shape
     hv, dv = m.u.shape[0], m.u.shape[-1]
@@ -418,9 +418,10 @@ def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
     return _lin(dy.reshape(b, N, -1).to(dt), m.w_out, None if fp8_w is None else fp8_w["w_out"], seed).float()
 
 
-def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
+def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None,
+               split_rx: bool = False):
     """Cotangents at the mixer's output to cotangents at its (normed) input (FP8 products as ``_delta_jvp``'s);
-    where ``m.rx``, one more channel: the cotangent of ``x · dx / d`` (``mix_vjp`` turns it into the input's)."""
+    where ``m.rx``, returns ``(gx, e)`` when ``split_rx=True`` else concatenated ``[b, N, d+1]``."""
     dt = m.w_qkv.dtype
     b, N, _ = G.shape
     hv, dv = m.u.shape[0], m.u.shape[-1]
@@ -438,12 +439,14 @@ def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     e = None if m.rx is None else -((gb * m.bu).sum(-1) + (ga * m.au).sum(-1))[..., None]  # [b, N, 1]
     if cuda:  # the L2 norms and the convolution in one kernel
         gx = gx + _lin(kernels.delta_conv_out(m, gdq, gdk, gdv, dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
-        return gx if e is None else torch.cat((gx, e), -1)
-    unheads = lambda x: x.unflatten(2, (hk, hv // hk)).sum(3)  # value heads → their key head
-    gq0 = _l2_jvp(unheads(gdq) * dk ** -0.5, m.q0, m.rq0).reshape(b, N, -1)
-    gk0 = _l2_jvp(unheads(gdk), m.k0, m.rk0).reshape(b, N, -1)
-    gc = torch.cat((gq0, gk0, gdv.reshape(b, N, -1)), -1) * m.sc
-    gx = gx + _lin(_conv_t(gc, m.wc).to(dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
+    else:
+        unheads = lambda x: x.unflatten(2, (hk, hv // hk)).sum(3)  # value heads → their key head
+        gq0 = _l2_jvp(unheads(gdq) * dk ** -0.5, m.q0, m.rq0).reshape(b, N, -1)
+        gk0 = _l2_jvp(unheads(gdk), m.k0, m.rk0).reshape(b, N, -1)
+        gc = torch.cat((gq0, gk0, gdv.reshape(b, N, -1)), -1) * m.sc
+        gx = gx + _lin(_conv_t(gc, m.wc).to(dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
+    if split_rx:
+        return gx, e
     return gx if e is None else torch.cat((gx, e), -1)
 
 

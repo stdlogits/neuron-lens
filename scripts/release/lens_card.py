@@ -46,7 +46,7 @@ def lens_files_table(fam: str, f: dict) -> str:
                     "pre-`o_proj` attention outputs `o` for ungated heads, with split-half stability, kurtosis and skew |")
     if fam == "gemma-4":
         for media, (what, unit) in MEDIA_WHAT.items():
-            basis = sorted({x["lenses"][media]["basis"] for x in f.values() if media in x.get("lenses", {})})
+            basis = sorted({x["lenses"][media]["basis"] for x in f.values() if "basis" in x.get("lenses", {}).get(media, {})})
             if basis:
                 d = media_folder(f)
                 folders = (f"`{d}/{media}/r-lens/`, " if media_r(f) else "") + f"`{d}/{media}/s-lens/`"

@@ -32,16 +32,18 @@ def pack_heads(heads: list[dict]) -> dict[str, torch.Tensor]:
     return entry
 
 
-def write_layer(model_id: str, kind: str, sections: tuple[str, ...], section: str, layer: int,
-                heads: list[dict], *, stride: int | None = None, positions: int | None = None) -> Path:
-    """Save ``layer``'s packed ``heads`` under ``section`` in ``path(model_id, kind)``, preserving
-    other layers and sections."""
+def open_file(model_id: str, kind: str, sections: tuple[str, ...]) -> dict:
+    """Load an existing local basis file into memory (or initialize an empty dict) for batched writes."""
     p = path(model_id, kind)
     if p.exists():
-        data = torch.load(p, weights_only=True, map_location="cpu")
-    else:
-        data = {"model": model_id, **{s: {} for s in sections}}
-    data.setdefault(section, {})[int(layer)] = pack_heads(heads)
+        return torch.load(p, weights_only=True, map_location="cpu")
+    return {"model": model_id, **{s: {} for s in sections}}
+
+
+def flush_file(model_id: str, kind: str, sections: tuple[str, ...], data: dict, *,
+               stride: int | None = None, positions: int | None = None) -> Path:
+    """Atomically write an in-memory basis dict to ``path(model_id, kind)``."""
+    p = path(model_id, kind)
     data["layers"] = sorted({int(l) for s in sections for l in data.get(s, {})})
     if stride is not None:
         data["stride"] = int(stride)
@@ -49,6 +51,15 @@ def write_layer(model_id: str, kind: str, sections: tuple[str, ...], section: st
         data["positions"] = int(positions)
     atomic_save(data, p)
     return p
+
+
+def write_layer(model_id: str, kind: str, sections: tuple[str, ...], section: str, layer: int,
+                heads: list[dict], *, stride: int | None = None, positions: int | None = None) -> Path:
+    """Save ``layer``'s packed ``heads`` under ``section`` in ``path(model_id, kind)``, preserving
+    other layers and sections."""
+    data = open_file(model_id, kind, sections)
+    data.setdefault(section, {})[int(layer)] = pack_heads(heads)
+    return flush_file(model_id, kind, sections, data, stride=stride, positions=positions)
 
 
 def load_file(model_id: str, kind: str, *, optional: bool = False) -> dict | None:

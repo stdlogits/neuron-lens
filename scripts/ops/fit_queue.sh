@@ -22,7 +22,13 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 DOCS="${DOCS:-512}"
 LENSES="${LENSES:-cov R S}"  # which fits to run (a model whose other lenses are released: LENSES=R)
 DROP_GB="${DROP_GB:-10}"
-NGPU="${NGPU:-$(nvidia-smi -L | wc -l)}"
+_GPU_DEVS=()
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    IFS=',' read -ra _GPU_DEVS <<< "$CUDA_VISIBLE_DEVICES"
+    NGPU="${NGPU:-${#_GPU_DEVS[@]}}"
+else
+    NGPU="${NGPU:-$(nvidia-smi -L | wc -l)}"
+fi
 UPLOAD="${UPLOAD:-0}"
 # Auto-enable stochastic-rounded FP8 on Hopper+ (CC >= 8.9) for bf16 models (override with DTYPE=auto|bf16|fp8).
 DTYPE="${DTYPE:-auto}"
@@ -61,7 +67,15 @@ fit() {  # fit <gpu> <lenses_csv> <model> <stem> [fit_lenses.py flags]
     csv="$(IFS=,; echo "${want[*]}")"
     tag="fit_$(tr 'A-Z,' 'a-z_' <<< "$csv")_$stem"
     echo "$(date '+%F %T') start $tag"
-    if CUDA_VISIBLE_DEVICES="$gpu" python scripts/pipeline/fit_lenses.py --lens "$csv" --model "$model" --docs "$DOCS" \
+    local env_prefix=()
+    if [ "${#_GPU_DEVS[@]}" -gt 0 ]; then
+        if [ "$NGPU" -ge 2 ] && [ "$gpu" -lt "${#_GPU_DEVS[@]}" ]; then
+            env_prefix=(env "CUDA_VISIBLE_DEVICES=${_GPU_DEVS[$gpu]}")
+        fi
+    elif [ "$NGPU" -ge 2 ] || [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
+        env_prefix=(env "CUDA_VISIBLE_DEVICES=$gpu")
+    fi
+    if "${env_prefix[@]}" python scripts/pipeline/fit_lenses.py --lens "$csv" --model "$model" --docs "$DOCS" \
             --device cuda "$@" >> "logs/$tag.log" 2>&1; then
         for l in "${want[@]}"; do touch "logs/fit_${l,,}_$stem.done"; done
         echo "$(date '+%F %T') done $tag"
@@ -75,7 +89,7 @@ upload() {  # upload <model> <stem>: in the background, after any upload still r
     (
         flock 9
         echo "$(date '+%F %T') start upload_$2"
-        if NEURON_LENS_MODEL="$1" python scripts/release/publish.py --lenses "$(tr 'A-Z ' 'a-z,' <<< "$LENSES")" \
+        if NEURON_LENS_MODEL="$1" python scripts/release/publish.py --lenses "$(tr -s ' ' <<< "$LENSES" | sed 's/^ //;s/ $//' | tr 'A-Z ' 'a-z,')" \
                 >> "logs/upload_$2.log" 2>&1; then
             touch "logs/upload_$2.done"
             echo "$(date '+%F %T') done upload_$2"
@@ -143,19 +157,21 @@ for i in "${!specs[@]}"; do
         continue
     fi
     [ "$rev" = main ] && upload "$model" "$stem"
-    gb=$(python - "$model" <<'EOF'
+    if [ "$DROP_GB" -lt 10000 ]; then
+        gb=$(python - "$model" <<'EOF'
 import sys
 from huggingface_hub import scan_cache_dir
 print(sum(r.size_on_disk for r in scan_cache_dir().repos if r.repo_type == "model" and r.repo_id == sys.argv[1]) >> 30)
 EOF
 )
-    next_model=
-    if [ $((i + 1)) -lt ${#specs[@]} ]; then
-        next_head="${specs[$((i + 1))]%%:*}"
-        next_model="${next_head%%@*}"
-    fi
-    if [ "$model" != "$next_model" ] && [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
-        echo "$(date '+%F %T') dropped $model from the cache"
+        next_model=
+        if [ $((i + 1)) -lt ${#specs[@]} ]; then
+            next_head="${specs[$((i + 1))]%%:*}"
+            next_model="${next_head%%@*}"
+        fi
+        if [ "$model" != "$next_model" ] && [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
+            echo "$(date '+%F %T') dropped $model from the cache"
+        fi
     fi
 done
 wait  # the uploads

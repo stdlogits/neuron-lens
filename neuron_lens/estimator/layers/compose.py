@@ -261,16 +261,29 @@ def resident(model, i: int) -> None:
 # ------------------------------------------------------------------------------- attention
 
 
+def _fp8_scale(w: torch.Tensor) -> torch.Tensor:
+    """Cached per-tensor FP8 scale ``amax / 448`` on a frozen weight tensor (avoids re-reading HBM every doc)."""
+    s = getattr(w, "_fp8_scale", None)
+    if s is None or s.device != w.device:
+        s = w.abs().amax().float().clamp_min(1e-12) / 448.0
+        w._fp8_scale = s
+    return s
+
+
 def quantize_mix_fp8(m: Layer, seed: torch.Tensor, *, vjp: bool = False) -> dict:
     """A layer's mixer projections as stochastic-rounded FP8 (``kernels.sr_fp8``), once per layer and document: the
     weights for ``mix_jvp`` or, transposed, for ``mix_vjp``."""
-    mix, q = m.mix, (lambda w: kernels.sr_fp8(w, seed))
+    mix = m.mix
     if isinstance(mix, DeltaNet):
         names = ("w_qkv", "w_z", "w_out")
     else:
         names = ("wo",) + (("wqkv",) if mix.wqkv is not None else ("wq", "wk") + (("wv",) if mix.wv is not None else ()))
-    return {n + "_t" if vjp else n: q(getattr(mix, n).T if vjp else getattr(mix, n)) for n in names}
-
+    out = {}
+    for n in names:
+        w = getattr(mix, n)
+        sc = _fp8_scale(w)
+        out[n + "_t" if vjp else n] = kernels.sr_fp8(w.T if vjp else w, seed, scale=sc)
+    return out
 
 
 def mix_jvp(m: Layer, X: torch.Tensor, fp8_w: dict | None = None, seed: torch.Tensor | None = None) -> torch.Tensor:
@@ -278,10 +291,16 @@ def mix_jvp(m: Layer, X: torch.Tensor, fp8_w: dict | None = None, seed: torch.Te
     dt = _dtype(m)
     rescale = dt == torch.float16
     xn = _nj(m.n1, X)
-    if m.mix.rx is not None:  # x · dx / d for the scores' input norm, x centred
-        xn = torch.cat((xn, (m.mix.rx * X).mean(-1, keepdim=True)), -1)
-    a = _scaled(lambda x: _attn_jvp(m.mix, x, fp8_w, seed) if isinstance(m.mix, Attention)
-                else _delta_jvp(m.mix, x, fp8_w, seed), xn, dt, rescale=rescale)
+    c = (m.mix.rx * X).mean(-1, keepdim=True) if m.mix.rx is not None else None
+    fn = _attn_jvp if isinstance(m.mix, Attention) else _delta_jvp
+    if rescale:
+        sc = xn.abs().amax(dim=(1, 2), keepdim=True)
+        if c is not None:
+            sc = torch.maximum(sc, c.abs().amax(dim=(1, 2), keepdim=True))
+        sc = sc.clamp_min(1e-30)
+        a = fn(m.mix, (xn / sc).to(dt), fp8_w, seed, c=None if c is None else c / sc) * sc
+    else:
+        a = fn(m.mix, xn.to(dt), fp8_w, seed, c=c)
     return a if m.post1 is None else _nj(m.post1, a)
 
 
@@ -289,11 +308,39 @@ def mix_vjp(m: Layer, G: torch.Tensor, fp8_w: dict | None = None, seed: torch.Te
     """Pull cotangents ``G`` (``[b, N, d]``, fp32) back through a layer's mixer (``post1``, mixer, ``n1``)."""
     rescale = _dtype(m) == torch.float16
     g = G if m.post1 is None else _nt(m.post1, G)
-    gx = _scaled(lambda x: (_attn_vjp if isinstance(m.mix, Attention) else _delta_vjp)(m.mix, x, fp8_w, seed),
-                 g, rescale=rescale)
-    if m.mix.rx is None:
+    fn = _attn_vjp if isinstance(m.mix, Attention) else _delta_vjp
+    if rescale:
+        sc = g.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-30)
+        gx, e = fn(m.mix, g / sc, fp8_w, seed, split_rx=True)
+        gx = gx * sc
+        if e is not None:
+            e = e * sc
+    else:
+        gx, e = fn(m.mix, g, fp8_w, seed, split_rx=True)
+    if e is None:
         return _nt(m.n1, gx)
-    return _nt(m.n1, gx[..., :-1]) + gx[..., -1:] * m.mix.rx / m.mix.rx.shape[-1]
+    return _nt(m.n1, gx) + e * m.mix.rx / m.mix.rx.shape[-1]
+
+
+def moe_jvp_layer(m: Layer, X: torch.Tensor) -> torch.Tensor:
+    """Push tangents ``X`` (``[b, N, d]``, fp32) through an MoE layer's MLP (``n2``, MoE, ``post2``)."""
+    dt = _dtype(m)
+    rescale = dt == torch.float16
+    xm = _nj(m.n2, X)
+    if m.mlp.rx is not None:
+        xm = torch.cat((xm, (m.mlp.rx * X).mean(-1, keepdim=True)), -1)
+    z = _scaled(lambda x: _moe_jvp(m.mlp, x), xm, dt, rescale=rescale)
+    return z if m.post2 is None else _nj(m.post2, z)
+
+
+def moe_vjp_layer(m: Layer, G: torch.Tensor) -> torch.Tensor:
+    """Pull cotangents ``G`` (``[b, N, d]``, fp32) back through an MoE layer's MLP (``post2``, MoE, ``n2``)."""
+    rescale = _dtype(m) == torch.float16
+    gz = G if m.post2 is None else _nt(m.post2, G)
+    gm = _scaled(lambda x: _moe_vjp(m.mlp, x), gz, rescale=rescale)
+    if m.mlp.rx is not None:
+        return _nt(m.n2, gm[..., :-1]) + gm[..., -1:] * m.mlp.rx / m.mlp.rx.shape[-1]
+    return _nt(m.n2, gm)
 
 
 def jvp(m: Layer, X: torch.Tensor):

@@ -217,10 +217,11 @@ def layer_reads(
         from neuron_lens import device as _dev
         mem = _dev.total_memory(unembed.device)
         cap_entries = min(WHOLE, mem // 16) if mem else WHOLE
+        f64 = _dev.f64_device(unembed.device)
         live = torch.isfinite(t).all(0) & (t.norm(dim=0) > 0)
         n_live = int(live.sum())
         logits = t.T.to(unembed.dtype) @ unembed.T if unembed.shape[0] * n <= cap_entries else None
-        total = torch.zeros(unembed.shape[0], device=unembed.device)
+        total = torch.zeros(unembed.shape[0], device=f64, dtype=torch.float64)
         sq = torch.zeros_like(total)
         for s in range(0, n, chunk):
             e = min(s + chunk, n)
@@ -230,14 +231,16 @@ def layer_reads(
                 logits[s:e] = lg.to(logits.dtype)
             ls = live[s:e]
             if ls.any():
-                lgl = lg[ls] if not ls.all() else lg
+                lgl = (lg[ls] if not ls.all() else lg).to(f64).double()
                 total += lgl.sum(0)
                 sq += lgl.pow(2).sum(0)
         if n_live > 0:
-            mean = total / n_live
-            std = (sq / n_live - mean.pow(2)).clamp_min(1e-8).sqrt()
+            mean64 = total / n_live
+            mean = mean64.float().to(unembed.device)
+            std = (sq / n_live - mean64.pow(2)).clamp_min(1e-8).sqrt().float().to(unembed.device)
         else:
-            mean, std = total, torch.ones_like(total)
+            mean = torch.zeros(unembed.shape[0], device=unembed.device)
+            std = torch.ones_like(mean)
 
         def block(s: int) -> torch.Tensor:
             if logits is not None:
@@ -265,9 +268,11 @@ def layer_reads(
             del c, c2
         for si, sign in enumerate(signs):
             if sign == -1:
-                lg = lg.neg_() if si == len(signs) - 1 else -lg
-            top, idx = lg.topk(k, dim=1)
-            out["probs"][sign].append((top - lg.logsumexp(1, keepdim=True)).exp())
+                slg = lg.neg_() if si == len(signs) - 1 else -lg
+            else:
+                slg = lg
+            top, idx = slg.topk(k, dim=1)
+            out["probs"][sign].append((top - slg.logsumexp(1, keepdim=True)).exp())
             out["ids"][sign].append(idx)
     return {key: {s: torch.cat(v[s]).cpu() for s in signs} if isinstance(v, dict) else torch.cat(v).cpu()
             for key, v in out.items()}

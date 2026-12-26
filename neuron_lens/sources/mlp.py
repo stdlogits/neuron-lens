@@ -94,6 +94,8 @@ class Sources:
     def split(self) -> None:
         if self.flow.sparse:
             self._split_sparse()
+        elif self.flow.all_neurons is None:
+            self._split_dense_cast()
         else:
             for M, (row, u, lo) in self.pending.items():
                 step = max(1, PIECE // max(1, M * self.f))  # firings at a time (each one's split is its own)
@@ -102,6 +104,134 @@ class Sources:
         self.cap.clear()
         for M, (row, _, lo) in self.pending.items():
             self.held[M].finish(lo, lo + len(row), self.dense[M]["n"], self.rate_cpu, self.rate_floor)
+
+    def _collect_base(self) -> list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Run ``self.base(M, ...)`` in VRAM-bounded chunks for every pending layer ``M``, accumulating
+        heads/emb/const/ov into ``self.dense``/``self.held`` and returning ``(M, r_gpu, u, r_eff, non_n)``
+        for layers ``M > 0``."""
+        dev = self.dev
+        entries = []
+        for M in sorted(self.pending):
+            row, u, lo = self.pending[M]
+            if not len(row):
+                continue
+            r_gpu = row.long()
+            d = self.dense[M]
+            nh = M + (not self.flow.parallel)
+            end = int(self.flow.head_end[nh - 1]) if nh and len(self.flow.head_end) else 1
+            bstep = max(1, PIECE // max(1, end))
+            r_parts, non_parts = [], []
+            for s in range(0, len(r_gpu), bstep):
+                e = min(s + bstep, len(r_gpu))
+                rs = r_gpu[s:e]
+                base = self.base(M, rs, u[s:e])
+                d["heads"].index_add_(0, rs if self.heads_dev == dev else rs.cpu(),
+                                      base["heads"] if self.heads_dev == dev else base["heads"].cpu())
+                d["emb"].index_add_(0, rs, base["emb"])
+                d["const"].index_add_(0, rs, base["const"])
+                d["n"].index_add_(0, rs, torch.ones(len(rs), device=dev))
+                if base["ov"] is not None:
+                    self.held[M].put(torch.arange(lo + s, lo + e), "ov", *base["ov"])
+                non_s = base["emb"] + base["const"] + base["heads"].sum(1)
+                if M == 0:
+                    d["err"] = torch.maximum(d["err"], (non_s - 1).abs().amax())
+                else:
+                    r_parts.append(base["r_eff"])
+                    non_parts.append(non_s)
+            if M > 0:
+                entries.append((M, r_gpu, u, torch.cat(r_parts), torch.cat(non_parts)))
+        return entries
+
+    def _split_dense_cast(self) -> None:
+        """Layer-outer dense split for ``cast=True`` stacks (where ``all_neurons is None``, e.g. Gemma 4 12B and
+        Qwen3-14B): upcasts each upstream layer's ``down_proj`` ONCE per batch instead of O(L²) times."""
+        cap, dev, f, P = self.cap, self.dev, self.f, self.P
+        entries = self._collect_base()
+        if not entries:
+            return
+        all_r = torch.cat([e[3] for e in entries])
+        all_u = torch.cat([e[2] for e in entries])
+        N_tot = len(all_r)
+        max_M = entries[-1][0]
+        slices_M = []
+        pos0 = 0
+        for M, r_gpu, _, _, non_n in entries:
+            slices_M.append((M, pos0, pos0 + len(r_gpu), r_gpu, non_n))
+            pos0 += len(r_gpu)
+        has_scalars = bool((self.flow.scalars[:max_M] != 1.0).any())
+        if has_scalars:
+            all_M = torch.cat([torch.full((b - a,), M, dtype=torch.long, device=dev) for M, a, b, _, _ in slices_M])
+            sc_cum = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
+        nsum = torch.zeros(N_tot, device=dev)
+        drv_abs = torch.full((N_tot, RANK), -1.0, device=dev)
+        drv_val = torch.zeros(N_tot, RANK, device=dev)
+        drv_pid = torch.full((N_tot, RANK), -1, dtype=torch.int32, device=dev)
+        wit_lift = torch.zeros(N_tot, RANK_WITH, device=dev)
+        wit_pid = torch.full((N_tot, RANK_WITH), -1, dtype=torch.int32, device=dev)
+        step = max(1, PIECE // max(1, f))
+        ei = 0
+        for l in range(max_M):
+            while ei < len(slices_M) and slices_M[ei][0] <= l:
+                ei += 1
+            if ei >= len(slices_M):
+                break
+            offset = slices_M[ei][1]
+            w_l = self.flow.layer_write(l, dev)
+            a_all = cap["a", l]
+            ms_l = cap.get(("mlp", l))
+            U = len(a_all)
+            # Fires-with at layer l: computed once per unique position U.
+            tp, irp = self.thresh_pos[l * f:(l + 1) * f], self.inv_rate_pos[l * f:(l + 1) * f]
+            if U:
+                if P == 2:
+                    neg_u = a_all < 0
+                    th_u = torch.where(neg_u, self.thresh_neg[l * f:(l + 1) * f], tp)
+                    fires_u = (a_all.abs() >= th_u) & (th_u > 0)
+                    ir_u = torch.where(neg_u, self.inv_rate_neg[l * f:(l + 1) * f], irp)
+                else:
+                    neg_u = None
+                    fires_u = (a_all >= tp) & (tp > 0)
+                    ir_u = irp.expand_as(a_all)
+                kw = min(RANK_WITH, f)
+                wl_u, wj_u = torch.where(fires_u, ir_u, 0.0).topk(kw, dim=1)
+                wp_u = (l * P * f + wj_u + (f * neg_u.gather(1, wj_u).long() if neg_u is not None else 0)).int()
+            kl = min(RANK, f)
+            for s in range(offset, N_tot, step):
+                e = min(s + step, N_tot)
+                u_s = all_u[s:e]
+                rn = self.flow.layer_reads(all_r[s:e], l, write=w_l)
+                a_s = a_all[u_s]
+                if ms_l is not None:
+                    rn = rn * ms_l[u_s][:, None]
+                if has_scalars:
+                    rn = rn * (sc_cum[all_M[s:e]] / sc_cum[l])[:, None]
+                contrib = rn * a_s
+                nsum[s:e] += contrib.sum(1)
+                top_a, top_j = contrib.abs().topk(kl, dim=1)
+                top_v = contrib.gather(1, top_j)
+                top_p = (l * P * f + top_j + (f * (a_s.gather(1, top_j) < 0).long() if P == 2 else 0)).int()
+                ma = torch.cat([drv_abs[s:e], top_a], 1)
+                mv = torch.cat([drv_val[s:e], top_v], 1)
+                mp = torch.cat([drv_pid[s:e], top_p], 1)
+                best_a, best_i = ma.topk(RANK, dim=1)
+                drv_abs[s:e] = best_a
+                drv_val[s:e] = mv.gather(1, best_i)
+                drv_pid[s:e] = mp.gather(1, best_i)
+                if U:
+                    ml = torch.cat([wit_lift[s:e], wl_u[u_s]], 1)
+                    mp_w = torch.cat([wit_pid[s:e], wp_u[u_s]], 1)
+                    best_l, best_iw = ml.topk(RANK_WITH, dim=1)
+                    wit_lift[s:e] = best_l
+                    wit_pid[s:e] = mp_w.gather(1, best_iw)
+            del w_l
+        for M, a_m, b_m, r_gpu, non_n in slices_M:
+            d = self.dense[M]
+            nm = nsum[a_m:b_m]
+            d["mlp"].index_add_(0, r_gpu, nm)
+            d["err"] = torch.maximum(d["err"], (non_n + nm - 1).abs().amax())
+            idx = torch.arange(self.pending[M][2], self.pending[M][2] + len(r_gpu))
+            self.held[M].put(idx, "driven", drv_pid[a_m:b_m], drv_val[a_m:b_m])
+            self.held[M].put(idx, "with", torch.where(wit_lift[a_m:b_m] > 0, wit_pid[a_m:b_m], -1))
 
     def base(self, M: int, row: torch.Tensor, u: torch.Tensor) -> dict:
         """``Stream.neuron_base`` for the rows ``row`` of layer ``M``'s table firing at ``u``: a pole's read."""
@@ -112,26 +242,7 @@ class Sources:
         batch, multiplying only the ``k`` routed experts (plus shared expert) at each firing and streaming top-``RANK``
         ``driven`` and top-``RANK_WITH`` ``fires-with`` without materializing dense ``[N, M·f]`` tensors."""
         cap, dev, f, P = self.cap, self.dev, self.f, self.P
-        entries = []  # (M, r_gpu, u, r_eff, non_neuron_sum)
-        for M in sorted(self.pending):
-            row, u, lo = self.pending[M]
-            if not len(row):
-                continue
-            r_gpu = row.long()
-            base = self.base(M, r_gpu, u)
-            d = self.dense[M]
-            d["heads"].index_add_(0, r_gpu if self.heads_dev == dev else r_gpu.cpu(),
-                                  base["heads"] if self.heads_dev == dev else base["heads"].cpu())
-            d["emb"].index_add_(0, r_gpu, base["emb"])
-            d["const"].index_add_(0, r_gpu, base["const"])
-            d["n"].index_add_(0, r_gpu, torch.ones(len(r_gpu), device=dev))
-            if base["ov"] is not None:
-                self.held[M].put(torch.arange(lo, lo + len(row)), "ov", *base["ov"])
-            non_n = base["emb"] + base["const"] + base["heads"].sum(1)
-            if M == 0:
-                d["err"] = torch.maximum(d["err"], (non_n - 1).abs().amax())
-            else:
-                entries.append((M, r_gpu, u, base["r_eff"], non_n))
+        entries = self._collect_base()
         if not entries:
             return
         all_r = torch.cat([e[3] for e in entries])
@@ -160,51 +271,56 @@ class Sources:
             if ei >= len(slices_M):
                 break
             offset = slices_M[ei][1]
-            r = all_r[offset:]
-            u = all_u[offset:]
-            N = len(r)
             picked = cap["a", l]
             exp_u, act_u, sh_u = picked.active()
             U, k = exp_u.shape
             E, I = picked.r.E, picked.r.I
-            exp = exp_u[u]
-            dots, sh_dots = experts.active_write_reads(self.stack.layers[l], r, exp)
-            if ("mlp", l) in cap:
-                ms = cap["mlp", l][u]
-                dots = dots * ms[:, None, None]
-                if sh_dots is not None:
-                    sh_dots = sh_dots * ms[:, None]
-            if has_scalars:
-                sc = sc_cum[all_M[offset:]] / sc_cum[l]
-                dots = dots * sc[:, None, None]
-                if sh_dots is not None:
-                    sh_dots = sh_dots * sc[:, None]
-            act = act_u[u]
             i_range = torch.arange(I, device=dev)
-            routed_col = (exp[:, :, None] * I + i_range).view(N, k * I)
-            routed_c = (dots * act).view(N, k * I)
-            routed_a = act.view(N, k * I)
-            if sh_u is not None:
-                sh_a = sh_u[u]
-                sh_col = torch.arange(E * I, f, device=dev).expand(N, -1)
-                contrib = torch.cat([routed_c, sh_dots * sh_a], 1)
-                col = torch.cat([routed_col, sh_col], 1)
-                act_f = torch.cat([routed_a, sh_a], 1)
-            else:
-                contrib, col, act_f = routed_c, routed_col, routed_a
-            nsum[offset:] += contrib.sum(1)
-            kl = min(RANK, contrib.shape[1])
-            top_a, top_j = contrib.abs().topk(kl, dim=1)
-            top_v = contrib.gather(1, top_j)
-            top_c = col.gather(1, top_j)
-            top_p = (l * P * f + top_c + (f * (act_f.gather(1, top_j) < 0).long() if P == 2 else 0)).int()
-            ma = torch.cat([drv_abs[offset:], top_a], 1)
-            mv = torch.cat([drv_val[offset:], top_v], 1)
-            mp = torch.cat([drv_pid[offset:], top_p], 1)
-            best_a, best_i = ma.topk(RANK, dim=1)
-            drv_abs[offset:] = best_a
-            drv_val[offset:] = mv.gather(1, best_i)
-            drv_pid[offset:] = mp.gather(1, best_i)
+            # Chunk firings so transient [chunk, k·I] tensors stay under ~1.5 GB even on dense MoE batches.
+            sp_chunk = max(1, (16 * 2**20) // max(1, k * I))
+            for s in range(offset, N_tot, sp_chunk):
+                e = min(s + sp_chunk, N_tot)
+                r = all_r[s:e]
+                u = all_u[s:e]
+                N = e - s
+                exp = exp_u[u]
+                dots, sh_dots = experts.active_write_reads(self.stack.layers[l], r, exp)
+                if ("mlp", l) in cap:
+                    ms = cap["mlp", l][u]
+                    dots = dots * ms[:, None, None]
+                    if sh_dots is not None:
+                        sh_dots = sh_dots * ms[:, None]
+                if has_scalars:
+                    sc = sc_cum[all_M[s:e]] / sc_cum[l]
+                    dots = dots * sc[:, None, None]
+                    if sh_dots is not None:
+                        sh_dots = sh_dots * sc[:, None]
+                act = act_u[u]
+                routed_col = (exp[:, :, None] * I + i_range).view(N, k * I).int()
+                routed_c = (dots * act).view(N, k * I)
+                routed_a = act.view(N, k * I)
+                if sh_u is not None:
+                    sh_a = sh_u[u]
+                    sh_col = torch.arange(E * I, f, dtype=torch.int32, device=dev).expand(N, -1)
+                    contrib = torch.cat([routed_c, sh_dots * sh_a], 1)
+                    col = torch.cat([routed_col, sh_col], 1)
+                    act_f = torch.cat([routed_a, sh_a], 1)
+                else:
+                    contrib, col, act_f = routed_c, routed_col, routed_a
+                nsum[s:e] += contrib.sum(1)
+                kl = min(RANK, contrib.shape[1])
+                top_a, top_j = contrib.abs().topk(kl, dim=1)
+                top_v = contrib.gather(1, top_j)
+                top_c = col.gather(1, top_j).long()
+                top_p = (l * P * f + top_c + (f * (act_f.gather(1, top_j) < 0).long() if P == 2 else 0)).int()
+                ma = torch.cat([drv_abs[s:e], top_a], 1)
+                mv = torch.cat([drv_val[s:e], top_v], 1)
+                mp = torch.cat([drv_pid[s:e], top_p], 1)
+                best_a, best_i = ma.topk(RANK, dim=1)
+                drv_abs[s:e] = best_a
+                drv_val[s:e] = mv.gather(1, best_i)
+                drv_pid[s:e] = mp.gather(1, best_i)
+            u = all_u[offset:]
             # Fires-with at layer l: computed once over unique positions U, then merged into active firings.
             col_u = (exp_u[:, :, None] * I + i_range).view(U, k * I)
             act_uf = act_u.view(U, k * I)

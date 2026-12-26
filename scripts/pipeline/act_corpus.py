@@ -87,14 +87,21 @@ def main() -> None:
             if len(rows) == n:
                 break
         path = act_file(name)
-        with open(path, "w", encoding="utf-8") as f:
+        tmp_data = path.with_suffix(f".tmp.{os.getpid()}.jsonl")
+        with open(tmp_data, "w", encoding="utf-8") as f:
             for row in rows:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp_data, path)
         record = {"repo": repo, "config": config, "split": split, "revision": revision,
                   "file": path.name, "skip": skip, "n": len(rows), "ids": [r["id"] for r in rows]}
         if name == "chat":
             record["template"] = chat_model(MODEL) if tok.chat_template else None
-        path.with_name(path.name.replace(".jsonl", ".provenance.json")).write_text(json.dumps(record, indent=1) + "\n")
+        prov_path = path.with_name(path.name.replace(".jsonl", ".provenance.json"))
+        prov_text = json.dumps(record, indent=1) + "\n"
+        if not prov_path.exists() or prov_path.read_text() != prov_text:
+            tmp_prov = prov_path.with_suffix(f".tmp.{os.getpid()}.json")
+            tmp_prov.write_text(prov_text)
+            os.replace(tmp_prov, prov_path)
         print(f"{path}: {len(rows)} docs at {repo} {revision[:12]}", flush=True)
 
 

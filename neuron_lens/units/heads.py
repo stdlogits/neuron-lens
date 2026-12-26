@@ -32,18 +32,31 @@ def copy_score(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     return (lam.real.sum(-1) / lam.abs().sum(-1)).float()
 
 
-def rope_mean(offsets: torch.Tensor, inv_freq: torch.Tensor, hd: int | None = None) -> torch.Tensor:
+def rope_mean(offsets: torch.Tensor, inv_freq: torch.Tensor, hd: int | None = None,
+              attn_scale: float = 1.0) -> torch.Tensor:
     """``[H, hd, hd]``: RoPE's relative rotation averaged over each head's attention by offset
-    (``offsets`` ``[H, T]``, summing to 1 per head), so that a logit is ``q̃ᵀ R̄ k̃``. RoPE on the first
-    ``2·len(inv_freq)`` dims of a head of ``hd`` (GPT-NeoX's quarter): the identity on the rest."""
+    (``offsets`` ``[H, T]``, normalized per head; zero-sum rows fall back to the identity), so that a logit
+    is ``q̃ᵀ R̄ k̃``. RoPE on the first ``2·len(inv_freq)`` dims of a head of ``hd`` (GPT-NeoX's quarter): the
+    identity on the rest. ``attn_scale`` scales the rotary block by ``attn_scale²`` (e.g. OLMo 3 YaRN)."""
     rd = 2 * len(inv_freq)
     hd = hd or rd
-    ang = torch.cat([inv_freq, inv_freq, inv_freq.new_zeros(hd - rd)]).to(offsets)
+    tot = offsets.sum(-1, keepdim=True)
+    probs = offsets / tot.clamp_min(1e-30)
+    ang = torch.cat([inv_freq, inv_freq, inv_freq.new_zeros(hd - rd)]).to(probs)
     rot = torch.arange(offsets.shape[1], device=offsets.device)[:, None] * ang  # [T, hd]
-    c, s = offsets @ rot.cos(), offsets @ rot.sin()
-    P = torch.zeros(hd, hd, device=offsets.device)
-    P[:rd, :rd] = _rotate_half(torch.eye(rd, device=offsets.device)).T  # P x = rotate_half(x) on the rotated dims
-    return torch.diag_embed(c) - torch.diag_embed(s) @ P
+    c, s = probs @ rot.cos(), probs @ rot.sin()
+    P = torch.zeros(hd, hd, device=offsets.device, dtype=probs.dtype)
+    P[:rd, :rd] = _rotate_half(torch.eye(rd, device=offsets.device, dtype=probs.dtype)).T  # P x = rotate_half(x) on the rotated dims
+    R = torch.diag_embed(c) - torch.diag_embed(s) @ P
+    if attn_scale != 1.0 and rd > 0:
+        R[:, :rd, :rd] = R[:, :rd, :rd] * (attn_scale * attn_scale)
+    zero = ~(tot.squeeze(-1) > 0)
+    if zero.any():
+        eye = torch.eye(hd, device=offsets.device, dtype=R.dtype)
+        if attn_scale != 1.0 and rd > 0:
+            eye[:rd, :rd] *= (attn_scale * attn_scale)
+        R = torch.where(zero[:, None, None], eye, R)
+    return R
 
 
 def norm_derivative(weight: torch.Tensor, r: torch.Tensor, m: torch.Tensor, n: torch.Tensor,
@@ -119,7 +132,7 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
         inv = arch.layer_inv_freq(extra["inv_freq"], model_id, lay.index) if extra is not None else None
         if inv is not None:
             off = st["offset"][lay.index, :Hl].float().to(dev)
-            Rbar = rope_mean(off / off.sum(-1, keepdim=True), inv.to(dev), kd)
+            Rbar = rope_mean(off, inv.to(dev), kd, attn_scale=arch.layer_rope_attn_scale(model_id, lay.index))
             K = torch.einsum("hij,hjd->hid", Rbar, K)
     else:
         Q = Wq

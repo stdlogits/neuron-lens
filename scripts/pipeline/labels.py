@@ -362,7 +362,7 @@ def cards_ov_layer(layer: int) -> int:
     qlab = {(r["neuron"], r["pole"]): r for r in pq.read_table(qpath, columns=["neuron", "pole", "key", "query"]).to_pylist()} \
         if "driven_qk_neuron" in t.column_names and qpath.exists() else {}
     through = [f"driven_qk_{x}" for x in ("neuron", "pole", "share")] if qlab else []
-    extra = [c for c in ("neg_lobe", "v_lag", "v_pos_share") if c in t.column_names]
+    extra = [c for c in ("live", "neg_lobe", "v_lag", "v_pos_share") if c in t.column_names]
     rows = t.select(["act_top", ctx] + [b + "_ids" for b in used] + through + extra).to_pylist()
     kind = kinds()[layer]
     quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="ov")
@@ -374,10 +374,12 @@ def cards_ov_layer(layer: int) -> int:
     with open(OUT["ov"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0, r1 = rows[n], rows[f + n]
+            if r0.get("live") is False:
+                continue
             toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
             stems = lambda r, b: {stem(x) for x in toks(r, b)} - {""}
             shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
-                else "(empty: the channel's value row is zero)"
+                else ("(empty: the channel's value row is zero)" if b.startswith("value_") else "(empty)")
             v_lag = r0.get("v_lag", -1)
             lag_note = "" if v_lag is None or v_lag < 0 else " (at its own token)" if v_lag == 0 else f" (mostly from the token {v_lag} back)"
             nl0, nl1 = (r0.get("neg_lobe") or 0.0), (r1.get("neg_lobe") or 0.0)
@@ -851,13 +853,28 @@ def shards(args) -> None:
         cols["labelled_on"] = pa.array([NAME] * len(rows))
         return cols
     if side in SITE:
-        for layer in sorted({k[0] for k in carded}):
+        layers = {k[0] for k in carded}
+        if side == "ov":
+            layers |= {int(p.stem[1:]) for p in (OUT["ov"] / "cards").glob("L*.jsonl")}
+        for layer in sorted(layers):
             path = neuron_table("labels", layer, site=SITE[side])
             here = {k: v for k, v in got.items() if k[0] == layer and k in carded}
             have = {(r["layer"], r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()} if path.exists() else {}
-            f = max(n for _, n, _ in (have.keys() | here.keys())) + 1
+            if side == "ov":
+                f = ov_neurons.width(MODEL, layer)
+            else:
+                f = max(n for _, n, _ in (have.keys() | here.keys())) + 1
             if len(here) < len(signs) * f:  # carded in part: the rest stay as they were
                 here = have | here
+            if side == "ov" and len(here) < len(signs) * f:
+                # Dead synthetic OV channels (live == False) were skipped at card time: fill with blank rows.
+                rpath = neuron_table("reads", layer, site="ov")
+                if rpath.exists() and "live" in pq.read_schema(rpath).names:
+                    live = pq.read_table(rpath, columns=["live"]).column(0).to_pylist()
+                    for n in range(f):
+                        if not live[n]:
+                            for s in signs:
+                                here.setdefault((layer, n, s), blank((layer, n, s)))
             rows = [here[(layer, n, s)] for s in signs for n in range(f)]
             write(neuron_keys(layer, f, site=SITE[side]) | columns(rows), path)
     else:

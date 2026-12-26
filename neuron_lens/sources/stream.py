@@ -176,13 +176,29 @@ class Stream:
             return mask
         return experts.Tap(lay.mlp, lambda r: cap.__setitem__(("a", l), experts.Picked(r, picked["rows"])), rows).hooks
 
-    def layer_reads(self, r: torch.Tensor, l: int) -> torch.Tensor:
+    def layer_write(self, l: int, device) -> torch.Tensor:
+        """``[d, f]`` fp32 write matrix of dense layer ``l`` on ``device`` (matches ``arch.mlp_write``, without
+        ``layer_scale`` which callers apply via ``scalars[l:M].prod()``; moves raw weights before fp32 upcast)."""
+        if self.neurons is not None:
+            return self.neurons[l]
+        lay = self.layers[l]
+        p = anatomy.parts(lay)
+        w = anatomy.module(lay, p.down).weight.to(device, torch.float32, non_blocking=True)
+        if arch.centred(MODEL):
+            w = w - w.mean(0, keepdim=True)
+        if p.post2 is not None:
+            w = w * norm_weight(anatomy.module(lay, p.post2)).to(device, torch.float32, non_blocking=True)[:, None]
+        return w
+
+    def layer_reads(self, r: torch.Tensor, l: int, write: torch.Tensor | None = None) -> torch.Tensor:
         """``[n, f]``: read rows ``r`` ``[n, d]`` against layer ``l``'s neurons' writes."""
         if self.sparse:
             return experts.layer_write_reads(self.layers[l], r)
+        if write is not None:
+            return times(r, write)
         if self.neurons is not None:
             return times(r, self.neurons[l])
-        return times(r, arch.mlp_write(self.layers[l]).to(r.device))
+        return times(r, self.layer_write(l, r.device))
 
     def neuron_reads(self, r: torch.Tensor, M: int) -> torch.Tensor:
         """``[n, M·f]``: read rows ``r`` against the writes of every neuron of layers ``< M``."""
@@ -551,12 +567,13 @@ def head_list(cols: dict, name: str, mean: torch.Tensor, H: int, silent: torch.T
 def pole_list(cols: dict, name: str, ids: torch.Tensor, value: torch.Tensor, value_name: str, f: int, P: int | None = None) -> None:
     """``<name>_layer``, ``<name>_neuron``, ``<name>_pole``, ``<name>_<value_name>`` from pole ids ``layer · P·f + row``, ``−1``
     for none (``P`` the poles a unit has: a neuron's ``arch.n_poles``, an OV neuron's 2)."""
-    ok = ids >= 0
+    ok = (ids >= 0) & (f > 0)
     P = arch.n_poles(MODEL) if P is None else P
-    layer, row = ids.div(P * f, rounding_mode="floor"), ids % (P * f)
+    fd = max(f, 1)
+    layer, row = ids.div(P * fd, rounding_mode="floor"), ids % (P * fd)
     cols[f"{name}_layer"] = fixed(torch.where(ok, layer, -1).to(torch.int16))
-    cols[f"{name}_neuron"] = fixed(torch.where(ok, row % f, -1).to(neuron_dtype(f)))
-    cols[f"{name}_pole"] = fixed(torch.where(ok, 1 - 2 * (row // f), 0).to(torch.int8))
+    cols[f"{name}_neuron"] = fixed(torch.where(ok, row % fd, -1).to(neuron_dtype(fd)))
+    cols[f"{name}_pole"] = fixed(torch.where(ok, 1 - 2 * (row // fd), 0).to(torch.int8))
     cols[f"{name}_{value_name}"] = fixed(value.float())
 
 

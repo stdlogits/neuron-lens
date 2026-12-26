@@ -292,12 +292,37 @@ class HeadSources:
             if ov is not None:
                 self.ov[c][M].append((torch.tensor([r]), ov[0].int().cpu(), ov[1].cpu()))
         if M:
-            a = torch.cat([cap["a", l][t] for l in range(M)])
-            pid = (torch.arange(M, device=self.dev)[:, None] * self.P * self.f + torch.arange(self.f, device=self.dev)).flatten()
-            pid, size = (pid + self.f * (a < 0), a.abs()) if self.P == 2 else (pid, a)
-            fires = (size >= FIRE * self.act_top[pid]) & (self.act_top[pid] > 0)
-            top = (fires / self.rate[pid].clamp_min(self.rate_floor)).topk(min(RANK_WITH, len(a))).indices
-            ids = pid[top[fires[top]]].cpu()
+            if self.flow.sparse:
+                top_lifts, top_ids = [], []
+                for l in range(M):
+                    picked = cap["a", l]
+                    exp_u, act_u, sh_u = picked.active()
+                    E, I = picked.r.E, picked.r.I
+                    col_l = (exp_u[t, :, None] * I + torch.arange(I, device=self.dev)).flatten()
+                    act_l = act_u[t].flatten()
+                    if sh_u is not None:
+                        col_l = torch.cat([col_l, torch.arange(E * I, self.f, device=self.dev)])
+                        act_l = torch.cat([act_l, sh_u[t]])
+                    pid_l = l * self.P * self.f + col_l + (self.f * (act_l < 0).long() if self.P == 2 else 0)
+                    sz_l = act_l.abs() if self.P == 2 else act_l
+                    fires_l = (sz_l >= FIRE * self.act_top[pid_l]) & (self.act_top[pid_l] > 0)
+                    if fires_l.any():
+                        top_ids.append(pid_l[fires_l])
+                        top_lifts.append(1.0 / self.rate[pid_l[fires_l]].clamp_min(self.rate_floor))
+                if top_ids:
+                    all_ids = torch.cat(top_ids)
+                    all_lifts = torch.cat(top_lifts)
+                    k_w = min(RANK_WITH, len(all_ids))
+                    ids = all_ids[all_lifts.topk(k_w).indices].cpu()
+                else:
+                    ids = torch.empty(0, dtype=torch.long)
+            else:
+                a = torch.cat([cap["a", l][t] for l in range(M)])
+                pid = (torch.arange(M, device=self.dev)[:, None] * self.P * self.f + torch.arange(self.f, device=self.dev)).flatten()
+                pid, size = (pid + self.f * (a < 0), a.abs()) if self.P == 2 else (pid, a)
+                fires = (size >= FIRE * self.act_top[pid]) & (self.act_top[pid] > 0)
+                top = (fires / self.rate[pid].clamp_min(self.rate_floor)).topk(min(RANK_WITH, len(a))).indices
+                ids = pid[top[fires[top]]].cpu()
             self.sparse["with"][M].append((torch.full_like(ids, r), ids))
 
     @torch.inference_mode()

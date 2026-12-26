@@ -64,6 +64,7 @@ class Attention(NamedTuple):
     ku: torch.Tensor | None = None  # (a x̂ r, no bias); the queries' and keys' tangents lose it (the scores' norm)
     gu: torch.Tensor | None = None  # [N, Hq·hd]: the output gate's radial direction (gated attention)
     key_shift: int = 0  # first key_shift dims of each key come from position t − 1 (Daughter)
+    p_valid: torch.Tensor | None = None  # [Hk, g·N, N] contiguous slice p[..., s0:s0+N]
 
 
 class DeltaNet(NamedTuple):

@@ -43,6 +43,8 @@ import functools
 
 import torch
 
+from neuron_lens import device as dev_util
+
 SKIP_FIRST = 16  # Drowse's attention-sink cut; Drowse loads only lenses fitted with it
 TARGETS = {"R": ("out", "mid"), "S": ("mid", "out")}
 DIM_BATCH = 256
@@ -144,9 +146,45 @@ def _blocks(k: int, dim_batch: int, N: int = 128) -> list[tuple[int, int]]:
 
 
 def _contracts(maps: list, tangents: int, d: int) -> bool:
-    """Whether a sweep of ``tangents`` directions should use the tiled contracted-MLP layer-major sweep."""
+    """Whether a sweep of ``tangents`` directions should use the layer-major sweep (all ``d`` directions,
+    with tiled contracted MLPs for dense layers and batched layer-major sweeps for MoE layers)."""
     from neuron_lens.estimator import layers
-    return tangents == d and all(isinstance(m.mlp, layers.DenseMLP) for m in maps)
+    return tangents == d and all(isinstance(m.mlp, (layers.DenseMLP, layers.MoE)) for m in maps)
+
+
+def _fp8_rmax(w: torch.Tensor) -> torch.Tensor:
+    """Cached per-neuron row maxima ``[F]`` fp32 on frozen MLP weights (tight FP8 scale, zero repeat HBM reads)."""
+    r = getattr(w, "_fp8_rmax", None)
+    if r is None or r.device != w.device:
+        r = w.abs().amax(1).float()
+        w._fp8_rmax = r
+    return r
+
+
+def _mlp_chunk(d: int, F: int, fp8: bool, dev: torch.device) -> int:
+    """Rows per dense MLP contraction chunk: larger chunks on 40–80 GB CUDA cut ``wg``/``wu`` HBM reads 2–4×."""
+    from neuron_lens.estimator import layers
+    base = 2 * layers.MLP_CHUNK if fp8 else layers.MLP_CHUNK
+    if dev.type != "cuda":
+        return base
+    mem = dev_util.total_memory(dev) or 0
+    if d <= 2048 and mem >= (40 << 30):
+        return 128 if fp8 else 64
+    if d <= 4096 and mem >= (70 << 30):
+        return 64 if fp8 else 32
+    return base
+
+
+def _can_cache_m(dev: torch.device, need_bytes: int) -> bool:
+    if dev.type != "cuda":
+        return False
+    free_b, total_b = torch.cuda.mem_get_info(dev)
+    avail_b = free_b + (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+    return avail_b - need_bytes > max(8 << 30, int(total_b * 0.25))
+
+
+def _dequant_fp8(m8: torch.Tensor, s: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    return (m8.float() * s).to(dt)
 
 
 def _seed(b: int, N: int, d: int, start: int, device, dtype=torch.float32) -> torch.Tensor:
@@ -277,6 +315,39 @@ def _r_dn_par_step(m, G, Gm, rw, fp8_w=None, seed=None):
     return _r_mix_par_step(m, G, Gm, rw, fp8_w, seed)
 
 
+def _s_moe_step(m, Xb, rw):
+    from neuron_lens.estimator.layers import moe_jvp_layer
+    dt = Xb.dtype
+    xf = Xb.float()
+    out = xf + moe_jvp_layer(m, xf)
+    if m.s is not None:
+        out = out * m.s
+    return out.to(dt), (out * rw[None, :, None]).sum(1)
+
+
+def _s_moe_par_step(m, Xb, Ab, rw):
+    from neuron_lens.estimator.layers import moe_jvp_layer
+    dt = Xb.dtype
+    xf = Xb.float()
+    out = xf + Ab.float() + moe_jvp_layer(m, xf)
+    if m.s is not None:
+        out = out * m.s
+    return out.to(dt), (out * rw[None, :, None]).sum(1)
+
+
+def _r_moe_step(m, Gb, rw):
+    from neuron_lens.estimator.layers import moe_vjp_layer
+    dt = Gb.dtype
+    gf = Gb.float() * m.s if m.s is not None else Gb.float()
+    G = gf + moe_vjp_layer(m, gf)
+    return G.to(dt), (G * rw[None, :, None]).sum(1)
+
+
+def _r_moe_par_step(m, Gb):
+    from neuron_lens.estimator.layers import moe_vjp_layer
+    return moe_vjp_layer(m, Gb.float()).to(Gb.dtype)
+
+
 def _fp8_seed(model, device) -> torch.Tensor:
     s = getattr(model, "_fp8_seed", None)
     if s is None or s.device != device:
@@ -290,7 +361,8 @@ def _fp8_seed(model, device) -> torch.Tensor:
 def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                dim_batch: int = DIM_BATCH, basis: torch.Tensor | None = None,
                source_rows: torch.Tensor | None = None, target_rows: torch.Tensor | None = None,
-               source: int = 0, maps: list | None = None, consume: bool = True, **linearize_kw) -> None:
+               source: int = 0, maps: list | None = None, consume: bool = True,
+               m_cache: dict | None = None, **linearize_kw) -> None:
     """Add one document's S-lens estimate to ``acc`` (targets ``mid`` and ``out``, as present):
     tangents seeded at the embeddings, pushed up through every layer. ``source`` > 0 seeds them
     at that layer's input instead (the output of layer ``source − 1``) and leaves the layers below
@@ -314,7 +386,7 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     blocks = _blocks(k, dim_batch, N)
     if not _contracts(maps, k, d):
         if getattr(model, "_offload", None) is not None:
-            raise ValueError("an offloaded stack needs the layer-major sweep (all d directions, dense MLPs)")
+            raise ValueError("an offloaded stack needs the layer-major sweep (all d directions)")
         step = _step(_s_full_step, dev)
         for start, b in blocks:
             x = (_seed(b, N, d, start, dev) if basis is None else
@@ -346,7 +418,10 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     mix_dn_par = _step(_s_dn_par_step, dev)
     mlp_step = _step(_s_mlp_bmm_step if fp8 else _s_mlp_step, dev)
     mlp_par = _step(_s_mlp_bmm_par_step if fp8 else _s_mlp_par_step, dev)
-    chunk = 2 * layers.MLP_CHUNK if fp8 else layers.MLP_CHUNK
+    dequant = _step(_dequant_fp8, dev) if fp8 else None
+    moe_step = _step(_s_moe_step, dev)
+    moe_par = _step(_s_moe_par_step, dev)
+    moe_blocks = blocks
     seed = _fp8_seed(model, dev) if fp8 else None
     for layer, m in enumerate(maps):
         if layer < source:
@@ -354,9 +429,17 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
         layers.resident(model, layer)
         if layer + 1 < len(maps):
             layers.prefetch(model, layer + 1)
-        wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed) if fp8 else None
-        w_max = ((m.mlp.wg.abs().amax().float(),
-                  None if m.mlp.wu is None else m.mlp.wu.abs().amax().float()) if fp8 else None)
+        is_moe = isinstance(m.mlp, layers.MoE)
+        cached_m = None if m_cache is None else m_cache.pop(layer, None)
+        if not is_moe:
+            chunk = _mlp_chunk(d, m.mlp.wg.shape[0], fp8, dev)
+            if fp8 and cached_m is None:
+                wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed, scale=layers._fp8_scale(m.mlp.wd))
+                w_max = (_fp8_rmax(m.mlp.wg), None if m.mlp.wu is None else _fp8_rmax(m.mlp.wu))
+            else:
+                wd8 = w_max = None
+        else:
+            chunk = wd8 = w_max = None
         mix8 = layers.quantize_mix_fp8(m, seed, vjp=False) if fp8 else None
         is_dn = isinstance(m.mix, layers.DeltaNet)
         mix_step = mix_dn if is_dn else mix_at
@@ -371,17 +454,27 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
             for start, b in blocks:
                 par[start:start + b] = mix_par(m, X[start:start + b], mix8, seed) if fp8 else mix_par(m, X[start:start + b])
             out_acc = torch.zeros(d, d, device=dev) if "out" in kinds else None
-            for r0 in range(0, N, chunk):
-                r1 = min(r0 + chunk, N)
-                sub = layers.slice_mlp(m, r0, r1)
-                if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
-                    out_c, est = mlp_par(sub, M, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1])
-                else:
-                    out_c, est = mlp_par(sub, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1])
-                X[:, r0:r1, :] = out_c
-                if out_acc is not None:
-                    out_acc += est
+            if is_moe:
+                for start, b in moe_blocks:
+                    X[start:start + b], est = moe_par(m, X[start:start + b], par[start:start + b], rw)
+                    if out_acc is not None:
+                        out_acc[start:start + b] = est
+            else:
+                for ci, r0 in enumerate(range(0, N, chunk)):
+                    r1 = min(r0 + chunk, N)
+                    sub = layers.slice_mlp(m, r0, r1)
+                    if fp8:
+                        if cached_m is not None:
+                            M8, sM = cached_m[ci]
+                            M = dequant(M8, sM, m.mlp.wd.dtype)
+                        else:
+                            M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
+                        out_c, est = mlp_par(sub, M, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1])
+                    else:
+                        out_c, est = mlp_par(sub, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1])
+                    X[:, r0:r1, :] = out_c
+                    if out_acc is not None:
+                        out_acc += est
             if out_acc is not None:
                 s = acc.sums[("out", half)]
                 s[layer] += out_acc.mT.to(s.device)
@@ -396,17 +489,27 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 s = acc.sums[("mid", half)]
                 s[layer] += mid_acc.mT.to(s.device)
             out_acc = torch.zeros(d, d, device=dev) if "out" in kinds else None
-            for r0 in range(0, N, chunk):
-                r1 = min(r0 + chunk, N)
-                sub = layers.slice_mlp(m, r0, r1)
-                if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
-                    out_c, est = mlp_step(sub, M, X[:, r0:r1, :], rw[r0:r1])
-                else:
-                    out_c, est = mlp_step(sub, X[:, r0:r1, :], rw[r0:r1])
-                X[:, r0:r1, :] = out_c
-                if out_acc is not None:
-                    out_acc += est
+            if is_moe:
+                for start, b in moe_blocks:
+                    X[start:start + b], est = moe_step(m, X[start:start + b], rw)
+                    if out_acc is not None:
+                        out_acc[start:start + b] = est
+            else:
+                for ci, r0 in enumerate(range(0, N, chunk)):
+                    r1 = min(r0 + chunk, N)
+                    sub = layers.slice_mlp(m, r0, r1)
+                    if fp8:
+                        if cached_m is not None:
+                            M8, sM = cached_m[ci]
+                            M = dequant(M8, sM, m.mlp.wd.dtype)
+                        else:
+                            M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
+                        out_c, est = mlp_step(sub, M, X[:, r0:r1, :], rw[r0:r1])
+                    else:
+                        out_c, est = mlp_step(sub, X[:, r0:r1, :], rw[r0:r1])
+                    X[:, r0:r1, :] = out_c
+                    if out_acc is not None:
+                        out_acc += est
             if out_acc is not None:
                 s = acc.sums[("out", half)]
                 s[layer] += out_acc.mT.to(s.device)
@@ -420,7 +523,7 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
 def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                dim_batch: int = DIM_BATCH, seed_rows: torch.Tensor | None = None,
                read_rows: torch.Tensor | None = None, maps: list | None = None,
-               consume: bool = True, **linearize_kw) -> None:
+               consume: bool = True, m_cache: dict | None = None, **linearize_kw) -> None:
     """Add one document's R-lens estimate to ``acc`` (sources ``out``, the outputs of layers
     ``0 .. n−2``, and ``mid``, the MLP inputs of layers ``0 .. n−1``, as present; the target is
     the output of layer ``n−1``): cotangents seeded at the target, pulled down through the
@@ -442,7 +545,7 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     order = list(range(len(maps) - 1, last - 1, -1))
     if not _contracts(maps, d, d):
         if getattr(model, "_offload", None) is not None:
-            raise ValueError("an offloaded stack needs the layer-major sweep (all d directions, dense MLPs)")
+            raise ValueError("an offloaded stack needs the layer-major sweep (all d directions)")
         vjp = _step(layers.vjp, dev)
         for start, b in blocks:
             g = _seed(b, N, d, start, dev)
@@ -469,20 +572,28 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     fp8 = bool(getattr(model, "_fp8", False))
     mlp_step = _step(_r_mlp_bmm_step if fp8 else _r_mlp_step, dev)
     mlp_par = _step(_r_mlp_bmm_par_step if fp8 else _r_mlp_par_step, dev)
+    moe_step = _step(_r_moe_step, dev)
+    moe_par = _step(_r_moe_par_step, dev)
+    moe_blocks = blocks
     mix_at = _step(_r_mix_step, dev)
     mix_dn = _step(_r_dn_step, dev)
     mix_at_par = _step(_r_mix_par_step, dev)
     mix_dn_par = _step(_r_dn_par_step, dev)
-    chunk = 2 * layers.MLP_CHUNK if fp8 else layers.MLP_CHUNK
     seed = _fp8_seed(model, dev) if fp8 else None
     for idx, layer in enumerate(order):
         layers.resident(model, layer)
         if idx + 1 < len(order):
             layers.prefetch(model, order[idx + 1])
         m = maps[layer]
-        wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed) if fp8 else None
-        w_max = ((m.mlp.wg.abs().amax().float(),
-                  None if m.mlp.wu is None else m.mlp.wu.abs().amax().float()) if fp8 else None)
+        is_moe = isinstance(m.mlp, layers.MoE)
+        cache_this = (m_cache is not None) and fp8 and (not is_moe) and _can_cache_m(dev, N * d * d)
+        m_chunks = [] if cache_this else None
+        if not is_moe:
+            chunk = _mlp_chunk(d, m.mlp.wg.shape[0], fp8, dev)
+            wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed, scale=layers._fp8_scale(m.mlp.wd)) if fp8 else None
+            w_max = ((_fp8_rmax(m.mlp.wg), None if m.mlp.wu is None else _fp8_rmax(m.mlp.wu)) if fp8 else None)
+        else:
+            chunk = wd8 = w_max = None
         mix8 = layers.quantize_mix_fp8(m, seed, vjp=True) if (fp8 and (m.parallel or layer > 0)) else None
         is_dn = isinstance(m.mix, layers.DeltaNet)
         mix_step = mix_dn if is_dn else mix_at
@@ -490,14 +601,20 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
         if m.parallel:
             if m.s is not None:
                 G = (G.float() * m.s).to(tdt)
-            for r0 in range(0, N, chunk):
-                r1 = min(r0 + chunk, N)
-                sub = layers.slice_mlp(m, r0, r1)
-                if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
-                    par[:, r0:r1, :] = mlp_par(sub, M, G[:, r0:r1, :])
-                else:
-                    par[:, r0:r1, :] = mlp_par(sub, G[:, r0:r1, :])
+            if is_moe:
+                for start, b in moe_blocks:
+                    par[start:start + b] = moe_par(m, G[start:start + b])
+            else:
+                for r0 in range(0, N, chunk):
+                    r1 = min(r0 + chunk, N)
+                    sub = layers.slice_mlp(m, r0, r1)
+                    if fp8:
+                        M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
+                        if m_chunks is not None:
+                            m_chunks.append(layers.kernels.sr_fp8(M, seed))
+                        par[:, r0:r1, :] = mlp_par(sub, M, G[:, r0:r1, :])
+                    else:
+                        par[:, r0:r1, :] = mlp_par(sub, G[:, r0:r1, :])
             need_est = ("mid" in kinds) or (layer > 0 and "out" in kinds)
             est_acc = torch.empty(d, d, device=dev) if need_est else None
             for start, b in blocks:
@@ -513,17 +630,25 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 s[layer - 1] += est_acc.to(s.device)
         else:
             mid_acc = torch.zeros(d, d, device=dev) if "mid" in kinds else None
-            for r0 in range(0, N, chunk):
-                r1 = min(r0 + chunk, N)
-                sub = layers.slice_mlp(m, r0, r1)
-                if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
-                    g_c, est = mlp_step(sub, M, G[:, r0:r1, :], rw[r0:r1])
-                else:
-                    g_c, est = mlp_step(sub, G[:, r0:r1, :], rw[r0:r1])
-                G[:, r0:r1, :] = g_c
-                if mid_acc is not None:
-                    mid_acc += est
+            if is_moe:
+                for start, b in moe_blocks:
+                    G[start:start + b], est = moe_step(m, G[start:start + b], rw)
+                    if mid_acc is not None:
+                        mid_acc[start:start + b] = est
+            else:
+                for r0 in range(0, N, chunk):
+                    r1 = min(r0 + chunk, N)
+                    sub = layers.slice_mlp(m, r0, r1)
+                    if fp8:
+                        M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
+                        if m_chunks is not None:
+                            m_chunks.append(layers.kernels.sr_fp8(M, seed))
+                        g_c, est = mlp_step(sub, M, G[:, r0:r1, :], rw[r0:r1])
+                    else:
+                        g_c, est = mlp_step(sub, G[:, r0:r1, :], rw[r0:r1])
+                    G[:, r0:r1, :] = g_c
+                    if mid_acc is not None:
+                        mid_acc += est
             if mid_acc is not None:
                 s = acc.sums[("mid", half)]
                 s[layer] += mid_acc.to(s.device)
@@ -537,6 +662,8 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 if out_acc is not None:
                     s = acc.sums[("out", half)]
                     s[layer - 1] += out_acc.to(s.device)
+        if m_chunks is not None:
+            m_cache[layer] = m_chunks
         if consume:
             maps[layer] = None
     acc.n_docs[half] += 1
@@ -550,14 +677,26 @@ def rs_lens_doc(model, ids: torch.Tensor, half: int, *, acc_r: Accumulator | Non
     """One document into any combination of ``acc_cov``, ``acc_r``, and ``acc_s``, sharing a single
     ``layers.linearize`` primal pass (and accumulating full covariance directly inside it). ``acc_r``
     uses the first ``r_layers`` (default ``len(maps)``) of the shared maps, running top-down first so
-    ``acc_s`` can consume and free ``maps`` on the way back up."""
+    ``acc_s`` can consume and free ``maps`` on the way back up. When both ``acc_r`` and ``acc_s`` run
+    with FP8 on CUDA, contracted dense MLP maps ``M`` are cached in SR-FP8 where VRAM headroom allows."""
     from neuron_lens.estimator import layers
     maps = layers.linearize(model, ids, cov_acc=acc_cov, half=half, **linearize_kw)
+    m_cache = {} if (acc_r is not None and acc_s is not None and getattr(model, "_fp8", False)) else None
     if acc_r is not None:
         r_n = len(maps) if r_layers is None else r_layers
-        r_lens_doc(model, ids, acc_r, half, dim_batch=dim_batch, maps=maps[:r_n], consume=(acc_s is None))
+        if acc_s is None:
+            del maps[r_n:]
+            r_maps = maps
+        else:
+            r_maps = maps[:r_n]
+        r_lens_doc(model, ids, acc_r, half, dim_batch=dim_batch, maps=r_maps,
+                   consume=(acc_s is None), m_cache=m_cache)
     if acc_s is not None:
-        s_lens_doc(model, ids, acc_s, half, dim_batch=dim_batch, source=source, maps=maps, consume=True)
+        if m_cache is not None and source > 0:
+            for l in range(source):
+                m_cache.pop(l, None)
+        s_lens_doc(model, ids, acc_s, half, dim_batch=dim_batch, source=source, maps=maps,
+                   consume=True, m_cache=m_cache)
 
 
 @torch.no_grad()

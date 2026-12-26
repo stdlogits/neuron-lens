@@ -19,26 +19,17 @@
 # neurons' and OV neurons' edges gain the k_out_qk_* and q_out_qk_* columns), with the released OV neurons' acts,
 # sources and edges fetched beside the tables it keeps.
 # A sparse model runs 06, 07 and 17's MLP neurons in layer groups of a quarter of its layers (17's of FIRINGS_LAYERS layers,
-# if set): 17's sources hold a firing's candidate sources in host memory until its pole's last top firing is in
-# (sources.Held), which at Qwen3.5-35B-A3B's size is gigabytes a layer. 17 and the edges check keep OFFLOAD (default 24)
-# layers on the GPU; 17's OV neurons keep OV_OFFLOAD (default OFFLOAD) and split their sources SOURCE_BATCH
-# documents at a time (default 8): Qwen3.5-35B-A3B's ran at 0.9 documents a second with 24 and 8 (before its expert
-# weights upcast on the GPU), 3.6 with 24 and 16, 5.2 with 30 and 16 (73.7 of 80 GB at peak). 07 holds the whole model
-# and its prefix's cache repeated over DRIVERS_BATCH tokens in each of 8 documents; a DeltaNet layer's state is the same
-# size at any length (2 MiB a sequence in Qwen3.5-35B-A3B, 0.47 GB a token of the batch over its 30), so the 35B takes
-# DRIVERS_BATCH=16 beside its 65 GB of weights (128 asked 60 GB more; 16 runs at 43 tokens a second, 79 of 80 GB).
-# A model's chat slice and token counts are built where this machine lacks them.
+# if set). 17 and the edges check keep OFFLOAD (default 24 for sparse, 32 for 27B+ dense on <100 GB GPUs) layers on the GPU.
 #
-# A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on. Rerun to
-# resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also reruns Gemma 4's media stages
-# (media/activations, media/tables), which need about 220 GB of RAM. UPLOAD=1 sends each model's files to its 3.0 home (publish.py's homes:
-# its family's repos) in the background, one upload at a time: its lenses after
-# its fit, each table after its stage, and at the end its whole catalog (for a family other than Qwen3, the released
-# tables it fetched too). DROP=1 deletes the model's weights after its stages, and after that last upload its catalog,
-# states and causal sample here. FIRINGS_SAVE_MINUTES=0 keeps 17's state in memory only, where its checkpoints (the
-# lists in flight, tens of GB at a large model's size) crowd the disk. FIRINGS_BATCH (default 32) is 17's documents per batch: Gemma 4 12B takes 16 on an
-# 80 GB GPU, where a batch rich in top firings outgrows it at 32. The queue's first GPU stage waits for the GPU to be free of other processes (a
-# machine may be shared).
+# A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on (exiting non-zero
+# if any model failed). Rerun to resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also
+# reruns Gemma 4's media stages (media/activations, media/tables), which need about 220 GB of RAM.
+# UPLOAD=1 sends each model's files to its 3.0 home (publish.py's homes: its family's repos) in the background, serialized
+# per family repo: its lenses after its fit, its bases after fit_bases, each table after its stage (under FRESH=1, skipped in
+# favor of one combined --tables all upload at the end), and at the end its whole catalog. DROP=1 deletes the model's weights,
+# catalog, states, fits, and causal sample here ONLY after all uploads for that model finish.
+# NO_WAIT_UPLOADS=1 (set by multi_gpu_queue.sh) returns immediately after scheduling the final upload so the GPU claims the
+# next model without waiting on Hub HTTP I/O.
 #
 #   FIT=R setsid nohup bash scripts/ops/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
 set -uo pipefail
@@ -46,7 +37,7 @@ cd "$(dirname "$0")/../.."
 source .venv/bin/activate
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
-mkdir -p logs
+mkdir -p logs logs/upload_active
 run() {
     local name="$1" model="$2"; shift 2
     [ -e "logs/$name.done" ] && return 0
@@ -59,19 +50,35 @@ run() {
         return 1
     fi
 }
-UPLOAD="${UPLOAD-}"
+UPLOAD="${UPLOAD:-0}"
 FRESH="${FRESH:-0}"  # FRESH=1 ignores released Hub tables so 06 (with n-grams), 07, 16, causal rerun from scratch
+NO_WAIT_UPLOADS="${NO_WAIT_UPLOADS:-0}"
+TABLE_WORKERS="${TABLE_WORKERS:-8}"
 # weights in formats the stages don't load (Pythia's repos hold each model twice)
 SKIP=(--exclude '*.bin' --exclude '*.pt' --exclude '*.pth' --exclude '*.h5' --exclude '*.msgpack' --exclude '*.onnx' --exclude '*.gguf' --exclude 'original/*')
 FIT="${FIT-}"
 VRAM_GB="$(python -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory // 2**30) if torch.cuda.is_available() else 0)' 2>/dev/null || echo 0)"
 ACTS_BATCH_USER="${ACTS_BATCH-}"
-DRIVERS_BATCH="${DRIVERS_BATCH:-$([ "$VRAM_GB" -ge 48 ] && echo 128 || echo 64)}"
-FIRINGS_BATCH="${FIRINGS_BATCH:-32}"
-up() {  # up <stage> <model> <publish.py's flags>: in the background, after any upload still running
-    [ -n "$UPLOAD" ] || return 0
+DRIVERS_BATCH_USER="${DRIVERS_BATCH-}"
+FIRINGS_BATCH_USER="${FIRINGS_BATCH-}"
+CUR_FAM="default"
+model_up_markers=()
+up() {  # up <stage> <model> <publish.py's flags>: in the background, serialized per family repo
+    [ "$UPLOAD" = 1 ] || return 0
     local name="$1" model="$2"; shift 2
-    ( flock 9; run "upload_$name" "$model" python scripts/release/publish.py "$@" ) 9> logs/upload.lock &
+    local lock="logs/upload_${CUR_FAM}.lock"
+    local marker="logs/upload_active/$$_${RANDOM}_${name}"
+    echo "pending" > "$marker"
+    model_up_markers+=("$marker")
+    (
+        trap 'rm -f "$marker"' EXIT
+        echo "${BASHPID:-$$}" > "$marker"
+        flock 9
+        run "upload_$name" "$model" python scripts/release/publish.py "$@"
+    ) 9> "$lock" &
+}
+up_table() {  # under FRESH=1, upload_all sends the full catalog in one commit at model end
+    [ "$FRESH" = 1 ] || up "$@"
 }
 stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 # the released catalog's tables that no lens touches, its causal sample and token counts, where this machine lacks them
@@ -121,7 +128,7 @@ inputs() {  # inputs <model>: its chat slice (act_corpus.py; a provenance record
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <layers> <hidden>"
+props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <layers> <hidden> <family>"
     python - "$1" <<'EOF'
 import sys
 from neuron_lens.models import anatomy, arch
@@ -132,7 +139,7 @@ n = len(geo)
 d = arch.text_config(m).hidden_size
 ungated_attn = int(any(not g.gated and not g.deltanet for g in geo))
 print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(ov_neurons.layers(m))),
-      ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))), n, d)
+      ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))), n, d, arch.family(m))
 EOF
 }
 groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b each
@@ -140,9 +147,9 @@ groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b e
     for ((a = 0; a < n; a += q)); do out+=("$a-$(( a + q - 1 < n - 1 ? a + q - 1 : n - 1 ))"); done
     echo "${out[@]}"
 }
-prefetch() {  # prefetch <spec>: weights and released tables, in the background
+prefetch() {  # prefetch <spec>: weights and (when not FRESH) released tables, in the background
     local m="${1%%:*}"
-    { hf download "$m" "${SKIP[@]}" > /dev/null 2>&1; fetch "$m" > /dev/null 2>&1; inputs "$m"; } &
+    { hf download "$m" "${SKIP[@]}" > /dev/null 2>&1; [ "$FRESH" = 1 ] || fetch "$m" > /dev/null 2>&1; inputs "$m"; } &
 }
 gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn't ours to share
     [ -n "${GPU_FREE-}" ] || [ "${SKIP_GPU_FREE:-0}" = 1 ] && return 0
@@ -154,30 +161,73 @@ gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn'
     done
     GPU_FREE=1
 }
+wait_markers() {  # wait for background upload markers (safe across subshells; cleans stale dead PIDs)
+    local _mk _pid
+    for _mk in "$@"; do
+        while [ -e "$_mk" ]; do
+            _pid="$(cat "$_mk" 2>/dev/null || true)"
+            if [ -n "$_pid" ] && [ "$_pid" != "pending" ] && ! kill -0 "$_pid" 2>/dev/null; then
+                rm -f "$_mk"
+                break
+            fi
+            sleep 1
+        done
+    done
+}
+drop_model_artifacts() {  # drop_model_artifacts <model> <stem> <had_fit> <had_basis>
+    local m="$1" s="$2" had_fit="$3" had_basis="$4"
+    rm -rf "data/catalog/$s" "data/acts/$s.pt" "data/acts/$s-ov.pt" "data/acts/$s-qk.pt" \
+        "data/acts/$s-k.pt" "data/acts/$s-q.pt" "data/acts/$s-firings.pt" "data/acts/$s-sources.pt" \
+        "data/acts/$s"-mlp_*.pt "data/acts/$s"-ov_*.pt "data/acts/$s"-qk_*.pt "data/acts/$s"-k_*.pt \
+        "data/acts/$s"-L[0-9]*.pt "data/causal/$s-causal.pt" "data/causal/$s-edges.pt" \
+        "data/heads/$s-token-z.pt" "data/checks/reads_at_firings-$s.pt"
+    if [ "$had_fit" = 1 ] && { [ "$UPLOAD" != 1 ] || [ -e "logs/upload_lenses_$s.done" ]; }; then
+        rm -f "data/fits/cov-$s"-L[0-9]*.pt "data/fits/r-$s"-L[0-9]*.pt "data/fits/s-$s"-L[0-9]*.pt
+    fi
+    if [ "$had_basis" = 1 ] && { [ "$UPLOAD" != 1 ] || [ -e "logs/upload_kq_basis_$s.done" ]; }; then
+        rm -f "data/fits/kq_basis_$s.pt" "data/fits/ov_basis_$s.pt"
+    fi
+    if hf cache rm -y "model/$m" > /dev/null 2>&1; then
+        echo "$(date '+%F %T') dropped $m from the cache"
+    fi
+}
 
 [ $# -gt 0 ] || set -- Qwen/Qwen3-8B google/gemma-4-12B
+failed=0
 specs=("$@")
 for i in "${!specs[@]}"; do
     spec="${specs[$i]}"
     m="${spec%%:*}"
     s="$(stem "$m")"
-    hf download "$m" "${SKIP[@]}" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; continue; }
+    model_up_markers=()
+    if [ "$UPLOAD" = 1 ] && [ -z "${APPEND-}" ] && [ -e "logs/upload_all_$s.done" ] && \
+       { [ -z "$FIT" ] || [ -e "logs/upload_lenses_$s.done" ]; } && \
+       { [ ! -e "logs/kq_basis_$s.done" ] || [ -e "logs/upload_kq_basis_$s.done" ]; }; then
+        echo "$(date '+%F %T') skipping $m (already uploaded)"
+        continue
+    fi
+    hf download "$m" "${SKIP[@]}" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; failed=1; continue; }
     if [ "$FRESH" = 1 ]; then
         released=""
     else
-        released="$(fetch "$m")" || { echo "$(date '+%F %T') FAILED fetch $m"; continue; }
+        released="$(fetch "$m")" || { echo "$(date '+%F %T') FAILED fetch $m"; failed=1; continue; }
     fi
-    inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; continue; }
+    inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; failed=1; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
+    read -r sparse gated ungated_attn qk kq n d fam <<< "$(props "$m")"
+    CUR_FAM="$fam"
     gpu_free
+    had_fit=0
     if [ -n "$FIT" ]; then
+        had_fit=1
         NGPU=1 UPLOAD=0 LENSES="$FIT" DROP_GB=100000 bash scripts/ops/fit_queue.sh "$spec" >> "logs/fit_queue_$s.log" 2>&1 ||
-            { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue_$s.log"; continue; }
-        up "lenses_$s" "$m" --lenses "$(tr 'A-Z ' 'a-z,' <<< "$FIT")"
+            { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue_$s.log"; failed=1; continue; }
+        up "lenses_$s" "$m" --lenses "$(tr -s ' ' <<< "$FIT" | sed 's/^ //;s/ $//' | tr 'A-Z ' 'a-z,')"
     fi
-    read -r sparse gated ungated_attn qk kq n d <<< "$(props "$m")"
     if [ -n "$ACTS_BATCH_USER" ]; then
         ACTS_BATCH="$ACTS_BATCH_USER"
+    elif [ "$VRAM_GB" -lt 100 ] && [ "$sparse" = 1 ]; then
+        ACTS_BATCH=32
     elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2560 ]; then
         ACTS_BATCH=128
     elif [ "$VRAM_GB" -ge 48 ]; then
@@ -185,7 +235,24 @@ for i in "${!specs[@]}"; do
     else
         ACTS_BATCH=32
     fi
-    echo "$(date '+%F %T') model $m (acts batch $ACTS_BATCH, drivers batch $DRIVERS_BATCH)"
+    if [ -n "$DRIVERS_BATCH_USER" ]; then
+        DRIVERS_BATCH="$DRIVERS_BATCH_USER"
+    elif [ "$VRAM_GB" -lt 100 ] && { [ "$sparse" = 1 ] || { [ "$d" -ge 5120 ] && { [ "$qk" = 1 ] || [ "$n" -ge 60 ]; }; }; }; then
+        DRIVERS_BATCH=16
+    elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2560 ]; then
+        DRIVERS_BATCH=256
+    elif [ "$VRAM_GB" -ge 48 ]; then
+        DRIVERS_BATCH=128
+    else
+        DRIVERS_BATCH=64
+    fi
+    if [ -n "$FIRINGS_BATCH_USER" ]; then
+        FIRINGS_BATCH="$FIRINGS_BATCH_USER"
+    elif [ "$VRAM_GB" -lt 100 ] && { [[ "$s" == gemma-4-12b* ]] || { [ "$d" -ge 5120 ] && [ "$n" -ge 60 ]; }; }; then
+        FIRINGS_BATCH=16
+    else
+        FIRINGS_BATCH=32
+    fi
     has_ov=0
     { [ "$gated" = 1 ] || [ "$ungated_attn" = 1 ]; } && has_ov=1
     have() { [ "$(ls "data/catalog/$s/mlp_neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
@@ -194,34 +261,49 @@ for i in "${!specs[@]}"; do
     fgroups=("${groups[@]}")
     [ -n "${FIRINGS_LAYERS:-}" ] && read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
     offload=()
-    [ "$sparse" = 1 ] && offload=(--offload "${OFFLOAD:-24}")
     ov_offload=()
-    [ "$sparse" = 1 ] && ov_offload=(--offload "${OV_OFFLOAD:-${OFFLOAD:-24}}")
+    if [ "$sparse" = 1 ]; then
+        offload=(--offload "${OFFLOAD:-24}")
+        ov_offload=(--offload "${OV_OFFLOAD:-${OFFLOAD:-24}}")
+    elif [ "$n" -ge 60 ] && [ "$d" -ge 5120 ] && [ "$VRAM_GB" -lt 100 ]; then
+        offload=(--offload "${OFFLOAD:-32}")
+        ov_offload=(--offload "${OV_OFFLOAD:-${OFFLOAD:-32}}")
+    fi
     if [ -n "${SOURCE_BATCH:-}" ]; then
         src_batch="$SOURCE_BATCH"
+    elif [ "$n" -ge 60 ] && [ "$d" -ge 5120 ] && [ "$VRAM_GB" -lt 100 ]; then
+        src_batch=8
     elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2048 ]; then
         src_batch=64
     elif [ "$VRAM_GB" -ge 48 ]; then
-        src_batch=$([ "$sparse" = 1 ] && echo 16 || echo 32)
+        if [ "$sparse" = 1 ] || { [ "$d" -ge 4096 ] && [ "$VRAM_GB" -lt 100 ]; }; then
+            src_batch=16
+        else
+            src_batch=32
+        fi
     else
         src_batch=8
     fi
+    echo "$(date '+%F %T') model $m (fam=$fam acts=$ACTS_BATCH drivers=$DRIVERS_BATCH firings=$FIRINGS_BATCH src=$src_batch)"
     if [ "${APPEND-}" = qk ]; then  # QK neurons into a released catalog, and the tables that gain their columns
         { [ "$released" = released ] && [ "$qk" = 1 ]; } ||
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=qk takes a released catalog with QK neurons"; continue; }
-        run "acts_qk_$s" "$m" python scripts/pipeline/activations.py --site qk --batch-docs "$ACTS_BATCH" || continue
+        run "acts_qk_$s" "$m" python scripts/pipeline/activations.py --site qk --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
         up "acts_qk_$s" "$m" --tables acts
         run "firings_qk_$s" "$m" python scripts/pipeline/firings.py --parts qk --batch-docs "$FIRINGS_BATCH" \
-            --source-batch "$src_batch" "${ov_offload[@]}" || continue
+            --source-batch "$src_batch" "${ov_offload[@]}" || { failed=1; continue; }
         run "firings_ov_through_$s" "$m" python scripts/pipeline/firings.py --parts ov_through \
-            --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue
+            --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || { failed=1; continue; }
         up "firings_qk_$s" "$m" --tables firings,sources
         run "drivers_qk_$s" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --only qk &&
-            up "drivers_qk_$s" "$m" --tables drivers
-        run "reads_qk_$s" "$m" python scripts/pipeline/reads.py --parts qk && up "reads_qk_$s" "$m" --tables reads
-        run "edges_qk_$s" "$m" python scripts/pipeline/edges.py --site qk && up "edges_qk_$s" "$m" --tables edges
-        if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
-            echo "$(date '+%F %T') dropped $m from the cache"
+            up "drivers_qk_$s" "$m" --tables drivers || failed=1
+        run "reads_qk_$s" "$m" python scripts/pipeline/reads.py --parts qk && up "reads_qk_$s" "$m" --tables reads || failed=1
+        run "edges_qk_$s" "$m" python scripts/pipeline/edges.py --site qk && up "edges_qk_$s" "$m" --tables edges || failed=1
+        if [ "${DROP:-0}" = 1 ]; then
+            wait_markers "${model_up_markers[@]}"
+            if hf cache rm -y "model/$m" > /dev/null 2>&1; then
+                echo "$(date '+%F %T') dropped $m from the cache"
+            fi
         fi
         continue
     fi
@@ -229,48 +311,62 @@ for i in "${!specs[@]}"; do
         { [ "$released" = released ] && { [ "$kq" = 1 ] || [ "$ungated_attn" = 1 ]; }; } ||
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with softmax attention"; continue; }
         basis_sides=()
-        [ "$kq" = 1 ] && basis_sides+=(k q)
-        [ "$ungated_attn" = 1 ] && basis_sides+=(ov)
+        basis_lenses=()
+        [ "$kq" = 1 ] && { basis_sides+=(k q); basis_lenses+=(kq); }
+        [ "$ungated_attn" = 1 ] && { basis_sides+=(ov); basis_lenses+=(ov); }
         sides_csv="$(IFS=,; echo "${basis_sides[*]}")"
-        run "kq_basis_$s" "$m" python scripts/pipeline/fit_bases.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || continue
-        up "kq_basis_$s" "$m" --lenses "$([ "$kq" = 1 ] && echo kq || echo ov)"
+        lenses_csv="$(IFS=,; echo "${basis_lenses[*]}")"
+        run "kq_basis_$s" "$m" python scripts/pipeline/fit_bases.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || { failed=1; continue; }
+        up "kq_basis_$s" "$m" --lenses "$lenses_csv"
         sites_list=()
         [ "$kq" = 1 ] && sites_list+=(k q)
         [ "$ungated_attn" = 1 ] && sites_list+=(ov)
         sites_csv="$(IFS=,; echo "${sites_list[*]}")"
-        run "acts_kq_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" || continue
+        run "acts_kq_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
         up "acts_kq_$s" "$m" --tables acts
         if [ "$ungated_attn" = 1 ] && [ "$kq" = 1 ]; then
             run "firings_ov_kq_$s" "$m" python scripts/pipeline/firings.py --parts ov,kq --batch-docs "$FIRINGS_BATCH" \
-                --source-batch "$src_batch" "${ov_offload[@]}" || continue
+                --source-batch "$src_batch" "${ov_offload[@]}" || { failed=1; continue; }
         else
             [ "$ungated_attn" = 1 ] && { run "firings_ov_$s" "$m" python scripts/pipeline/firings.py --parts ov --batch-docs "$FIRINGS_BATCH" \
-                --source-batch "$src_batch" "${ov_offload[@]}" || continue; }
+                --source-batch "$src_batch" "${ov_offload[@]}" || { failed=1; continue; }; }
             [ "$kq" = 1 ] && { run "firings_kq_$s" "$m" python scripts/pipeline/firings.py --parts kq --batch-docs "$FIRINGS_BATCH" \
-                --source-batch "$src_batch" "${ov_offload[@]}" || continue; }
+                --source-batch "$src_batch" "${ov_offload[@]}" || { failed=1; continue; }; }
         fi
         [ "$gated" = 1 ] && [ "$kq" = 1 ] && [ "$ungated_attn" = 0 ] && { run "firings_ov_through_$s" "$m" python scripts/pipeline/firings.py --parts ov_through \
-            --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue; }
+            --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || { failed=1; continue; }; }
         up "firings_kq_$s" "$m" --tables firings,sources
         only_drv="$(if [ "$kq" = 1 ] && [ "$ungated_attn" = 1 ]; then echo synthetic; elif [ "$kq" = 1 ]; then echo kq; else echo ov; fi)"
         run "drivers_kq_$s" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --only "$only_drv" &&
-            up "drivers_kq_$s" "$m" --tables drivers
-        run "reads_kq_$s" "$m" python scripts/pipeline/reads.py --parts "$sites_csv" && up "reads_kq_$s" "$m" --tables reads
-        [ "$ungated_attn" = 1 ] && { run "edges_ov_$s" "$m" python scripts/pipeline/edges.py --site ov && up "edges_ov_$s" "$m" --tables edges; }
-        [ "$kq" = 1 ] && { run "edges_kq_$s" "$m" python scripts/pipeline/edges.py --site kq && up "edges_kq_$s" "$m" --tables edges; }
-        if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
-            echo "$(date '+%F %T') dropped $m from the cache"
+            up "drivers_kq_$s" "$m" --tables drivers || failed=1
+        run "reads_kq_$s" "$m" python scripts/pipeline/reads.py --parts "$sites_csv" && up "reads_kq_$s" "$m" --tables reads || failed=1
+        edge_append=()
+        [ "$ungated_attn" = 1 ] && edge_append+=(ov)
+        [ "$kq" = 1 ] && edge_append+=(kq)
+        if [ "${#edge_append[@]}" -gt 0 ]; then
+            run "edges_kq_$s" "$m" python scripts/pipeline/edges.py --site "$(IFS=,; echo "${edge_append[*]}")" &&
+                up "edges_kq_$s" "$m" --tables edges || failed=1
+        fi
+        if [ "${DROP:-0}" = 1 ]; then
+            wait_markers "${model_up_markers[@]}"
+            if hf cache rm -y "model/$m" > /dev/null 2>&1; then
+                echo "$(date '+%F %T') dropped $m from the cache"
+            fi
         fi
         continue
     fi
     # 19 before 06: fitting the synthetic K/Q/OV bases first lets 06 collect mlp + heads + ov/qk/k/q in ONE pass!
+    had_basis=0
     basis_sides=()
-    [ "$kq" = 1 ] && basis_sides+=(k q)
-    [ "$ungated_attn" = 1 ] && basis_sides+=(ov)
+    basis_lenses=()
+    [ "$kq" = 1 ] && { basis_sides+=(k q); basis_lenses+=(kq); }
+    [ "$ungated_attn" = 1 ] && { basis_sides+=(ov); basis_lenses+=(ov); }
     if [ "${#basis_sides[@]}" -gt 0 ]; then
+        had_basis=1
         sides_csv="$(IFS=,; echo "${basis_sides[*]}")"
-        run "kq_basis_$s" "$m" python scripts/pipeline/fit_bases.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || continue
-        up "kq_basis_$s" "$m" --lenses "$([ "$kq" = 1 ] && echo kq || echo ov)"
+        lenses_csv="$(IFS=,; echo "${basis_lenses[*]}")"
+        run "kq_basis_$s" "$m" python scripts/pipeline/fit_bases.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || { failed=1; continue; }
+        up "kq_basis_$s" "$m" --lenses "$lenses_csv"
     fi
     extra_sites=()
     [ "$has_ov" = 1 ] && extra_sites+=(ov)
@@ -278,32 +374,32 @@ for i in "${!specs[@]}"; do
     [ "$kq" = 1 ] && extra_sites+=(k q)
     # 06: the heads' statistics (a released catalog's MLP neurons stay), or every unit fused into one forward pass
     if [ "$released" = released ]; then
-        [ -e "data/acts/$s.pt" ] || { run "acts_heads_$s" "$m" python scripts/pipeline/activations.py --batch-docs "$ACTS_BATCH" --layers 0-0 &&
-            up "acts_heads_$s" "$m" --tables acts; } || continue
+        [ -e "data/acts/$s.pt" ] || { run "acts_heads_$s" "$m" python scripts/pipeline/activations.py --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" --layers 0-0 &&
+            up_table "acts_heads_$s" "$m" --tables acts; } || { failed=1; continue; }
         if [ "${#extra_sites[@]}" -gt 0 ]; then
             sites_csv="$(IFS=,; echo "${extra_sites[*]}")"
             sites_tag="$(IFS=_; echo "${extra_sites[*]}")"
-            run "acts_${sites_tag}_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" || continue
-            up "acts_${sites_tag}_$s" "$m" --tables acts
+            run "acts_${sites_tag}_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
+            up_table "acts_${sites_tag}_$s" "$m" --tables acts
         fi
     elif [ "$sparse" = 1 ]; then
         ok=1
         for g in "${groups[@]}"; do
-            run "acts_${s}_L$g" "$m" python scripts/pipeline/activations.py --batch-docs "$ACTS_BATCH" --layers "$g" || { ok=0; break; }
+            run "acts_${s}_L$g" "$m" python scripts/pipeline/activations.py --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" --layers "$g" || { ok=0; break; }
         done
-        [ $ok = 1 ] || continue
-        up "acts_$s" "$m" --tables acts,docs
+        [ $ok = 1 ] || { failed=1; continue; }
+        up_table "acts_$s" "$m" --tables acts,docs
         if [ "${#extra_sites[@]}" -gt 0 ]; then
             sites_csv="$(IFS=,; echo "${extra_sites[*]}")"
             sites_tag="$(IFS=_; echo "${extra_sites[*]}")"
-            run "acts_${sites_tag}_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" || continue
-            up "acts_${sites_tag}_$s" "$m" --tables acts
+            run "acts_${sites_tag}_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
+            up_table "acts_${sites_tag}_$s" "$m" --tables acts
         fi
     else
         all_sites=(mlp "${extra_sites[@]}")
         sites_csv="$(IFS=,; echo "${all_sites[*]}")"
-        run "acts_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" || continue
-        up "acts_$s" "$m" --tables acts,docs
+        run "acts_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
+        up_table "acts_$s" "$m" --tables acts,docs
     fi
     # 17: MLP firings/sources, then ONE fused pass for heads + ov + qk + kq (sharing forward, attend, and unrolled)
     ok=1
@@ -316,7 +412,7 @@ for i in "${!specs[@]}"; do
             --save-minutes 0 "${offload[@]}" || ok=0
     else
         run "firings_mlp_$s" "$m" python scripts/pipeline/firings.py --parts mlp --batch-docs "$FIRINGS_BATCH" \
-            --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
+            --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" "${offload[@]}" || ok=0
     fi
     fused_parts=(heads)
     [ "$has_ov" = 1 ] && fused_parts+=(ov)
@@ -324,13 +420,13 @@ for i in "${!specs[@]}"; do
     [ "$kq" = 1 ] && fused_parts+=(kq)
     fused_csv="$(IFS=,; echo "${fused_parts[*]}")"
     [ $ok = 1 ] && { run "firings_fused_$s" "$m" python scripts/pipeline/firings.py --parts "$fused_csv" \
-        --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" "${ov_offload[@]}" || ok=0; }
-    [ $ok = 1 ] || continue
-    up "firings_$s" "$m" --tables firings,sources
+        --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" "${ov_offload[@]}" || ok=0; }
+    [ $ok = 1 ] || { failed=1; continue; }
+    up_table "firings_$s" "$m" --tables firings,sources
     # 07: exact drivers (lens-free: a released catalog's stay; a gated or synthetic-OV model's OV neurons and a sparse
     # model's experts ride the heads group)
     ok=1
-    if have drivers; then
+    if [ "$FRESH" != 1 ] && have drivers; then
         { [ "$has_ov" = 1 ] || [ "$sparse" = 1 ] || [ "$kq" = 1 ]; } &&
             { run "drivers_heads_$s" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 || ok=0; }
     else
@@ -339,38 +435,69 @@ for i in "${!specs[@]}"; do
             run "$tag" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --layers "$g" || { ok=0; break; }
         done
     fi
-    [ $ok = 1 ] || continue
-    up "drivers_$s" "$m" --tables drivers
-    run "reads_$s" "$m" python scripts/pipeline/reads.py && up "reads_$s" "$m" --tables reads
-    run "reads_at_firings_$s" "$m" python scripts/checks/reads_at_firings.py
-    run "tokens_$s" "$m" python scripts/pipeline/tokens.py && up "tokens_$s" "$m" --tables tokens
-    if ! have edges; then
-        run "edges_$s" "$m" python scripts/pipeline/edges.py && up "edges_$s" "$m" --tables edges
-        run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
-            run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
+    [ $ok = 1 ] || { failed=1; continue; }
+    up_table "drivers_$s" "$m" --tables drivers
+    model_ok=1
+    run "reads_$s" "$m" python scripts/pipeline/reads.py && up_table "reads_$s" "$m" --tables reads || { failed=1; model_ok=0; }
+    run "reads_at_firings_$s" "$m" python scripts/checks/reads_at_firings.py || { failed=1; model_ok=0; }
+    run "tokens_$s" "$m" python scripts/pipeline/tokens.py && up_table "tokens_$s" "$m" --tables tokens || { failed=1; model_ok=0; }
+    edge_sites=()
+    need_mlp_edges=0
+    if [ "$FRESH" = 1 ] || ! have edges; then
+        need_mlp_edges=1
+        edge_sites+=(mlp)
     fi
-    [ "$has_ov" = 1 ] && run "edges_ov_$s" "$m" python scripts/pipeline/edges.py --site ov && up "edges_ov_$s" "$m" --tables edges
-    [ "$qk" = 1 ] && run "edges_qk_$s" "$m" python scripts/pipeline/edges.py --site qk && up "edges_qk_$s" "$m" --tables edges
-    [ "$kq" = 1 ] && run "edges_kq_$s" "$m" python scripts/pipeline/edges.py --site kq && up "edges_kq_$s" "$m" --tables edges
-    [ "$sparse" = 1 ] && run "edges_experts_$s" "$m" python scripts/pipeline/edges.py --site experts &&
-        up "edges_experts_$s" "$m" --tables edges
-    [ -e "data/causal/$s-causal.pt" ] || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure
-    run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score && up "files_$s" "$m" --tables files
+    [ "$has_ov" = 1 ] && edge_sites+=(ov)
+    [ "$qk" = 1 ] && edge_sites+=(qk)
+    [ "$kq" = 1 ] && edge_sites+=(kq)
+    [ "$sparse" = 1 ] && edge_sites+=(experts)
+    if [ "${#edge_sites[@]}" -gt 0 ]; then
+        edge_csv="$(IFS=,; echo "${edge_sites[*]}")"
+        if run "edges_$s" "$m" python scripts/pipeline/edges.py --site "$edge_csv"; then
+            up_table "edges_$s" "$m" --tables edges
+        else
+            failed=1; model_ok=0
+        fi
+    fi
+    if { [ "$need_mlp_edges" = 1 ] || [ "$FRESH" = 1 ]; } && [ -e "logs/edges_$s.done" ]; then
+        { run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
+            run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score; } || { failed=1; model_ok=0; }
+    fi
+    causal_flags=()
+    [ "$sparse" = 1 ] && [ "$VRAM_GB" -lt 100 ] && causal_flags=(--cond-batch 4 --ctx-batch 16)
+    { [ "$FRESH" != 1 ] && [ -e "data/causal/$s-causal.pt" ]; } || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure "${causal_flags[@]}" || { failed=1; model_ok=0; }
+    if [ -e "data/causal/$s-causal.pt" ]; then
+        run "causal_score_$s" "$m" python scripts/checks/causal_lens.py score --device cuda &&
+            up_table "files_$s" "$m" --tables files || { failed=1; model_ok=0; }
+    fi
     if [ "${MEDIA:-0}" = 1 ] && [[ "$s" == gemma-4-12b* ]]; then
-        run "media_image_$s" "$m" python scripts/pipeline/media/activations.py --device cuda --modalities image
-        run "media_audio_$s" "$m" python scripts/pipeline/media/activations.py --device cuda --modalities audio
-        run "media_crossmodal_$s" "$m" python scripts/checks/crossmodal.py
-        run "media_tables_$s" "$m" python scripts/pipeline/media/tables.py && up "media_tables_$s" "$m" --tables image,audio,media
+        run "media_image_$s" "$m" python scripts/pipeline/media/activations.py --device cuda --modalities image || { failed=1; model_ok=0; }
+        run "media_audio_$s" "$m" python scripts/pipeline/media/activations.py --device cuda --modalities audio || { failed=1; model_ok=0; }
+        run "media_crossmodal_$s" "$m" python scripts/checks/crossmodal.py || { failed=1; model_ok=0; }
+        run "media_tables_$s" "$m" python scripts/pipeline/media/tables.py &&
+            up_table "media_tables_$s" "$m" --tables image,audio,media || { failed=1; model_ok=0; }
     fi
-    if [ -n "$UPLOAD" ]; then  # the whole catalog to its home, then (DROP=1) this machine's copy gone
-        ( flock 9; run "upload_all_$s" "$m" python scripts/release/publish.py --tables all && [ "${DROP:-0}" = 1 ] &&
-            rm -rf "data/catalog/$s" "data/acts/$s.pt" "data/acts/$s-ov.pt" "data/acts/$s-qk.pt" "data/acts/$s-k.pt" \
-                "data/acts/$s-q.pt" "data/acts/$s-firings.pt" "data/acts/$s-sources.pt" "data/acts/$s"-L[0-9]*.pt \
-                "data/causal/$s-causal.pt" ) 9> logs/upload.lock &
-    fi
-    if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
-        echo "$(date '+%F %T') dropped $m from the cache"
+    if [ "$UPLOAD" = 1 ]; then  # the whole catalog to its home, then (DROP=1) this machine's copy gone
+        prior_markers=("${model_up_markers[@]}")
+        all_marker="logs/upload_active/$$_${RANDOM}_all_$s"
+        echo "pending" > "$all_marker"
+        (
+            trap 'rm -f "$all_marker"' EXIT
+            echo "${BASHPID:-$$}" > "$all_marker"
+            wait_markers "${prior_markers[@]}"
+            flock 9
+            if run "upload_all_$s" "$m" python scripts/release/publish.py --tables all; then
+                if [ "${DROP:-0}" = 1 ] && [ "$model_ok" = 1 ]; then
+                    drop_model_artifacts "$m" "$s" "$had_fit" "$had_basis"
+                fi
+            fi
+        ) 9> "logs/upload_${CUR_FAM}.lock" &
+    elif [ "${DROP:-0}" = 1 ] && [ "$model_ok" = 1 ]; then
+        drop_model_artifacts "$m" "$s" "$had_fit" "$had_basis"
     fi
 done
-wait
-echo "$(date '+%F %T') QUEUE DONE"
+if [ "$NO_WAIT_UPLOADS" != 1 ]; then
+    wait
+fi
+echo "$(date '+%F %T') QUEUE DONE$([ $failed = 0 ] || echo ', with failures')"
+exit $failed

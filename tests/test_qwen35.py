@@ -79,7 +79,8 @@ def mlp_out(block, x):
 def test_estimates_match_brute_force(moe, monkeypatch):
     """Chunks of 5 split the 24 positions into five, with padding: DeltaNet's products cross
     chunks through their states."""
-    monkeypatch.setattr(layers, "CHUNK", 5)
+    from neuron_lens.estimator.layers import deltanet as _dn
+    monkeypatch.setattr(_dn, "CHUNK", 5)
     model = tiny_model(moe=moe)
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
     valid = valid_positions(len(ids))

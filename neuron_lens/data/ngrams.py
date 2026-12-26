@@ -253,15 +253,16 @@ def format_layer(pole_cands: list, corp_counts: dict, total_valid: dict,
         if chosen:
             lifts[i] = chosen[0][3]
         parts = []
+        clean = lambda s: s.replace("\n", "⏎").replace("\r", "␍")  # noqa: E731
         for pat, toks, cnt, lift in chosen:
             if pat in ((1, 0), (2, 1, 0)):
-                label = repr(dec_seq(toks))
+                label = repr(clean(dec_seq(toks)))
             elif pat == (2, 1):
-                label = f"{dec_seq(toks)!r}→"
+                label = f"{clean(dec_seq(toks))!r}→"
             elif pat == (2, 0):
-                label = f"{dec(toks[0])!r}…{dec(toks[1])!r}"
+                label = f"{clean(dec(toks[0]))!r}…{clean(dec(toks[1]))!r}"
             else:  # (3, 0)
-                label = f"{dec(toks[0])!r}……{dec(toks[1])!r}"
+                label = f"{clean(dec(toks[0]))!r}……{clean(dec(toks[1]))!r}"
             parts.append(f"{label}×{cnt} ({_fmt_lift(lift)})")
         texts.append(" | ".join(parts))
     return texts, modes, lifts

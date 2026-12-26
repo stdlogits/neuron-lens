@@ -111,7 +111,8 @@ def mlp_out(block, x):
 @pytest.mark.parametrize("kind", ["olmo3", "olmoe", "hybrid"])
 def test_estimates_match_brute_force(kind, monkeypatch):
     """Chunks of 5 split Olmo Hybrid's positions into several, with padding: DeltaNet's products cross chunks."""
-    monkeypatch.setattr(layers, "CHUNK", 5)
+    from neuron_lens.estimator.layers import deltanet as _dn
+    monkeypatch.setattr(_dn, "CHUNK", 5)
     model = tiny_model(kind)
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
     valid = valid_positions(len(ids))

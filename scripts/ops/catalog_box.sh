@@ -24,10 +24,10 @@
 #   rsync -av box:neuron-lens/logs/ logs/box/
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+_priv=()
+[ "$(id -u)" -ne 0 ] && command -v sudo > /dev/null && _priv=(sudo)
 # Disable preinstalled Vast.ai web portals, quick-tunnels, and Jupyter (leaves sshd alone).
 if [ -d /opt/portal-aio ] || [ -f /etc/supervisor/conf.d/instance_portal.conf ]; then
-    _priv=()
-    [ "$(id -u)" -ne 0 ] && command -v sudo > /dev/null && _priv=(sudo)
     _svcs=(instance_portal tunnel_manager caddy jupyter syncthing tensorboard)
     command -v supervisorctl > /dev/null && "${_priv[@]}" supervisorctl stop "${_svcs[@]}" > /dev/null 2>&1 || true
     for _s in "${_svcs[@]}"; do
@@ -45,8 +45,8 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 
 if [ "${MEDIA:-0}" = 1 ]; then  # the synthetic images are drawn in these
-    $(command -v sudo) apt-get update -qq || true
-    $(command -v sudo) apt-get install -y -qq fonts-noto-core fonts-noto-cjk fonts-noto-extra
+    "${_priv[@]}" apt-get update -qq || true
+    "${_priv[@]}" apt-get install -y -qq fonts-noto-core fonts-noto-cjk fonts-noto-extra
 fi
 
 command -v uv > /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -83,6 +83,9 @@ hf auth whoami > /dev/null || { echo "log in first (hf auth login, or export HF_
 
 MODELS="${MODELS:-Qwen/Qwen3-8B google/gemma-4-12B}"
 mkdir -p logs
+# Lens fitting corpus (1000 DCLM docs, stratified 128/256/384): required whenever FIT is set.
+[ -s data/corpus/dclm.jsonl ] && [ "$(wc -l < data/corpus/dclm.jsonl)" -ge 1000 ] || \
+    python scripts/pipeline/lens_corpus.py --docs 1000
 build() {  # a slice's file, unless it is already complete
     local model="$1" name="$2" n="$3" file="$4"
     [ -s "$file" ] && [ "$(wc -l < "$file")" -ge "$n" ] || NEURON_LENS_MODEL="$model" python scripts/pipeline/act_corpus.py --docs "$name=$n"

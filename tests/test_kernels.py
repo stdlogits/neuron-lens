@@ -6,7 +6,7 @@ import torch
 
 if not torch.cuda.is_available():
     pytest.skip("the kernels run on CUDA", allow_module_level=True)
-kernels = pytest.importorskip("neuron_lens.kernels")
+kernels = pytest.importorskip("neuron_lens.estimator.kernels.cuda")
 q35 = pytest.importorskip("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
@@ -69,13 +69,14 @@ def test_delta_kernels_match_reference(dk, dv, T):
     # the whole mixer, convolution and norms included, against the torch path
     xn = torch.randn(b, N, m.w_qkv.shape[1] + (m.rx is not None), device="cuda")
     G = torch.randn(b, N, m.w_out.shape[0], device="cuda")
+    from neuron_lens.estimator.layers import deltanet as _dn
     got = layers._delta_jvp(m, xn), layers._delta_vjp(m, G)
-    layers.kernels = None
+    _dn.kernels = None
     try:
         torch.set_float32_matmul_precision("highest")
         want = layers._delta_jvp(m, xn), layers._delta_vjp(m, G)
     finally:
-        layers.kernels = kernels
+        _dn.kernels = kernels
         torch.set_float32_matmul_precision(prec)
     assert rel(got[0], want[0]) < 1e-2 and rel(got[1], want[1]) < 1e-2
 

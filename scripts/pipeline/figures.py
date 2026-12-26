@@ -39,7 +39,7 @@ MODEL = "Qwen/Qwen3-8B"
 STEM = "qwen3-8b"
 CHAT_FIT = f"r-{STEM}-L35-act-chat-{STEM}"  # §1's chat lens: 02_fit.py --corpus act-chat-qwen3-8b.jsonl --docs 500
 OUT = DATA.parent / "docs" / "figures"
-RELEASE = DATA / "release" / STEM
+RELEASE = DATA / "release" / arch.family(MODEL) / "lenses" / STEM
 GEMMA, GEMMA_STEM, GEMMA_LAYERS = "google/gemma-4-12B", "gemma-4-12b", 48  # figures 18-25
 
 
@@ -1230,10 +1230,10 @@ def fig_heads_media() -> None:
 
 FIGURES = {"01": fig_anatomy, "02": fig_lenses, "03": fig_depth_map, "04": fig_lens_reliability, "05": fig_chat_lens,
            "06": fig_activations, "07": fig_steering, "08": fig_amplified, "09": fig_context_linearity,
-           "10": fig_side_agreement, "11": fig_drivers, "13": fig_rank_depth, "14": fig_lens_blind,
-           "15": fig_library, "16": fig_head_lens_sides, "17": fig_head_census, "18": fig_two_models,
-           "19": fig_gemma_steering, "20": fig_gemma_census, "21": fig_media_reads, "22": fig_media_gallery,
-           "23": fig_crossmodal, "24": fig_heads_media}
+           "10": fig_side_agreement, "11": fig_drivers, "12": fig_rank_depth, "13": fig_head_lens_sides,
+           "14": fig_head_census, "15": fig_lens_blind, "16": fig_library, "17": fig_two_models,
+           "18": fig_gemma_steering, "19": fig_gemma_census, "20": fig_media_reads, "21": fig_media_gallery,
+           "22": fig_crossmodal, "23": fig_heads_media}
 
 
 def main() -> None:

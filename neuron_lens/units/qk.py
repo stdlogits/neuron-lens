@@ -274,8 +274,8 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
             head = torch.cat([t0, mt], -1)
         c = F.conv1d(head, cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
     a = F.silu(c)
-    q = F.normalize(a[..., :C].reshape(B, T, hk, dk), dim=-1, eps=1e-6) * dk ** -0.5
-    k = F.normalize(a[..., C:2 * C].reshape(B, T, hk, dk), dim=-1, eps=1e-6)
+    q = _layers._l2(a[..., :C].reshape(B, T, hk, dk))[0] * dk ** -0.5
+    k = _layers._l2(a[..., C:2 * C].reshape(B, T, hk, dk))[0]
     v = a[..., 2 * C:].reshape(B, T, hv, dv)
     beta = w.beta * F.linear(x, w.b.float()).sigmoid()  # [B, T, Hv]
     g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a.float()) + la.dt_bias.float())

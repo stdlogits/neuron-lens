@@ -84,7 +84,7 @@ def project(b: dict, x: torch.Tensor) -> torch.Tensor:
     """Project head-wise outputs/values ``x`` ``[..., H, hd]`` or ``[..., H · hd]`` into the fitted OV basis ``b``."""
     H, hd = b["W"].shape[:2]
     flat = x.shape[-1] == H * hd and not (H == 1 and x.ndim >= 2 and x.shape[-2] == 1)
-    y = x.view(*x.shape[:-1], H, hd).float() if flat else x.float()
+    y = x.reshape(*x.shape[:-1], H, hd).float() if flat else x.float()
     out = torch.einsum("...hd,hcd->...hc", y - b["mu"], b["W"])
     return out.flatten(-2) if flat else out
 
@@ -169,8 +169,12 @@ def directions(model_id: str, layer: int, dev="cpu") -> dict:
         v_tap = torch.full((n_units,), float("nan"), device=dev)
     if fitted(model_id, layer):
         b = basis(model_id, layer, dev)
+        live = b["live"].to(dev)
         write = torch.einsum("dhc,hck->dhk", Wo.view(-1, lay.q_heads, hd), b["A"]).flatten(1)
         val = torch.einsum("hcd,hdx->hcx", b["W"], value.view(lay.q_heads, hd, -1)).flatten(0, 1)
+        # Zero out null-space (live == False) channels so dead synthetic OV units never get fake reads or edges.
+        write = write * live.to(write.dtype)[None, :]
+        val = val * live.to(val.dtype)[:, None]
         return {"write": write, "value": val, "gate": None, "v_lag": v_lag, "v_tap": v_tap}
     g1 = arch.norm_scale(model_id, lay, anatomy.layer_parts(model_id, lay.index).n1, dev)
     gate = arch.centre(arch._scaled_rows(_gate_rows(model_id, lay, dev), g1), model_id)

@@ -8,12 +8,15 @@ from neuron_lens.estimator.layers.attention import (
 )
 from neuron_lens.estimator.layers.compose import (
     _Offload,
+    _fp8_scale,
     _run,
     check,
     jvp,
     linearize,
     mix_jvp,
     mix_vjp,
+    moe_jvp_layer,
+    moe_vjp_layer,
     offload,
     prefetch,
     quantize_mix_fp8,

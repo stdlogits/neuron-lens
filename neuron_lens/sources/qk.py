@@ -297,6 +297,8 @@ class KQSources(OVSources):
         """The OV neurons each split firing moves (``feeds_ov_*``)."""
         q, n = self.unit(rows % self.per_layer)
         hd, dev = prep.o.shape[-1], self.dev
+        if not self.W:
+            return
         units = torch.arange(hd, device=dev)
         for side in (True, False):
             at = (q == side).nonzero().squeeze(1)

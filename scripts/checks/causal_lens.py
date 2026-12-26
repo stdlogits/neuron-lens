@@ -52,8 +52,9 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+from neuron_lens import device as dev_util
 from neuron_lens.models import anatomy, arch, experts
-from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
+from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_table
 from neuron_lens.data.corpus import act_file, act_slices, lens_docs
 from neuron_lens.data.known import EXTERNAL, KNOWN
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
@@ -156,6 +157,7 @@ def _ablation(blk, rows: torch.Tensor, pos: torch.Tensor, neu: torch.Tensor) -> 
 
 def measure(args) -> None:
     device = args.device
+    dev_util.enable_tf32(device)
     tok = AutoTokenizer.from_pretrained(args.model)
     lm = AutoModelForCausalLM.from_pretrained(args.model, dtype=arch.half_dtype(AutoConfig.from_pretrained(args.model)))
     lm = lm.to(device).eval().requires_grad_(False)
@@ -264,6 +266,7 @@ def measure(args) -> None:
                         d, pos = int(top[layer]["top_doc"][p, n, j]), int(top[layer]["top_pos"][p, n, j])
                         jobs.append((i, p, j, d, pos))
                         out["fired"][i, p, j], out["top_doc"][i, p, j], out["top_pos"][i, p, j] = v, d, pos
+        jobs.sort(key=lambda x: x[4])  # group similar-length prefixes to avoid padding short contexts to batch max
         sums_pos, sums_win, counts = {}, {}, {}
         for s in range(0, len(jobs), args.ctx_batch):
             part = jobs[s:s + args.ctx_batch]
@@ -280,11 +283,17 @@ def measure(args) -> None:
             hooks = _ablation(model.layers[layer], rows, pos_t, neu_t)
             with torch.inference_mode():
                 hs = model(input_ids=ids.to(device), attention_mask=attn.to(device), use_cache=False).last_hidden_state
+                ends = [min(pos + 1 + WINDOW, len(seqs[r])) for r, (*_, pos) in enumerate(part)]
+                lens = [ends[r] - pos for r, (*_, pos) in enumerate(part)]
+                h_cat = torch.cat([hs[2 * r, pos:ends[r]] for r, (*_, pos) in enumerate(part)] +
+                                  [hs[2 * r + 1, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
+                lsm_all = torch.empty((len(h_cat), V), device=device, dtype=torch.float32)
+                for off, lsm in lsm_chunks(lm_head, h_cat):
+                    lsm_all[off:off + len(lsm)] = lsm
+                n_tok = sum(lens)
+                lc_all, la_all = lsm_all[:n_tok].split(lens), lsm_all[n_tok:].split(lens)
                 for r, (i, p, j, d, pos) in enumerate(part):
-                    end = min(pos + 1 + WINDOW, len(seqs[r]))
-                    lc = torch.log_softmax(arch.cap(MODEL, lm_head(hs[2 * r, pos:end]).float()), -1)
-                    la = torch.log_softmax(arch.cap(MODEL, lm_head(hs[2 * r + 1, pos:end]).float()), -1)
-                    diff = lc - la
+                    diff = lc_all[r] - la_all[r]
                     sums_pos[(i, p)] = sums_pos.get((i, p), 0) + diff[0]
                     sums_win[(i, p)] = sums_win.get((i, p), 0) + diff.sum(0)
                     counts[(i, p)] = counts.get((i, p), 0) + 1
@@ -320,10 +329,13 @@ def score(args) -> None:
     picks = saved["picks"]
     tok = AutoTokenizer.from_pretrained(args.model)
     nv = len(tok)  # rows past the tokenizer are padding
-    # Undertrained tokens (seen under 5 times in the activation corpora) are left out: their
+    # Undertrained and byte-fallback tokens are left out (catalog.kept): their
     # logits swing widely under any push and would dominate the correlation.
-    dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    keep_vocab = (torch.load(arch.counts_path(args.model), weights_only=False)["counts"][:nv] >= 5).to(dev)
+    dev = torch.device(args.device)
+    dev_util.enable_tf32(dev)
+    kept_ids = kept(args.model)
+    keep_vocab = torch.zeros(nv, dtype=torch.bool, device=dev)
+    keep_vocab[kept_ids[kept_ids < nv].to(dev)] = True
     nm = arch.names(args.model)
     head = tensors(args.model, sorted({nm["unembed"], nm["norm"]}))
     unembed = head[nm["unembed"]][:nv].to(dev, torch.float32)
@@ -349,7 +361,7 @@ def score(args) -> None:
         cols = wd[:, [picks[i][1] for i in idx]]
         for s in specs:
             jac = None if lenses[s] is None else lenses[s].get(layer)
-            lg = (unembed @ rms_norm_columns(transport(cols, jac), gamma, centre=arch.centred(args.model))).T  # [n, V]
+            lg = arch.cap(args.model, (unembed @ rms_norm_columns(transport(cols, jac), gamma, centre=arch.centred(args.model))).T)  # [n, V]
             pred = torch.cat([sg * lg for sg in SIGNS])  # poles +, −
             ctrl = torch.cat([sg * lg[other] for sg in SIGNS])
             NP = len(SIGNS)
@@ -445,7 +457,7 @@ def main() -> None:
     ap.add_argument("--lenses", default="logit,J,record" if MODEL == arch.QWEN else "logit,record")
     ap.add_argument("--layers", default=None, help="measure only these layers (a,b,c)")
     ap.add_argument("--tag", default="", help="score: name the summary causal_lens_<tag>_<model>")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
+    ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     args.model = MODEL
     measure(args) if args.what == "measure" else score(args)

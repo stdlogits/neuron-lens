@@ -223,8 +223,14 @@ from neuron_lens.models.weights import tensors
 
 R_FIT, S_FIT = arch.fits(MODEL)
 STEM = arch.stem(MODEL)
-STATES = {name: DATA / "acts" / f"{STEM}-{name}.pt" for name in ("firings", "sources")}
 CAP = softcap(MODEL)
+
+
+def _write_table_atomic(table: pa.Table, path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    pq.write_table(table, tmp)
+    os.replace(tmp, path)
 
 
 def layer_plan(layer: int) -> tuple:
@@ -232,12 +238,19 @@ def layer_plan(layer: int) -> tuple:
     return firing_plan(column(t, "top_doc").long(), column(t, "top_pos").long(), column(t, "top_val"))
 
 
-def save(name: str, meta: dict, state: dict, next_doc: int) -> None:
-    atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, STATES[name])
+def state_paths(lo: int, hi: int, n_layers: int) -> dict[str, object]:
+    """Per-layer-group checkpoint paths so ``--parts mlp --layers a-b`` never collides across groups."""
+    suf = "" if (lo, hi) == (0, n_layers - 1) else f"-L{lo}-{hi}"
+    return {name: DATA / "acts" / f"{STEM}{suf}-{name}.pt" for name in ("firings", "sources")}
 
 
-def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumulator, Sources]:
+def save(paths: dict, name: str, meta: dict, state: dict, next_doc: int) -> None:
+    atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, paths[name])
+
+
+def collect(args, layers: list[int], docs: list[torch.Tensor], n_layers: int) -> tuple[Accumulator, Sources, dict]:
     dev_util.enable_tf32(args.device)
+    paths = state_paths(layers[0], layers[-1], n_layers)
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     cfg = stack.config
     acc = Accumulator({l: layer_plan(l) for l in layers}, arch.n_poles(MODEL) * experts.stack_width(stack), cfg.hidden_size,
@@ -245,10 +258,10 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
     src = Sources(stack, [l for l in layers if l > 0], args.device, sum(len(d) for d in docs))
     meta = {"model": MODEL, "layers": layers, "top": TOP, "docs": len(docs)}
     next_doc = 0
-    if args.docs is None and all(p.exists() for p in STATES.values()):  # saved one after the other: a save cut short between them can't resume
-        saved = {name: torch.load(p, weights_only=False, map_location="cpu") for name, p in STATES.items()}
+    if args.docs is None and all(p.exists() for p in paths.values()):  # saved one after the other: a save cut short between them can't resume
+        saved = {name: torch.load(p, weights_only=False, map_location="cpu") for name, p in paths.items()}
         if any(s["meta"] != meta for s in saved.values()) or saved["firings"]["next_doc"] != saved["sources"]["next_doc"]:
-            raise SystemExit(f"{[str(p) for p in STATES.values()]} don't resume this pass: move them to start afresh")
+            raise SystemExit(f"{[str(p) for p in paths.values()]} don't resume this pass: move them to start afresh")
         acc.load(saved["firings"]["state"])
         src.load(saved["sources"]["state"])
         next_doc = saved["firings"]["next_doc"]
@@ -271,9 +284,10 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
         src.split()
         tokens += int(mask.sum())
         last = i + 1 == len(batches)
-        if args.docs is None and args.save_minutes > 0 and (last or time.monotonic() - saved_at > 60 * args.save_minutes):
-            save("firings", meta, acc.state(), b)
-            save("sources", meta, src.state(), b)
+        # Mid-run periodic checkpoints only: skip dumping 20-70 GB on the final batch right before tables() + unlink().
+        if args.docs is None and args.save_minutes > 0 and (not last) and time.monotonic() - saved_at > 60 * args.save_minutes:
+            save(paths, "firings", meta, acc.state(), b)
+            save(paths, "sources", meta, src.state(), b)
             saved_at = time.monotonic()
         if i % 20 == 0 or last:
             print(f"{time.strftime('%H:%M:%S')} batch {i + 1}/{len(batches)}, {tokens / (time.perf_counter() - t0):.0f} tokens/s", flush=True)
@@ -285,7 +299,7 @@ def collect(args, layers: list[int], docs: list[torch.Tensor]) -> tuple[Accumula
     del stack
     gc.collect()
     dev_util.empty_cache(args.device)
-    return acc, src
+    return acc, src, paths
 
 
 def widen(x: torch.Tensor, fired: torch.Tensor, pad) -> torch.Tensor:
@@ -423,7 +437,8 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     src = OVSources(stack, args.device, sum(len(d) for d in docs), layers)
     t0 = time.perf_counter()
     dev_util.reset_peak_memory(args.device)
-    src.run(docs, args.source_batch, acc=acc, acc_row=lambda m, j: (j // src.W) * widths[m] + (j % src.W))
+    src_w = src.W
+    src.run(docs, args.source_batch, acc=acc, acc_row=lambda m, j, w=src_w: (j // w) * widths[m] + (j % w))
     peak = dev_util.memory_report(args.device)
     remove_fp32(stack)
     del stack
@@ -512,7 +527,8 @@ class KQMatcher:
             if site == "q":
                 g = h // rep
                 kap_t = kq_neurons.kap_at(prep, bi_s, t_s, h, c)  # [F, n]
-                kapbar_t = (kap_t * (ar[None] <= t_s[:, None])).sum(1) / (t_s + 1).float()
+                valid_k = (ar[None] >= 1) & (ar[None] <= t_s[:, None])
+                kapbar_t = (kap_t * valid_k).sum(1) / valid_k.sum(1).clamp_min(1).float()
                 terms = p[bi_s, h, t_s] * Q[bi_s, t_s, h, c][:, None] * (kap_t - kapbar_t[:, None])
                 terms = terms.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0)
                 den = terms.clamp_min(0).sum(1)
@@ -524,13 +540,31 @@ class KQMatcher:
                 mhead = torch.full_like(s, -1)
                 share = torch.where(ok, share_of(best, den), float("nan"))
                 s_c = s.clamp_min(0)
-                M_row = kq_neurons.pair_row(prep, h, c, t_s, s_c)  # [F, hd]
-                parts = Q[bi_s, t_s, h, c][:, None] * M_row * (K[bi_s, s_c, g] - Kbar[bi_s, t_s, g])
+                q_val = Q[bi_s, t_s, h, c]
+                if prep.cos is None:
+                    M_row = kq_neurons.pair_row(prep, h, c, t_s, s_c)  # [F, hd]
+                    parts = q_val[:, None] * M_row * (K[bi_s, s_c, g] - Kbar[bi_s, t_s, g])
+                else:
+                    from neuron_lens.estimator import layers as _est_layers
+                    F_n = len(s_c)
+                    parts = torch.empty((F_n, hd), device=K.device, dtype=K.dtype)
+                    f_chunk = max(1, (16 * 2**20) // max(1, n * hd))
+                    for f0 in range(0, F_n, f_chunk):
+                        f1 = min(f0 + f_chunk, F_n)
+                        b_rot = _est_layers._rope(prep.b["q"]["A"][h[f0:f1], :, c[f0:f1]], prep.cos[t_s[f0:f1]], prep.sin[t_s[f0:f1]])
+                        b_at_u = _est_layers._rope(b_rot[:, None, :].expand(-1, n, -1), prep.cos[None], -prep.sin[None])
+                        M_all = prep.scale * torch.einsum("fud,fdj->fuj", b_at_u, prep.b["k"]["A"][g[f0:f1]])
+                        MK = M_all * K[bi_s[f0:f1], :, g[f0:f1]]
+                        vk = valid_k[f0:f1]
+                        MK_bar = (MK * vk[:, :, None]).sum(1) / vk.sum(1).clamp_min(1).float()[:, None]
+                        fi = torch.arange(f1 - f0, device=K.device)
+                        parts[f0:f1] = q_val[f0:f1, None] * (MK[fi, s_c[f0:f1]] - MK_bar)
                 pv, pj = parts.max(1)
                 partner = torch.where(ok, g * hd + pj, -1)
                 pk_val = K[bi_s, s_c, g, pj]
                 partner_pole = torch.where(ok, torch.where(pk_val >= 0, 1, -1), 0)
-                partner_share = share_of(pv, parts.sum(1).where(ok, torch.zeros_like(pv)))
+                q_logit_diff = q_val * (kap_t.gather(1, s_c[:, None])[:, 0] - kapbar_t)
+                partner_share = torch.where(ok, share_of(pv, q_logit_diff), float("nan"))
             else:
                 hs = h[:, None] * rep + torch.arange(rep, device=K.device)
                 g, b2 = h, bi_s[:, None]
@@ -858,12 +892,15 @@ def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccu
     return acc
 
 
-def head_firings_table(acc: HeadAccumulator, dev) -> None:
+def head_firings_table(acc: HeadAccumulator, dev, *, shared=None) -> None:
     """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses."""
     geo = arch.layout(MODEL)
-    rd = readout(dev)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
-    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    if shared is not None:
+        rd, J_out, K_out, J_w, K_w = shared
+    else:
+        rd = readout(dev)
+        J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+        J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     out = []
     t0 = time.perf_counter()
     for l, g in enumerate(geo):
@@ -882,9 +919,7 @@ def head_firings_table(acc: HeadAccumulator, dev) -> None:
         read_means(cols, "attn", means["attn"][fired].to(dev), fired, J_w[l], K_w[l], rd)
         read_means(cols, "pred", means["pred"][fired].to(dev), fired, None, None, rd)
         out.append(pa.table(cols))
-    path = head_table("firings")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.concat_tables(out), path)
+    _write_table_atomic(pa.concat_tables(out), head_table("firings"))
     print(f"{time.strftime('%H:%M:%S')} heads/firings written in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
@@ -982,7 +1017,7 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
     table = pa.concat_tables([pa.table(src.table(M)) for M in src.layers])
     if args.docs is not None:
         return
-    pq.write_table(table, expert_table("sources"))
+    _write_table_atomic(table, expert_table("sources"))
     (SUMMARY / f"expert_sources_{STEM}.json").write_text(json.dumps(summary))
     expert_firings_table(acc, E, args.device)
 
@@ -1004,7 +1039,7 @@ def expert_firings_table(acc: ExpertAccumulator, E: int, dev) -> None:
         read_means(cols, "out", m["out"], fired, J_o, K_out[l], rd)
         read_means(cols, "pred", m["pred"], fired, None, None, rd)
         out.append(pa.table(cols))
-    pq.write_table(pa.concat_tables(out), expert_table("firings"))
+    _write_table_atomic(pa.concat_tables(out), expert_table("firings"))
     print(f"{time.strftime('%H:%M:%S')} experts/firings written", flush=True)
 
 
@@ -1029,11 +1064,14 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
     ov_spec = qk_spec = kq_spec = head_spec = None
     ov_widths = kq_tops = None
 
+    n_accs = int(bool(ov_layers)) + int(bool(qk_layers)) + 2 * int(bool(kq_layers)) + int(do_heads)
+    acc_budget = (2 * 2**30) // max(1, n_accs)
+
     if ov_layers:
         ov_widths = {l: ov_neurons.width(MODEL, l) for l in ov_layers}
         ov_rows = {l: len(site_signs(MODEL, "ov")) * ov_widths[l] for l in ov_layers}
         ov_acc = HeadAccumulator({l: empty for l in ov_layers}, ov_rows, d_model, dev,
-                                 centred=centred, sites=("before", "attn", "pred"))
+                                 centred=centred, sites=("before", "attn", "pred"), vram_budget=acc_budget)
         ov_src = OVSources(stack, dev, positions, ov_layers, flow=flow)
         ov_spec = {"src": ov_src, "acc": ov_acc,
                    "acc_row": lambda m, j, w=ov_widths, W=ov_src.W: (j // W) * w[m] + (j % W)}
@@ -1041,7 +1079,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
     if qk_layers:
         QW = qk_neurons.width(MODEL)
         qk_acc = HeadAccumulator({l: empty for l in qk_layers}, {l: 4 * QW for l in qk_layers}, d_model, dev,
-                                 centred=centred)
+                                 centred=centred, vram_budget=acc_budget)
         qk_src = QKSources(stack, dev, positions, qk_layers, flow=flow)
         qk_spec = {"src": qk_src, "acc": qk_acc}
 
@@ -1055,7 +1093,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                 kq_tops[site, l] = (doc, pos, val)
                 rows_per[site][l] = len(val)
         kq_accs = {site: HeadAccumulator({l: empty for l in kq_layers}, rows_per[site], d_model, dev,
-                                         centred=centred, sites=("before", "pred")) for site in "kq"}
+                                         centred=centred, sites=("before", "pred"), vram_budget=acc_budget) for site in "kq"}
         kq_matcher = KQMatcher(kq_layers, kq_tops, docs, dev)
         kq_src = KQSources(stack, dev, positions, kq_layers, flow=flow)
         kq_spec = {"src": kq_src, "accs": kq_accs, "matcher": kq_matcher}
@@ -1077,7 +1115,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
             h = torch.from_numpy(hd_col[rows_l]).int()[r.long()]
             raw_plan[l] = (d, p_, s_, h)
         head_acc = HeadAccumulator({l: empty for l in range(L)}, {l: g.q_heads for l, g in enumerate(geo)},
-                                   d_model, dev, centred=centred)
+                                   d_model, dev, centred=centred, vram_budget=acc_budget)
         head_src = HeadSources(stack, dev, positions, flow=flow)
         head_spec = {"src": head_src, "acc": head_acc, "plan": raw_plan}
 
@@ -1109,11 +1147,14 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
         worst = {c: max(s[c]["err"] for s in summary.values()) for c in ("v", "q", "k")}
         print("heads largest error per channel:", worst, flush=True)
         if args.docs is None:
-            head_firings_table(hacc, dev)
+            head_firings_table(hacc, dev, shared=(rd, J_out, K_out, J_w, K_w))
             write_heads(hsrc.table(), head_table("sources"))
             (SUMMARY / f"head_sources_{STEM}.json").write_text(json.dumps(summary))
         else:
             hsrc.table()
+        head_spec = None
+        del hsrc, hacc
+        gc.collect()
 
     if ov_spec is not None:
         osrc, oacc = ov_spec["src"], ov_spec["acc"]
@@ -1239,7 +1280,7 @@ def main() -> None:
     if args.docs is not None:
         docs = docs[:args.docs]
     if "mlp" in parts:
-        acc, src = collect(args, layers, docs)
+        acc, src, paths = collect(args, layers, docs, n)
         if args.docs is not None:
             for l in layers:
                 print(f"L{l}: {int((acc.count[l] > 0).sum())} poles with a firing in {args.docs} documents, {int(acc.count[l].sum())} firings")
@@ -1249,7 +1290,7 @@ def main() -> None:
             del acc
             gc.collect()
             source_tables(src, smoke=False)
-            for p in STATES.values():
+            for p in paths.values():
                 p.unlink(missing_ok=True)
         _PK_CACHE.clear()
     fused_parts = set(parts) & {"heads", "ov", "qk", "kq"}
@@ -1260,13 +1301,6 @@ def main() -> None:
         if "heads" in parts:
             head_sources(args, docs)
             _PK_CACHE.clear()
-        elif "head_firings" in parts:
-            acc = head_firings_collect(args, docs)
-            if args.docs is None:
-                head_firings_table(acc, args.device)
-            else:
-                print(f"head_firings smoke: {sum(int(c.sum()) for c in acc.count.values())} firings across {len(acc.layers)} layers", flush=True)
-            _PK_CACHE.clear()
         if "ov" in parts:
             ov_firings(args, [l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], docs)
             _PK_CACHE.clear()
@@ -1276,6 +1310,13 @@ def main() -> None:
         if "kq" in parts:
             kq_firings(args, [l for l in kq_neurons.layers(MODEL) if lo <= l <= hi], docs)
             _PK_CACHE.clear()
+    if "head_firings" in parts and "heads" not in parts:
+        acc = head_firings_collect(args, docs)
+        if args.docs is None:
+            head_firings_table(acc, args.device)
+        else:
+            print(f"head_firings smoke: {sum(int(c.sum()) for c in acc.count.values())} firings across {len(acc.layers)} layers", flush=True)
+        _PK_CACHE.clear()
     if "experts" in parts:
         expert_firings(args, docs)
         _PK_CACHE.clear()

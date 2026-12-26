@@ -270,8 +270,14 @@ def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
     gain = lambda side, n: torch.ones(n, hd, device=dev) if r[f"{side}_norm"] is None else r[f"{side}_norm"]  # noqa: E731
     Wk = (r["Wk"].view(G, hd, -1) * gain("k", G)[..., None])
     Wq = (r["Wq"].view(H, hd, -1) * gain("q", H)[..., None])
-    return {"k": torch.einsum("gcd,gdx->gcx", b["k"]["W"], Wk).flatten(0, 1),
-            "q": torch.einsum("hcd,hdx->hcx", b["q"]["W"], Wq).flatten(0, 1)}
+    rk = torch.einsum("gcd,gdx->gcx", b["k"]["W"], Wk).flatten(0, 1)
+    rq = torch.einsum("hcd,hdx->hcx", b["q"]["W"], Wq).flatten(0, 1)
+    # Zero out null-space (live == False) rows so dead synthetic units never receive fake reads or edges.
+    if "live" in b["k"]:
+        rk = rk * b["k"]["live"].to(rk.dtype)[:, None]
+    if "live" in b["q"]:
+        rq = rq * b["q"]["live"].to(rq.dtype)[:, None]
+    return {"k": rk, "q": rq}
 
 
 # ---------------------------------------------------------------- what the attention moves, to first order
@@ -306,6 +312,7 @@ class State(NamedTuple):
     k_rot: torch.Tensor | None = None  # [B, T, G, hd]: R_s k̂_s when RoPE is active
     b: dict | None = None  # layer's basis {"k": ..., "q": ...}
     scale: float = 1.0
+    rv: torch.Tensor | None = None  # [B, T, G, 1]: v_norm rsqrt when v_norm is present (Gemma 4)
 
 
 _CAUSAL_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
@@ -395,9 +402,14 @@ def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | 
     p = logit.masked_fill(~mask, -torch.inf).softmax(-1)
     del logit
     v_per_head = False
+    rv = None
     if need_ov:
         vn_mod = getattr(at, "v_norm", None)
-        v = v_raw if vn_mod is None else layers._normed(vn_mod, v_raw)[0].float()
+        if vn_mod is None:
+            v = v_raw
+        else:
+            v, rv = layers._normed(vn_mod, v_raw)
+            v = v.float()
         v_g = v.permute(0, 2, 1, 3).unsqueeze(2)  # [B, G, 1, T, hd]
         o = (p.view(B, G, rep, T, T) @ v_g).permute(0, 3, 1, 2, 4).reshape(B, T, H, hd)
         sg = None if gate is None else torch.sigmoid(gate)
@@ -412,9 +424,12 @@ def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | 
     K_raw, Q = K_raw.view(kn.shape), Q.view(qn.shape)
     K = activations(b, k_eff, qn)[0].view(kn.shape) if shift > 0 else K_raw
     lam, kap = (None, None) if use_rope else cross(b, k_eff, qn, scale)
-    Kbar = K.cumsum(1) / torch.arange(1, T + 1, device=x.device)[None, :, None, None]
+    # Exclude position 0 (<bos> / attention sink) from the running key mean so sink outliers don't bias early matches.
+    K0 = K.clone()
+    K0[:, 0] = 0
+    Kbar = K0.cumsum(1) / torch.arange(T, device=x.device).clamp_min(1)[None, :, None, None]
     return State(qn, kn, rq, rk, p, v, sg, o, K, Q, lam, kap, Kbar, rep, K_raw, shift, v_per_head,
-                 cos, sin, q_rot if use_rope else None, k_rot if use_rope else None, b, scale)
+                 cos, sin, q_rot if use_rope else None, k_rot if use_rope else None, b, scale, rv)
 
 
 def kap_at(s: State, bi, t, h, c) -> torch.Tensor:
@@ -502,10 +517,11 @@ def k_feeds(s: State, bi, t, g, c, lens: torch.Tensor | None = None) -> torch.Te
     return torch.einsum("fru,frud->frd", w, gate * (v_slot - s.o[b2, :, hs]))
 
 
-def ov_drivers(s: State, bi, t, h, ch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(Q parts [F, hd], K parts [F, 2, hd], q_mean [F])``: OV neurons ``(h, ch)`` firing at ``t`` of documents ``bi``,
-    each one's first-order part by its head's Q neurons, its key-value head's K neurons (split by key pole), and the
-    head's mean query ``ν`` (``σ_ch(t) Σ_s p_ts term_s (v_s,ch − ō_ch(t))``)."""
+def ov_drivers(s: State, bi, t, h, ch, *, return_k_mean: bool = False):
+    """``(Q parts [F, hd], K parts [F, 2, hd], q_mean [F])`` (plus ``k_mean [F]`` when ``return_k_mean=True``):
+    OV neurons ``(h, ch)`` firing at ``t`` of documents ``bi``, each one's first-order part by its head's Q neurons,
+    its key-value head's K neurons (split by key pole), the head's mean query ``ν``, and (under RoPE) the rotated
+    mean-key term ``Σ_s w_s · scale · (R_t q̂_t)ᵀ (R_s μ_g)`` (zero under NoPE since ``Σ_s w_s = 0``)."""
     g = h // s.rep
     vh = h if s.v_per_head else g
     w = s.p[bi, h, t] * (s.v[bi, :, vh, ch] - s.o[bi, t, h, ch][:, None])  # [F, T]
@@ -517,7 +533,7 @@ def ov_drivers(s: State, bi, t, h, ch) -> tuple[torch.Tensor, torch.Tensor, torc
         kp = s.lam[bi, t, h][:, None] * torch.stack([torch.einsum("fs,fsj->fj", w, Kg.clamp_min(0)),
                                                      torch.einsum("fs,fsj->fj", w, Kg.clamp_max(0))], 1)
         q_mean = kp.sum((1, 2)) - qp.sum(1)
-        return qp, kp, q_mean
+        return (qp, kp, q_mean, torch.zeros_like(q_mean)) if return_k_mean else (qp, kp, q_mean)
     from neuron_lens.estimator import layers
     k_w = layers._rope(torch.einsum("fs,fsd->fd", w, s.k_rot[bi, :, g]), s.cos[t], -s.sin[t])  # [F, hd]
     qp = s.scale * s.Q[bi, t, h] * torch.einsum("fd,fdi->fi", k_w, s.b["q"]["A"][h])
@@ -525,4 +541,7 @@ def ov_drivers(s: State, bi, t, h, ch) -> tuple[torch.Tensor, torch.Tensor, torc
     q_at_s = layers._rope(s.q_rot[bi, t, h][:, None, :].expand(-1, s.cos.shape[0], -1), s.cos[None], -s.sin[None])  # [F, T, hd]
     wlam = w[:, :, None] * (s.scale * torch.einsum("ftd,fdj->ftj", q_at_s, s.b["k"]["A"][g]))  # [F, T, hd]
     kp = torch.stack([(wlam * Kg.clamp_min(0)).sum(1), (wlam * Kg.clamp_max(0)).sum(1)], 1)
+    if return_k_mean:
+        k_mean = s.scale * (w * torch.einsum("ftd,fd->ft", q_at_s, s.b["k"]["mu"][g])).sum(1)
+        return qp, kp, q_mean, k_mean
     return qp, kp, q_mean

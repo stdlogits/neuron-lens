@@ -37,7 +37,7 @@ repo, and numbers from ``data/summary/``.
 
 - ``--tables`` sends those tables of the model's catalog, as it holds them, to its home (``--branch`` overrides the
   home's branch), leaving the cards alone; ``--lenses`` the same for its lens files.
-- A full run builds the model's ``--parts`` (``lenses``, or ``r``, ``s``, ``scale`` alone; ``catalog``, the model's
+- A full run builds the model's ``--parts`` (``lenses``, or ``r``, ``s``, ``cov`` alone; ``catalog``, the model's
   whole catalog folder) from this machine, then its family's cards and figures, and uploads them to its family's repos.
   A full ``catalog`` deletes what this machine's catalog lacks from the model's folder; ``--dry-run`` lists that
   against the revision it would upload to, with what it would add and change in size, and writes the cards without
@@ -45,11 +45,11 @@ repo, and numbers from ``data/summary/``.
 - ``--from-branch`` releases the model's folders as a branch of its family's repos holds them (the lens folder for
   ``lenses``, the catalog's for ``catalog``), copied on the Hub, the card's numbers read from the parquet files' footers;
   what the target has in those folders and the branch lacks is deleted.
-- ``--hub-facts`` refreshes every family model's lens, scale and catalog facts from its home before the cards are
+- ``--hub-facts`` refreshes every family model's lens, covariance and catalog facts from its home before the cards are
   built (minutes for a family the size of Qwen3's).
 
     NEURON_LENS_MODEL=... python scripts/release/publish.py --tables firings,sources
-    NEURON_LENS_MODEL=... python scripts/release/publish.py --lenses r,s,scale
+    NEURON_LENS_MODEL=... python scripts/release/publish.py --lenses r,s,cov
     NEURON_LENS_MODEL=... python scripts/release/publish.py [--parts lenses,catalog] [--branch b] [--dry-run]
     NEURON_LENS_MODEL=Qwen/Qwen3.5-2B python scripts/release/publish.py --parts "" --hub-facts --dry-run
     NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/release/publish.py --parts lenses,catalog --from-branch next
@@ -164,15 +164,18 @@ def cov_facts(fs, path: str) -> dict:
     return {"docs": h["n_prompts"], "split": spread(h["split_half"]["in"] + h["split_half"]["mid"])} if h else {}
 
 
-def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> dict:
+def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, carry_media: bool = True) -> dict:
     """Write the model's lens files under ``out`` (text, and for Gemma 4 image and audio) from its fits
-    in ``data/fits/``; ``sides`` selects ``r``, ``s`` or both. Return what the card says about them."""
+    in ``data/fits/``; ``sides`` selects ``r``, ``s`` or both. With ``carry_media=False``, media modalities without
+    local fits are skipped rather than downloaded from the Hub. Return what the card says about them."""
     stem, n_layers = arch.stem(model), arch.text_config(model).num_hidden_layers
     last = n_layers - 1
     facts = {}
     for sub, corpus in [("", arch.lens_corpus(model))] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
         r_layers = n_layers if arch.is_daughter(model) and (FITS / f"r-{stem}-L{n_layers}-{corpus}.pt").exists() else n_layers - 1
         fit = {"r": FITS / f"r-{stem}-L{r_layers}-{corpus}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}.pt"}
+        if sub and not carry_media and not any(fit[side].exists() for side in sides):
+            continue
         key = sub.strip("/") or "text"
         info = {}
         d = None
@@ -235,8 +238,9 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s")) -> 
             info |= {"S_docs": sum(s_acc.n_docs), "S_mid": spread(s_acc.split_half("mid")), "S_out": spread(s_acc.split_half("out"))}
             if basis is not None:
                 info["basis"] = int(basis.shape[0])
-        facts[key] = info
-        print(f"{time.strftime('%H:%M:%S')} {stem} {key} {'+'.join(sides)} lenses written", flush=True)
+        if info:
+            facts[key] = info
+            print(f"{time.strftime('%H:%M:%S')} {stem} {key} {'+'.join(sides)} lenses written", flush=True)
     return facts
 
 
@@ -263,11 +267,12 @@ def carry(model: str, files: list[str], out: Path) -> bool:
 
 def write_cov(model: str, out: Path) -> dict:
     """Write ``out / "cov.pt"`` from the model's full-covariance fit (as released, where it was not fitted here);
-    return what the card says about it."""
+    return what the card says about it, or empty if neither exists."""
     from neuron_lens.estimator import metric
     cov_fit = FITS / f"{metric.fit_name(model)}.pt"
     if not cov_fit.exists():
-        carry(model, ["cov.pt"], out)
+        if not carry(model, ["cov.pt"], out):
+            return {}
         return cov_facts(LocalFileSystem(), str(out / "cov.pt")) or {"carried": True}
     saved = torch.load(cov_fit, weights_only=False, map_location="cpu")
     acc = metric.Sums.from_state(saved["state"])
@@ -504,22 +509,26 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
 
 def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     """The model's 3.0 lens files to its lens repo (``homes``): the R-lens of record from its penultimate fit here,
-    the S-lens and the scale from their fits here or as released (``write_lenses``, ``write_scale``); what the card says
+    the S-lens and the covariance from their fits here or as released (``write_lenses``, ``write_cov``); what the card says
     about them goes into the model's release record."""
+    valid = {"r", "s", "cov", "kq", "ov"}
+    unknown = set(sides) - valid
+    if unknown:
+        raise ValueError(f"unknown --lenses entries: {sorted(unknown)} (expected subset of {sorted(valid)})")
     stem, api = arch.stem(model), HfApi()
     repo, _, branch = homes(model)
     out = DATA / "release" / "upload" / stem
     shutil.rmtree(out, ignore_errors=True)
     lens_sides = tuple(s for s in sides if s in ("r", "s"))
-    facts = write_lenses(model, out, sides=lens_sides) if lens_sides else {}
-    scale = write_cov(model, out) if "cov" in sides else None
+    facts = write_lenses(model, out, sides=lens_sides, carry_media=False) if lens_sides else {}
+    scale = write_cov(model, out) if "cov" in sides else {}
     has_kq = write_kq_basis(model, out) if "kq" in sides else False
     has_ov = write_ov_basis(model, out) if "kq" in sides or "ov" in sides else False
-    pats = ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in sides else []) + \
-           ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + \
-           ([f"{stem}/cov.pt"] if "cov" in sides else []) + \
-           ([f"{stem}/kq-basis.pt"] if has_kq else []) + \
-           ([f"{stem}/ov-basis.pt"] if has_ov else [])
+    pats = (["r-lens/**", "*/r-lens/**"] if "r" in sides and any(out.glob("**/r-lens/*")) else []) + \
+           (["s-lens/**", "*/s-lens/**"] if "s" in sides and any(out.glob("**/s-lens/*")) else []) + \
+           (["cov.pt"] if "cov" in sides and (out / "cov.pt").exists() else []) + \
+           (["kq-basis.pt"] if has_kq else []) + \
+           (["ov-basis.pt"] if has_ov else [])
     if not pats:
         shutil.rmtree(out, ignore_errors=True)
         print(f"{time.strftime('%H:%M:%S')} {stem}: nothing to upload for {', '.join(sides)}", flush=True)
@@ -527,10 +536,10 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     api.create_repo(repo, private=True, exist_ok=True)
     if branch:
         api.create_branch(repo, branch=branch, exist_ok=True)
-    api.upload_folder(repo_id=repo, folder_path=out.parent, revision=branch, allow_patterns=pats,
+    api.upload_folder(repo_id=repo, folder_path=out, path_in_repo=stem, revision=branch, allow_patterns=pats,
                       commit_message=f"{stem}: {', '.join(sides)} (3.0)")
     shutil.rmtree(out, ignore_errors=True)
-    record(model, lenses=facts, scale=scale)
+    record(model, lenses=facts or None, scale=scale or None)
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(sides)} on {repo}@{branch or 'main'}: {json.dumps(facts)}", flush=True)
 
 
@@ -603,7 +612,7 @@ def main() -> None:
         upload_tables(MODEL, args.tables.split(","), args.branch)
         return
     if args.lenses is not None:
-        upload_lenses(MODEL, tuple(args.lenses.split(",")))
+        upload_lenses(MODEL, tuple(s.strip() for s in args.lenses.split(",") if s.strip()))
         return
     if args.stubs:
         release_stubs(args.dry_run)
@@ -629,13 +638,14 @@ def main() -> None:
             shutil.rmtree(lens_root / stem, ignore_errors=True)
             record(MODEL, lenses=write_lenses(MODEL, lens_root / stem, sides=sides))
         if parts & {"lenses", "cov"}:
-            record(MODEL, scale=write_cov(MODEL, lens_root / stem))
+            if sc := write_cov(MODEL, lens_root / stem):
+                record(MODEL, scale=sc)
         has_kq = write_kq_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq"} else False
         has_ov = write_ov_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq", "ov"} else False
         lens_files = ([f"{stem}/**"] if "lenses" in parts else
                       ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in parts else []) +
                       ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in parts else []) +
-                      ([f"{stem}/cov.pt"] if "cov" in parts else []) +
+                      ([f"{stem}/cov.pt"] if "cov" in parts and (lens_root / stem / "cov.pt").exists() else []) +
                       ([f"{stem}/kq-basis.pt"] if has_kq else []) +
                       ([f"{stem}/ov-basis.pt"] if has_ov else []))
     built = []

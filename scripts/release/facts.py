@@ -268,7 +268,7 @@ def media_tables(f: dict) -> bool:
 def media_split(f: dict, part: str) -> tuple[list[str], list[str]]:
     """Gemma 4's models whose home holds media ``part`` (``lenses``: image lens facts in the record; ``catalog``: image
     tables among its configs), and those whose home doesn't."""
-    has = ((lambda x: "image" in x.get("lenses", {})) if part == "lenses" else
+    has = ((lambda x: bool(x.get("lenses", {}).get("image"))) if part == "lenses" else
            (lambda x: any(c.endswith("-mlp-neurons-image") for c, *_ in x.get("configs", []))))
     return [m for m, x in f.items() if has(x)], [m for m, x in f.items() if not has(x)]
 

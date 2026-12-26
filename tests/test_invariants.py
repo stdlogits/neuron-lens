@@ -794,15 +794,16 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     kq_solo.run(docs, batch_docs=2)
     hd_solo.run(docs, batch_docs=2)
 
-    # Fused run sharing ONE Stream and ONE forward pass
+    # Fused run sharing ONE Stream and ONE forward pass (including QK HeadAccumulator with "src" site!)
     flow = sources.Stream(stack)
     ov_f, qk_f, kq_f, hd_f = make_ov_src(flow), make_qk_src(flow), make_kq_src(flow), make_head_src(flow)
     empty = (torch.empty(0, dtype=torch.int32),) * 4
+    qk_acc = firings.HeadAccumulator({0: empty}, {0: 96}, 24, "cpu")
     hd_acc = firings.HeadAccumulator({0: empty, 1: empty}, {0: 2, 1: 2}, 24, "cpu")
     hd_plan = {0: (torch.tensor([0]), torch.tensor([5]), torch.tensor([2]), torch.tensor([0])),
                1: (torch.tensor([3, 4]), torch.tensor([6, 8]), torch.tensor([1, -1]), torch.tensor([0, 1]))}
     sources.run_fused(docs, 2, stack, "cpu",
-                      ov={"src": ov_f}, qk={"src": qk_f}, kq={"src": kq_f},
+                      ov={"src": ov_f}, qk={"src": qk_f, "acc": qk_acc}, kq={"src": kq_f},
                       heads={"src": hd_f, "acc": hd_acc, "plan": hd_plan})
 
     # Assert exact parity across all four consumers!
@@ -816,4 +817,91 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     assert torch.allclose(ov_solo.q_mean, ov_f.q_mean, atol=1e-5)
     assert torch.equal(qk_solo.src_pos, qk_f.src_pos)
     assert torch.allclose(qk_solo.write[0], qk_f.write[0], atol=1e-5)
+    assert int(qk_acc.src_count[0].sum()) == int((qk_f.src_pos >= 0).sum())
     assert hd_acc.count[0][0] == 1 and hd_acc.count[1].sum() == 2 and hd_acc.src_count[1][0] == 1 and hd_acc.src_count[1][1] == 0
+
+
+def test_dead_head_ica_and_rope_mean_and_sums_merge():
+    """Dead (rank-0) heads stay finite with live=False, rope_mean handles zero/NaN offsets and attn_scale,
+    and metric.Sums.merge + layer-by-layer split_half match single-accumulator sums exactly."""
+    from neuron_lens.estimator import metric
+    from neuron_lens.units import heads as head_ops, ica
+
+    # 1. Dead head ICA (all zeros and constant vectors)
+    X = torch.zeros(64, 2, 8)
+    X[:, 1, :] = torch.randn(64, 8, generator=torch.Generator().manual_seed(0))
+    parity = torch.arange(64) % 2
+    res = ica.fit_heads(X, parity, dev="cpu")
+    assert res[0]["rank"] == 0 and not res[0]["live"].any()
+    assert torch.isfinite(res[0]["filters"]).all() and torch.isfinite(res[0]["patterns"]).all()
+    assert res[1]["rank"] == 8 and res[1]["live"].all()
+
+    # 2. rope_mean zero-sum, NaN, and attn_scale
+    inv = torch.tensor([1.0, 0.25])
+    off = torch.tensor([[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0], [1.0, 2.0, 1.0]])
+    R = head_ops.rope_mean(off, inv, hd=6, attn_scale=1.5)
+    assert torch.isfinite(R).all()
+    eye_scaled = torch.eye(6)
+    eye_scaled[:4, :4] *= 2.25
+    assert torch.allclose(R[0], eye_scaled) and torch.allclose(R[1], eye_scaled)
+    assert torch.allclose(R[2, 4:, 4:], torch.eye(2))
+
+    # 3. metric.Sums.merge + layer-by-layer split_half + empty-half guard
+    a, b, both = metric.Sums(2, 6), metric.Sums(2, 6), metric.Sums(2, 6)
+    g = torch.Generator().manual_seed(7)
+    for half in (0, 1):
+        xs_in = [torch.randn(10, 6, generator=g) for _ in range(3)]
+        xs_mid = [torch.randn(10, 6, generator=g) for _ in range(2)]
+        dst = a if half == 0 else b
+        for acc in (dst, both):
+            for l, x in enumerate(xs_in):
+                acc.sums["in"][half, l] += x.sum(0)
+                acc.sums["in_xx"][half, l] += x.T @ x
+            for l, x in enumerate(xs_mid):
+                acc.sums["mid"][half, l] += x.sum(0)
+                acc.sums["mid_xx"][half, l] += x.T @ x
+            acc.sums["n"][half] += 10
+            acc.n_docs[half] += 1
+    assert all(torch.isnan(torch.tensor(v)) for v in a.split_half("in"))  # empty half -> NaN
+    a.merge(b)
+    assert torch.allclose(a.cov()["in"], both.cov()["in"], atol=1e-6)
+    assert torch.allclose(a.cov()["mid"], both.cov()["mid"], atol=1e-6)
+    sh = a.split_half("in")
+    c0, c1, cm = a.cov((0,))["in"], a.cov((1,))["in"], a.cov((0, 1))["in"]
+    ref = ((c0 - c1).flatten(1).norm(dim=1) / cm.flatten(1).norm(dim=1)).tolist()
+    assert all(abs(x - y) < 1e-6 for x, y in zip(sh, ref))
+
+
+def test_stream_layer_write_matches_mlp_write_without_double_layer_scale(monkeypatch):
+    """Stream.layer_write must match arch.mlp_write (not multiply Gemma 4's layer_scale, which callers apply)."""
+    import torch.nn as nn
+    from neuron_lens.models import anatomy, arch
+    from neuron_lens.sources import Stream
+
+    class FakeNorm(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.weight = nn.Parameter(torch.linspace(0.5, 2.0, d))
+
+    class FakeLayer(nn.Module):
+        def __init__(self, d, f):
+            super().__init__()
+            self.layer_scalar = nn.Parameter(torch.tensor([0.3]))
+            self.post_feedforward_layernorm = FakeNorm(d)
+            self.mlp = nn.Module()
+            self.mlp.down_proj = nn.Linear(f, d, bias=False)
+            with torch.no_grad():
+                self.mlp.down_proj.weight.copy_(torch.randn(d, f, generator=torch.Generator().manual_seed(3)))
+
+    from types import SimpleNamespace
+    lay = FakeLayer(8, 12)
+    parts = SimpleNamespace(post2="post_feedforward_layernorm", down="mlp.down_proj", norms=())
+    monkeypatch.setattr(anatomy, "parts", lambda _: parts)
+    monkeypatch.setattr(arch, "centred", lambda _: False)
+    s = Stream.__new__(Stream)
+    s.neurons = None
+    s.layers = [lay]
+    got = s.layer_write(0, "cpu")
+    want = arch.mlp_write(lay)
+    assert torch.allclose(got, want, atol=1e-6)
+    assert not torch.allclose(got, want * 0.3, atol=1e-4)

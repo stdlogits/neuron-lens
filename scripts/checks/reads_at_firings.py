@@ -73,6 +73,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
+from neuron_lens import device as dev_util
 from neuron_lens.estimator import metric
 from neuron_lens.models import arch, experts
 from neuron_lens.units import ov as ov_neurons
@@ -95,7 +96,7 @@ from neuron_lens.units.heads import norm_derivative
 from neuron_lens.units.heads import weights as head_weights
 from neuron_lens.units.mlp import orthogonal_write, poles, softcap
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.units.readout import rms_norm_columns, transport
+from neuron_lens.units.readout import _linear_stats, rms_norm_columns, transport
 from neuron_lens.data.stats import bh, null_p
 from neuron_lens.models.weights import tensors
 
@@ -135,18 +136,24 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
     if n == 0:
         nan = torch.full((len(vecs),), torch.nan)
         return nan, nan.clone()
-    s1, s2 = torch.zeros(len(table), device=dev), torch.zeros(len(table), device=dev)
-    for s in range(0, len(vecs), CHUNK):
-        sc = (vecs[s:s + CHUNK] @ table.T).float()
-        if cap is not None:
+    if cap is None:
+        mean, std = _linear_stats(vecs.T, table, floor=1e-12)
+    else:
+        f64 = dev_util.f64_device(dev)
+        s1 = torch.zeros(len(table), device=f64, dtype=torch.float64)
+        s2 = torch.zeros(len(table), device=f64, dtype=torch.float64)
+        for s in range(0, len(vecs), CHUNK):
+            sc = (vecs[s:s + CHUNK] @ table.T).float()
             sc = torch.tanh(sc / cap) * cap
-        ls = live[s:s + CHUNK]
-        if not ls.all():
-            sc = sc[ls]
-        s1 += sc.sum(0)
-        s2 += sc.pow(2).sum(0)
-    mean = s1 / n
-    std = (s2 / n - mean.pow(2)).clamp_min(1e-12).sqrt()
+            ls = live[s:s + CHUNK]
+            if not ls.all():
+                sc = sc[ls]
+            sc64 = sc.to(f64, torch.float64)
+            s1 += sc64.sum(0)
+            s2 += sc64.pow(2).sum(0)
+        mean64 = s1 / n
+        mean = mean64.to(dev, torch.float32)
+        std = (s2 / n - mean64.pow(2)).clamp_min(1e-12).sqrt().to(dev, torch.float32)
     t = tok.clamp_min(0)
     out = []
     for v in (vecs, vecs[perm]):
@@ -458,9 +465,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--parts", default="mlp,ov,heads", help="mlp: MLP neurons; ov: a gated mixer's OV neurons, where the "
                     "model has them; heads")
-    ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
+    ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--summary-only", action="store_true", help="cut the saved census again by the model's current bands")
     args = ap.parse_args()
+    dev_util.enable_tf32(args.device)
     parts = set(args.parts.split(","))
     path = SUMMARY / f"reads_at_firings_{STEM}.json"
     if args.summary_only:

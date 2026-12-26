@@ -123,18 +123,18 @@ def load_model(args):
     lm = AutoModelForCausalLM.from_pretrained(args.model, config=config, dtype=dtype,
                                               revision=args.revision).eval().requires_grad_(False)
     if args.modality == "text":  # the decoder stack alone
-        if args.offload is not None and args.lenses != ["cov"]:  # the standalone covariance pass is the model's own forward
+        if args.offload is not None:
             stack = offload(decoder_stack(lm), device, args.offload)
         else:
             stack = decoder_stack(lm).to(device)
         if use_fp8:
             stack._fp8 = True
-        return stack, device, "fp8" if use_fp8 else dtype
+        return stack, device, ("fp8" if use_fp8 else dtype), dtype
     args.lm = lm.to(device)  # image and audio documents need the whole model's embedders
     stack = decoder_stack(lm)
     if use_fp8:
         stack._fp8 = True
-    return stack, device, "fp8" if use_fp8 else dtype
+    return stack, device, ("fp8" if use_fp8 else dtype), dtype
 
 
 def media_docs(args, proc) -> list[dict]:
@@ -164,6 +164,7 @@ def media_doc(args, model, proc, doc: dict, acc: Accumulator, half: int, basis) 
     emb = multimodal_embeds(args.lm, d)
     block = slots if args.modality == "image" else None
     if args.lens == "S":
+        assert last + 1 < len(ids), f"media slot ends at last token ({last}/{len(ids)})"
         T = last + 2  # through one past the last slot, which linearize drops
         rows = slots[first:T - 1]
         s_lens_doc(model, ids[:T], acc, half, dim_batch=args.dim_batch, basis=basis, source_rows=rows,
@@ -176,17 +177,23 @@ def media_doc(args, model, proc, doc: dict, acc: Accumulator, half: int, basis) 
     return len(ids)
 
 
-def fit(args, model, tok, device: str, dtype) -> None:
+def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
     path = out_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     d, n = model.config.hidden_size, len(model.layers)
     if args.acc_device == "auto":
+        mem = dev_util.total_memory(device) or 0
+        used = torch.cuda.memory_allocated(device) if torch.device(device).type == "cuda" else 0
         if args.lens == "cov":
-            mem = dev_util.total_memory(device) or 0
             cov_bytes = 2 * (2 * n + 1) * d * d * 4
-            acc_device = "cpu" if (mem and cov_bytes > mem // 4) else device
+            acc_device = "cpu" if (mem and (used + cov_bytes) > int(mem * 0.72)) else device
         else:
-            acc_device = device
+            n_max = max(args.seq_lens) - 1 - SKIP_FIRST
+            par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
+            t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
+            work_bytes = par_mult * d * n_max * d * t_bytes + (8 << 30)
+            acc_bytes = 2 * len(args.targets) * n * d * d * 4
+            acc_device = "cpu" if (mem and (used + acc_bytes + work_bytes) > int(mem * 0.85)) else device
     else:
         acc_device = args.acc_device
     basis = None
@@ -200,6 +207,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
         if args.lens == "S":
             from neuron_lens.data.media import basis as media_basis
             basis = media_basis(args.lm, args.modality)
+    eff_dtype = weight_dtype if args.lens == "cov" else dtype
     meta = {"lens": args.lens, "model": args.model, "revision": args.revision, "layers": n,
             "model_layers": args.model_layers, "corpus": args.corpus, "modality": args.modality,
             "basis": None if basis is None else f"{args.modality}:{len(basis)}", "rules": args.rules,
@@ -209,7 +217,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
             "seq_lens": list(args.seq_lens) if (args.modality == "text" and len(args.seq_lens) > 1) else None,
             "dim_batch": args.dim_batch,
             "targets": list(args.targets), "source": args.source, "shard": [args.shard, args.n_shards],
-            "dtype": str(dtype).removeprefix("torch.")}
+            "dtype": str(eff_dtype).removeprefix("torch.")}
     if path.exists():
         saved = torch.load(path, weights_only=False, map_location="cpu")
         loose = ("docs", "rows_sha256", "dim_batch")  # dim_batch changes speed, not the estimate
@@ -217,6 +225,8 @@ def fit(args, model, tok, device: str, dtype) -> None:
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
         kind = metric.Sums if args.lens == "cov" else Accumulator
         acc, next_doc = kind.from_state(saved["state"], acc_device), saved["next_doc"]
+        if basis is not None and saved["state"].get("basis") is not None:
+            basis = saved["state"]["basis"]
     elif args.lens == "cov":
         acc, next_doc = metric.Sums(n, d, device=acc_device), 0
     else:
@@ -233,19 +243,30 @@ def fit(args, model, tok, device: str, dtype) -> None:
     saved_at = time.monotonic()
     if args.lens == "cov":
         t0 = time.perf_counter()
-        scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
+        if args.offload is not None:
+            for count, i in enumerate(mine, 1):
+                rs_lens_doc(model, torch.tensor(rows[i]), i % 2, acc_cov=acc)
+                dev_util.synchronize(device)
+                next_doc = i + 1
+                if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
+                    save()
+                    saved_at = time.monotonic()
+                print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
+                      f"in {time.perf_counter() - t0:.1f}s", flush=True)
+        else:
+            scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
 
-        def on_batch(done_count: int, n_toks: int) -> None:
-            nonlocal next_doc, saved_at
-            next_doc = mine[done_count - 1] + 1
-            if done_count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-                save()
-                saved_at = time.monotonic()
-            print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
-                  f"in {time.perf_counter() - t0:.1f}s", flush=True)
+            def on_batch(done_count: int, n_toks: int) -> None:
+                nonlocal next_doc, saved_at
+                next_doc = mine[done_count - 1] + 1
+                if done_count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
+                    save()
+                    saved_at = time.monotonic()
+                print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
+                      f"in {time.perf_counter() - t0:.1f}s", flush=True)
 
-        metric.scale_docs(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
-                          batch_docs=scale_batch, on_batch=on_batch)
+            metric.scale_docs(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
+                              batch_docs=scale_batch, on_batch=on_batch)
     else:
         for count, i in enumerate(mine, 1):
             t0 = time.perf_counter()
@@ -268,41 +289,100 @@ def fit(args, model, tok, device: str, dtype) -> None:
               + " ".join(f"{x:.2f}" for x in split), flush=True)
 
 
-def fit_joint(args, model, tok, device: str, dtype) -> None:
+def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     """Fit any combination of ``cov``, ``R``, and ``S`` in one pass per document, sharing ``layers.linearize``
-    and writing each lens's standard ``.pt`` file independently for full resume/release compatibility."""
+    and writing each lens's standard ``.pt`` file independently for full resume/release compatibility.
+    When ``cov`` plus R/S accumulators wouldn't fit comfortably on GPU alongside model weights, ``cov`` runs
+    first as a fast batched GPU pass (~2–4s) and frees VRAM before R/S allocate, avoiding slow per-doc D2H syncs."""
     d, n = model.config.hidden_size, len(model.layers)
     r_layers = args.r_layers
     spec = args.seq_lens if len(args.seq_lens) > 1 else args.seq_lens[0]
     rows = lens_docs(CORPUS_DIR / args.corpus, tok, args.docs, spec, SKIP_FIRST + 2)
     rsha = rows_sha256(rows)
     mem = dev_util.total_memory(device) or 0
+    used = torch.cuda.memory_allocated(device) if torch.device(device).type == "cuda" else 0
+    n_max = max(args.seq_lens) - 1 - SKIP_FIRST
+    par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
+    t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
+    work_bytes = par_mult * d * n_max * d * t_bytes + (8 << 30)
+    acc_size = lambda ln: (2 * (2 * n + 1) if ln == "cov" else 4 * (r_layers if ln == "R" else n)) * d * d * 4
+    total_acc_bytes = sum(acc_size(ln) for ln in args.lenses)
+    cov_bytes = acc_size("cov")
+    cov_preflight = (
+        "cov" in args.lenses and args.offload is None and args.acc_device == "auto"
+        and mem > 0 and (used + total_acc_bytes + work_bytes) > int(mem * 0.85)
+    )
 
-    def pick_acc_dev(lens_name: str, nl: int) -> str:
-        if args.acc_device != "auto":
-            return args.acc_device
-        if not mem or args.offload is not None:
-            return "cpu" if lens_name == "cov" else device
-        est_bytes = (2 * (2 * nl + 1) if lens_name == "cov" else 4 * nl) * d * d * 4
-        # Keep cov on CPU when joint accumulators would exceed ~35% of VRAM
-        if lens_name == "cov" and est_bytes * len(args.lenses) > int(mem * 0.35):
-            return "cpu"
-        return device
-
-    jobs = {}
-    for lens_name in args.lenses:
-        nl = r_layers if lens_name == "R" else n
-        targets = TARGETS.get(lens_name, ("in", "mid"))
-        path = out_path(args, lens=lens_name, n_layers=nl)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        meta = {"lens": lens_name, "model": args.model, "revision": args.revision, "layers": nl,
+    def make_meta(lens_name: str, nl: int, targets) -> dict:
+        eff_dtype = weight_dtype if lens_name == "cov" else dtype
+        return {"lens": lens_name, "model": args.model, "revision": args.revision, "layers": nl,
                 "model_layers": args.model_layers, "corpus": args.corpus, "modality": args.modality,
                 "basis": None, "rules": args.rules, "corpus_spec": f"file:{args.corpus}",
                 "rows_sha256": rsha, "docs": len(rows), "seq_len": max(args.seq_lens),
                 "seq_lens": list(args.seq_lens) if len(args.seq_lens) > 1 else None,
                 "dim_batch": args.dim_batch, "targets": list(targets),
                 "source": args.source if lens_name == "S" else 0,
-                "shard": [args.shard, args.n_shards], "dtype": str(dtype).removeprefix("torch.")}
+                "shard": [args.shard, args.n_shards], "dtype": str(eff_dtype).removeprefix("torch.")}
+
+    if cov_preflight:
+        cpath = out_path(args, lens="cov", n_layers=n)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cmeta = make_meta("cov", n, ("in", "mid"))
+        cdev = device if (used + cov_bytes) < int(mem * 0.72) else "cpu"
+        if cpath.exists():
+            saved = torch.load(cpath, weights_only=False, map_location="cpu")
+            loose = ("docs", "rows_sha256", "dim_batch")
+            if any(saved["meta"].get(k) != v for k, v in cmeta.items() if k not in loose):
+                raise SystemExit(f"{cpath} was fitted with {saved['meta']}, not {cmeta}")
+            cacc, cnext = metric.Sums.from_state(saved["state"], cdev), saved["next_doc"]
+        else:
+            cacc, cnext = metric.Sums(n, d, device=cdev), 0
+        cmine = [i for i in range(cnext, len(rows)) if i % args.n_shards == args.shard]
+        if cmine:
+            t0 = time.perf_counter()
+            scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
+            metric.scale_docs(model, [rows[i] for i in cmine], [i % 2 for i in cmine], cacc, SKIP_FIRST,
+                              batch_docs=scale_batch)
+            cnext = cmine[-1] + 1
+            st = cacc.state()
+            atomic_save({"meta": cmeta, "state": {**st, "sums": {k: v.cpu() for k, v in st["sums"].items()}},
+                         "next_doc": cnext}, cpath)
+            print(f"{time.strftime('%H:%M:%S')} [cov] {args.model.split('/')[-1].lower()} {len(cmine)} docs "
+                  f"in {time.perf_counter() - t0:.1f}s (batched preflight)", flush=True)
+        for target in ("in", "mid"):
+            split = cacc.split_half(target)
+            print(f"[cov] split-half {target} by layer (‖even − odd‖ / ‖mean‖): "
+                  + " ".join(f"{x:.2f}" for x in split), flush=True)
+        del cacc
+        dev_util.empty_cache(device)
+
+    rem_lenses = [ln for ln in args.lenses if not (cov_preflight and ln == "cov")]
+    if not rem_lenses:
+        return
+
+    gpu_budget = (int(mem * 0.85) - used - work_bytes) if mem else 0
+
+    def pick_acc_dev(lens_name: str, nl: int) -> str:
+        nonlocal gpu_budget
+        if args.acc_device != "auto":
+            return args.acc_device
+        if not mem:
+            return "cpu" if (args.offload is not None and lens_name == "cov") else device
+        need = acc_size(lens_name)
+        if lens_name == "cov" and args.offload is not None:
+            return "cpu"
+        if need <= gpu_budget:
+            gpu_budget -= need
+            return device
+        return "cpu"
+
+    jobs = {}
+    for lens_name in rem_lenses:
+        nl = r_layers if lens_name == "R" else n
+        targets = TARGETS.get(lens_name, ("in", "mid"))
+        path = out_path(args, lens=lens_name, n_layers=nl)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = make_meta(lens_name, nl, targets)
         adev = pick_acc_dev(lens_name, nl)
         if path.exists():
             saved = torch.load(path, weights_only=False, map_location="cpu")
@@ -329,7 +409,7 @@ def fit_joint(args, model, tok, device: str, dtype) -> None:
     mine = [i for i in range(start_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
     dirty: set[str] = set()
-    tag = "+".join(args.lenses)
+    tag = "+".join(rem_lenses)
     for count, i in enumerate(mine, 1):
         need = {name for name, j in jobs.items() if i >= j["next_doc"]}
         if not need:
@@ -431,8 +511,8 @@ def main() -> None:
         args.lens = lenses[0]
         if args.layers is None and args.lens == "R":  # the R-lens of record ends at the penultimate layer's output
             args.layers = model_layers - 1
-    else:
-        args.layers = None  # joint pass loads full stack; R uses the first r_layers of maps
+    elif "R" in lenses:
+        args.layers = None  # joint pass with R loads full stack; R uses the first r_layers of maps
     if args.detach:
         tag = "_".join(x.lower() for x in lenses)
         detach(__file__, f"fit_{tag}{'' if args.n_shards == 1 else f'_s{args.shard}'}.log")
@@ -442,13 +522,13 @@ def main() -> None:
     else:
         from transformers import AutoProcessor
         tok = AutoProcessor.from_pretrained(args.model, revision=args.revision)
-    model, device, dtype = load_model(args)
+    model, device, dtype, weight_dtype = load_model(args)
     args.n_layers = len(model.layers)
     args.model_layers = model_layers
     if joint:
-        fit_joint(args, model, tok, device, dtype)
+        fit_joint(args, model, tok, device, dtype, weight_dtype)
     else:
-        fit(args, model, tok, device, dtype)
+        fit(args, model, tok, device, dtype, weight_dtype)
 
 
 if __name__ == "__main__":

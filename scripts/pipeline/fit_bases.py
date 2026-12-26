@@ -21,22 +21,43 @@ import torch
 from neuron_lens import device as dev_util
 from neuron_lens.data import corpus
 from neuron_lens.models import anatomy, arch
-from neuron_lens.units import kq as kq_neurons, ov as ov_neurons
-from neuron_lens.data.catalog import MODEL, documents
+from neuron_lens.units import basis as basis_io, kq as kq_neurons, ov as ov_neurons
+from neuron_lens.data.catalog import MODEL, acts_path, catalog_dir, documents, tokenizer
 from neuron_lens.paths import ROOT
 from neuron_lens.estimator.rules import attention
 
 SUMMARY = ROOT / "data" / "summary"
 
 
-def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tuple[dict, torch.Tensor]:
+def _strided_docs(stride: int) -> list[torch.Tensor]:
+    """Every ``stride``-th activation document: from ``catalog.documents()`` when ``acts.pt`` or ``docs.parquet``
+    already exists, else directly from ``corpus.act_docs`` (allowing ``fit_bases.py`` to run before
+    ``activations.py`` on fresh runs)."""
+    if acts_path(MODEL).exists() or (catalog_dir(MODEL) / "docs.parquet").exists():
+        return documents()[::stride]
+    max_pos = getattr(arch.text_config(MODEL), "max_position_embeddings", None)
+    seq = min(256, max_pos) if max_pos else 256
+    tok = tokenizer()
+    # Exact same document list and min_len (= NEURON_FROM + 8 = 9) that activations.py writes to docs.parquet.
+    docs = [torch.tensor(r, dtype=torch.long) for _, _, r in corpus.act_docs(tok, seq, 9)]
+    return docs[::stride]
+
+
+def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
+            docs: list[torch.Tensor] | None = None, only_layers: set[int] | None = None) -> tuple[dict, torch.Tensor]:
     """Every softmax layer's keys/queries (after their norms when present, else projections; pre-RoPE) and/or ungated
     attention outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at
     positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
     layers = kq_neurons.layers(MODEL) if any(s in ("k", "q") for s in sides) else []
     ov_layers = [l for l, g in enumerate(arch.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
+    if only_layers is not None:
+        layers = [l for l in layers if l in only_layers]
+        ov_layers = [l for l in ov_layers if l in only_layers]
     all_layers = sorted(set(layers) | set(ov_layers))
-    docs = documents()[::stride]
+    if not all_layers:
+        return {}, torch.empty(0, dtype=torch.long)
+    if docs is None:
+        docs = _strided_docs(stride)
     dev_util.enable_tf32(device)
     lm, stack = arch.load_model(MODEL, device, eager=False)
     freqs = arch.inv_freq(stack, MODEL)
@@ -93,7 +114,38 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
     dev_util.empty_cache(device)
     print(f"{time.strftime('%H:%M:%S')} {' and '.join(sides)} of {len(docs)} documents, {sum(len(p) for p in parity)} "
           f"positions, in {time.perf_counter() - t0:.0f}s", flush=True)
-    return {key: torch.cat(v) for key, v in out.items()}, torch.cat(parity)
+    # Pop while concatenating to halve peak host RAM (~276 GB -> ~138 GB on Gemma 4 12B).
+    res = {}
+    for key in list(out):
+        res[key] = torch.cat(out.pop(key))
+    return res, torch.cat(parity)
+
+
+def _layer_groups(sides: list[str], n_pos: int, ram_gb: float) -> list[set[int]]:
+    """Partition target layers into groups whose captured half-dtype CPU buffers stay within ``ram_gb`` GiB."""
+    geo = arch.layout(MODEL)
+    kq_l = set(kq_neurons.layers(MODEL)) if any(s in ("k", "q") for s in sides) else set()
+    ov_l = {l for l, g in enumerate(geo) if not g.gated and not g.deltanet} if "ov" in sides else set()
+    all_layers = sorted(kq_l | ov_l)
+    if not all_layers:
+        return []
+    budget = max(1, int(ram_gb * (2**30)))
+    groups, cur, cur_b = [], [], 0
+    for l in all_layers:
+        g = geo[l]
+        el = (g.kv_heads * g.head_dim if ("k" in sides and l in kq_l) else 0) + \
+             (g.q_heads * g.head_dim if ("q" in sides and l in kq_l) else 0) + \
+             (g.q_heads * g.head_dim if ("ov" in sides and l in ov_l) else 0)
+        need = n_pos * el * 2  # half dtype on CPU
+        if cur and cur_b + need > budget:
+            groups.append(set(cur))
+            cur, cur_b = [l], need
+        else:
+            cur.append(l)
+            cur_b += need
+    if cur:
+        groups.append(set(cur))
+    return groups
 
 
 def main() -> None:
@@ -104,9 +156,19 @@ def main() -> None:
     default_batch = 64 if (dev_util.total_memory(default_dev) or 0) >= 48 * 2**30 else 32
     ap.add_argument("--batch-docs", type=int, default=default_batch)
     ap.add_argument("--sides", default="k,q", help="k (keys), q (queries), ov (ungated attention outputs), comma-separated")
+    ap.add_argument("--ram-gb", type=float, default=48.0,
+                    help="host RAM budget (GiB) per capture group; large models split into layer groups automatically")
     args = ap.parse_args()
     sides = args.sides.split(",")
-    X_all, parity = capture(args.stride, args.device, args.batch_docs, sides)
+    docs = _strided_docs(args.stride)
+    n_pos = sum(max(0, len(d) - 1) for d in docs)
+    groups = _layer_groups(sides, n_pos, args.ram_gb)
+    if not groups:
+        print(f"fit_bases: no matching layers for {MODEL} --sides {args.sides}", flush=True)
+        return
+    if len(groups) > 1:
+        print(f"fit_bases: splitting {sum(len(g) for g in groups)} layers into {len(groups)} capture groups "
+              f"(budget {args.ram_gb:.0f} GiB host RAM)", flush=True)
     stem = MODEL.split("/")[-1].lower()
     p_kq = SUMMARY / f"kq_basis_{stem}.json"
     p_ov = SUMMARY / f"ov_basis_{stem}.json"
@@ -114,54 +176,82 @@ def main() -> None:
     old_ov = json.loads(p_ov.read_text()) if p_ov.exists() else {}
     summary_kq = {side: old_kq.get(side, {}) for side in kq_neurons.SIDES}
     summary_ov = old_ov.get("ov", {})
-    for key in list(X_all):
-        side, l = key
-        X = X_all.pop(key)
-        t0 = time.perf_counter()
-        if side in ("k", "q"):
-            shift = kq_neurons.shift_dims(MODEL, l)
-            if shift > 0:
-                split_mask, split_name = torch.arange(X.shape[2]) < shift, "shifted"
+    # Keep basis dicts in memory and flush every 8 layers + end (eliminates O(L²) ~50 GB disk rewrites).
+    kq_data = basis_io.open_file(MODEL, "kq", kq_neurons.SIDES) if any(s in ("k", "q") for s in sides) else None
+    ov_data = basis_io.open_file(MODEL, "ov", ("ov",)) if "ov" in sides else None
+    kq_dirty = ov_dirty = 0
+    total_pos = 0
+    for grp in groups:
+        X_all, parity = capture(args.stride, args.device, args.batch_docs, sides, docs=docs, only_layers=grp)
+        total_pos = len(parity)
+        for key in list(X_all):
+            side, l = key
+            X = X_all.pop(key)
+            t0 = time.perf_counter()
+            if side in ("k", "q"):
+                shift = kq_neurons.shift_dims(MODEL, l)
+                if shift > 0:
+                    split_mask, split_name = torch.arange(X.shape[2]) < shift, "shifted"
+                else:
+                    split_mask, split_name = kq_neurons.rotary_mask(MODEL, l), "rotary"
+                heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_mask=split_mask, split_name=split_name)
             else:
-                split_mask, split_name = kq_neurons.rotary_mask(MODEL, l), "rotary"
-            heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_mask=split_mask, split_name=split_name)
-        else:
-            heads = kq_neurons.fit_heads(X, parity, dev=args.device)
-        rows = []
-        for g, b in enumerate(heads):
-            live = b["live"]
-            st, ku, sk = b["stability"][live], b["kurtosis"][live], b["skew"][live]
-            row = {"head": g, "rank": b["rank"], "iters": b["iters"],
-                   "kurtosis": ku.median().item(), "skew": sk.median().item(),
-                   "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
-                   "kurtosis_past_1": (ku > 1).double().mean().item()}
-            extra_msg = ""
-            if "rotary" in b and b["rotary"].any() and (~b["rotary"]).any():
-                lr, lf = live & b["rotary"], live & (~b["rotary"])
-                row["kurtosis_rot"] = b["kurtosis"][lr].median().item() if lr.any() else float("nan")
-                row["kurtosis_free"] = b["kurtosis"][lf].median().item() if lf.any() else float("nan")
-                row["stability_rot"] = b["stability"][lr].median().item() if lr.any() else float("nan")
-                row["stability_free"] = b["stability"][lf].median().item() if lf.any() else float("nan")
-                extra_msg = (f" [rot kurt {row['kurtosis_rot']:.2f} stab {row['stability_rot']:.2f} | "
-                             f"free kurt {row['kurtosis_free']:.2f} stab {row['stability_free']:.2f}]")
-            rows.append(row)
-            tag = "KV" if side == "k" else "Q" if side == "q" else "OV"
-            print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {row['rank']}, iterations {row['iters']}, median kurtosis "
-                  f"{row['kurtosis']:.2f}, skew {row['skew']:.2f}, stability {row['stability']:.2f} "
-                  f"({row['stable']:.0%} past 0.7){extra_msg}", flush=True)
-        print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
-        if side == "ov":
-            ov_neurons.write_basis(MODEL, l, heads, stride=args.stride, positions=len(parity))
-            summary_ov[str(l)] = rows
-        else:
-            kq_neurons.write_basis(MODEL, l, heads, side, stride=args.stride, positions=len(parity))
-            summary_kq[side][str(l)] = rows
+                heads = kq_neurons.fit_heads(X, parity, dev=args.device)
+            rows = []
+            for g, b in enumerate(heads):
+                live = b["live"]
+                if live.any():
+                    st, ku, sk = b["stability"][live], b["kurtosis"][live], b["skew"][live]
+                    row = {"head": g, "rank": b["rank"], "iters": b["iters"],
+                           "kurtosis": ku.median().item(), "skew": sk.median().item(),
+                           "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
+                           "kurtosis_past_1": (ku > 1).double().mean().item()}
+                else:
+                    row = {"head": g, "rank": 0, "iters": b["iters"], "kurtosis": float("nan"), "skew": float("nan"),
+                           "stability": float("nan"), "stable": 0.0, "kurtosis_past_1": 0.0}
+                extra_msg = ""
+                if "rotary" in b and b["rotary"].any() and (~b["rotary"]).any():
+                    lr, lf = live & b["rotary"], live & (~b["rotary"])
+                    row["kurtosis_rot"] = b["kurtosis"][lr].median().item() if lr.any() else float("nan")
+                    row["kurtosis_free"] = b["kurtosis"][lf].median().item() if lf.any() else float("nan")
+                    row["stability_rot"] = b["stability"][lr].median().item() if lr.any() else float("nan")
+                    row["stability_free"] = b["stability"][lf].median().item() if lf.any() else float("nan")
+                    extra_msg = (f" [rot kurt {row['kurtosis_rot']:.2f} stab {row['stability_rot']:.2f} | "
+                                 f"free kurt {row['kurtosis_free']:.2f} stab {row['stability_free']:.2f}]")
+                rows.append(row)
+                tag = "KV" if side == "k" else "Q" if side == "q" else "OV"
+                print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {row['rank']}, iterations {row['iters']}, median kurtosis "
+                      f"{row['kurtosis']:.2f}, skew {row['skew']:.2f}, stability {row['stability']:.2f} "
+                      f"({row['stable']:.0%} past 0.7){extra_msg}", flush=True)
+            print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
+            if side == "ov":
+                ov_data.setdefault("ov", {})[int(l)] = basis_io.pack_heads(heads)
+                ov_dirty += 1
+                if ov_dirty % 8 == 0:
+                    basis_io.flush_file(MODEL, "ov", ("ov",), ov_data, stride=args.stride, positions=total_pos)
+                summary_ov[str(l)] = rows
+            else:
+                kq_data.setdefault(side, {})[int(l)] = basis_io.pack_heads(heads)
+                kq_dirty += 1
+                if kq_dirty % 8 == 0:
+                    basis_io.flush_file(MODEL, "kq", kq_neurons.SIDES, kq_data, stride=args.stride, positions=total_pos)
+                summary_kq[side][str(l)] = rows
+            del X, heads
+        del X_all, parity
+    if kq_data is not None and kq_dirty:
+        if kq_dirty % 8:
+            basis_io.flush_file(MODEL, "kq", kq_neurons.SIDES, kq_data, stride=args.stride, positions=total_pos)
+        kq_neurons._load_bases.cache_clear()
+    if ov_data is not None and ov_dirty:
+        if ov_dirty % 8:
+            basis_io.flush_file(MODEL, "ov", ("ov",), ov_data, stride=args.stride, positions=total_pos)
+        ov_neurons._load_bases.cache_clear()
     SUMMARY.mkdir(parents=True, exist_ok=True)
     if any(s in ("k", "q") for s in sides):
-        p_kq.write_text(json.dumps({"stride": args.stride, "positions": len(parity), **summary_kq}, indent=1))
+        p_kq.write_text(json.dumps({"stride": args.stride, "positions": total_pos, **summary_kq}, indent=1))
         print(f"wrote {p_kq}", flush=True)
     if "ov" in sides:
-        p_ov.write_text(json.dumps({"stride": args.stride, "positions": len(parity), "ov": summary_ov}, indent=1))
+        p_ov.write_text(json.dumps({"stride": args.stride, "positions": total_pos, "ov": summary_ov}, indent=1))
         print(f"wrote {p_ov}", flush=True)
 
 

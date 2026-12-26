@@ -232,12 +232,13 @@ class Collector:
         self.top = {"val": torch.full((nl, P, k, f), -torch.inf, device=device),
                     "doc": torch.zeros((nl, P, k, f), dtype=torch.int32, device=device),
                     "pos": torch.zeros((nl, P, k, f), dtype=torch.int16, device=device),
-                    **({"gate": torch.zeros((nl, P, k, f), dtype=torch.float16, device=device)} if self.has_gate else {}),
-                    "h_val": torch.full((L, H, k), -torch.inf, device=device),
-                    "h_doc": torch.zeros((L, H, k), dtype=torch.int32, device=device),
-                    "h_pos": torch.zeros((L, H, k), dtype=torch.int16, device=device),
-                    "h_src": torch.zeros((L, H, k), dtype=torch.int16, device=device),
-                    "h_out": torch.zeros((L, H, k, d), dtype=torch.float16, device=device)}
+                    **({"gate": torch.zeros((nl, P, k, f), dtype=torch.float16, device=device)} if self.has_gate else {})}
+        if heads:
+            self.top |= {"h_val": torch.full((L, H, k), -torch.inf, device=device),
+                         "h_doc": torch.zeros((L, H, k), dtype=torch.int32, device=device),
+                         "h_pos": torch.zeros((L, H, k), dtype=torch.int16, device=device),
+                         "h_src": torch.zeros((L, H, k), dtype=torch.int16, device=device),
+                         "h_out": torch.zeros((L, H, k, d), dtype=torch.float16, device=device)}
         if self.E and heads:  # each expert's top documents by its output's norm, the routing weight and output there
             self.top |= {"e_val": torch.full((L, self.E, k), -torch.inf, device=device),
                          "e_doc": torch.zeros((L, self.E, k), dtype=torch.int32, device=device),
@@ -325,7 +326,7 @@ class Collector:
     def queue_top(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor | None) -> None:
         """Buffer a batch's extremes and merge every ``MERGE_EVERY`` batches to amortize ``.nonzero()`` syncs."""
         buf = self.pending_top.setdefault((li, p), [])
-        buf.append((ext, pos, gate_at, self.ctx["doc"]))
+        buf.append((ext, pos.to(torch.int16), gate_at, self.ctx["doc"]))
         if len(buf) >= MERGE_EVERY:
             self.flush_top((li, p))
 
@@ -621,10 +622,10 @@ class Collector:
         self.seg["h_sum"][l, :H] += nv.sum(0)
         self.seg["h_sumsq"][l, :H] += nv.pow(2).sum(0)
         self.count(self.seg["h_count"][l], torch.nn.functional.pad(nv, (0, self.H - H)))  # (the grid's rest: zeros)
-        v, t = norm.masked_fill(~hm[..., None], -1).max(1)  # [B, H]
+        v, t = norm.masked_fill(~hm[..., None], -torch.inf).max(1)  # [B, H]
         bi, hi = torch.arange(B, device=a.device)[:, None], torch.arange(H, device=a.device)[None, :]
         rows = a[bi, hi, t].float()  # [B, H, T]: the attention rows there
-        rows[..., 0] = 0
+        rows[..., 0] = -1.0
         src = rows.argmax(-1)
         o = torch.einsum("bhi,dhi->bhd", zh[bi, t, hi], self.wo[l])
         vals = torch.cat([self.top["h_val"][l, :H], v.T], 1)  # [H, K + B]
@@ -635,7 +636,7 @@ class Collector:
         cand = torch.cat([self.top["h_out"][l, :H], o.transpose(0, 1).half()], 1)
         self.top["h_out"][l, :H] = cand.gather(1, keep[..., None].expand(-1, -1, self.d))
         qv, kv = self.ctx["qv"], self.ctx["kv"]  # [B, T] float
-        af = a.float()
+        af = a.to(torch.float32, copy=True)
         self.seg["sink"][l, :H] += (af[..., 0] * qv[:, None]).sum((0, 2))
         self.seg["self"][l, :H] += (af.diagonal(dim1=2, dim2=3) * qv[:, None]).sum((0, 2))
         self.seg["prev"][l, :H] += (af.diagonal(-1, dim1=2, dim2=3) * qv[:, None, 1:]).sum((0, 2))
@@ -682,9 +683,11 @@ class Collector:
         grid = (lambda x: x) if not pad else (lambda x: torch.nn.functional.pad(x, (0, pad)))
         if ov_neurons.fitted(MODEL, l):
             b = ov_neurons.basis(MODEL, l, self.dev)
-            Wt = b["W"].mT.contiguous()
-            bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)
-            nh, hd = Wt.shape[0], g.head_dim
+            nh, hd = b["W"].shape[:2]
+            live_m = b["live"].view(nh, hd).to(self.dev, torch.float32)
+            W_live = b["W"] * live_m[:, :, None]
+            Wt = W_live.mT.contiguous()
+            bias = (-torch.einsum("hcd,hd->hc", W_live, b["mu"])).reshape(1, 1, -1)
 
             def run_ov(m, x):
                 if self.mode not in ("main", "first"):
@@ -722,9 +725,11 @@ class Collector:
         (``kq_neurons.basis``), a layer narrower than the grid padded with zeros (no gate)."""
         at = attention(layer)
         b = kq_neurons.basis(MODEL, l, self.dev)[self.site]
-        Wt = b["W"].mT.contiguous()  # [H, hd, hd]
-        bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)  # [1, 1, H*hd]
-        nh, hd = Wt.shape[0], self.geo[l].head_dim
+        nh, hd = b["W"].shape[:2]
+        live_m = b["live"].view(nh, hd).to(self.dev, torch.float32)
+        W_live = b["W"] * live_m[:, :, None]
+        Wt = W_live.mT.contiguous()  # [H, hd, hd]
+        bias = (-torch.einsum("hcd,hd->hc", W_live, b["mu"])).reshape(1, 1, -1)  # [1, 1, H*hd]
         pad = self.f - kq_neurons.width(MODEL, self.site, l)
         mod, extract = kq_neurons.side_hook_target(at, self.site, hd)
 
@@ -748,7 +753,8 @@ class Collector:
         else:  # the heads read the residual itself (OLMo 2 and 3): no input norm's scaling
             hs = [layer.register_forward_pre_hook(lambda m, x, kw: self.no_input_norm(x[0] if x else kw["hidden_states"]),
                                                   with_kwargs=True)]
-        hs.append(anatomy.module(layer, p.out).register_forward_pre_hook(lambda m, x, l=l: self.stash.__setitem__(l, x[0])))
+        hs.append(anatomy.module(layer, p.out).register_forward_pre_hook(
+            lambda m, x, l=l: self.stash.__setitem__(l, x[0]) if self.mode == "main" else None))
         if p.deltanet:  # after the output projection has run: the hook sees the mixer's input and the heads' outputs
             hs.append(anatomy.module(layer, p.mixer).register_forward_hook(
                 lambda m, x, kw, out, l=l: self.delta(l, m, x[0] if x else kw["hidden_states"],
@@ -820,10 +826,11 @@ def neuron_layers(saved: dict) -> list[int]:
     return list(range(lo, hi + 1))
 
 
-def site_path(path, site: str):
+def site_path(path, site: str, lo: int = 0, hi: int | None = None, n_layers: int | None = None):
     """Where an OV or QK neuron pass's state saves, beside the pass from layer 0's (``<model>-ov.pt``,
-    ``<model>-qk.pt``)."""
-    return path.with_name(f"{path.stem}-{site}.pt")
+    ``<model>-qk.pt``), with ``-L<lo>-<hi>`` when restricted to a layer subset."""
+    suf = "" if (n_layers is None or (lo, hi) == (0, n_layers - 1)) else f"-L{lo}-{hi}"
+    return path.with_name(f"{path.stem}-{site}{suf}.pt")
 
 
 def group_path(lo: int, hi: int, n_layers: int):
@@ -858,24 +865,30 @@ def collect(args, docs: list) -> dict[str, dict]:
         if not layers:
             raise SystemExit(f"{MODEL} has no {'gated mixer' if site == 'ov' else 'Gated DeltaNet' if site == 'qk' else 'softmax attention without RoPE'}: "
                              f"no {site.upper()} neurons")
-        path = group_path(lo, hi, L) if site == "mlp" else site_path(ACTS, site)
+        path = group_path(lo, hi, L) if site == "mlp" else site_path(ACTS, site, lo, hi, L)
         specs[site] = (layers, path, lo == 0 and site == "mlp")
-    # Short-circuit sites already finished on disk (don't even load the model if all are done).
+    # Short-circuit sites already finished on disk (checking layers/unit_layers/seq_len too).
     done_saved: dict[str, dict] = {}
     pending = []
+    need_eager = False
     for site in sites:
         layers, path, heads = specs[site]
         if path.exists():
             saved = torch.load(path, weights_only=False, map_location="cpu")
-            if saved.get("stage") == "done" and saved["meta"].get("docs") == len(rows) and saved["meta"].get("model") == MODEL:
+            sm = saved.get("meta", {})
+            same_layers = (sm.get("unit_layers") == layers) if site != "mlp" else (
+                (sm.get("layers") == [lo, hi]) if (lo, hi) != (0, L - 1) else ("layers" not in sm))
+            if saved.get("stage") == "done" and sm.get("docs") == len(rows) and sm.get("model") == MODEL and sm.get("seq_len") == SEQ and same_layers:
                 done_saved[site] = saved
                 continue
+            if sm.get("attention") in ("eager", arch.EAGER_FP32):
+                need_eager = True
         pending.append(site)
     if not pending:
         return done_saved
     dev_util.enable_tf32(device)
     any_heads = any(specs[s][2] for s in pending)
-    lm, model = arch.load_model(MODEL, device, eager=any_heads)  # eager attention only when collecting heads
+    lm, model = arch.load_model(MODEL, device, eager=any_heads or need_eager)  # eager when collecting heads or resuming eager state
     base_meta = {"model": MODEL, "slices": list(SLICES), "docs": len(rows), "seq_len": SEQ,
                  "neuron_from": NEURON_FROM, "head_from": HEAD_FROM, "edges": EDGES.tolist(), "top_docs": TOP,
                  "batch_docs": args.batch_docs, "dtype": str(lm.dtype).removeprefix("torch."),
@@ -992,7 +1005,7 @@ def collect(args, docs: list) -> dict[str, dict]:
             c.extra["first_val"] = c._first_val.transpose(-2, -1).contiguous().cpu()
             c.extra["first_tok"] = c._first_tok.transpose(-2, -1).contiguous().cpu()
             del c._first_val, c._first_tok
-        if any_heads:  # Repeated random tokens, for induction and duplicate-token scores.
+        if any_heads:  # Repeated random tokens, for induction and duplicate-token scores, plus residual_stats for edges.py.
             for s in active:
                 cols[s].mode = "rep" if specs[s][2] else "skip"
             special = set(tok.all_special_ids)
@@ -1005,6 +1018,52 @@ def collect(args, docs: list) -> dict[str, dict]:
                 if specs[s][2]:
                     cols[s].extra["induction"] /= REP_SEQS
                     cols[s].extra["duplicate"] /= REP_SEQS
+            # Record residual_stats over 64 spread documents while model is already loaded (saves a full model load in edges.py).
+            for s in active:
+                cols[s].mode = "skip"
+            rs_mid, rs_in, rs_ms, rs_as = ([[] for _ in range(L)] for _ in range(4))
+            rs_val = [None]
+            rs_hooks = []
+            for i_l, lay in enumerate(model.layers):
+                p_l = anatomy.parts(lay)
+                n1 = anatomy.module(lay, p_l.n1)
+                if n1 is not None:
+                    rs_hooks.append(n1.register_forward_pre_hook(
+                        lambda mod, a, i_l=i_l: rs_in[i_l].append(
+                            arch.centre(a[0][:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
+                else:
+                    rs_hooks.append(lay.register_forward_pre_hook(
+                        lambda mod, a, kw, i_l=i_l: rs_in[i_l].append(
+                            arch.centre((a[0] if a else kw["hidden_states"])[:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu()),
+                        with_kwargs=True))
+                rs_hooks.append(arch.mid_point(lay).register_forward_pre_hook(
+                    lambda mod, a, i_l=i_l: rs_mid[i_l].append(
+                        arch.centre(a[0][:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
+                rs_hooks.append(lay.mlp.register_forward_hook(
+                    lambda mod, a, o, i_l=i_l: (lambda sc: rs_ms[i_l].append(sc[:, 1:][rs_val[0]].cpu()) if sc is not None else None)(
+                        arch.mlp_scale(model.layers[i_l], o))))
+                if p_l.post1 is not None:
+                    rs_hooks.append(anatomy.module(lay, p_l.mixer).register_forward_hook(
+                        lambda mod, a, o, i_l=i_l: (lambda sc: rs_as[i_l].append(sc[:, 1:][rs_val[0]].cpu()) if sc is not None else None)(
+                            arch.attn_scale(model.layers[i_l], o[0] if isinstance(o, tuple) else o))))
+            picked_rs = rows[::max(1, len(rows) // 64)][:64]
+            for s0 in range(0, len(picked_rs), 16):
+                ids_r, mask_r = corpus.batch([torch.tensor(r, dtype=torch.long) for r in picked_rs[s0:s0 + 16]])
+                ids_r, mask_r = ids_r.to(device), mask_r.to(device)
+                rs_val[0] = mask_r[:, 1:].bool()
+                model(input_ids=ids_r, attention_mask=mask_r, use_cache=False)
+            for rh in rs_hooks:
+                rh.remove()
+            res_stats = (
+                torch.stack([torch.cat(x).median() for x in rs_mid]),
+                torch.stack([torch.cat(x).median() for x in rs_in]),
+                torch.stack([torch.cat(x).median() if x else torch.tensor(1.0) for x in rs_ms]),
+                torch.tensor([arch.layer_scale(lay) for lay in model.layers]),
+                torch.stack([torch.cat(x).median() if x else torch.tensor(1.0) for x in rs_as]),
+            )
+            for s in active:
+                if specs[s][2]:
+                    cols[s].extra["residual_stats"] = res_stats
     inv_freq = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
     for h in hooks + stop:
         h.remove()
@@ -1350,9 +1409,7 @@ def expert_tables(saved: dict) -> None:
     for k, name in (("e_cg", "mean_cg"), ("e_cu", "mean_cu")):
         m = st[k][at].view(nl, E, I) / count[..., None].clamp_min(1)
         cols[name] = fixed(m.reshape(nl * E, I).float())
-    path = expert_table("acts")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table(cols), path)
+    write(cols, expert_table("acts"))
     print(f"{time.strftime('%H:%M:%S')} experts/acts written", flush=True)
 
 

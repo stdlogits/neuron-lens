@@ -17,9 +17,10 @@ def moments(y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _decorrelate(W: torch.Tensor) -> torch.Tensor:
-    """``(W Wᵀ)^-½ W`` in fp64 (supports ``[r, r]`` and batched ``[B, r, r]``)."""
-    e, V = torch.linalg.eigh(W @ W.mT)
-    return (V * e.clamp_min(1e-30).rsqrt()[..., None, :]) @ V.mT @ W
+    """Orthogonal polar factor ``U Vᵀ`` in fp64 (equals ``(W Wᵀ)^-½ W`` when full rank, and stays strictly
+    orthogonal even if a Gaussian component causes a rank-deficient update; supports ``[r, r]`` and ``[B, r, r]``)."""
+    U, _, Vh = torch.linalg.svd(W)
+    return U @ Vh
 
 
 def _random_rotation(r: int, seed: int) -> torch.Tensor:
@@ -61,7 +62,10 @@ def fastica_batched(Zs: list[torch.Tensor], seeds: list[int], max_iter: int = 40
     out: list[tuple[torch.Tensor, int] | None] = [None] * len(Zs)
     groups: dict[tuple[int, int, torch.device], list[int]] = {}
     for i, Z in enumerate(Zs):
-        groups.setdefault((Z.shape[0], Z.shape[1], Z.device), []).append(i)
+        if Z.shape[1] == 0:
+            out[i] = (torch.empty(0, 0, dtype=torch.float64), 0)
+        else:
+            groups.setdefault((Z.shape[0], Z.shape[1], Z.device), []).append(i)
     tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -130,10 +134,21 @@ def _whiten_heads(X: torch.Tensor, rank_tol: float, dev) -> list[tuple[torch.Ten
         e, U = torch.linalg.eigh(cov)
         e, U = e.flip(-1), U.flip(-1)
         mu_c, U_c = mu.cpu(), U.cpu()
+        use_dev_proj = f64_dev != dev
         for g in range(h1 - h0):
-            rank = max(1, int((e[g] > rank_tol * e[g, 0].clamp_min(1e-30)).sum().item()))
+            if float(e[g, 0].item()) <= 1e-24:
+                rank = 0
+                s = torch.empty(0, dtype=torch.float64)
+                Z = torch.empty(N, 0, dtype=torch.float32, device=dev)
+                out.append((mu_c[g], s, torch.eye(d, dtype=torch.float64), rank, Z))
+                continue
+            rank = max(1, int((e[g] > rank_tol * e[g, 0]).sum().item()))
             s = e[g, :rank].clamp_min(1e-30).sqrt()
-            Z = (Xd[g] @ (U[g, :, :rank] / s[None])).float().to(dev)
+            proj_w = (U[g, :, :rank] / s[None]).float()
+            if use_dev_proj:
+                Z = Xd[g].float().to(dev) @ proj_w.to(dev)
+            else:
+                Z = (Xd[g] @ (U[g, :, :rank] / s[None])).float().to(dev)
             out.append((mu_c[g], s.cpu(), U_c[g], rank, Z))
         del Xd, cov, e, U
     return out
@@ -146,6 +161,10 @@ def fit(X: torch.Tensor, seed: int = 0, rank_tol: float = 1e-4, dev="cpu") -> di
     each with unit variance over ``X``; the null space completes the basis orthonormally after them, at rows ``rank`` on.
     Unoriented and unordered (``finish``)."""
     mu, s, U, rank, Z = _whiten_heads(X[:, None, :], rank_tol, dev)[0]
+    if rank == 0:
+        d = X.shape[1]
+        return {"filters": torch.eye(d, dtype=torch.float64), "patterns": torch.eye(d, dtype=torch.float64),
+                "mean": mu, "rank": 0, "iters": 0}
     R, iters = fastica(Z, seed)
     W = torch.cat([(R / s[None]) @ U[:, :rank].T, U[:, rank:].T])
     A = torch.cat([(U[:, :rank] * s[None]) @ R.T, U[:, rank:]], 1)
@@ -206,9 +225,13 @@ def fit_heads(X: torch.Tensor, parity: torch.Tensor, rank_tol: float = 1e-4, dev
         ics = fastica_batched([w[4] for w in whitened], [seed] * H)
         res = []
         for (mu, s, U, rank, _), (R, iters) in zip(whitened, ics):
-            W = torch.cat([(R / s[None]) @ U[:, :rank].T, U[:, rank:].T])
-            A = torch.cat([(U[:, :rank] * s[None]) @ R.T, U[:, rank:]], 1)
+            if rank == 0:
+                W = A = torch.eye(U.shape[0], dtype=torch.float64)
+            else:
+                W = torch.cat([(R / s[None]) @ U[:, :rank].T, U[:, rank:].T])
+                A = torch.cat([(U[:, :rank] * s[None]) @ R.T, U[:, rank:]], 1)
             res.append({"filters": W, "patterns": A, "mean": mu, "rank": rank, "iters": iters})
+        del whitened, ics
         splits.append(res)
     whole, h0, h1 = splits
     return [finish(X[:, g], whole[g], [h0[g], h1[g]], dev=dev) | {"iters": [whole[g]["iters"], h0[g]["iters"], h1[g]["iters"]]}
@@ -226,11 +249,19 @@ def finish(X: torch.Tensor, whole: dict, halves: list[dict], dev="cpu") -> dict:
     positive, the live components by ``stability`` (the mean over ``halves``' fits of its pattern's ``best_cos`` with
     theirs), the null space after. Adds ``live``, ``stability``, ``kurtosis`` and ``skew`` ``[d]`` (NaN past ``rank``)."""
     W, A, r = whole["filters"].clone(), whole["patterns"].clone(), whole["rank"]
+    d = len(W)
+    if r == 0:
+        nan = torch.full((d,), float("nan"), dtype=torch.float64)
+        return {"filters": W, "patterns": A, "mean": whole["mean"],
+                "live": torch.zeros(d, dtype=torch.bool), "stability": nan.clone(),
+                "kurtosis": nan.clone(), "skew": nan.clone(), "rank": 0, "iters": whole["iters"]}
     f64_dev = _dev.f64_device(dev)
     proj = (X.to(f64_dev).double() - whole["mean"].to(f64_dev)) @ W[:r].to(f64_dev).T
     kurt, skew = moments(proj)
     sign = torch.where(skew < 0, -1.0, 1.0).double()
-    stab = torch.stack([best_cos(A[:, :r], h["patterns"][:, :h["rank"]]) for h in halves]).mean(0)
+    live_halves = [h for h in halves if h["rank"] > 0]
+    stab = (torch.stack([best_cos(A[:, :r], h["patterns"][:, :h["rank"]]) for h in live_halves]).mean(0)
+            if live_halves else torch.zeros(r, dtype=torch.float64))
     order = torch.cat([stab.argsort(descending=True), torch.arange(r, len(W))])
     W[:r] *= sign[:, None]
     A[:, :r] *= sign[None]

@@ -169,6 +169,9 @@ def ov_signs(layer: int, model: str = MODEL) -> tuple[torch.Tensor, torch.Tensor
     if src.exists() and "v_pos_share" in pq.read_schema(src).names:
         vp = torch.from_numpy(pq.read_table(src, columns=["v_pos_share"]).column(0).to_numpy().copy())
         val_sign = torch.where(vp.isnan(), val_sign, torch.where(vp >= 0.5, 1.0, -1.0))
+    else:
+        print(f"WARNING: ov_signs({model} L{layer}) missing {src.name} v_pos_share; falling back to pole_sign * gate_sign",
+              flush=True)
     return val_sign, gate_sign
 
 
@@ -296,7 +299,9 @@ def head_keys(model: str = MODEL) -> dict:
 
 def write(cols: dict, path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table(cols), path)
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.parquet")
+    pq.write_table(pa.table(cols), tmp)
+    os.replace(tmp, path)
 
 
 def write_heads(cols: dict, path, model: str = MODEL) -> None:
@@ -304,7 +309,9 @@ def write_heads(cols: dict, path, model: str = MODEL) -> None:
     fewer heads than another leaves the rest of its grid row out)."""
     from neuron_lens.models.arch import head_grid
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table(cols).filter(pa.array(head_grid(model).flatten().numpy())), path)
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.parquet")
+    pq.write_table(pa.table(cols).filter(pa.array(head_grid(model).flatten().numpy())), tmp)
+    os.replace(tmp, path)
 
 
 def head_rows(model: str = MODEL) -> torch.Tensor:

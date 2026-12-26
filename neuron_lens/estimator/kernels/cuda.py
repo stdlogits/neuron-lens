@@ -105,9 +105,9 @@ def _causal_conv1d_ntc(x_ptr, tail_ptr, wc_ptr, out_ptr, B, T, C, TAIL_REP,
                        K: tl.constexpr, HAS_TAIL: tl.constexpr,
                        BT: tl.constexpr, BC: tl.constexpr):
     """Causal depthwise 1D conv on ``[B, T, C]`` -> fp32 ``[B, T, C]``, with optional ``tail`` ``[B // TAIL_REP, K-1, C]``."""
-    i_t, i_c, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    t = i_t * BT + tl.arange(0, BT)
-    c = i_c * BC + tl.arange(0, BC)
+    i_t, i_c, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
+    c = (i_c * BC + tl.arange(0, BC)).to(tl.int64)
     tm, cm = t < T, c < C
     acc = tl.zeros([BT, BC], dtype=tl.float32)
     tb = i_b // TAIL_REP
@@ -840,7 +840,7 @@ def _(wg, wu, cg, cu, n2_a):
 @triton.jit
 def _sr_fp8_1d(x_ptr, y_ptr, inv_s_ptr, n_elements, seed_ptr, BLOCK: tl.constexpr):
     """Unbiased stochastic rounding of fp32/bf16 values to float8_e4m3fn (normal + subnormal)."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < n_elements
     inv_s = tl.load(inv_s_ptr)
     seed = tl.load(seed_ptr).to(tl.uint32)
@@ -899,11 +899,11 @@ def _build_rows_fp8_sr(wg_ptr, wu_ptr, cg_ptr, cu_ptr, n2_ptr, out_ptr, inv_s_pt
         tl.store(out_ptr + (r.to(tl.int64) * D + od[:, None]) * F + of[None, :], qt, mask=m_df)
 
 
-def sr_fp8(x: torch.Tensor, seed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def sr_fp8(x: torch.Tensor, seed: torch.Tensor, scale: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Stochastically round ``x`` to ``float8_e4m3fn`` with a per-tensor scale ``s`` (unbiased)."""
     seed.add_(1)
     xc = x.contiguous()
-    s = xc.abs().amax().float().clamp_min(1e-12) / 448.0
+    s = (xc.abs().amax().float().clamp_min(1e-12) / 448.0) if scale is None else scale
     y = torch.empty(xc.shape, device=xc.device, dtype=torch.float8_e4m3fn)
     _sr_fp8_1d[(triton.cdiv(xc.numel(), 4096),)](xc, y, 1.0 / s, xc.numel(), seed, BLOCK=4096, num_warps=8)
     return y, s
@@ -920,13 +920,24 @@ def _(x, seed):
     return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty((), dtype=torch.float32)
 
 
+def _mm_fp8_pad(x2: torch.Tensor, w8_t: torch.Tensor, sx: torch.Tensor, sw: torch.Tensor,
+                out_dtype: torch.dtype) -> torch.Tensor:
+    """``torch._scaled_mm`` with automatic 16-row padding when ``M % 16 != 0`` (cuBLASLt FP8 alignment)."""
+    M = x2.shape[0]
+    rem = M & 15
+    if rem == 0:
+        return torch._scaled_mm(x2, w8_t, scale_a=sx, scale_b=sw, out_dtype=out_dtype, use_fast_accum=False)
+    pad = 16 - rem
+    xp = torch.cat((x2, x2.new_zeros((pad, x2.shape[1]))), 0)
+    return torch._scaled_mm(xp, w8_t, scale_a=sx, scale_b=sw, out_dtype=out_dtype, use_fast_accum=False)[:M]
+
+
 @torch.library.custom_op("neuron_lens::scaled_linear_fp8", mutates_args=())
 def scaled_linear_fp8(x8: torch.Tensor, sx: torch.Tensor, w8: torch.Tensor, sw: torch.Tensor,
                       out_dtype: torch.dtype) -> torch.Tensor:
     """Pre-quantized FP8 ``F.linear`` (``x8`` ``[..., K]`` × ``w8.T`` ``[K, N]``, ``use_fast_accum=False``)."""
     shape = x8.shape[:-1]
-    return torch._scaled_mm(x8.reshape(-1, x8.shape[-1]), w8.T, scale_a=sx, scale_b=sw,
-                            out_dtype=out_dtype, use_fast_accum=False).view(*shape, w8.shape[0])
+    return _mm_fp8_pad(x8.reshape(-1, x8.shape[-1]), w8.T, sx, sw, out_dtype).view(*shape, w8.shape[0])
 
 
 @scaled_linear_fp8.register_fake
@@ -939,13 +950,15 @@ def contract_fp8_sr(wg: torch.Tensor, wu: torch.Tensor | None, wd: torch.Tensor,
                     n2_a: torch.Tensor | None, post2_a: torch.Tensor | None,
                     seed: torch.Tensor, wd8: tuple[torch.Tensor, torch.Tensor] | None = None,
                     w_max: tuple[torch.Tensor, torch.Tensor | None] | None = None) -> torch.Tensor:
-    """Unbiased stochastically rounded FP8 ``layers._contract_rows`` (``use_fast_accum=False``)."""
+    """Unbiased stochastically rounded FP8 ``layers._contract_rows`` (``use_fast_accum=False``).
+    ``w_max`` may be per-neuron row maxima ``([F], [F])`` (tight bound) or scalars."""
     n, (F, D) = cg.shape[0], wg.shape
-    wg_max = wg.abs().amax().float() if w_max is None else w_max[0]
-    s_row = cg.abs().amax().float() * wg_max
+    wg_m = wg.abs().amax(1).float() if w_max is None else w_max[0]
+    bound = cg.abs().float() * wg_m
     if wu is not None:
-        wu_max = wu.abs().amax().float() if w_max is None else w_max[1]
-        s_row = s_row + cu.abs().amax().float() * wu_max
+        wu_m = wu.abs().amax(1).float() if w_max is None else w_max[1]
+        bound = bound + cu.abs().float() * wu_m
+    s_row = bound.amax()
     if n2_a is not None:
         s_row = s_row * n2_a.abs().amax().float()
     s_row = s_row.clamp_min(1e-12) / 448.0
@@ -972,7 +985,7 @@ def linear_fp8_sr(x: torch.Tensor, w8: torch.Tensor, sw: torch.Tensor, seed: tor
     shape = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     x8, sx = sr_fp8(x2, seed)
-    return torch._scaled_mm(x8, w8.T, scale_a=sx, scale_b=sw, out_dtype=x.dtype, use_fast_accum=False).view(*shape, w8.shape[0])
+    return _mm_fp8_pad(x8, w8.T, sx, sw, x.dtype).view(*shape, w8.shape[0])
 
 
 @linear_fp8_sr.register_fake
@@ -995,14 +1008,14 @@ def _bf16_stats_hist(x_ptr, bins_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N, P_PER_C
     sq = tl.zeros([BN], dtype=tl.float32)
     po = tl.arange(0, BP)
     for p0 in range(p_start, p_end, BP):
-        p = p0 + po
+        p = (p0 + po).to(tl.int64)
         mask = (p[:, None] < p_end) & cm[None, :]
         xv = tl.load(x_ptr + p[:, None] * N + col[None, :], mask=mask, other=0.0)
         xf = xv.to(tl.float32)
         s += tl.sum(xf, 0)
         sq += tl.sum(xf * xf, 0)
         bits = xv.to(tl.uint16, bitcast=True).to(tl.int32)
-        b = tl.load(bins_ptr + bits, mask=mask, other=0)
+        b = tl.load(bins_ptr + bits, mask=mask, other=0).to(tl.int64)
         tl.atomic_add(cnt_ptr + b * N + col[None, :], 1, mask=mask)
     if SPLIT:
         tl.atomic_add(sum_ptr + col, s, mask=cm)
@@ -1028,7 +1041,7 @@ def _float_stats_hist(x_ptr, edges_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N, P_PER
     po = tl.arange(0, BP)
     n_edges: tl.constexpr = NB - 1
     for p0 in range(p_start, p_end, BP):
-        p = p0 + po
+        p = (p0 + po).to(tl.int64)
         mask = (p[:, None] < p_end) & cm[None, :]
         xf = tl.load(x_ptr + p[:, None] * N + col[None, :], mask=mask, other=0.0).to(tl.float32)
         s += tl.sum(xf, 0)
@@ -1043,7 +1056,7 @@ def _float_stats_hist(x_ptr, edges_ptr, sum_ptr, sumsq_ptr, cnt_ptr, P, N, P_PER
         b = tl.where(ax == 0.0, 0, b)
         if SIGNED:
             b = tl.where(xf < 0.0, b + NB, b)
-        tl.atomic_add(cnt_ptr + b * N + col[None, :], 1, mask=mask)
+        tl.atomic_add(cnt_ptr + b.to(tl.int64) * N + col[None, :], 1, mask=mask)
     if SPLIT:
         tl.atomic_add(sum_ptr + col, s, mask=cm)
         tl.atomic_add(sumsq_ptr + col, sq, mask=cm)

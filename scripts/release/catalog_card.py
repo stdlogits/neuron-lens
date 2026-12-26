@@ -4,8 +4,15 @@ from scripts.release.lens_card import other_families  # noqa: F401
 
 
 def catalog_models_table(fam: str, f: dict) -> str:
-    gated = fam in DELTANET
-    head = ("| model | folder | MLP neurons | MLP neuron poles | heads |" + (" OV neuron poles | QK neuron poles |" if gated else "")
+    unit_cols = [
+        ("OV neuron poles", lambda x: config_rows(x, "ov-neurons-acts")),
+        ("QK neuron poles", lambda x: config_rows(x, "qk-neurons-acts")),
+        ("K/Q neuron poles", lambda x: (config_rows(x, "k-neurons-acts") or 0) + (config_rows(x, "q-neurons-acts") or 0) or None),
+    ]
+    unit_cols = [(label, fn) for label, fn in unit_cols
+                 if (fam in DELTANET and label != "K/Q neuron poles") or any(fn(x) for x in f.values() if "configs" in x)]
+    head = ("| model | folder | MLP neurons | MLP neuron poles | heads |"
+            + "".join(f" {label} |" for label, _ in unit_cols)
             + " kept tokens | labels | R-lens reads writes from |")
     rows = [head, "|" + "---|" * (head.count("|") - 1)]
     for m, x in f.items():
@@ -15,10 +22,9 @@ def catalog_models_table(fam: str, f: dict) -> str:
         neurons = f"{L} × {x['experts']} × {x['expert_width']:,}" if "experts" in x else f"{L} × {x['mlp_neurons']:,}"
         poles = arch.n_poles(m) * L * x["mlp_neurons"]
         heads = f"{x['total_heads']:,}" if "total_heads" in x else f"{L} × {x['heads']}"
-        on, qn = config_rows(x, "ov-neurons-acts"), config_rows(x, "qk-neurons-acts")
         lab = ", ".join(labelled(x)) or "–"
         rows.append(f"| {model_link(m)} | `{x['dir']}/` | {neurons} | {poles:,} | {heads} |"
-                    + "".join(f" {c:,} |" if c else " – |" for c in ((on, qn) if gated else ()))
+                    + "".join(f" {c:,} |" if (c := fn(x)) else " – |" for _, fn in unit_cols)
                     + (f" {x['kept']:,} |" if x.get("kept") else " – |") + f" {lab} | {steer_edge(m)} |")
     lone = [name(m) for m, x in f.items() if "configs" not in x]
     out = "\n".join(rows)

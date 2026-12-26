@@ -97,10 +97,6 @@ def _dense(mlp, x, S: int, exact: bool):
                          None if cu is None else cu.detach().to(dt))
 
 
-_checked = set()
-
-
-
 def _slice_norm(n: Norm | None, s: int, e: int) -> Norm | None:
     if n is None:
         return None
@@ -132,20 +128,19 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tenso
 
 def contract_chunk_fp8(c: MLPChunk, seed: torch.Tensor, wd8: tuple,
                        w_max: tuple[torch.Tensor, torch.Tensor | None] | None = None) -> torch.Tensor:
-    """Build ``M`` ``[n, d, d]`` (bf16) for ``c`` via unbiased stochastic-rounded FP8 (``use_fast_accum=False``)."""
-    dt = c.mlp.wd.dtype
-    fold_in = _pure_scale(c.n2, dt == torch.float16)
+    """Build ``M`` ``[n, d, d]`` (bf16) for ``c`` via unbiased stochastic-rounded FP8 (``use_fast_accum=False``).
+    Input norm ``n2.a`` is never folded into FP8 ``rows8`` (Gemma 4's 80–1,600× norm scale range would blow up the
+    per-tensor FP8 scale); it is applied in ``mlp_bmm_jvp`` / ``mlp_bmm_vjp`` instead."""
     return kernels.contract_fp8_sr(
         c.mlp.wg, c.mlp.wu, c.mlp.wd, c.mlp.cg, c.mlp.cu,
-        c.n2.a.to(dt) if fold_in else None, None,
-        seed, wd8=wd8, w_max=w_max)
+        None, None, seed, wd8=wd8, w_max=w_max)
 
 
 def mlp_bmm_jvp(c: MLPChunk, M: torch.Tensor, Xc: torch.Tensor) -> torch.Tensor:
     """Apply pre-contracted ``M`` ``[n, d, d]`` in JVP mode (compiled with residual add & reduction)."""
     dt = M.dtype
     rescale = dt == torch.float16
-    fold_in = _pure_scale(c.n2, rescale)
+    fold_in = (not c.fp8) and _pure_scale(c.n2, rescale)
     xm = Xc if fold_in else _nj(c.n2, Xc.float())
     xt = xm.transpose(0, 1)
     if rescale:
@@ -161,7 +156,7 @@ def mlp_bmm_vjp(c: MLPChunk, M: torch.Tensor, Gc: torch.Tensor) -> torch.Tensor:
     """Apply pre-contracted ``M`` ``[n, d, d]`` in VJP mode (compiled with residual add & reduction)."""
     dt = M.dtype
     rescale = dt == torch.float16
-    fold_in = _pure_scale(c.n2, rescale)
+    fold_in = (not c.fp8) and _pure_scale(c.n2, rescale)
     gz = Gc if c.post2 is None else _nt(c.post2, Gc.float())
     gt = gz.transpose(0, 1)
     if rescale:

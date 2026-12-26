@@ -46,12 +46,17 @@ MLP neurons and heads, by their mean share over its firings, beside its in-edges
 """
 import argparse
 import json
+import sys
 import time
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
 
-from causal_lens import CAUSAL, random_neurons
+if str(Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.checks.causal_lens import CAUSAL, random_neurons
+from neuron_lens import device as dev_util
 from neuron_lens.estimator import metric
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.data.catalog import (
@@ -67,7 +72,7 @@ from neuron_lens.data.catalog import (
 )
 from neuron_lens.paths import SUMMARY
 from neuron_lens.sources import Stream, load_fp32_stack, restore_fp32
-from neuron_lens.data.stats import spearman
+from neuron_lens.data.stats import average_ranks
 
 STEM = arch.stem(MODEL)
 SIGNS = arch.signs(MODEL)
@@ -108,8 +113,7 @@ class Model:
     follows). Writes and reads meet in the residual's metric at the firing pole's MLP input, as ``16_edges.py``."""
 
     def __init__(self, dev, offload: int | None = None, cast: bool | None = None):
-        if str(dev).startswith("cuda"):
-            torch.set_float32_matmul_precision("high")
+        dev_util.enable_tf32(dev)
         self.stack, self.dev = load_fp32_stack(MODEL, dev, offload=offload, cast=cast), dev
         self.flow = Stream(self.stack)
         self.L, self.f = len(self.stack.layers), self.flow.f  # a sparse layer's experts' neurons, then its shared expert's
@@ -118,6 +122,8 @@ class Model:
                                                      .column(0).to_numpy().copy()).float() for l in range(self.L)]).to(dev)
         saved = json.loads((SUMMARY / f"edges_{STEM}.json").read_text())
         self.mlp_scale = torch.tensor(saved.get("mlp_scale", [1.0] * self.L), device=dev)
+        self._norms_M: int | None = None
+        self._norms: list[torch.Tensor] | None = None
 
     @torch.inference_mode()
     def sources(self, M: int, neuron: torch.Tensor, pole: torch.Tensor, seqs: list[torch.Tensor]) -> dict:
@@ -165,20 +171,29 @@ class Model:
             lobe = lobe_signs(M).to(dev)[neuron + f * (pole < 0)][:, None]
             c_b = torch.where(lobe < 0, -pole[:, None] * b_hat, a_hat + pole[:, None] * b_hat)  # as mlp_neurons.read_rows
             c_b = c_b / metric.cov_norm(c_b, s2)
+        norms = self._norms if self._norms_M == M else None
         if self.flow.sparse:  # each write's length at M from the experts' own weights, a block of neurons at a time
-            norms = [torch.cat([metric.vec_norm(w.to(dev), s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
-                     for l in range(M)]
+            if norms is None:
+                norms = [torch.cat([metric.vec_norm(w.to(dev), s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
+                         for l in range(M)]
+                self._norms_M, self._norms = M, norms
             cos = torch.cat([self.flow.layer_reads(c_b, l) / norms[l] for l in range(M)], 1) * sign
         elif self.flow.neurons is not None:
-            norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
+            if norms is None:
+                norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
+                self._norms_M, self._norms = M, norms
             cos = torch.cat([c_b @ (w / n) for w, n in zip(self.flow.neurons[:M], norms)], 1) * sign
         else:  # half-stored or offloaded dense stack: one layer's down_proj in fp32 at a time
-            norms, coss = [], []
-            for l in range(M):
-                w = arch.mlp_write(self.stack.layers[l]).to(dev)
-                n = metric.vec_norm(w.T, s2).squeeze(1)
-                norms.append(n)
-                coss.append(c_b @ (w / n))
+            if norms is None:
+                norms, coss = [], []
+                for l in range(M):
+                    w = self.flow.layer_write(l, dev)
+                    n = metric.vec_norm(w.T, s2).squeeze(1)
+                    norms.append(n)
+                    coss.append(c_b @ (w / n))
+                self._norms_M, self._norms = M, norms
+            else:
+                coss = [c_b @ (self.flow.layer_write(l, dev) / norms[l]) for l in range(M)]
             cos = torch.cat(coss, 1) * sign
         size = self.act_top[:M] * torch.stack(norms).repeat(1, P)  # [M, P·f]
         gain = torch.stack([self.mlp_scale[l] * self.flow.scalars[l:M].prod() for l in range(M)])  # [M], as 16_edges.py
@@ -196,11 +211,11 @@ class Model:
         return is_pole, is_pole & (size >= FIRE * self.act_top.flatten()[q]), n
 
 
-def batches(rows: list, doc, pos, docs):
-    """The firings in batches of ``BATCH``, shortest documents together, each document cut after its firing."""
+def batches(rows: list, doc, pos, docs, batch_size: int = BATCH):
+    """The firings in batches of ``batch_size``, shortest documents together, each document cut after its firing."""
     rows = sorted(rows, key=lambda r: int(pos[r]))
-    for b in range(0, len(rows), BATCH):
-        batch = rows[b:b + BATCH]
+    for b in range(0, len(rows), batch_size):
+        batch = rows[b:b + batch_size]
         yield batch, [docs[int(doc[r])][:int(pos[r]) + 1].long() for r in batch]
 
 
@@ -229,7 +244,8 @@ def measure(args) -> None:
         doc, pos, val = firings(M, neurons)
         listed = in_edges(M, neurons).to(dev)
         rows = [(j, p, k) for j in range(len(idx)) for p in range(P) for k in range(N_CONTEXTS) if val[j, p, k] > 0]
-        for batch, seqs in batches(rows, doc, pos, docs):
+        batch_size = 64 if str(dev).startswith("cuda") else BATCH
+        for batch, seqs in batches(rows, doc, pos, docs, batch_size):
             pole = torch.tensor([float(SIGNS[p]) for _, p, _ in batch], device=dev)
             src = model.sources(M, torch.tensor([neurons[j] for j, _, _ in batch], device=dev), pole, seqs)
             rand = torch.randint(0, M * P * f, (len(batch), K), generator=gen).to(dev)
@@ -241,12 +257,15 @@ def measure(args) -> None:
                 in_r, fire_r, n_r = model.fires(src, r, rand[r])
                 big = c.abs().topk(K).indices
                 _, fire_big, _ = model.fires(src, r, src["pid"][r, big])
+                rc = average_ranks(c)
+                rho = torch.corrcoef(torch.stack([average_ranks(src["push"][r]), rc]))[0, 1].item()
+                rho_cos = torch.corrcoef(torch.stack([average_ranks(src["cos"][r]), rc]))[0, 1].item()
                 v = {"emb": src["emb"][r], "heads": src["heads"][r].sum(), "mlp": c.sum(), "top": c.topk(K).values.sum(),
                      "fire_top": fire_big.float().mean(), "listed": (c[n_l] * in_l).sum(), "random": (c[n_r] * in_r).sum(),
                      "fire": fire_l.float().mean(), "fire_random": fire_r.float().mean(),
                      "recall": torch.isin(src["pid"][r, big], lst).float().sum() / K,
                      "recall_ctrl": torch.isin(src["pid"][r, big], ctrl[ctrl >= 0]).float().sum() / K,
-                     "rho": spearman(src["push"][r], c), "rho_cos": spearman(src["cos"][r], c), "gate_neg": src["g"][r] < 0,
+                     "rho": rho, "rho_cos": rho_cos, "gate_neg": src["g"][r] < 0,
                      "err": (src["emb"][r] + src["const"][r] + src["heads"][r].sum() + c.sum() - 1).abs(),
                      "a_cat": pole[r] * src["a"][r] / val[j, p, k]}
                 for name, value in v.items():
@@ -311,10 +330,10 @@ def explain(args) -> None:
     print(f"L{M} mlp{n} {'+' if p > 0 else '−'}: {e['fires']}\n  in-edges: {edge_list(e, 'in_mlp', 8)}\n"
           f"  mean shares over {len(rows)} firings: embedding {src['emb'].mean():.3f}, heads "
           f"{src['heads'].sum(1).mean():.3f}, MLP neurons {src['mlp'].sum(1).mean():.3f}")
-    neuron_share = torch.zeros(M * 2 * f, device=dev).index_add_(0, src["pid"].flatten(), src["mlp"].flatten()) / len(rows)
+    neuron_share = torch.zeros(M * P * f, device=dev).index_add_(0, src["pid"].flatten(), src["mlp"].flatten()) / len(rows)
     head_share = src["heads"].mean(0)
     for q in neuron_share.abs().topk(args.k).indices.tolist():
-        l, r = divmod(q, 2 * f)
+        l, r = divmod(q, P * f)
         pl = 1 if r < f else -1
         print(f"  {neuron_share[q]:+.3f}  L{l} mlp{r % f} {'+' if pl > 0 else '−'}  {entry(l, r % f, pl)['fires']}")
     for q in head_share.abs().topk(args.k // 2).indices.tolist():

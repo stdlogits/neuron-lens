@@ -597,6 +597,18 @@ def layer_inv_freq(freqs, model_id: str, layer: int) -> torch.Tensor | None:
     return freqs[layout(model_id)[layer].kind] if isinstance(freqs, dict) else freqs
 
 
+def layer_rope_attn_scale(model_id: str, layer: int) -> float:
+    """A layer's RoPE ``attention_scaling`` factor (e.g. OLMo 3 YaRN global layers ≈ 1.208; 1.0 elsewhere)."""
+    g = layout(model_id)[layer]
+    if g.deltanet:
+        return 1.0
+    _, stack = anatomy.skeleton(model_id)
+    rot = getattr(stack, "rotary_emb", None)
+    if rot is None:
+        return 1.0
+    return float(getattr(rot, f"{g.kind}_attention_scaling", getattr(rot, "attention_scaling", 1.0)))
+
+
 def cap(model_id: str, logits: torch.Tensor) -> torch.Tensor:
     """The final softcap on logits (Gemma: ``30 · tanh(x / 30)``); unchanged for Qwen3."""
     c = getattr(text_config(model_id), "final_logit_softcapping", None)

@@ -39,23 +39,30 @@ def _slice_plan(plan: dict, ds: torch.Tensor, dev) -> tuple | None:
     return fb[order], ft[order], fr[order], fM[order], (None if fk is None else fk[order])
 
 
+def _ov_like_add_src(m: int, y_m: torch.Tensor, batch: tuple, state: dict, acc, acc_row, per: int, seen_from: int) -> None:
+    """Record ``acc.add_src`` for layer ``m`` while ``cap['y', m]`` is still live."""
+    if acc is None or "src" not in acc.sites or len(state["seen"]) <= seen_from:
+        return
+    fb, _, fr, _, _ = batch
+    idx, at, _ = (torch.cat(x) for x in zip(*state["seen"][seen_from:]))
+    ok = at >= 0
+    if ok.any():
+        idx, at = idx[ok], at[ok]
+        j_m = fr[idx] % per
+        r_m = j_m if acc_row is None else acc_row(m, j_m)
+        acc.add_src(m, y_m, fb[idx], at, r_m.long())
+
+
 def _ov_like_finish(src, cap: dict, batch: tuple, state: dict, acc, acc_row, T: int, dev) -> None:
-    """Finish one batch for ``OVSources`` or ``QKSources``: ``add_src``, ``acc.flush``, ``src_pos``/``src_share``,
-    and ``split_rows`` accumulation (exact match with ``OVSources.run``)."""
+    """Finish one batch for ``OVSources`` or ``QKSources``: ``acc.flush``, ``src_pos``/``src_share``,
+    and ``split_rows`` accumulation (``acc.add_src`` already ran per layer before ``cap['y', m]`` was freed)."""
     fb, ft, fr, fM, fk = batch
-    per = src.per_layer
     src.flush()
     seen = state["seen"]
     if seen:
         idx, at, sh = (torch.cat(x) for x in zip(*seen))
         ok = at >= 0
         idx, at, sh = idx[ok], at[ok], sh[ok]
-        if acc is not None and "src" in acc.sites and len(idx):
-            for m in fM[idx].unique().tolist():
-                at_m = fM[idx] == m
-                j_m = fr[idx[at_m]] % per
-                r_m = j_m if acc_row is None else acc_row(m, j_m)
-                acc.add_src(m, cap["y", m], fb[idx[at_m]], at[at_m], r_m.long())
         src.src_pos[fr[idx].cpu(), fk[idx].cpu()] = at.int().cpu()
         src.src_share[fr[idx].cpu(), fk[idx].cpu()] = sh.float().cpu()
     if acc is not None:
@@ -316,20 +323,23 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
         if heads is not None and heads.get("acc") is not None:
             heads["acc"].flush()
 
-        # Collect active layers across ov, qk, kq and share prep (attend / unrolled) per layer
+        # Collect active layers across ov, qk, kq, heads and share prep + fp32_layer per layer
         layers_ov = set(b_ov[3].unique_consecutive().tolist()) if b_ov is not None else set()
         layers_qk = set(b_qk[3].unique_consecutive().tolist()) if b_qk is not None else set()
         layers_kq = set(b_kq[3].unique_consecutive().tolist()) if b_kq is not None else set()
+        layers_hd = set(b_hd[3].unique_consecutive().tolist()) if b_hd is not None else set()
         ov_state = _new_ov_state() if b_ov is not None else None
         qk_state = _new_ov_state() if b_qk is not None else None
         kq_R, kq_Wp, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr = [], [], [], [], [], [], [], []
+        doc_caps: dict[int, dict] = {}
 
-        for m in sorted(layers_ov | layers_qk | layers_kq):
+        for m in sorted(layers_ov | layers_qk | layers_kq | layers_hd):
             lay = flow.layers[m]
             is_dn = geo[m].deltanet
             has_ov_m = m in layers_ov
             has_qk_m = m in layers_qk
             has_kq_m = m in layers_kq
+            has_hd_m = m in layers_hd
             bs_ov = b_ov[0][b_ov[3] == m].unique().tolist() if has_ov_m else []
             bs_qk = b_qk[0][b_qk[3] == m].unique().tolist() if has_qk_m else []
             bs_kq = b_kq[0][b_kq[3] == m].unique().tolist() if has_kq_m else []
@@ -359,9 +369,13 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                         )
 
                 if has_ov_m:
+                    s0 = len(ov_state["seen"])
                     _ov_like_layer(ov["src"], m, prep, bs_u if prep is not None else bs_ov, b_ov, cap, lens_list, T, ov_state, dev)
+                    _ov_like_add_src(m, cap["y", m], b_ov, ov_state, ov.get("acc"), ov.get("acc_row"), ov["src"].per_layer, s0)
                 if has_qk_m:
+                    s0 = len(qk_state["seen"])
                     _ov_like_layer(qk["src"], m, prep, bs_u, b_qk, cap, lens_list, T, qk_state, dev)
+                    _ov_like_add_src(m, cap["y", m], b_qk, qk_state, qk.get("acc"), None, qk["src"].per_layer, s0)
                 if has_kq_m:
                     ksrc = kq["src"]
                     fb_k, ft_k, fr_k, fM_k, fk_k = b_kq
@@ -390,6 +404,29 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                         kq_Db.append(fb_k[idx])
                         kq_Pos.append(ft_k[idx])
                         kq_Fr.append(fr_k[idx])
+                if has_hd_m:
+                    hsrc = heads["src"]
+                    hfb, hft, hfr, hfM, _ = b_hd
+                    at_m = (hfM == m).nonzero().squeeze(1)
+                    by_doc: dict[int, list[tuple[int, int]]] = {}
+                    for b_i, t_i, r_i in zip(hfb[at_m].tolist(), hft[at_m].tolist(), hfr[at_m].tolist()):
+                        by_doc.setdefault(b_i, []).append((t_i, r_i))
+                    for b_i, b_items in by_doc.items():
+                        if b_i not in doc_caps:
+                            Lb = lens_list[b_i]
+                            doc_caps[b_i] = {k: (_DocPicked(v, b_i * T, Lb) if isinstance(v, experts.Picked) else v[b_i, :Lb])
+                                             for k, v in cap.items() if k[0] != "y"}
+                        cap_b = doc_caps[b_i]
+                        Lb = lens_list[b_i]
+                        y = cap["y", m][b_i, :Lb]
+                        inv = hsrc.input_scale(y, m)
+                        xn = layers._normed(_input_norm(lay), y)[0]
+                        mix = (layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn[None])
+                               if is_dn else layers.attention_map(stack, m, xn))
+                        for t_i, r_i in b_items:
+                            hsrc.firing(cap_b, mix, m, r_i, t_i, inv)
+            cap.pop(("y", m), None)
+        doc_caps.clear()
 
         # Finish batch source splits on the shared cap
         if ov is not None:
@@ -434,31 +471,6 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                 for m in Ms_t[n_w].unique().tolist():
                     at_m = Ms_t[n_w] == m
                     ksrc.sparse["with"][m].append((Fr_t[n_w][at_m].cpu(), wid[n_w, j_w][at_m].int().cpu()))
-
-        if b_hd is not None:
-            hsrc = heads["src"]
-            hfb, hft, hfr, hfM, _ = b_hd
-            doc_caps = {}
-            for M in hfM.unique_consecutive().tolist():
-                at_m = (hfM == M).nonzero().squeeze(1)
-                by_doc: dict[int, list[tuple[int, int]]] = {}
-                for b_i, t_i, r_i in zip(hfb[at_m].tolist(), hft[at_m].tolist(), hfr[at_m].tolist()):
-                    by_doc.setdefault(b_i, []).append((t_i, r_i))
-                with fp32_layer(stack, M, mixer_parts(flow.layers[M])):
-                    for b_i, b_items in by_doc.items():
-                        if b_i not in doc_caps:
-                            Lb = lens_list[b_i]
-                            doc_caps[b_i] = {k: (_DocPicked(v, b_i * T, Lb) if isinstance(v, experts.Picked) else v[b_i, :Lb])
-                                             for k, v in cap.items()}
-                        cap_b = doc_caps[b_i]
-                        y = cap_b["y", M]
-                        inv = hsrc.input_scale(y, M)
-                        lay = flow.layers[M]
-                        xn = layers._normed(_input_norm(lay), y)[0]
-                        mix = (layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn[None])
-                               if anatomy.parts(lay).deltanet else layers.attention_map(stack, M, xn))
-                        for t_i, r_i in b_items:
-                            hsrc.firing(cap_b, mix, M, r_i, t_i, inv)
 
         if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
             print(f"{time.strftime('%H:%M:%S')} fused[{what_tag}]: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "

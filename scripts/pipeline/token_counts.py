@@ -10,6 +10,7 @@ tokens in it, which a DCLM-only count dropped.
 """
 import argparse
 import json
+import os
 
 import torch
 from transformers import AutoTokenizer
@@ -25,17 +26,35 @@ def main() -> None:
     args = ap.parse_args()
     tok = AutoTokenizer.from_pretrained(MODEL)
     by_slice = {}
+    V = len(tok)
+    BATCH = 1024
     for name in args.slices.split(","):
-        counts = torch.zeros(len(tok), dtype=torch.long)
+        counts = torch.zeros(V, dtype=torch.long)
+        buf: list[str] = []
+
+        def flush() -> None:
+            if not buf:
+                return
+            enc = tok(buf, add_special_tokens=True)["input_ids"]
+            flat = [i for ids in enc for i in ids]
+            if flat:
+                counts.add_(torch.bincount(torch.tensor(flat, dtype=torch.long), minlength=V))
+            buf.clear()
+
         with open(act_file(name), encoding="utf-8") as f:
             for line in f:
-                ids = tok(json.loads(line)["text"])["input_ids"]
-                counts += torch.bincount(torch.tensor(ids), minlength=len(tok))
+                buf.append(json.loads(line)["text"])
+                if len(buf) >= BATCH:
+                    flush()
+        flush()
         by_slice[name] = counts
         print(f"{name}: {counts.sum()} tokens, {(counts > 0).sum()} ids seen")
     total = sum(by_slice.values())
-    torch.save({"counts": total, "by_slice": by_slice, "tokenizer": MODEL}, counts_path(MODEL))
-    print(f"{total.sum()} tokens; {(total > 0).sum()} of {len(tok)} vocabulary ids seen, "
+    out_p = counts_path(MODEL)
+    tmp = out_p.with_suffix(f".tmp.{os.getpid()}.pt")
+    torch.save({"counts": total, "by_slice": by_slice, "tokenizer": MODEL}, tmp)
+    os.replace(tmp, out_p)
+    print(f"{total.sum()} tokens; {(total > 0).sum()} of {V} vocabulary ids seen, "
           f"{(total >= 5).sum()} seen 5+ times")
 
 

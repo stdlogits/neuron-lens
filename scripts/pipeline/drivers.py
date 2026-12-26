@@ -84,10 +84,9 @@ AT, AFTER = 24, 16
 
 
 def put_drivers(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
-    """A ranked list of drivers (``put``), where a token whose mean is exactly 0 drives nothing: the unit was never active
-    after it (a dead neuron, its weights all under 1e-30, as 54,257 of Qwen3.5-35B-A3B's 131,072 layer-0 expert neurons are; an
-    expert, or an expert's neuron, that none of its documents' tokens were routed to)."""
-    none = val == 0
+    """A ranked list of drivers (``put``), where a token whose mean is non-positive or non-finite drives nothing:
+    matches ``activations.py`` and ``firings.py`` (positive activations only, so dead or one-sided poles stay empty)."""
+    none = (~torch.isfinite(val)) | (val <= 0)
     put(cols, name, ids.masked_fill(none, -1), val.masked_fill(none, float("nan")))
 
 
@@ -249,7 +248,18 @@ def main() -> None:
     cur, stash = {}, {}
 
     def merge(key: str, l, val: torch.Tensor, ids: torch.Tensor) -> None:  # val [rows, B]; l indexes best[key]
-        v, j = torch.cat([best[key][l], val], -1).topk(TOP, dim=-1)
+        cur_b = best[key][l]
+        if cur_b.ndim == 2:
+            active = (val.amax(-1) > cur_b[:, -1]).nonzero().squeeze(1)
+            if not len(active):
+                return
+            va = val[active]
+            v, j = torch.cat([cur_b[active], va], -1).topk(TOP, dim=-1)
+            cur_ids = best_ids[key][l]
+            cur_ids[active] = torch.cat([cur_ids[active], ids.expand_as(va)], -1).gather(-1, j)
+            cur_b[active] = v
+            return
+        v, j = torch.cat([cur_b, val], -1).topk(TOP, dim=-1)
         best_ids[key][l] = torch.cat([best_ids[key][l], ids.expand_as(val)], -1).gather(-1, j)
         best[key][l] = v
 
@@ -266,9 +276,11 @@ def main() -> None:
     def out_hook(l: int):
         if l in al and ov_neurons.fitted(MODEL, l):
             ov_b = ov_neurons.basis(MODEL, l, dev)
-            Wt = ov_b["W"].mT.contiguous()
-            bias = (-torch.einsum("hcd,hd->hc", ov_b["W"], ov_b["mu"])).reshape(1, 1, -1)
-            nh, hd = Wt.shape[0], geo[l].head_dim
+            nh, hd = ov_b["W"].shape[:2]
+            live_m = ov_b["live"].view(nh, hd).to(dev, torch.float32)
+            W_live = ov_b["W"] * live_m[:, :, None]
+            Wt = W_live.mT.contiguous()
+            bias = (-torch.einsum("hcd,hd->hc", W_live, ov_b["mu"])).reshape(1, 1, -1)
         else:
             Wt = bias = None
 
@@ -331,9 +343,11 @@ def main() -> None:
 
     def kq_hook(l: int, side: str, hd: int, extract):
         b = kq_neurons.basis(MODEL, l, dev)[side]
-        Wt = b["W"].mT.contiguous()  # [H, hd, hd]
-        bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)
-        nh = Wt.shape[0]
+        nh = b["W"].shape[0]
+        live_m = b["live"].view(nh, hd).to(dev, torch.float32)
+        W_live = b["W"] * live_m[:, :, None]
+        Wt = W_live.mT.contiguous()  # [H, hd, hd]
+        bias = (-torch.einsum("hcd,hd->hc", W_live, b["mu"])).reshape(1, 1, -1)
 
         def hook(m, x, out):
             z = extract(out)
