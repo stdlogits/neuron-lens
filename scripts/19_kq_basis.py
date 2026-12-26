@@ -27,39 +27,42 @@ SUMMARY = ROOT / "data" / "summary"
 
 
 def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tuple[dict, torch.Tensor]:
-    """Every softmax layer's keys/queries (after their norms when present, else projections) and/or ungated attention
-    outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at positions 1 on
-    of every ``stride``-th document, and each position's document parity ``[N]``."""
+    """Every softmax layer's keys/queries (after their norms when present, else projections; pre-RoPE) and/or ungated
+    attention outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at
+    positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
     layers = kq_neurons.layers(MODEL) if any(s in ("k", "q") for s in sides) else []
     ov_layers = [l for l, g in enumerate(arch.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
     all_layers = sorted(set(layers) | set(ov_layers))
     docs = documents()[::stride]
     dev_util.enable_tf32(device)
     lm, stack = arch.load_model(MODEL, device, eager=False)
+    freqs = arch.inv_freq(stack, MODEL)
+    geo = arch.layout(MODEL)
+    for l in layers:
+        inv = arch.layer_inv_freq(freqs, MODEL, l)
+        want = kq_neurons.rotary_mask_from_inv_freq(inv, geo[l].head_dim)
+        got = kq_neurons.rotary_mask(MODEL, l)
+        assert torch.equal(want, got), f"L{l} rotary_mask mismatch: config {int(got.sum())} vs inv_freq {int(want.sum())}"
     out = {(side, l): [] for side in sides for l in (ov_layers if side == "ov" else layers)}
     parity, hooks, cur = [], [], {}
 
-    def grab(y, hd):
-        z = y.reshape(*y.shape[:2], -1, hd)[:, 1:]
-        return z.reshape(-1, z.shape[2], hd).index_select(0, cur["idx"]).cpu()
+    def grab(z):
+        z = z[:, 1:]
+        return z.reshape(-1, z.shape[2], z.shape[3]).index_select(0, cur["idx"]).cpu()
 
-    geo = arch.layout(MODEL)
     for l in all_layers:
         lay = stack.layers[l]
         at = attention(lay)
         hd = geo[l].head_dim
-        if "k" in sides and l in layers:
-            mod = getattr(at, "k_norm", None) or at.k_proj
-            hooks.append(mod.register_forward_hook(
-                lambda m, x, y, key=("k", l), hd=hd: out[key].append(grab(y, hd))))
-        if "q" in sides and l in layers:
-            mod = getattr(at, "q_norm", None) or at.q_proj
-            hooks.append(mod.register_forward_hook(
-                lambda m, x, y, key=("q", l), hd=hd: out[key].append(grab(y, hd))))
+        for side in ("k", "q"):
+            if side in sides and l in layers:
+                mod, extract = kq_neurons.side_hook_target(at, side, hd)
+                hooks.append(mod.register_forward_hook(
+                    lambda m, x, y, key=(side, l), ex=extract: out[key].append(grab(ex(y)))))
         if "ov" in sides and l in ov_layers:
             mod = anatomy.module(lay, anatomy.parts(lay).out)
             hooks.append(mod.register_forward_pre_hook(
-                lambda m, x, key=("ov", l), hd=hd: out[key].append(grab(x[0], hd))))
+                lambda m, x, key=("ov", l), hd=hd: out[key].append(grab(x[0].reshape(*x[0].shape[:2], -1, hd)))))
     stop = stack.layers[all_layers[-1]]
 
     class Stop(Exception):
@@ -112,21 +115,37 @@ def main() -> None:
         side, l = key
         X = X_all.pop(key)
         t0 = time.perf_counter()
-        split_at = kq_neurons.shift_dims(MODEL, l) if side in ("k", "q") else 0
-        heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_at=split_at)
+        if side in ("k", "q"):
+            shift = kq_neurons.shift_dims(MODEL, l)
+            if shift > 0:
+                split_mask, split_name = torch.arange(X.shape[2]) < shift, "shifted"
+            else:
+                split_mask, split_name = kq_neurons.rotary_mask(MODEL, l), "rotary"
+            heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_mask=split_mask, split_name=split_name)
+        else:
+            heads = kq_neurons.fit_heads(X, parity, dev=args.device)
         rows = []
         for g, b in enumerate(heads):
             live = b["live"]
             st, ku, sk = b["stability"][live], b["kurtosis"][live], b["skew"][live]
-            rows.append({"head": g, "rank": b["rank"], "iters": b["iters"],
-                         "kurtosis": ku.median().item(), "skew": sk.median().item(),
-                         "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
-                         "kurtosis_past_1": (ku > 1).double().mean().item()})
-            r = rows[-1]
+            row = {"head": g, "rank": b["rank"], "iters": b["iters"],
+                   "kurtosis": ku.median().item(), "skew": sk.median().item(),
+                   "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
+                   "kurtosis_past_1": (ku > 1).double().mean().item()}
+            extra_msg = ""
+            if "rotary" in b and b["rotary"].any() and (~b["rotary"]).any():
+                lr, lf = live & b["rotary"], live & (~b["rotary"])
+                row["kurtosis_rot"] = b["kurtosis"][lr].median().item() if lr.any() else float("nan")
+                row["kurtosis_free"] = b["kurtosis"][lf].median().item() if lf.any() else float("nan")
+                row["stability_rot"] = b["stability"][lr].median().item() if lr.any() else float("nan")
+                row["stability_free"] = b["stability"][lf].median().item() if lf.any() else float("nan")
+                extra_msg = (f" [rot kurt {row['kurtosis_rot']:.2f} stab {row['stability_rot']:.2f} | "
+                             f"free kurt {row['kurtosis_free']:.2f} stab {row['stability_free']:.2f}]")
+            rows.append(row)
             tag = "KV" if side == "k" else "Q" if side == "q" else "OV"
-            print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {r['rank']}, iterations {r['iters']}, median kurtosis "
-                  f"{r['kurtosis']:.2f}, skew {r['skew']:.2f}, stability {r['stability']:.2f} "
-                  f"({r['stable']:.0%} past 0.7)", flush=True)
+            print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {row['rank']}, iterations {row['iters']}, median kurtosis "
+                  f"{row['kurtosis']:.2f}, skew {row['skew']:.2f}, stability {row['stability']:.2f} "
+                  f"({row['stable']:.0%} past 0.7){extra_msg}", flush=True)
         print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
         if side == "ov":
             ov_neurons.write_basis(MODEL, l, heads, stride=args.stride, positions=len(parity))

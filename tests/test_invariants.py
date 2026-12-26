@@ -360,3 +360,238 @@ def test_ngrams_exact_corpus_counts_and_dedup():
     em = ngrams.mine_pass(empty_saved, [0], [(2, np.arange(2))], vocab)
     et, emo, eli = ngrams.format_layer(em["per_layer"][0], em["corp"], em["total"], em["v_stride"], dec, dec_seq)
     assert et == ["", ""] and (emo == 0).all() and np.isnan(eli).all()
+
+
+def test_kq_split_mask_block_invariants():
+    """Block-split FastICA on contiguous partial RoPE, non-contiguous proportional RoPE (Gemma 4), full RoPE,
+    and NoPE: exact W @ A = I, exact reconstruction, zero cross-subspace mixing, and rotary flag placement."""
+    torch.manual_seed(11)
+    N, H, hd = 400, 2, 16
+    parity = torch.arange(N) % 2
+    # Heavy-tailed signal so ICA is well-conditioned
+    X = torch.randn(N, H, hd).sign() * torch.randn(N, H, hd).abs().pow(1.8)
+
+    # Non-contiguous proportional RoPE mask (like Gemma 4 global: [0..2) U [8..10) = 4 rotary, 12 free)
+    inv_prop = torch.cat([torch.tensor([1.0, 0.25]), torch.zeros(6)])
+    prop_mask = kq_neurons.rotary_mask_from_inv_freq(inv_prop, hd)
+    assert prop_mask.tolist() == [True, True, False, False, False, False, False, False,
+                                  True, True, False, False, False, False, False, False]
+
+    for mask in (
+        torch.tensor([True] * 4 + [False] * 12),  # contiguous partial RoPE (Qwen3.5 / Pythia)
+        prop_mask,                                 # non-contiguous proportional RoPE (Gemma 4 full)
+        torch.ones(hd, dtype=torch.bool),          # full RoPE (Qwen3 / OLMo 3 / Gemma 4 sliding)
+        torch.zeros(hd, dtype=torch.bool),         # NoPE (Olmicro / Olmo Hybrid)
+    ):
+        heads = kq_neurons.fit_heads(X, parity, split_mask=mask, split_name="rotary")
+        n_rot = int(mask.sum())
+        idx_r = mask.nonzero().squeeze(1)
+        idx_f = (~mask).nonzero().squeeze(1)
+        for h, b in enumerate(heads):
+            W, A, mu, rot = b["filters"], b["patterns"], b["mean"], b["rotary"]
+            assert torch.allclose(W @ A, torch.eye(hd, dtype=W.dtype), atol=1e-5)
+            assert torch.allclose(A @ W, torch.eye(hd, dtype=W.dtype), atol=1e-5)
+            assert int(rot.sum()) == n_rot
+            assert rot[:n_rot].all() and (~rot[n_rot:]).all()
+            if 0 < n_rot < hd:
+                # Zero cross-subspace weights: rotary components only touch idx_r, free only touch idx_f
+                assert (W[:n_rot, idx_f] == 0).all() and (W[n_rot:, idx_r] == 0).all()
+                assert (A[idx_f, :n_rot] == 0).all() and (A[idx_r, n_rot:] == 0).all()
+            # Exact reconstruction X - mu == K @ A^T
+            Xc = X[:, h].double() - mu
+            K = Xc @ W.T
+            assert torch.allclose(K @ A.T, Xc, atol=1e-4)
+
+
+def test_kq_rope_exact_attend_feeds_drivers_and_pairs():
+    """Exact RoPE attention decomposition across partial-RoPE gated attention (Qwen3.5), non-contiguous proportional-RoPE
+    + v_norm (Gemma 4), full-RoPE sliding window (Olmo 3), and partial-RoPE fused QKV with biases (GPT-NeoX):
+    1. ``attend`` matches exact HF forward attention weights and ``side_hook_target`` matches ``attend``'s pre-RoPE q/k;
+    2. ``q_feeds``, ``k_feeds``, and ``ov_drivers`` (``qp``, ``kp``, ``q_mean``) match exact ``autograd.functional.jvp``;
+    3. ``pair_row`` / ``pair_col`` satisfy exact symmetry, sum identities, and zero rot-free cross-coupling;
+    4. ``heads.rope_mean`` is strictly identity on all free dims (including non-contiguous proportional RoPE)."""
+    from transformers import (
+        Gemma4TextConfig,
+        Gemma4TextModel,
+        GPTNeoXConfig,
+        GPTNeoXModel,
+        Olmo3Config,
+        Olmo3Model,
+        Qwen3_5TextConfig,
+        Qwen3_5TextModel,
+    )
+    from neuron_lens import heads as head_ops, layers as L
+
+    def rand_split_basis(n_heads: int, hd: int, mask: torch.Tensor, seed: int):
+        g = torch.Generator().manual_seed(seed)
+        n_r = int(mask.sum())
+        idx_r = mask.nonzero().squeeze(1)
+        idx_f = (~mask).nonzero().squeeze(1)
+        Ws, As, mus = [], [], []
+        for _ in range(n_heads):
+            if 0 < n_r < hd:
+                W = torch.zeros(hd, hd)
+                A = torch.zeros(hd, hd)
+                for idx, lo, hi in ((idx_r, 0, n_r), (idx_f, n_r, hd)):
+                    m = hi - lo
+                    R = torch.randn(m, m, generator=g) + 2.5 * torch.eye(m)
+                    W[lo:hi, idx] = R
+                    A[idx, lo:hi] = torch.linalg.inv(R)
+            else:
+                W = torch.randn(hd, hd, generator=g) + 2.5 * torch.eye(hd)
+                A = torch.linalg.inv(W)
+            Ws.append(W)
+            As.append(A)
+            mus.append(torch.randn(hd, generator=g) * 0.3)
+        return {"W": torch.stack(Ws), "A": torch.stack(As), "mu": torch.stack(mus)}
+
+    B, T = 2, 10
+    cases = [
+        ("qwen35_partial_gated",
+         Qwen3_5TextModel(Qwen3_5TextConfig(
+             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+             num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+             layer_types=["full_attention"],
+             rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25},
+         )).eval(), 0, False),
+        ("gemma4_proportional_vnorm",
+         Gemma4TextModel(Gemma4TextConfig(
+             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+             num_attention_heads=4, num_key_value_heads=2, head_dim=16, global_head_dim=16,
+             num_global_key_value_heads=2, layer_types=["full_attention"], sliding_window=6,
+             rope_parameters={
+                 "full_attention": {"rope_type": "proportional", "rope_theta": 10000.0, "partial_rotary_factor": 0.25},
+                 "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+             },
+         )).eval(), 0, True),
+        ("olmo3_full_sliding",
+         Olmo3Model(Olmo3Config(
+             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+             num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+             layer_types=["sliding_attention"], sliding_window=5,
+         )).eval(), 0, True),
+        ("pythia_partial_fused_qkv",
+         GPTNeoXModel(GPTNeoXConfig(
+             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+             num_attention_heads=4, rotary_pct=0.25,
+         )).eval(), 0, True),
+    ]
+
+    for name, stack, layer_idx, use_ov_basis in cases:
+        torch.manual_seed(42)
+        lay = stack.layers[layer_idx]
+        at = getattr(lay, "self_attn", None) or lay.attention
+        hd = getattr(at, "head_dim", None) or at.head_size
+        x = torch.randn(B, T, stack.config.hidden_size)
+        cos, sin = kq_neurons.rope_tables(stack, layer_idx, x)
+        assert cos is not None and sin is not None
+
+        # Determine exact rotary mask from the model's inv_freq
+        rot_mod = stack.rotary_emb
+        lt = getattr(stack.config, "layer_types", None)
+        inv = getattr(rot_mod, f"{lt[layer_idx]}_inv_freq", None) if lt else None
+        if inv is None:
+            inv = rot_mod.inv_freq
+        rmask = kq_neurons.rotary_mask_from_inv_freq(inv, hd)
+        n_rot = int(rmask.sum())
+
+        # Check rope_mean is strictly identity on all free dims (even non-contiguous Gemma 4!)
+        off = torch.softmax(torch.randn(4, T), dim=-1)
+        Rbar = head_ops.rope_mean(off, inv.float(), hd)
+        if n_rot < hd:
+            idx_f = (~rmask).nonzero().squeeze(1)
+            eye_f = torch.eye(len(idx_f)).expand(4, -1, -1)
+            assert torch.allclose(Rbar[:, idx_f][:, :, idx_f], eye_f, atol=1e-6), name
+
+        H = stack.config.num_attention_heads
+        G = getattr(stack.config, "num_key_value_heads", H)
+        if hasattr(at, "k_proj"):
+            G = at.k_proj.weight.shape[0] // hd
+        b_kq = {"k": rand_split_basis(G, hd, rmask, seed=1), "q": rand_split_basis(H, hd, rmask, seed=2)}
+        b_ov = rand_split_basis(H, hd, torch.zeros(hd, dtype=torch.bool), seed=3) if use_ov_basis else None
+
+        # Verify side_hook_target captures the exact same pre-RoPE q/k as attend
+        captured = {}
+        hooks = []
+        for side in ("k", "q"):
+            mod, ex = kq_neurons.side_hook_target(at, side, hd)
+            hooks.append(mod.register_forward_hook(lambda m, a, out, s=side, ex=ex: captured.__setitem__(s, ex(out).detach().float())))
+        pos_ids = torch.arange(T)[None].expand(B, T)
+        with torch.no_grad():
+            if lt and "layer_type" in __import__("inspect").signature(rot_mod.forward).parameters:
+                pe = rot_mod(x, pos_ids, lt[layer_idx])
+            else:
+                pe = rot_mod(x, pos_ids)
+            kw = {"shared_kv_states": {}} if "shared_kv_states" in __import__("inspect").signature(at.forward).parameters else {}
+            at(x, position_embeddings=pe, attention_mask=None, **kw)
+        for hk in hooks:
+            hk.remove()
+
+        s = kq_neurons.attend(at, x, b_kq, need_ov=True, ov_basis=b_ov, cos=cos, sin=sin)
+        assert torch.allclose(captured["q"], s.q, atol=1e-5), name
+        assert torch.allclose(captured["k"], s.k, atol=1e-5), name
+
+        # Verify exact RoPE logit decomposition and pair_row / pair_col identities
+        h0, g0, t_q, s_k = 2, 2 // s.rep, T - 1, T - 3
+        row_m = kq_neurons.pair_row(s, torch.tensor([h0]), torch.tensor([0]), torch.tensor([t_q]), torch.tensor([s_k]))[0]
+        col_m = kq_neurons.pair_col(s, torch.tensor([h0]), torch.tensor([g0]), torch.tensor([0]), torch.tensor([t_q]), torch.tensor([s_k]))[0]
+        assert torch.allclose(row_m[0], col_m[0], atol=1e-5), name
+        if 0 < n_rot < hd:
+            # Rotary Q unit (0) has zero coupling to free K units (n_rot..hd-1) and vice versa
+            assert torch.allclose(row_m[n_rot:], torch.zeros(hd - n_rot), atol=1e-6), name
+            row_free = kq_neurons.pair_row(s, torch.tensor([h0]), torch.tensor([n_rot]), torch.tensor([t_q]), torch.tensor([s_k]))[0]
+            assert torch.allclose(row_free[:n_rot], torch.zeros(n_rot), atol=1e-6), name
+            # Free-block M is strictly lag-independent!
+            row_free_other = kq_neurons.pair_row(s, torch.tensor([h0]), torch.tensor([n_rot]), torch.tensor([t_q]), torch.tensor([1]))[0]
+            assert torch.allclose(row_free, row_free_other, atol=1e-6), name
+
+        # Autograd JVP check of q_feeds, k_feeds, and ov_drivers against exact RoPE softmax!
+        mask = kq_neurons._causal_mask(T, x.device)
+        win = getattr(at, "sliding_window", None)
+        if win is not None:
+            ar = torch.arange(T)
+            mask = mask & (ar[None] > ar[:, None] - win)
+
+        q_rot_h = s.q_rot[0, :, h0]  # [T, hd]
+        k_rot_g = s.k_rot[0, :, g0]  # [T, hd]
+        base_logits = (q_rot_h @ k_rot_g.T) * s.scale
+
+        def ov_from_logits(lg):
+            p_h = lg.masked_fill(~mask, -torch.inf).softmax(-1)
+            v_src = s.v[0, :, h0 if s.v_per_head else g0]
+            out_h = p_h @ v_src
+            return out_h if s.sg is None else out_h * s.sg[0, :, h0]
+
+        # Test both a rotary channel (0) and a free channel (hd - 1)
+        for c in (0, hd - 1):
+            qf = kq_neurons.q_feeds(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([h0]), torch.tensor([c]))[0]
+            kap_t = kq_neurons.kap_at(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([h0]), torch.tensor([c]))[0]
+            dl = torch.zeros_like(base_logits)
+            dl[t_q] = s.Q[0, t_q, h0, c] * kap_t
+            _, jvp_q = torch.autograd.functional.jvp(ov_from_logits, (base_logits,), (dl,))
+            assert torch.allclose(qf, jvp_q[t_q], atol=1e-4, rtol=1e-4), (name, "q_feeds", c, (qf - jvp_q[t_q]).abs().max().item())
+
+            t_k = T - 4
+            kf = kq_neurons.k_feeds(s, torch.tensor([0]), torch.tensor([t_k]), torch.tensor([g0]), torch.tensor([c]))[0, h0 % s.rep]
+            lam_all = kq_neurons.lam_at(s, torch.tensor([0]), torch.tensor([t_k]), torch.tensor([g0]), torch.tensor([c]))[0, h0 % s.rep]
+            # Verify lam_for_query at query t_q agrees with lam_at at key t_k!
+            lam_q_all_s = kq_neurons.lam_for_query(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([h0]), torch.tensor([c]))[0]
+            assert torch.allclose(lam_q_all_s[t_k], lam_all[t_q], atol=1e-5), (name, "lam_for_query", c)
+            dl_k = torch.zeros_like(base_logits)
+            dl_k[:, t_k] = lam_all * (s.K_raw[0, t_k, g0, c] - s.Kbar[0, :, g0, c])
+            _, jvp_k = torch.autograd.functional.jvp(ov_from_logits, (base_logits,), (dl_k,))
+            assert torch.allclose(kf, jvp_k.sum(0), atol=1e-4, rtol=1e-4), (name, "k_feeds", c, (kf - jvp_k.sum(0)).abs().max().item())
+
+        # ov_drivers: qp.sum() + q_mean matches exact total RoPE logit JVP; kp.sum() matches centered-key RoPE logit JVP!
+        ch = 3
+        qp, kp, q_mean = kq_neurons.ov_drivers(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([h0]), torch.tensor([ch]))
+        dl_tot = torch.zeros_like(base_logits)
+        dl_tot[t_q] = base_logits[t_q]
+        _, jvp_tot = torch.autograd.functional.jvp(ov_from_logits, (base_logits,), (dl_tot,))
+        assert torch.allclose(qp.sum() + q_mean, jvp_tot[t_q, ch], atol=1e-4, rtol=1e-4), (name, "ov_drivers Q+mean")
+
+        k_c_rot = L._rope(s.k[0, :, g0] - b_kq["k"]["mu"][g0], cos, sin)
+        dl_kc = torch.zeros_like(base_logits)
+        dl_kc[t_q] = (q_rot_h[t_q] @ k_c_rot.T) * s.scale
+        _, jvp_kc = torch.autograd.functional.jvp(ov_from_logits, (base_logits,), (dl_kc,))
+        assert torch.allclose(kp.sum(), jvp_kc[t_q, ch], atol=1e-4, rtol=1e-4), (name, "ov_drivers K")

@@ -201,7 +201,7 @@ for i in "${!specs[@]}"; do
     fi
     if [ "${APPEND-}" = kq ]; then  # K and Q neurons (and synthetic OV when ungated) into a released catalog
         { [ "$released" = released ] && { [ "$kq" = 1 ] || [ "$ungated_attn" = 1 ]; }; } ||
-            { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with no-RoPE or ungated softmax attention"; continue; }
+            { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with softmax attention"; continue; }
         basis_sides=()
         [ "$kq" = 1 ] && basis_sides+=(k q)
         [ "$ungated_attn" = 1 ] && basis_sides+=(ov)

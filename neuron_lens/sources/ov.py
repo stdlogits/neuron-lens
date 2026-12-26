@@ -130,8 +130,9 @@ class OVSources(HeadSources):
             self.bases[m] = kq_neurons.basis(MODEL, m, self.dev)
         lay = self.flow.layers[m]
         ov_b = self.flow.ov_bases.get(m)
-        return kq_neurons.attend(attention(lay), layers._normed(_input_norm(lay), cap["y", m][bs])[0],
-                                 self.bases[m], ov_basis=ov_b)
+        xn = layers._normed(_input_norm(lay), cap["y", m][bs])[0]
+        cos, sin = kq_neurons.rope_tables(self.stack, m, xn)
+        return kq_neurons.attend(attention(lay), xn, self.bases[m], ov_basis=ov_b, cos=cos, sin=sin)
 
     def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
         """Layer ``m``'s firings ``at`` (documents ``fb[at]``, among the batch's ``bs``) as ``run`` reads them: a document at
@@ -183,10 +184,10 @@ class OVSources(HeadSources):
             return
         hd = prep.o.shape[-1]
         h, ch = a // hd, a % hd
-        qp, kp = kq_neurons.ov_drivers(prep, bi, t, h, ch)  # [F, hd], [F, 2, hd]
+        qp, kp, q_mean = kq_neurons.ov_drivers(prep, bi, t, h, ch)  # [F, hd], [F, 2, hd], [F]
         sgn = torch.where(prep.o[bi, t, h, ch] < 0, -1.0, 1.0)[:, None]  # toward the firing (σ > 0)
         qs, ks = qp * sgn, kp.flatten(1) * sgn
-        mean = (kp.sum((1, 2)) - qp.sum(1)) * sgn[:, 0]  # the K parts sum to the whole, the Q parts to it less the mean query's
+        mean = q_mean * sgn[:, 0]  # the mean query's first-order part (no Q neuron carries ν)
         dq = (qs.clamp_min(0).sum(1) + mean.clamp_min(0)).clamp_min(1e-30)
         dk = ks.clamp_min(0).sum(1).clamp_min(1e-30)
         units = torch.arange(hd, device=dev)

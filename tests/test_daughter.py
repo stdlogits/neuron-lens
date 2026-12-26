@@ -236,7 +236,7 @@ def test_copy_r_lens_matches_brute_force():
 
 def test_synthetic_kq_ov_exact_and_autograd():
     """Shifted half-key K/Q bases + synthetic OV basis:
-    1. Block-diagonal ``fit_heads(..., split_at=D//2)`` keeps exact ``W @ A = I``, block-diagonal ``M``, and exact
+    1. Block-diagonal ``fit_heads(..., split_mask=...)`` keeps exact ``W @ A = I``, block-diagonal ``M``, and exact
        bilinear logit split at every ``(t, s)`` including ``s = 0``;
     2. Synthetic OV basis reconstructs ``o_proj`` output exactly (``W_O mu + (W_O A) o_ov == W_O o``);
     3. ``q_feeds``, ``k_feeds`` (both shifted ``prev`` and unshifted ``cur`` channels), and ``ov_drivers`` match
@@ -324,7 +324,8 @@ def test_synthetic_kq_ov_exact_and_autograd():
 
     # Check ov_drivers: sum over Q + mean-query equals sum over K, and matches autograd wrt full bilinear logits!
     ch = 3
-    qp, kp = kq_neurons.ov_drivers(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([0]), torch.tensor([ch]))
+    qp, kp, q_mean = kq_neurons.ov_drivers(s, torch.tensor([0]), torch.tensor([t_q]), torch.tensor([0]), torch.tensor([ch]))
+    assert torch.allclose(qp.sum() + q_mean, kp.sum(), atol=1e-5)
     dl_full = torch.zeros_like(base_l)
     dl_full[t_q, :t_q + 1] = bilin[0, 0, t_q, :t_q + 1]
     _, jvp_full = torch.autograd.functional.jvp(o_ov_from_logits, (base_l.detach(),), (dl_full,))

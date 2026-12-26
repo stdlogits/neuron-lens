@@ -483,15 +483,13 @@ class KQMatcher:
                                  "partner_share": torch.full(val.shape, float("nan"), device=self.dev),
                                  "share": torch.full(val.shape, float("nan"), device=self.dev),
                                  "self": torch.full(val.shape, float("nan"), device=self.dev)}
-        self.M = {l: kq_neurons.pairs(MODEL, l, dev)[0].float() for l in layers}  # [H, i, j]
 
     def match_state(self, l: int, prep: kq_neurons.State, lens: torch.Tensor, bi: torch.Tensor, t: torch.Tensor,
                     j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int) -> None:
         """Process all K and Q firings of layer ``l`` in this batch from ``prep`` (``kq_neurons.attend``)."""
-        p, K, Q, lam, kap, Kbar = prep.p, prep.K, prep.Q, prep.lam, prep.kap, prep.Kbar
+        p, K, Q, Kbar = prep.p, prep.K, prep.Q, prep.Kbar
         B, n, G, hd = K.shape
         H, rep = Q.shape[2], prep.rep
-        M = self.M[l]
         ar = torch.arange(n, device=K.device)
         share_of = lambda x, den: torch.where(den > 0, x / den, float("nan"))  # noqa: E731
         is_q = j >= off_q
@@ -506,10 +504,10 @@ class KQMatcher:
             r_s = (j_s // nw) * f + unit
             h, c = unit // hd, unit % hd
             if site == "q":
-                steps = torch.arange(1, n + 1, device=K.device)[None, :, None, None]
-                kapbar = kap.cumsum(1) / steps
                 g = h // rep
-                terms = p[bi_s, h, t_s] * Q[bi_s, t_s, h, c][:, None] * (kap[bi_s, :, h, c] - kapbar[bi_s, t_s, h, c][:, None])
+                kap_t = kq_neurons.kap_at(prep, bi_s, t_s, h, c)  # [F, n]
+                kapbar_t = (kap_t * (ar[None] <= t_s[:, None])).sum(1) / (t_s + 1).float()
+                terms = p[bi_s, h, t_s] * Q[bi_s, t_s, h, c][:, None] * (kap_t - kapbar_t[:, None])
                 terms = terms.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0)
                 den = terms.clamp_min(0).sum(1)
                 own = terms.gather(1, t_s[:, None])[:, 0]
@@ -519,10 +517,12 @@ class KQMatcher:
                 mpos = torch.where(ok, torch.where(is_prev, (s - 1).clamp_min(-1), s), -1)
                 mhead = torch.full_like(s, -1)
                 share = torch.where(ok, share_of(best, den), float("nan"))
-                parts = Q[bi_s, t_s, h, c][:, None] * M[h, c] * (K[bi_s, s, g] - Kbar[bi_s, t_s, g])
+                s_c = s.clamp_min(0)
+                M_row = kq_neurons.pair_row(prep, h, c, t_s, s_c)  # [F, hd]
+                parts = Q[bi_s, t_s, h, c][:, None] * M_row * (K[bi_s, s_c, g] - Kbar[bi_s, t_s, g])
                 pv, pj = parts.max(1)
                 partner = torch.where(ok, g * hd + pj, -1)
-                pk_val = K[bi_s, s, g, pj]
+                pk_val = K[bi_s, s_c, g, pj]
                 partner_pole = torch.where(ok, torch.where(pk_val >= 0, 1, -1), 0)
                 partner_share = share_of(pv, parts.sum(1).where(ok, torch.zeros_like(pv)))
             else:
@@ -533,28 +533,34 @@ class KQMatcher:
                 slot_valid = slot < lens[bi_s]
                 slot_c = slot.clamp_max(n - 1)
                 Pk = p[b2, hs, :, slot_c[:, None]]
-                Lc = lam[b2, :, hs, c[:, None]]
+                Lc = kq_neurons.lam_at(prep, bi_s, slot_c, g, c)  # [F, rep, n]
                 Kdiff = prep.K_raw[bi_s, t_s, g, c][:, None] - Kbar[bi_s, :, g, c]
                 later = (ar <= t_s[:, None]) | (ar >= lens[bi_s][:, None]) | (~slot_valid[:, None])
                 terms = (Pk * Lc * Kdiff[:, None]).masked_fill(later[:, None], -torch.inf)
                 best, at_ = terms.flatten(1).max(1)
                 hi_, tq = at_ // n, at_ % n
                 hq = hs.gather(1, hi_[:, None])[:, 0]
-                full = p[bi_s, hq, tq] * lam[bi_s, tq, hq, c][:, None] * (K[bi_s, :, g, c] - Kbar[bi_s, tq, g, c][:, None])
-                full = full.masked_fill((ar[None] > tq[:, None]) | (ar[None] == 0), 0.0)
+                tq_c = tq.clamp_min(0)
+                lam_full = kq_neurons.lam_for_query(prep, bi_s, tq_c, hq, c)  # [F, n]
+                full = p[bi_s, hq, tq_c] * lam_full * (K[bi_s, :, g, c] - Kbar[bi_s, tq_c, g, c][:, None])
+                full = full.masked_fill((ar[None] > tq_c[:, None]) | (ar[None] == 0), 0.0)
                 ok = best > 0
                 share = torch.where(ok, share_of(best, full.clamp_min(0).sum(1)), float("nan"))
                 mpos, mhead = torch.where(ok, tq, -1), torch.where(ok, hq, -1)
-                parts = M[hq, :, c] * Q[bi_s, tq, hq] * Kdiff.gather(1, tq[:, None])
+                M_col = kq_neurons.pair_col(prep, hq, g, c, tq_c, slot_c)  # [F, hd]
+                parts = M_col * Q[bi_s, tq_c, hq] * Kdiff.gather(1, tq_c[:, None])
                 pv, pi = parts.max(1)
                 partner = torch.where(ok, hq * hd + pi, -1)
-                pq_val = Q[bi_s, tq, hq, pi]
+                pq_val = Q[bi_s, tq_c, hq, pi]
                 partner_pole = torch.where(ok, torch.where(pq_val >= 0, 1, -1), 0)
-                partner_share = torch.where(ok, share_of(pv, (lam[bi_s, tq, hq, c] * Kdiff.gather(1, tq[:, None])[:, 0])), float("nan"))
-                pq_ = p[b2, hs, t_s[:, None], t_s[:, None]] * lam[b2, t_s[:, None], hs, c[:, None]] * Kdiff.gather(1, t_s[:, None])
+                lam_match = Lc.gather(1, hi_[:, None, None].expand(-1, 1, n))[:, 0].gather(1, tq_c[:, None])[:, 0]
+                partner_share = torch.where(ok, share_of(pv, lam_match * Kdiff.gather(1, tq_c[:, None])[:, 0]), float("nan"))
+                Lc_self = Lc.gather(2, t_s[:, None, None].expand(-1, rep, 1))[:, :, 0]
+                pq_ = p[b2, hs, t_s[:, None], t_s[:, None]] * Lc_self * Kdiff.gather(1, t_s[:, None])
                 own, oi = pq_.max(1)
                 ho = hs.gather(1, oi[:, None])[:, 0]
-                fo = p[bi_s, ho, t_s] * lam[bi_s, t_s, ho, c][:, None] * (K[bi_s, :, g, c] - Kbar[bi_s, t_s, g, c][:, None])
+                lam_own = kq_neurons.lam_for_query(prep, bi_s, t_s, ho, c)  # [F, n]
+                fo = p[bi_s, ho, t_s] * lam_own * (K[bi_s, :, g, c] - Kbar[bi_s, t_s, g, c][:, None])
                 den = fo.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0).clamp_min(0).sum(1)
                 own = torch.where(is_prev, torch.zeros_like(own), own)
             o = self.out[site, l]

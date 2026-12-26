@@ -20,7 +20,7 @@ import json
 
 import torch
 
-from neuron_lens import arch, corpus, kq_neurons
+from neuron_lens import anatomy, arch, corpus, kq_neurons
 from neuron_lens.catalog import MODEL, documents
 from neuron_lens.paths import SUMMARY
 from neuron_lens.rules import attention
@@ -31,11 +31,14 @@ def capture(docs, device, batch_docs=32):
     lm, stack = arch.load_model(MODEL, device, eager=False)
     got = {(s, l): [] for s in "kq" for l in layers}
     hooks = []
+    geo = arch.layout(MODEL)
     for l in layers:
         at = attention(stack.layers[l])
-        for side, norm in (("k", getattr(at, "k_norm", None) or at.k_proj), ("q", getattr(at, "q_norm", None) or at.q_proj)):
-            hooks.append(norm.register_forward_hook(
-                lambda m, x, y, l=l, side=side, hd=at.head_dim: got[side, l].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:].float())))
+        hd = geo[l].head_dim
+        for side in ("k", "q"):
+            mod, extract = kq_neurons.side_hook_target(at, side, hd)
+            hooks.append(mod.register_forward_hook(
+                lambda m, x, y, l=l, side=side, ex=extract: got[side, l].append(ex(y)[:, 1:].float())))
     for a in range(0, len(docs), batch_docs):
         batch = docs[a:a + batch_docs]
         ids, mask = corpus.batch(batch)
@@ -73,9 +76,11 @@ def main() -> None:
     args = ap.parse_args()
     docs = documents()[args.offset::args.stride]
     got = capture(docs, args.device)
-    scale = arch.text_config(MODEL).head_dim ** -0.5
+    _, skel = anatomy.skeleton(MODEL)
+    geo = arch.layout(MODEL)
     out = {"documents": len(docs), "layers": {}}
     for l in kq_neurons.layers(MODEL):
+        scale = float(getattr(attention(skel.layers[l]), "scaling", geo[l].head_dim ** -0.5))
         b = kq_neurons.basis(MODEL, l)
         bk, bq = b["k"], b["q"]
         K, Q = got["k", l], got["q", l]

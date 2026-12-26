@@ -27,7 +27,8 @@ from scipy.optimize import linear_sum_assignment
 
 from neuron_lens import arch, kq_neurons
 from neuron_lens.catalog import MODEL
-from neuron_lens.paths import SUMMARY
+from neuron_lens.heads import rope_mean
+from neuron_lens.paths import DATA, SUMMARY
 
 
 def stats(M: np.ndarray) -> dict:
@@ -45,11 +46,22 @@ def main() -> None:
     ap.add_argument("--draws", type=int, default=8)
     args = ap.parse_args()
     rng = np.random.default_rng(0)
+    acts_p = DATA / "acts" / f"{arch.stem(MODEL)}.pt"
+    st_off = extra_inv = None
+    if acts_p.exists():
+        saved = torch.load(acts_p, weights_only=False, map_location="cpu", mmap=True)
+        st_off = saved["state"]["total"].get("offset")
+        extra_inv = saved["state"]["extra"].get("inv_freq")
     out = {}
     for layer in kq_neurons.layers(MODEL):
         geo = arch.layout(MODEL)[layer]
         hd, rep = geo.head_dim, geo.q_heads // geo.kv_heads
-        M, beta = (x.double().numpy() for x in kq_neurons.pairs(MODEL, layer))
+        inv = arch.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
+        Rbar = None
+        if inv is not None and st_off is not None:
+            off = st_off[layer, :geo.q_heads].float()
+            Rbar = rope_mean(off / off.sum(-1, keepdim=True), inv, hd)
+        M, beta = (x.double().numpy() for x in kq_neurons.pairs(MODEL, layer, Rbar=Rbar))
         b = kq_neurons.basis(MODEL, layer)
         live_k, live_q = b["k"]["live"].view(-1, hd).numpy(), b["q"]["live"].view(-1, hd).numpy()
         rows = []

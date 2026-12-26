@@ -511,13 +511,23 @@ def kq_reads(layers: list[int], dev) -> None:
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev, with_null=False)
     J_out, K_out = _lens("R_out", R_FIT), _lens("S_out", S_FIT)
+    st_off = extra_inv = None
+    if ACTS.exists():
+        saved = torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True)
+        st_off = saved["state"]["total"].get("offset")
+        extra_inv = saved["state"]["extra"].get("inv_freq")
     signs = (1, -1)
     for layer in layers:
         r = kq_neurons.read_rows(MODEL, layer, dev)
         s2 = metric.s2(MODEL, "in", layer, dev)
         geo = arch.layout(MODEL)[layer]
         hd, rep = geo.head_dim, geo.q_heads // geo.kv_heads
-        M, beta = kq_neurons.pairs(MODEL, layer)  # [H, i, j], [H, j]
+        inv = arch.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
+        Rbar = None
+        if inv is not None and st_off is not None:
+            off = st_off[layer, :geo.q_heads].float()
+            Rbar = rope_mean(off / off.sum(-1, keepdim=True), inv, hd)
+        M, beta = kq_neurons.pairs(MODEL, layer, Rbar=Rbar)  # [H, i, j], [H, j]
         live = {x: kq_neurons.basis(MODEL, layer)[x]["live"] for x in "kq"}
         # M as one block matrix, Q neurons by K neurons, zero where a query head doesn't read a key-value head
         big = torch.zeros(geo.q_heads * hd, geo.kv_heads * hd)
@@ -549,8 +559,9 @@ def kq_reads(layers: list[int], dev) -> None:
                 cols[k] = pa.array(torch.cat([bside[k], bside[k]]).numpy())
             sk = bside["skew"]
             cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
-            if "shifted" in bside:
-                cols["shifted"] = pa.array(torch.cat([bside["shifted"], bside["shifted"]]).numpy())
+            for flag in ("shifted", "rotary"):
+                if flag in bside:
+                    cols[flag] = pa.array(torch.cat([bside[flag], bside[flag]]).numpy())
             other = "q" if side == "k" else "k"
             kq_pair_lists(cols, big.T if side == "k" else big, live[side].cpu(), live[other].cpu(),
                           torch.arange(big.shape[0] if side == "k" else big.shape[1]), other)

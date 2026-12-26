@@ -327,15 +327,16 @@ def main() -> None:
             drivers(l, pole_drivers(act.unflatten(0, (D, -1))), "qk")
         return hook
 
-    def kq_hook(l: int, side: str, hd: int):
+    def kq_hook(l: int, side: str, hd: int, extract):
         b = kq_neurons.basis(MODEL, l, dev)[side]
         Wt = b["W"].mT.contiguous()  # [H, hd, hd]
         bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)
         nh = Wt.shape[0]
 
         def hook(m, x, out):
-            N, T = out.shape[:2]
-            yf = out.reshape(N * T, nh, hd).float().transpose(0, 1)
+            z = extract(out)
+            N, T = z.shape[:2]
+            yf = z.reshape(N * T, nh, hd).float().transpose(0, 1)
             a = torch.bmm(yf, Wt).transpose(0, 1).reshape(N, T, nh * hd) + bias
             drivers(l, pole_drivers(a.unflatten(0, (D, -1))), side)
         return hook
@@ -374,8 +375,10 @@ def main() -> None:
                 attention(m).register_forward_hook(attention_hook(l))
             if l in kl:
                 at = attention(m)
-                (getattr(at, "k_norm", None) or at.k_proj).register_forward_hook(kq_hook(l, "k", at.head_dim))
-                (getattr(at, "q_norm", None) or at.q_proj).register_forward_hook(kq_hook(l, "q", at.head_dim))
+                hd_l = geo[l].head_dim
+                for side in ("k", "q"):
+                    mod, extract = kq_neurons.side_hook_target(at, side, hd_l)
+                    mod.register_forward_hook(kq_hook(l, side, hd_l, extract))
         max_layer = max([*layers, *al, *ql, *kl, *xl], default=L - 1)
 
         class _Stop(Exception):

@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, corpus, kq_neurons, layers, qk_neurons
+from neuron_lens import anatomy, arch, corpus, kq_neurons, layers, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -204,7 +204,7 @@ class KQSources(OVSources):
         self.nw = {s: kq_neurons.width(MODEL, s) for s in "kq"}
         self.off = {"k": 0, "q": 2 * self.nw["k"]}
         per = 2 * (self.nw["k"] + self.nw["q"])
-        self.read, self.const = {}, {}
+        self.read, self.const, self.const_pre = {}, {}, {}
         plans = []
         for l in layers:  # every top firing of each side, with its rank (the first N_CONTEXTS are split into sources)
             for s in "kq":
@@ -242,14 +242,50 @@ class KQSources(OVSources):
             r, b = kq_neurons.read_rows(MODEL, m, self.dev), self.bases[m]
             self.read[m] = r
             self.const[m] = {s: -torch.einsum("gcd,gd->gc", b[s]["W"], b[s]["mu"]).flatten() for s in "kq"}  # −w · mean
+            lay = self.flow.layers[m]
+            at = attention(lay)
+            ln = _input_norm(lay)
+            beta = None if ln is None or getattr(ln, "bias", None) is None else ln.bias.float()
+            fused = getattr(at, "query_key_value", None)
+            geo = arch.layout(MODEL)[m]
+            hd = geo.head_dim
+            pre_c = {}
+            for s, nh in (("k", geo.kv_heads), ("q", geo.q_heads)):
+                if fused is not None:
+                    slot = 0 if s == "q" else 1
+                    W_raw = fused.weight.float().view(nh, 3, hd, -1)[:, slot]
+                    pb = None if fused.bias is None else fused.bias.float().view(nh, 3, hd)[:, slot]
+                else:
+                    proj = getattr(at, f"{s}_proj")
+                    W_raw = proj.weight.float()
+                    pb = None if proj.bias is None else proj.bias.float()
+                    if s == "q" and W_raw.shape[0] == 2 * nh * hd:
+                        W_raw = W_raw.view(nh, 2 * hd, -1)[:, :hd]
+                        pb = None if pb is None else pb.view(nh, 2 * hd)[:, :hd]
+                    else:
+                        W_raw = W_raw.view(nh, hd, -1)
+                        pb = None if pb is None else pb.view(nh, hd)
+                c_vec = torch.zeros(nh, hd, device=self.dev)
+                if beta is not None:
+                    c_vec = c_vec + torch.einsum("hdx,x->hd", W_raw, beta)
+                if pb is not None:
+                    c_vec = c_vec + pb
+                norm = getattr(at, f"{s}_norm", None)
+                if norm is not None:
+                    g_s = norm_weight(norm).float()
+                    c_vec = c_vec * (g_s.view(nh, hd) if g_s.numel() == nh * hd else g_s)
+                pre_c[s] = torch.einsum("hcd,hd->hc", b[s]["W"], c_vec).flatten()
+            self.const_pre[m] = pre_c
         q, n = self.unit(j)
         hd = prep.K.shape[-1]
         hk, hq, c = torch.where(q, 0, n // hd), torch.where(q, n // hd, 0), n % hd
-        r = torch.where(q[:, None], self.read[m]["q"][torch.where(q, n, 0)], self.read[m]["k"][torch.where(q, 0, n)])
-        own = torch.where(q, self.const[m]["q"][torch.where(q, n, 0)], self.const[m]["k"][torch.where(q, 0, n)])
+        iq, ik = torch.where(q, n, 0), torch.where(q, 0, n)
+        r = torch.where(q[:, None], self.read[m]["q"][iq], self.read[m]["k"][ik])
         pre = torch.where(q, prep.Q[bi, t, hq, c], prep.K_raw[bi, t, hk, c])
         side_rms = lambda x, h: 1.0 if x is None else (x[bi, t, h, 0] if x.dim() == 4 else x[bi, t, 0])  # noqa: E731
         rms = torch.where(q, side_rms(prep.rq, hq), side_rms(prep.rk, hk))
+        own = torch.where(q, self.const[m]["q"][iq], self.const[m]["k"][ik]) + rms * torch.where(
+            q, self.const_pre[m]["q"][iq], self.const_pre[m]["k"][ik])
         sg = torch.where(pre < 0, -1.0, 1.0)
         return r, inv[bi, t, 0] * rms * sg, own * sg, pre.abs()
 
@@ -359,8 +395,10 @@ class KQSources(OVSources):
                 lay = self.flow.layers[m]
                 with fp32_layer(self.stack, m, mixer_parts(lay)):
                     y_b = cap["y", m][bs]
-                    prep = kq_neurons.attend(attention(lay), layers._normed(_input_norm(lay), y_b)[0],
-                                             self.bases[m], need_ov=has_split, ov_basis=self.flow.ov_bases.get(m))
+                    xn = layers._normed(_input_norm(lay), y_b)[0]
+                    cos, sin = kq_neurons.rope_tables(self.stack, m, xn)
+                    prep = kq_neurons.attend(attention(lay), xn, self.bases[m], need_ov=has_split,
+                                             ov_basis=self.flow.ov_bases.get(m), cos=cos, sin=sin)
                     if matcher is not None:
                         bi_all = torch.searchsorted(bs, fb[at_m])
                         matcher.match_state(m, prep, lens[bs], bi_all, ft[at_m], fr[at_m] % per, fk[at_m],

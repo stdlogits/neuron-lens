@@ -714,24 +714,25 @@ class Collector:
         return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_pre_hook(run, with_kwargs=True)
 
     def kq_hook(self, l: int, layer):
-        """The K or Q neurons' activations from the key or query norm's output, each side in its own basis
+        """The K or Q neurons' activations from the key or query norm's output (pre-RoPE), each side in its own basis
         (``kq_neurons.basis``), a layer narrower than the grid padded with zeros (no gate)."""
         at = attention(layer)
         b = kq_neurons.basis(MODEL, l, self.dev)[self.site]
         Wt = b["W"].mT.contiguous()  # [H, hd, hd]
         bias = (-torch.einsum("hcd,hd->hc", b["W"], b["mu"])).reshape(1, 1, -1)  # [1, 1, H*hd]
-        nh, hd = Wt.shape[0], at.head_dim
+        nh, hd = Wt.shape[0], self.geo[l].head_dim
         pad = self.f - kq_neurons.width(MODEL, self.site, l)
+        mod, extract = kq_neurons.side_hook_target(at, self.site, hd)
 
         def run(m, x, out):
             if self.mode not in ("main", "first"):
                 return
-            B, T = out.shape[:2]
-            yf = out.reshape(B * T, nh, hd).float().transpose(0, 1)  # [H, B*T, hd]
+            z = extract(out)
+            B, T = z.shape[:2]
+            yf = z.reshape(B * T, nh, hd).float().transpose(0, 1)  # [H, B*T, hd]
             a = torch.bmm(yf, Wt).transpose(0, 1).reshape(B, T, nh * hd) + bias
             a = torch.nn.functional.pad(a, (0, pad)) if pad else a
             self.neuron(l, a)
-        mod = (getattr(at, "k_norm", None) or at.k_proj) if self.site == "k" else (getattr(at, "q_norm", None) or at.q_proj)
         return mod.register_forward_hook(run)
 
     def mixer_hooks(self, l: int, layer, p) -> list:

@@ -26,8 +26,9 @@ def pack_heads(heads: list[dict]) -> dict[str, torch.Tensor]:
         "kurtosis": cat("kurtosis").float().contiguous(),
         "skew": cat("skew").float().contiguous(),
     }
-    if heads and "shifted" in heads[0]:
-        entry["shifted"] = cat("shifted").bool().contiguous()
+    for flag in ("shifted", "rotary"):
+        if heads and flag in heads[0]:
+            entry[flag] = cat(flag).bool().contiguous()
     return entry
 
 
