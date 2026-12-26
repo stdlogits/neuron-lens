@@ -33,12 +33,13 @@ the tests' reference):
   sigmoid gate (a router for one expert); so do per-head/score norms: q/k norms, a value norm,
   DeltaNet's L2 norms and DeltaNet's per-head output norm.
 - **the scores' input norm:** the LN rule holds a norm's scale so that what reads it linearly decomposes the
-  forward pass (``f(x) = A x``); un-normed mixing controls that keep their true derivative — softmax attention's
-  queries and keys without q/k norms (GPT-NeoX), and DeltaNet's ``a_proj``/``b_proj`` (decay and write strength) —
-  would otherwise answer to a radial rescaling the model ignores, which in Pythia-1.4B compounded 400× through the
-  stack. So those controls read the input norm's true derivative, ``a (I − x̂x̂ᵀ/d)``, while the values and feature
-  paths keep the LN rule (``Attention.rx``, ``DeltaNet.rx``). With q/k norms (Qwen3, Gemma 4, Qwen3.5) the scores
-  are already scale-free, their norms' true derivative removes the same radial part, and nothing changes there.
+  forward pass (``f(x) = A x``); un-normed mixing and routing controls that keep their true derivative — softmax
+  attention's queries and keys without q/k norms (GPT-NeoX), DeltaNet's ``a_proj``/``b_proj`` (decay and write
+  strength), and a sparse MLP's router and shared-expert gate — would otherwise answer to a radial rescaling the model
+  ignores, which in Pythia-1.4B compounded 400× through the stack. So those controls read their input norm's true
+  derivative, ``a (I − x̂x̂ᵀ/d)``, while the values and feature paths keep the LN rule (``Attention.rx``,
+  ``DeltaNet.rx``, ``MoE.rx``). With q/k norms (Qwen3, Gemma 4, Qwen3.5) the scores are already scale-free, their
+  norms' true derivative removes the same radial part, and nothing changes there.
 
 Mixers:
 
@@ -231,6 +232,9 @@ class MoE(NamedTuple):
     so: torch.Tensor | None  # [N, d]: the shared expert's output before its gate
     p_all: torch.Tensor | None  # [N, E]: the router's softmax over every expert, where the chosen ones' weights are its
     # values, not renormalised over the top k (OLMoE); None where they are
+    rx: torch.Tensor | None = None  # [N, d]: the MLP input norm's (centred) input (the scores' norm for router & shared gate)
+    ru: torch.Tensor | None = None  # [N, E]: w_r (a x̂ r), the radial part subtracted from w_r x_n
+    su: torch.Tensor | None = None  # [N, 1]: w_s (a x̂ r), the radial part subtracted from w_s x_n (shared gate)
 
 
 class DenseMLP(NamedTuple):
@@ -772,6 +776,18 @@ def _moe(mlp, x, S: int):
     return out.to(dt), m
 
 
+def _moe_scores_norm(m: MoE, norm, h: torch.Tensor, r: torch.Tensor, S: int) -> MoE:
+    """The scores' input norm for a sparse MLP's un-normed router and shared-expert gate: as ``_scores_norm``,
+    their tangents lose ``W u (x · dx / d)`` with ``u = a x r²``."""
+    w = norm_weight(norm)
+    x = h[S:].float()
+    if is_centred(norm):
+        x = x - x.mean(-1, keepdim=True)
+    u = (1 if w is None else w.float()) * x * r[S:].float().pow(3)
+    su = None if m.ws is None else F.linear(u, m.ws.float())
+    return m._replace(rx=x, ru=F.linear(u, m.w_r.float()), su=su)
+
+
 def _dense(mlp, x, S: int, exact: bool):
     """A dense MLP's output ``[T, d]`` (in fp32) and map, its factors at rows ``S:``. Gated: the identity and
     half rules' (``β·φ(g)·up``, ``β·act(g)``), or the true derivative's (``act'(g)·up``, ``act(g)``);
@@ -905,6 +921,8 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
             if exact:
                 raise ValueError("true derivatives are not written out for sparse MLPs")
             z, mlp = _moe(layer.mlp, x2.to(dt), S)
+            if n2 is not None:
+                mlp = _moe_scores_norm(mlp, n2, h_mid, r2, S)
         else:
             z, mlp = _dense(layer.mlp, x2, S, exact)
         z_in = z
@@ -1475,10 +1493,15 @@ def _combine(m: MoE, y: torch.Tensor) -> torch.Tensor:
 
 
 def _moe_jvp(m: MoE, xn: torch.Tensor) -> torch.Tensor:
+    c = None
+    if m.rx is not None:
+        xn, c = xn[..., :-1], xn[..., -1:].float()  # [b, N, 1]
     b, N, d = xn.shape
     out = _experts_fwd(m, xn)
     # the router's softmax: over the chosen experts, or (p_all) over all of them, at the chosen ones
     dl = F.linear(xn, m.w_r).float()  # [b, N, E]
+    if c is not None:
+        dl = dl - c * m.ru
     ds = dl.gather(-1, m.idx.expand(b, -1, -1))  # [b, N, k]
     mean = (m.slot_w * ds if m.p_all is None else m.p_all * dl).sum(-1, keepdim=True)
     dw = m.slot_w * (ds - mean)
@@ -1487,7 +1510,10 @@ def _moe_jvp(m: MoE, xn: torch.Tensor) -> torch.Tensor:
         wg, wu, wd, scg, scu = m.sh
         out = out + m.sg * F.linear(scg * F.linear(xn, wg) + scu * F.linear(xn, wu), wd).float()
         if m.ws is not None:
-            out = out + m.dsg * F.linear(xn, m.ws).float() * m.so
+            ds_g = F.linear(xn, m.ws).float()
+            if c is not None:
+                ds_g = ds_g - c * m.su
+            out = out + m.dsg * ds_g * m.so
     return out
 
 
@@ -1500,13 +1526,18 @@ def _moe_vjp(m: MoE, G: torch.Tensor) -> torch.Tensor:
     if m.p_all is not None:
         gl = gl - m.p_all * gw.sum(-1, keepdim=True)
     gx = (gl.to(dt) @ m.w_r).float()
+    e = None if m.rx is None else -(gl * m.ru).sum(-1, keepdim=True)  # [b, N, 1]
     if m.sh is not None:
         wg, wu, wd, scg, scu = m.sh
         gp = (m.sg * G).to(dt) @ wd
         gx = gx + ((scg * gp) @ wg + (scu * gp) @ wu).float()
         if m.ws is not None:
-            gx = gx + ((m.dsg * (G * m.so).sum(-1, keepdim=True)).to(dt) @ m.ws).float()
-    return gx + _experts_bwd(m, G.to(dt))
+            gs = m.dsg * (G * m.so).sum(-1, keepdim=True)  # [b, N, 1]
+            gx = gx + (gs.to(dt) @ m.ws).float()
+            if e is not None:
+                e = e - gs * m.su
+    gx = gx + _experts_bwd(m, G.to(dt))
+    return gx if e is None else torch.cat((gx, e), -1)
 
 
 # --------------------------------------------------------------------------------- the layer
@@ -1590,8 +1621,11 @@ def jvp(m: Layer, X: torch.Tensor):
     rescale = dt == torch.float16
     a = mix_jvp(m, X)
     mid = X if m.parallel else X + a
+    xm = _nj(m.n2, mid)
+    if isinstance(m.mlp, MoE) and m.mlp.rx is not None:  # x · dx / d for the router and shared gate
+        xm = torch.cat((xm, (m.mlp.rx * mid).mean(-1, keepdim=True)), -1)
     z = _scaled(lambda x: _moe_jvp(m.mlp, x) if isinstance(m.mlp, MoE) else _mlp_jvp(m.mlp, x),
-                _nj(m.n2, mid), dt, rescale=rescale)
+                xm, dt, rescale=rescale)
     out = mid + (z if m.post2 is None else _nj(m.post2, z))
     if m.parallel:
         out = out + a
@@ -1608,8 +1642,12 @@ def vjp(m: Layer, G: torch.Tensor, mid_seed: torch.Tensor | None = None, row_w: 
     if m.s is not None:
         G = G * m.s
     gz = G if m.post2 is None else _nt(m.post2, G)
-    gm = _nt(m.n2, _scaled(lambda x: _moe_vjp(m.mlp, x) if isinstance(m.mlp, MoE) else _mlp_vjp(m.mlp, x),
-                           gz, rescale=rescale))
+    gm = _scaled(lambda x: _moe_vjp(m.mlp, x) if isinstance(m.mlp, MoE) else _mlp_vjp(m.mlp, x),
+                 gz, rescale=rescale)
+    if isinstance(m.mlp, MoE) and m.mlp.rx is not None:
+        gm = _nt(m.n2, gm[..., :-1]) + gm[..., -1:] * m.mlp.rx / m.mlp.rx.shape[-1]
+    else:
+        gm = _nt(m.n2, gm)
     if m.parallel:  # both sublayers read the layer's input, from the output's cotangents
         G = G + gm + mix_vjp(m, G)
         if mid_seed is not None:

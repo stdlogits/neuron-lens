@@ -653,11 +653,12 @@ been run on a full model yet.
   and the decay), the router's weights over its chosen experts, and the shared expert's gate `σ(s)`.
   Per-head/score norms keep their true derivative too: q/k norms, Gemma 4's value norm, DeltaNet's L2
   norms and DeltaNet's per-head output norm (`o_norm`, which removes radial scale inside each head as
-  q/k/v norms do). Un-normed mixing controls (`a_proj`/`b_proj` in DeltaNet, like Pythia's un-normed
-  queries and keys) read the input norm's true derivative (`_scores_norm`) so radial residual
-  perturbations cannot leak into `α`/`β`. Holding `A` and the router (as MambaLRP holds Mamba's
-  input-dependent parameters) was weighed and set aside, so that DeltaNet and softmax layers are read
-  alike and the lens keeps the routing paths the model uses.
+  q/k/v norms do). Un-normed mixing and routing controls (`a_proj`/`b_proj` in DeltaNet, MoE routers
+  and shared-expert gates, like Pythia's un-normed queries and keys) read their input norm's true
+  derivative (`_scores_norm`) so radial residual perturbations cannot leak into `α`/`β` or routing
+  weights. Holding `A` and the router (as MambaLRP holds Mamba's input-dependent parameters) was
+  weighed and set aside, so that DeltaNet and softmax layers are read alike and the lens keeps the
+  routing paths the model uses.
 - **Against the published R-lens** (Blank, Bhatia and Nanda; its rules are in the J++ code's
   `lrp.py`, preset `r+moe`, for Qwen3.6-35B-A3B, the same architecture). Its estimator reads the
   penultimate layer from 25 Pile prompts, skipping 4 positions, with an `out` target only; ours
@@ -672,8 +673,8 @@ been run on a full model yet.
   | DeltaNet's `a_proj`/`b_proj` input norm | LN rule | true derivative (`_scores_norm`) |
   | DeltaNet's convolution SiLU | true derivative | identity rule |
   | DeltaNet's `norm(o) · silu(z)` | true derivative | identity and half rules |
-  | router weights over the chosen experts | held | true derivative |
-  | shared expert's gate | held, and its branch's backward pass ×4 (swept) | true derivative |
+  | router weights over the chosen experts | held | true derivative (`_scores_norm`) |
+  | shared expert's gate | held, and its branch's backward pass ×4 (swept) | true derivative (`_scores_norm`) |
 
   The DeltaNet SiLU and `norm(o) · silu(z)` rows apply RelP's own rules to operations the published
   module scope left out; the `_scores_norm`, router and shared-gate rows keep the mixing and routing

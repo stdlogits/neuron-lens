@@ -23,10 +23,11 @@ experts and a shared expert's sigmoid gate; so do per-head/score norms: q/k norm
 ``include_qk_norms: false``), Gemma 4's weightless value norm, DeltaNet's L2 norms and DeltaNet's
 per-head output norm.
 
-Un-normed mixing controls read their input norm's true derivative: where softmax attention has no
-q/k norms (GPT-NeoX), the queries and keys read the input norm's own output, true derivative and
-all, and the values the LN rule's; likewise a DeltaNet's un-normed ``a_proj``/``b_proj`` (decay and
-write strength) read the input norm's true derivative while ``qkv`` and ``z`` read the LN rule's
+Un-normed mixing and routing controls read their input norm's true derivative: where softmax
+attention has no q/k norms (GPT-NeoX), the queries and keys read the input norm's own output, true
+derivative and all, and the values the LN rule's; likewise a DeltaNet's un-normed
+``a_proj``/``b_proj`` (decay and write strength) and a sparse MLP's router and shared-expert gate
+read their input norm's true derivative while the feature paths keep the LN rule
 (``_scores_norm``, ``neuron_lens.layers``' docstring has why). With q/k norms the two agree on
 queries and keys, so nothing extra is patched there.
 
@@ -292,7 +293,9 @@ def _moe(self, hidden_states):
     F = torch.nn.functional
     B, T, D = hidden_states.shape
     x = hidden_states.view(-1, D)
-    _, w, idx = self.gate(x)
+    scores_in = self._scores_norm._scores_in if hasattr(self, "_scores_norm") else hidden_states
+    xs = scores_in.view(-1, D)
+    _, w, idx = self.gate(xs)
     out = torch.zeros_like(x)
     ex = self.experts
     for e in idx.unique().tolist():
@@ -305,7 +308,7 @@ def _moe(self, hidden_states):
     if getattr(self, "shared_expert", None) is not None:
         shared = self.shared_expert(x)
         if getattr(self, "shared_expert_gate", None) is not None:
-            shared = torch.sigmoid(self.shared_expert_gate(x)) * shared  # a one-expert router
+            shared = torch.sigmoid(self.shared_expert_gate(xs)) * shared  # a one-expert router
         out = out + shared
     return out.view(B, T, D)
 
@@ -338,6 +341,11 @@ def relp_rules(model):
                 proj._heads = getattr(at.config, "num_attention_heads", None)
                 patched.append((proj, _qkv_scores if proj is fused else _proj_scores))
         if hasattr(layer.mlp, "experts"):
+            p = anatomy.parts(layer)
+            n2 = None if p.n2 is None else anatomy.module(layer, p.n2)
+            if n2 is not None:
+                patched = [(m, f) for m, f in patched if m is not n2] + [(n2, _scores_norm)]
+                layer.mlp._scores_norm = n2
             patched.append((layer.mlp, _moe))
             if getattr(layer.mlp, "shared_expert", None) is not None:
                 patched.append((layer.mlp.shared_expert, _mlp))
