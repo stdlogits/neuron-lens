@@ -302,17 +302,21 @@ def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.T
     else:
         flat_e = exp.reshape(-1)
         order = torch.argsort(flat_e, stable=True)
-        counts = torch.bincount(flat_e, minlength=E).tolist()
         r_idx = order // k
-        packed = torch.empty(N * k, I, device=dev, dtype=torch.float32)
-        s = 0
-        for e, c in enumerate(counts):
-            if c:
-                we = W[e]
-                if we.device != dev or we.dtype != torch.float32:
-                    we = we.to(dev, torch.float32, non_blocking=True)
-                packed[s:s + c] = r[r_idx[s:s + c]] @ we
-                s += c
+        if W.is_cuda and W.device == dev:
+            offs = torch.bincount(flat_e, minlength=E).cumsum(0).to(torch.int32)
+            packed = F.grouped_mm(r[r_idx].to(W.dtype), W, offs=offs).float()
+        else:
+            counts = torch.bincount(flat_e, minlength=E).tolist()
+            packed = torch.empty(N * k, I, device=dev, dtype=torch.float32)
+            s = 0
+            for e, c in enumerate(counts):
+                if c:
+                    we = W[e]
+                    if we.device != dev or we.dtype != torch.float32:
+                        we = we.to(dev, torch.float32, non_blocking=True)
+                    packed[s:s + c] = r[r_idx[s:s + c]] @ we
+                    s += c
         dots = torch.empty_like(packed)
         dots[order] = packed
         dots = dots.view(N, k, I)

@@ -207,7 +207,7 @@ def tokenizer(model: str = MODEL):
 def vocab(model: str = MODEL) -> list[str]:
     """Every token decoded, newlines as ``⏎`` and carriage returns as ``␍``."""
     tok = tokenizer(model)
-    return [tok.decode([i]).replace("\n", "⏎").replace("\r", "␍") for i in range(len(tok))]
+    return [s.replace("\n", "⏎").replace("\r", "␍") for s in tok.batch_decode([[i] for i in range(len(tok))])]
 
 
 @functools.cache
@@ -243,7 +243,7 @@ def column(table: pa.Table, name: str, k: int | None = None) -> torch.Tensor:
 
 def joined(ids: torch.Tensor, k: int = 8, model: str = MODEL) -> pa.Array:
     v = vocab(model)
-    return pa.array([" | ".join(v[i] for i in row[:k] if i >= 0) for row in ids.tolist()])
+    return pa.array([" | ".join(v[i] for i in row if i >= 0) for row in ids[:, :k].tolist()])
 
 
 def put(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:

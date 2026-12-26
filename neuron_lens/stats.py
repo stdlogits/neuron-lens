@@ -82,6 +82,21 @@ def centered_ranks(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
 
 
 def modal_share(tok: torch.Tensor, ok: torch.Tensor) -> torch.Tensor:
-    """Per row, the share of usable items (``ok``) that carry the row's most common token."""
-    same = (tok[..., :, None] == tok[..., None, :]) & ok[..., :, None] & ok[..., None, :]
-    return same.sum(-1).amax(-1) / ok.sum(-1).clamp_min(1)
+    """Per row, the share of usable items (``ok``) that carry the row's most common token (O(N·K log K))."""
+    K = tok.shape[-1]
+    if K == 0:
+        return torch.zeros(tok.shape[:-1], dtype=torch.float32, device=tok.device)
+    flat_t = tok.reshape(-1, K)
+    flat_ok = ok.reshape(-1, K)
+    # Sort valid tokens before invalid ones (sentinel > max token) so runs of equal valid tokens are contiguous.
+    sentinel = (flat_t.amax().clamp_min(0) + 1) if flat_t.numel() else 1
+    key = torch.where(flat_ok, flat_t, sentinel)
+    vals, _ = key.sort(dim=1)
+    n_ok = flat_ok.sum(1)
+    valid = vals < sentinel
+    starts = torch.ones_like(vals, dtype=torch.bool)
+    starts[:, 1:] = vals[:, 1:] != vals[:, :-1]
+    pos = torch.arange(K, device=tok.device)[None, :].expand_as(vals)
+    run_start = torch.where(starts, pos, 0).cummax(dim=1).values
+    run_len = torch.where(valid, pos - run_start + 1, 0)
+    return (run_len.amax(dim=1) / n_ok.clamp_min(1)).view(tok.shape[:-1])

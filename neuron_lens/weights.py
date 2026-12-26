@@ -23,6 +23,11 @@ def _weight_map(repo: str, revision: str | None) -> dict[str, str] | None:
         return None
 
 
+@functools.lru_cache(maxsize=8)
+def _open_shard(path: str):
+    return safe_open(path, "pt")
+
+
 def present(repo: str, names: list[str], revision: str | None = None) -> list[str]:
     """The subset of ``names`` present in ``repo``'s safetensors checkpoint."""
     from neuron_lens import daughter
@@ -32,8 +37,7 @@ def present(repo: str, names: list[str], revision: str | None = None) -> list[st
     shard_of = _weight_map(repo, revision)
     if shard_of is not None:
         return [n for n in names if n in shard_of]
-    with safe_open(_shard_path(repo, "model.safetensors", revision), "pt") as f:
-        have = set(f.keys())
+    have = set(_open_shard(_shard_path(repo, "model.safetensors", revision)).keys())
     return [n for n in names if n in have]
 
 
@@ -50,9 +54,9 @@ def tensors(repo: str, names: list[str], revision: str | None = None) -> dict[st
         by_shard["model.safetensors" if shard_of is None else shard_of[name]].append(name)
     out = {}
     for shard, keys in by_shard.items():
-        with safe_open(_shard_path(repo, shard, revision), "pt") as f:
-            for name in keys:
-                out[name] = f.get_tensor(name)
+        f = _open_shard(_shard_path(repo, shard, revision))
+        for name in keys:
+            out[name] = f.get_tensor(name)
     return out
 
 

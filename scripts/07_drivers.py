@@ -159,17 +159,24 @@ def pole_drivers(a: torch.Tensor) -> dict[str, torch.Tensor]:
 def sparse_drivers(r: experts.Routed, D: int, B: int) -> dict[str, torch.Tensor]:
     """``pole_drivers`` from a sparse MLP's pass (``experts.Routed``, rows document-major as the batch is flattened):
     a routed neuron's activation is 0 in the documents whose token doesn't route to its expert, which the means count."""
-    f, Tp = r.width, r.n // (D * B)
+    f, E, I, Tp = r.width, r.E, r.I, r.n // (D * B)
     db, t = r.rows // Tp, r.rows % Tp
-    key = ((db % B)[:, None] * f + r.cols()).flatten()
+    row_key = (db % B) * E + r.expert  # [M]: row-wise scatter into [B·E, I], avoiding [M, I] cols allocation
+    dev = r.act.device
     out = {}
-    for name, sel in (("at", (t == 0)[:, None].expand_as(r.act).flatten()), ("sum", None)):
-        v = r.act.flatten() if sel is None else r.act.flatten() * sel
-        out[name] = torch.zeros(B * f, device=v.device).index_add_(0, key, v).view(B, f) / D
+    for name, mask in (("at", t == 0), ("sum", None)):
+        buf = torch.zeros(B * E, I, device=dev)
+        if mask is None:
+            buf.index_add_(0, row_key, r.act)
+        else:
+            buf.index_add_(0, row_key, r.act * mask[:, None])
+        mat = torch.zeros(B, f, device=dev)
+        mat[:, :E * I] = buf.view(B, E * I) / D
+        out[name] = mat
     if r.shared is not None:
         sh = r.shared.view(D, B, Tp, -1)
         for name, v in pole_drivers(sh).items():
-            out[name][:, r.E * r.I:] = v
+            out[name][:, E * I:] = v
     return out
 
 
@@ -248,12 +255,24 @@ def main() -> None:
                 merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, ids)
 
     def out_hook(l: int):
-        ov_b = ov_neurons.basis(MODEL, l, dev) if (l in al and ov_neurons.fitted(MODEL, l)) else None
+        if l in al and ov_neurons.fitted(MODEL, l):
+            ov_b = ov_neurons.basis(MODEL, l, dev)
+            Wt = ov_b["W"].mT.contiguous()
+            bias = (-torch.einsum("hcd,hd->hc", ov_b["W"], ov_b["mu"])).reshape(1, 1, -1)
+            nh, hd = Wt.shape[0], geo[l].head_dim
+        else:
+            Wt = bias = None
+
         def hook(m, x):
             if heads:
                 stash[l] = x[0]
             if l in al:
-                y = ov_neurons.project(ov_b, x[0]) if ov_b is not None else x[0]
+                if Wt is not None:
+                    N, T = x[0].shape[:2]
+                    yf = x[0].reshape(N * T, nh, hd).float().transpose(0, 1)
+                    y = torch.bmm(yf, Wt).transpose(0, 1).reshape(N, T, nh * hd) + bias
+                else:
+                    y = x[0]
                 drivers(l, pole_drivers(y.unflatten(0, (D, -1))), "ov")
         return hook
 
@@ -350,6 +369,23 @@ def main() -> None:
                 at = attention(m)
                 (getattr(at, "k_norm", None) or at.k_proj).register_forward_hook(kq_hook(l, "k", at.head_dim))
                 (getattr(at, "q_norm", None) or at.q_proj).register_forward_hook(kq_hook(l, "q", at.head_dim))
+        max_layer = max([*layers, *al, *ql, *kl, *xl], default=L - 1)
+
+        class _Stop(Exception):
+            pass
+
+        def _halt(*_):
+            raise _Stop
+
+        if not heads and max_layer < L - 1:
+            model.layers[max_layer].register_forward_hook(_halt)
+
+        def run_model(**kw):
+            try:
+                model(**kw)
+            except _Stop:
+                pass
+
         full_cache = copy.deepcopy(prefix)
         repeat(full_cache, args.batch)
         snap = snapshot_cache(full_cache, prefix)
@@ -361,7 +397,7 @@ def main() -> None:
             if len(ids) == args.batch:
                 batch_full[:, :, 0] = ids
                 restore_cache(full_cache, snap, args.batch)
-                model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
+                run_model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
                 del full_cache, snap
                 dev_util.empty_cache(dev)
@@ -369,7 +405,7 @@ def main() -> None:
                 batch[:, :, 0] = ids
                 cache = copy.deepcopy(prefix)
                 repeat(cache, len(ids))  # document-major, as the batch is flattened
-                model(input_ids=batch.flatten(0, 1), past_key_values=cache, use_cache=True)
+                run_model(input_ids=batch.flatten(0, 1), past_key_values=cache, use_cache=True)
                 del cache
             if (i // args.batch) % 100 == 0:
                 print(f"{time.strftime('%H:%M:%S')} {i + len(ids)}/{len(order)} tokens, {time.time() - t0:.0f}s", flush=True)
