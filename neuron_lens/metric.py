@@ -113,8 +113,9 @@ def scale_docs(stack, docs: list, halves: list[int], acc: Sums, first: int, batc
         def f(module, args, kwargs=None):
             x = args[0] if args else kwargs["hidden_states"]
             centred = is_centred(module)
+            xf = x.reshape(-1, x.shape[-1])
             for h_idx in cur["active"]:
-                acc.add(point, layer, x[cur["mask"][h_idx]], h_idx, centred)
+                acc.add(point, layer, xf.index_select(0, cur["idx"][h_idx]), h_idx, centred)
         return f
 
     for layer, lay in enumerate(stack.layers):
@@ -133,11 +134,13 @@ def scale_docs(stack, docs: list, halves: list[int], acc: Sums, first: int, batc
             lens = torch.tensor([len(d) for d in tens], dtype=torch.long)
             ar = torch.arange(T)[None]
             valid = (ar >= first) & (ar < (lens - 1)[:, None])
-            ht = torch.tensor(sub_h, dtype=torch.long)[:, None]
-            m0, m1 = valid & (ht == 0), valid & (ht == 1)
-            n0, n1_c = int(m0.sum()), int(m1.sum())
+            ht = torch.tensor(sub_h, dtype=torch.long)[:, None].expand(b - a, T)
+            fv, fh = valid.reshape(-1), ht.reshape(-1)
+            idx0 = (fv & (fh == 0)).nonzero(as_tuple=False).squeeze(1)
+            idx1 = (fv & (fh == 1)).nonzero(as_tuple=False).squeeze(1)
+            n0, n1_c = len(idx0), len(idx1)
             cur["active"] = tuple(h for h, c in ((0, n0), (1, n1_c)) if c > 0)
-            cur["mask"] = (m0.to(dev), m1.to(dev))
+            cur["idx"] = (idx0.to(dev), idx1.to(dev))
             stack(input_ids=ids.to(dev), attention_mask=attn_mask.to(dev), use_cache=False)
             acc.sums["n"][0] += n0
             acc.sums["n"][1] += n1_c
@@ -179,8 +182,10 @@ def s2(model_id: str, point: str, layer: int, dev="cpu") -> torch.Tensor:
     """``[d]``: ``σ / |γ|`` at ``point`` (``in``, ``mid``, or ``out``, layer ``layer``'s output, ``in[layer + 1]``)."""
     if point == "out":
         point, layer = "in", layer + 1
-    sigma = scales(model_id)[point][layer]
-    return (sigma / norm_weight(model_id, point, layer).abs().clamp_min(TINY)).to(dev)
+    sigma = scales(model_id)[point][layer].clamp_min(TINY)
+    g_abs = norm_weight(model_id, point, layer).abs()
+    floor = (1e-6 * g_abs.median()).clamp_min(TINY)
+    return (sigma / g_abs.clamp_min(floor)).to(dev)
 
 
 def vector(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
@@ -190,7 +195,7 @@ def vector(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
 
 def covector(v: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
     """Vectors ``[n, d]`` to covectors."""
-    return v / s2
+    return v / s2.clamp_min(TINY)
 
 
 def cov_norm(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
@@ -200,7 +205,7 @@ def cov_norm(c: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
 
 def vec_norm(v: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:
     """``[n, 1]``: each vector row's length in the metric, ``√(v · v / s²)``."""
-    return (v.pow(2) / s2).sum(-1, keepdim=True).sqrt()
+    return (v.pow(2) / s2.clamp_min(TINY)).sum(-1, keepdim=True).sqrt()
 
 
 @functools.cache

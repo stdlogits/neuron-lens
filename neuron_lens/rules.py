@@ -80,7 +80,9 @@ def act_factor(act_fn, g: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(g)
     if name == "gelutanh":
         return 0.5 * (1 + torch.tanh(_GELU_C * (g + 0.044715 * g.pow(3))))
-    if name == "geluactivation":  # the erf GELU
+    if name in ("geluactivation", "gelu"):  # the erf (or tanh) GELU
+        if getattr(act_fn, "approximate", "none") == "tanh":
+            return 0.5 * (1 + torch.tanh(_GELU_C * (g + 0.044715 * g.pow(3))))
         return 0.5 * (1 + torch.erf(g * 0.5 ** 0.5))
     if name in ("relu", "reluactivation"):
         return (g > 0).to(g.dtype)
@@ -232,16 +234,20 @@ def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=No
     apply_rotary_pos_emb, eager_attention_forward = _hf(self, "apply_rotary_pos_emb"), _hf(self, "eager_attention_forward")
     shape = hidden_states.shape[:-1]
     scores_in = self._scores_norm._scores_in if hasattr(self, "_scores_norm") else hidden_states
+    qn, kn = getattr(self, "q_norm", None), getattr(self, "k_norm", None)
+    q_in = scores_in if qn is None else hidden_states
+    k_in = scores_in if kn is None else hidden_states
     if gate_in_q(self):
-        q = self.q_proj(hidden_states).view(*shape, -1, self.head_dim * 2)[..., :self.head_dim]
+        q = self.q_proj(q_in).view(*shape, -1, self.head_dim * 2)[..., :self.head_dim]
         gate = self.q_proj(scores_in).view(*shape, -1, self.head_dim * 2)[..., self.head_dim:]
     else:
-        q, gate = self.q_proj(hidden_states), gate_proj(self)(scores_in)
+        q, gate = self.q_proj(q_in), gate_proj(self)(scores_in)
     heads = (*shape, -1, self.head_dim)
-    normed = lambda norm, x: (norm(x.reshape(heads)) if norm.weight.numel() == self.head_dim  # noqa: E731
+    normed = lambda norm, x: (x.reshape(heads) if norm is None else
+                              norm(x.reshape(heads)) if norm.weight.numel() == self.head_dim  # noqa: E731
                               else norm(x.reshape(*shape, -1)).view(heads))  # per head, or over the whole projection
-    q = normed(self.q_norm, q).transpose(1, 2)
-    k = normed(self.k_norm, self.k_proj(hidden_states)).transpose(1, 2)
+    q = normed(qn, q).transpose(1, 2)
+    k = normed(kn, self.k_proj(k_in)).transpose(1, 2)
     v = self.v_proj(hidden_states).view(heads).transpose(1, 2)
     if position_embeddings is not None:
         q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
@@ -346,14 +352,17 @@ def relp_rules(model):
                 at._scores_norm = n1
             patched.append((at, _gated_attn))
         elif getattr(attention(layer), "q_norm", None) is None:  # the scores' input norm
-            at, n1 = attention(layer), layer.input_layernorm
-            patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm)]
-            fused = getattr(at, "query_key_value", None)
-            projs = [fused] if fused is not None else [at.q_proj, at.k_proj]
-            for proj in projs:
-                proj._scores_norm = n1
-                proj._heads = getattr(at.config, "num_attention_heads", None)
-                patched.append((proj, _qkv_scores if proj is fused else _proj_scores))
+            at = attention(layer)
+            p = anatomy.parts(layer)
+            n1 = None if p.n1 is None else anatomy.module(layer, p.n1)
+            if n1 is not None:
+                patched = [(m, f) for m, f in patched if m is not n1] + [(n1, _scores_norm)]
+                fused = getattr(at, "query_key_value", None)
+                projs = [fused] if fused is not None else [at.q_proj, at.k_proj]
+                for proj in projs:
+                    proj._scores_norm = n1
+                    proj._heads = getattr(at.config, "num_attention_heads", None)
+                    patched.append((proj, _qkv_scores if proj is fused else _proj_scores))
         if hasattr(layer.mlp, "experts"):
             p = anatomy.parts(layer)
             n2 = None if p.n2 is None else anatomy.module(layer, p.n2)

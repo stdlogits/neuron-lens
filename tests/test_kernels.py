@@ -37,7 +37,7 @@ def rel(a, b):
     return ((a - b).norm() / b.norm()).item()
 
 
-@pytest.mark.parametrize("dk,dv,T", [(128, 128, SKIP_FIRST + 150), (32, 64, 4 * layers.CHUNK + 1)])  # (whole chunks)
+@pytest.mark.parametrize("dk,dv,T", [(128, 128, SKIP_FIRST + 150), (96, 192, SKIP_FIRST + 150), (32, 64, 4 * layers.CHUNK + 1)])  # (whole chunks + Olmo Hybrid)
 def test_delta_kernels_match_reference(dk, dv, T):
     m = delta_map(dk, dv, T)
     (N, hk, _), hv, b = m.q0.shape, m.q.shape[0], 3

@@ -132,14 +132,14 @@ def reads(R: list[Fit], S: list[Fit], layers: list[int], show: int | None, dev) 
 
     def read_S(K, cov):
         cs = cov @ K.to(dev)
-        return s_tops(cs / cs.norm(dim=1, keepdim=True), emb, (1,), 10)["raw", 1][0]
+        return s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), 10)["raw", 1][0]
 
     for layer in layers:
         w = directions(MODEL, layer, dev)
         wd = w["write"]
-        a = w["gate"] / w["gate"].norm(dim=1, keepdim=True)
-        cov = a if "up" not in w else torch.cat([a + w["up"] / w["up"].norm(dim=1, keepdim=True),
-                                                 a - w["up"] / w["up"].norm(dim=1, keepdim=True)])
+        a = w["gate"] / w["gate"].norm(dim=1, keepdim=True).clamp_min(1e-30)
+        cov = a if "up" not in w else torch.cat([a + w["up"] / w["up"].norm(dim=1, keepdim=True).clamp_min(1e-30),
+                                                 a - w["up"] / w["up"].norm(dim=1, keepdim=True).clamp_min(1e-30)])
         row, ids = {}, {}
         for name, fits, kind, fn, x in (("write_R", R, "R_out", write_R, wd), ("read_S", S, "S_mid", read_S, cov)):
             if not fits or layer >= len(fits[0].mean[kind]):

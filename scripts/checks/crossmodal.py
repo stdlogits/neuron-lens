@@ -112,11 +112,13 @@ def main():
         rng = np.random.default_rng(0)
         lab_emb = torch.stack([Ec[t].mean(0) for t in tids])  # [labels, d] centred embeddings
         first = torch.tensor([t[0] for t in tids], device=dev)
-        if (FITS / f"{args.s_fit}.pt").exists():
+        if (FITS / f"{args.s_fit}.pt").exists() and (FITS / f"{args.r_fit}.pt").exists():
             s_acc = Accumulator.from_state(torch.load(FITS / f"{args.s_fit}.pt", map_location="cpu", weights_only=False, mmap=True)["state"])
             r_acc = Accumulator.from_state(torch.load(FITS / f"{args.r_fit}.pt", map_location="cpu", weights_only=False, mmap=True)["state"])
+            r_n = len(r_acc.sums[("out", 0)])
             K_of = lambda l: (s_acc.sums[("mid", 0)][l] + s_acc.sums[("mid", 1)][l]).float() / sum(s_acc.weights)
-            J_of = lambda l: (r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.weights)
+            J_of = lambda l: ((r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.weights)
+                              if l < r_n else torch.eye(s_acc.sums[("mid", 0)].shape[-1]))
         else:  # the released lenses (12_release.py): fp32 means
             from huggingface_hub import hf_hub_download
             Ks = torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{STEM}/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]

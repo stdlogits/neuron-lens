@@ -60,6 +60,7 @@ class Accumulator:
                      for t, n in layers.items() for h in (0, 1)}
         self.n_docs = [0, 0]
         self.weights = [0.0, 0.0]
+        self.weighted = True
 
     def mean(self, target: str, half: int | None = None) -> torch.Tensor:
         halves = (0, 1) if half is None else (half,)
@@ -77,19 +78,23 @@ class Accumulator:
                 for l in range(a.shape[0])]
 
     def merge(self, other: "Accumulator") -> None:
+        if self.weighted != other.weighted:
+            raise ValueError("cannot merge position-weighted and legacy document-weighted accumulators")
         for key, tensor in other.sums.items():
             self.sums[key] += tensor.to(self.sums[key].device)
         self.n_docs = [a + b for a, b in zip(self.n_docs, other.n_docs)]
         self.weights = [a + b for a, b in zip(self.weights, other.weights)]
 
     def state(self) -> dict:
-        return {"sums": self.sums, "n_docs": list(self.n_docs), "weights": list(self.weights)}
+        s = {"sums": self.sums, "n_docs": list(self.n_docs)}
+        return s | {"weights": list(self.weights)} if self.weighted else s
 
     @classmethod
     def from_state(cls, state: dict, device=None) -> "Accumulator":
         acc = cls.__new__(cls)
         acc.sums = {k: v if device is None else v.to(device) for k, v in state["sums"].items()}
         acc.n_docs = list(state["n_docs"])
+        acc.weighted = "weights" in state
         acc.weights = [float(w) for w in state.get("weights", acc.n_docs)]
         return acc
 
@@ -121,6 +126,9 @@ def decoder_stack(model):
 
 @functools.cache
 def _compiled(step):
+    # Stratified lengths × layer types (sliding/global, DeltaNet/attention) exceed dynamo's default 8-shape limit.
+    if torch._dynamo.config.cache_size_limit < 64:
+        torch._dynamo.config.cache_size_limit = 64
     return torch.compile(step, dynamic=False)
 
 
@@ -133,8 +141,12 @@ def _step(step, device: torch.device):
     return _compiled(step) if device.type in ("cuda", "mps") else step
 
 
-def _blocks(k: int, dim_batch: int) -> list[tuple[int, int]]:
-    return [(s, min(dim_batch, k - s)) for s in range(0, k, dim_batch)]
+def _blocks(k: int, dim_batch: int, N: int = 128) -> list[tuple[int, int]]:
+    """Partition ``k`` directions into blocks sized for sequence length ``N``: scales ``dim_batch`` down by powers of
+    two when ``N > 128`` so mixer peak memory stays bounded across stratified lengths without extra compile shapes."""
+    shift = (max(0, N - 1) // 128).bit_length()
+    b_eff = max(1, min(dim_batch, max(32, dim_batch >> shift)))
+    return [(s, min(b_eff, k - s)) for s in range(0, k, b_eff)]
 
 
 def _contracts(maps: list, tangents: int, d: int) -> bool:
@@ -180,8 +192,7 @@ def _s_mix_par_step(m, X, fp8_w=None, seed=None):
 def _s_mlp_step(c, Xc, rw):
     from neuron_lens.layers import mlp_chunk_jvp
     dt = Xc.dtype
-    xf = Xc.float()
-    out = xf + mlp_chunk_jvp(c, xf)
+    out = Xc.float() + mlp_chunk_jvp(c, Xc)
     if c.s is not None:
         out = out * c.s
     return out.to(dt), (out * rw[None, :, None]).sum(1)
@@ -190,8 +201,7 @@ def _s_mlp_step(c, Xc, rw):
 def _s_mlp_par_step(c, Xc, Ac, rw):
     from neuron_lens.layers import mlp_chunk_jvp
     dt = Xc.dtype
-    xf = Xc.float()
-    out = xf + Ac.float() + mlp_chunk_jvp(c, xf)
+    out = Xc.float() + Ac.float() + mlp_chunk_jvp(c, Xc)
     if c.s is not None:
         out = out * c.s
     return out.to(dt), (out * rw[None, :, None]).sum(1)
@@ -200,23 +210,20 @@ def _s_mlp_par_step(c, Xc, Ac, rw):
 def _r_mlp_step(c, Gc, rw):
     from neuron_lens.layers import mlp_chunk_vjp
     dt = Gc.dtype
-    gf = Gc.float()
-    if c.s is not None:
-        gf = gf * c.s
-    G = gf + mlp_chunk_vjp(c, gf)
+    gf = Gc.float() * c.s if c.s is not None else Gc
+    G = gf.float() + mlp_chunk_vjp(c, gf)
     return G.to(dt), (G * rw[None, :, None]).sum(1)
 
 
 def _r_mlp_par_step(c, Gc):
     from neuron_lens.layers import mlp_chunk_vjp
-    return mlp_chunk_vjp(c, Gc.float()).to(Gc.dtype)
+    return mlp_chunk_vjp(c, Gc).to(Gc.dtype)
 
 
 def _s_mlp_bmm_step(c, M, Xc, rw):
     from neuron_lens.layers import mlp_bmm_jvp
     dt = Xc.dtype
-    xf = Xc.float()
-    out = xf + mlp_bmm_jvp(c, M, xf)
+    out = Xc.float() + mlp_bmm_jvp(c, M, Xc)
     if c.s is not None:
         out = out * c.s
     return out.to(dt), (out * rw[None, :, None]).sum(1)
@@ -225,8 +232,7 @@ def _s_mlp_bmm_step(c, M, Xc, rw):
 def _s_mlp_bmm_par_step(c, M, Xc, Ac, rw):
     from neuron_lens.layers import mlp_bmm_jvp
     dt = Xc.dtype
-    xf = Xc.float()
-    out = xf + Ac.float() + mlp_bmm_jvp(c, M, xf)
+    out = Xc.float() + Ac.float() + mlp_bmm_jvp(c, M, Xc)
     if c.s is not None:
         out = out * c.s
     return out.to(dt), (out * rw[None, :, None]).sum(1)
@@ -235,16 +241,14 @@ def _s_mlp_bmm_par_step(c, M, Xc, Ac, rw):
 def _r_mlp_bmm_step(c, M, Gc, rw):
     from neuron_lens.layers import mlp_bmm_vjp
     dt = Gc.dtype
-    gf = Gc.float()
-    if c.s is not None:
-        gf = gf * c.s
-    G = gf + mlp_bmm_vjp(c, M, gf)
+    gf = Gc.float() * c.s if c.s is not None else Gc
+    G = gf.float() + mlp_bmm_vjp(c, M, gf)
     return G.to(dt), (G * rw[None, :, None]).sum(1)
 
 
 def _r_mlp_bmm_par_step(c, M, Gc):
     from neuron_lens.layers import mlp_bmm_vjp
-    return mlp_bmm_vjp(c, M, Gc.float()).to(Gc.dtype)
+    return mlp_bmm_vjp(c, M, Gc).to(Gc.dtype)
 
 
 def _r_mix_step(m, G, rw, fp8_w=None, seed=None):
@@ -312,7 +316,7 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     src = None if source_rows is None else source_rows.to(dev).float()[None, :, None]
     w_doc = float(N) if target_rows is None else float(target_rows.sum().item())
     w = None if target_rows is None else target_rows.to(dev).float()[None, :, None]
-    blocks = _blocks(k, dim_batch)
+    blocks = _blocks(k, dim_batch, N)
     if not _contracts(maps, k, d):
         if getattr(model, "_offload", None) is not None:
             raise ValueError("an offloaded stack needs the layer-major sweep (all d directions, dense MLPs)")
@@ -356,14 +360,19 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
         if layer + 1 < len(maps):
             layers.prefetch(model, layer + 1)
         wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed) if fp8 else None
+        w_max = ((m.mlp.wg.abs().amax().float(),
+                  None if m.mlp.wu is None else m.mlp.wu.abs().amax().float()) if fp8 else None)
         mix8 = layers.quantize_mix_fp8(m, seed, vjp=False) if fp8 else None
         is_dn = isinstance(m.mix, layers.DeltaNet)
         mix_step = mix_dn if is_dn else mix_at
         mix_par = mix_dn_par if is_dn else mix_at_par
         if m.parallel:
             if "mid" in kinds:
+                mid_acc = torch.empty(d, d, device=dev)
+                for start, b in blocks:
+                    mid_acc[start:start + b] = (X[start:start + b].float() * rw[None, :, None]).sum(1)
                 s = acc.sums[("mid", half)]
-                s[layer] += (X.float() * rw[None, :, None]).sum(1).mT.to(s.device)
+                s[layer] += mid_acc.mT.to(s.device)
             for start, b in blocks:
                 par[start:start + b] = mix_par(m, X[start:start + b], mix8, seed) if fp8 else mix_par(m, X[start:start + b])
             out_acc = torch.zeros(d, d, device=dev) if "out" in kinds else None
@@ -371,7 +380,7 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 r1 = min(r0 + chunk, N)
                 sub = layers.slice_mlp(m, r0, r1)
                 if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8)
+                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
                     out_c, est = mlp_par(sub, M, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1])
                 else:
                     out_c, est = mlp_par(sub, X[:, r0:r1, :], par[:, r0:r1, :], rw[r0:r1])
@@ -382,18 +391,21 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 s = acc.sums[("out", half)]
                 s[layer] += out_acc.mT.to(s.device)
         else:
+            mid_acc = torch.empty(d, d, device=dev) if "mid" in kinds else None
             for start, b in blocks:
                 X[start:start + b], est_mid = (mix_step(m, X[start:start + b], rw, mix8, seed)
                                                if fp8 else mix_step(m, X[start:start + b], rw))
-                if "mid" in kinds:
-                    s = acc.sums[("mid", half)]
-                    s[layer, :, start:start + b] += est_mid.mT.to(s.device)
+                if mid_acc is not None:
+                    mid_acc[start:start + b] = est_mid
+            if mid_acc is not None:
+                s = acc.sums[("mid", half)]
+                s[layer] += mid_acc.mT.to(s.device)
             out_acc = torch.zeros(d, d, device=dev) if "out" in kinds else None
             for r0 in range(0, N, chunk):
                 r1 = min(r0 + chunk, N)
                 sub = layers.slice_mlp(m, r0, r1)
                 if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8)
+                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
                     out_c, est = mlp_step(sub, M, X[:, r0:r1, :], rw[r0:r1])
                 else:
                     out_c, est = mlp_step(sub, X[:, r0:r1, :], rw[r0:r1])
@@ -403,6 +415,7 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
             if out_acc is not None:
                 s = acc.sums[("out", half)]
                 s[layer] += out_acc.mT.to(s.device)
+        maps[layer] = None
     acc.n_docs[half] += 1
     acc.weights[half] += w_doc
 
@@ -427,7 +440,7 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     seeds = None if seed_rows is None else seed_rows.to(dev).float()[None, :, None]
     w_doc = float(N) if read_rows is None else float(read_rows.sum().item())
     row_w = torch.ones(N, device=dev) if read_rows is None else read_rows.to(dev).float()
-    blocks = _blocks(d, dim_batch)
+    blocks = _blocks(d, dim_batch, N)
     order = list(range(len(maps) - 1, last - 1, -1))
     if not _contracts(maps, d, d):
         if getattr(model, "_offload", None) is not None:
@@ -470,6 +483,8 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
             layers.prefetch(model, order[idx + 1])
         m = maps[layer]
         wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed) if fp8 else None
+        w_max = ((m.mlp.wg.abs().amax().float(),
+                  None if m.mlp.wu is None else m.mlp.wu.abs().amax().float()) if fp8 else None)
         mix8 = layers.quantize_mix_fp8(m, seed, vjp=True) if (fp8 and (m.parallel or layer > 0)) else None
         is_dn = isinstance(m.mix, layers.DeltaNet)
         mix_step = mix_dn if is_dn else mix_at
@@ -481,26 +496,30 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 r1 = min(r0 + chunk, N)
                 sub = layers.slice_mlp(m, r0, r1)
                 if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8)
+                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
                     par[:, r0:r1, :] = mlp_par(sub, M, G[:, r0:r1, :])
                 else:
                     par[:, r0:r1, :] = mlp_par(sub, G[:, r0:r1, :])
+            need_est = ("mid" in kinds) or (layer > 0 and "out" in kinds)
+            est_acc = torch.empty(d, d, device=dev) if need_est else None
             for start, b in blocks:
                 G[start:start + b], est = (mix_par(m, G[start:start + b], par[start:start + b], rw, mix8, seed)
                                            if fp8 else mix_par(m, G[start:start + b], par[start:start + b], rw))
-                if "mid" in kinds:
-                    s = acc.sums[("mid", half)]
-                    s[layer, start:start + b] += est.to(s.device)
-                if layer > 0 and "out" in kinds:
-                    s = acc.sums[("out", half)]
-                    s[layer - 1, start:start + b] += est.to(s.device)
+                if est_acc is not None:
+                    est_acc[start:start + b] = est
+            if "mid" in kinds:
+                s = acc.sums[("mid", half)]
+                s[layer] += est_acc.to(s.device)
+            if layer > 0 and "out" in kinds:
+                s = acc.sums[("out", half)]
+                s[layer - 1] += est_acc.to(s.device)
         else:
             mid_acc = torch.zeros(d, d, device=dev) if "mid" in kinds else None
             for r0 in range(0, N, chunk):
                 r1 = min(r0 + chunk, N)
                 sub = layers.slice_mlp(m, r0, r1)
                 if fp8:
-                    M = layers.contract_chunk_fp8(sub, seed, wd8)
+                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
                     g_c, est = mlp_step(sub, M, G[:, r0:r1, :], rw[r0:r1])
                 else:
                     g_c, est = mlp_step(sub, G[:, r0:r1, :], rw[r0:r1])
@@ -511,12 +530,16 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
                 s = acc.sums[("mid", half)]
                 s[layer] += mid_acc.to(s.device)
             if layer > 0:  # layer 0's output isn't a target and its mid doesn't pass through layer 0's mixer
+                out_acc = torch.empty(d, d, device=dev) if "out" in kinds else None
                 for start, b in blocks:
                     G[start:start + b], est = (mix_step(m, G[start:start + b], rw, mix8, seed)
                                                if fp8 else mix_step(m, G[start:start + b], rw))
-                    if "out" in kinds:
-                        s = acc.sums[("out", half)]
-                        s[layer - 1, start:start + b] += est.to(s.device)
+                    if out_acc is not None:
+                        out_acc[start:start + b] = est
+                if out_acc is not None:
+                    s = acc.sums[("out", half)]
+                    s[layer - 1] += out_acc.to(s.device)
+        maps[layer] = None
     acc.n_docs[half] += 1
     acc.weights[half] += w_doc
 

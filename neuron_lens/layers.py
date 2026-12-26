@@ -384,7 +384,7 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
             q = qp.view(T, hk * g, hd)
             if gated:  # its own projection (Olmicro): the map takes it as Qwen3.5's, its rows after each head's query's
                 gate = _f32(x, gate_proj(at))
-                wq = torch.cat((at.q_proj.weight.view(hk * g, hd, -1), gate_proj(at).weight.view(hk * g, hd, -1)), 1)
+                wq = torch.cat((at.q_proj.weight.view(hk * g, hd, -1), gate_proj(at).weight.view(hk * g, hd, -1)), 1).reshape(-1, at.q_proj.weight.shape[-1])
         k = _f32(x, at.k_proj).view(T, hk, hd)
         wv = getattr(at, "v_proj", None)
         v = k if wv is None else _f32(x, wv).view(T, hk, hd)
@@ -409,7 +409,7 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
     sg = torch.sigmoid(gate) if gated else None
     out = _f32(o if sg is None else o * sg, wo)
     part = lambda t: None if t is None else t[S:]
-    m = Attention(wq=None if wq is None else wq.reshape(-1, wq.shape[-1]), wk=None if fused is not None else at.k_proj.weight,
+    m = Attention(wq=wq, wk=None if fused is not None else at.k_proj.weight,
                   wv=None if wv is None else wv.weight, wqkv=None if fused is None else fused.weight,
                   wo=wo.weight,
                   q=None if rq is None else q[S:].float(), rq=part(rq),
@@ -435,7 +435,8 @@ def _scores_norm(m: Attention, norm, h: torch.Tensor, r: torch.Tensor, S: int) -
     if is_centred(norm):
         x = x - x.mean(-1, keepdim=True)
     rr = r[S:].float()
-    u = (1 if w is None else w.float()) * x * rr.pow(3)
+    u = (1 if w is None else w.float()) * x * rr
+    rx = x * rr.square()
     N, hk, _, hd = len(x), m.qr.shape[0], m.qr.shape[1], m.qr.shape[2]
     qu = ku = gu = None
     if m.wqn is None:
@@ -449,7 +450,7 @@ def _scores_norm(m: Attention, norm, h: torch.Tensor, r: torch.Tensor, S: int) -
             ku = F.linear(u, m.wk.float()).view(N, hk, hd)
     elif m.sg is not None:
         gu = F.linear(u, m.wq.float()).view(N, -1, 2 * hd)[..., hd:].reshape(N, -1)
-    return m._replace(rx=x, qu=qu, ku=ku, gu=gu)
+    return m._replace(rx=rx, qu=qu, ku=ku, gu=gu)
 
 
 def attention_map(model, i: int, x: torch.Tensor) -> Attention:
@@ -577,8 +578,9 @@ def _delta_scores_norm(m: DeltaNet, norm, h: torch.Tensor, r: torch.Tensor, S: i
     x = h[S:].float()
     if is_centred(norm):
         x = x - x.mean(-1, keepdim=True)
-    u = (1 if w is None else w.float()) * x * r[S:].float().pow(3)
-    return m._replace(rx=x, bu=F.linear(u, m.w_b.float()), au=F.linear(u, m.w_a.float()))
+    rr = r[S:].float()
+    u = (1 if w is None else w.float()) * x * rr
+    return m._replace(rx=x * rr.square(), bu=F.linear(u, m.w_b.float()), au=F.linear(u, m.w_a.float()))
 
 
 class DeltaPattern(NamedTuple):
@@ -796,9 +798,10 @@ def _moe_scores_norm(m: MoE, norm, h: torch.Tensor, r: torch.Tensor, S: int) -> 
     x = h[S:].float()
     if is_centred(norm):
         x = x - x.mean(-1, keepdim=True)
-    u = (1 if w is None else w.float()) * x * r[S:].float().pow(3)
+    rr = r[S:].float()
+    u = (1 if w is None else w.float()) * x * rr
     su = None if m.ws is None else F.linear(u, m.ws.float())
-    return m._replace(rx=x, ru=F.linear(u, m.w_r.float()), su=su)
+    return m._replace(rx=x * rr.square(), ru=F.linear(u, m.w_r.float()), su=su)
 
 
 def _dense(mlp, x, S: int, exact: bool):
@@ -1230,8 +1233,8 @@ def _delta_core_jvp(m: DeltaNet, dq, dk, dv, db, dg) -> torch.Tensor:
         dqc, dkc, dgc, hku = dq[:, :, c], dk[:, :, c], dg[:, :, c], m.hku[:, c]
         e = dgc - dgc.mT  # dgc_t − dgc_s
         a0 = (torch.einsum("bhcd,hed->bhce", dqc, kc) + torch.einsum("hcd,bhed->bhce", qc, dkc)) * d + e * m.qkd[:, c]
-        a1 = (torch.einsum("bhcd,hed->bhce", dkc, kc) + torch.einsum("hcd,bhed->bhce", kc, dkc)) * d.tril(-1) \
-            + e * m.kkd[:, c]
+        dk_kt = torch.einsum("bhcd,hed->bhce", dkc, kc)
+        a1 = (dk_kt + dk_kt.mT) * d.tril(-1) + e * m.kkd[:, c]
         dcu = (torch.einsum("bhce,hef->bhcf", a1, uc) + torch.einsum("bhcd,hdf->bhcf", dkc * qdc, hku) + dgc * kh[:, c]
                + torch.einsum("hcd,bhdf->bhcf", kc * qdc, H))  # dC U, and C's part of the substitution
         x = torch.einsum("hce,bhef->bhcf", m.tinv[:, c], db[:, :, c] * vmc[:, c] + beta[:, c] * (dv[:, :, c] - dcu))
@@ -1363,9 +1366,9 @@ def slice_mlp(m: Layer, s: int, e: int) -> MLPChunk:
     return MLPChunk(sub, _slice_norm(m.n2, s, e), _slice_norm(m.post2, s, e), m.s, m.fp8)
 
 
-def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None, post2_a: torch.Tensor | None = None) -> torch.Tensor:
+def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None) -> torch.Tensor:
     """Multiply out a dense MLP's map for its ``n`` rows: ``[n, d_out, d_in]``, ``W_d (diag(cg) W_g + diag(cu) W_u)``,
-    optionally folding pure-scale input/output norms ``n2_a`` and ``post2_a`` (``[n, d]``) right into the matrix."""
+    optionally folding pure-scale input norm ``n2_a`` (``[n, d]``) right into the matrix."""
     n, d = g.cg.shape[0], g.wg.shape[1]
     if kernels is not None and g.wd.is_cuda and g.wd.dtype == torch.bfloat16:
         rows = kernels.build_rows_bf16(g.wg, g.wu, g.cg, g.cu, n2_a)
@@ -1376,50 +1379,47 @@ def _contract_rows(g: DenseMLP, n2_a: torch.Tensor | None = None, post2_a: torch
         if n2_a is not None:
             rows = rows * n2_a[None]
         rows = rows.flatten(1)
-    M = (g.wd @ rows).unflatten(1, (n, d)).transpose(0, 1)  # [n, d, d]
-    if post2_a is not None:
-        M = M * post2_a[:, :, None]
-    return M
+    return (g.wd @ rows).unflatten(1, (n, d)).transpose(0, 1)  # [n, d, d]
 
 
-def contract_chunk_fp8(c: MLPChunk, seed: torch.Tensor, wd8: tuple) -> torch.Tensor:
+def contract_chunk_fp8(c: MLPChunk, seed: torch.Tensor, wd8: tuple,
+                       w_max: tuple[torch.Tensor, torch.Tensor | None] | None = None) -> torch.Tensor:
     """Build ``M`` ``[n, d, d]`` (bf16) for ``c`` via unbiased stochastic-rounded FP8 (``use_fast_accum=False``)."""
     dt = c.mlp.wd.dtype
-    fold_in, fold_out = _pure_scale(c.n2, False), _pure_scale(c.post2, False)
+    fold_in = _pure_scale(c.n2, False)
     return kernels.contract_fp8_sr(
         c.mlp.wg, c.mlp.wu, c.mlp.wd, c.mlp.cg, c.mlp.cu,
-        c.n2.a.to(dt) if fold_in else None, c.post2.a.to(dt) if fold_out else None,
-        seed, wd8=wd8)
+        c.n2.a.to(dt) if fold_in else None, None,
+        seed, wd8=wd8, w_max=w_max)
 
 
 def mlp_bmm_jvp(c: MLPChunk, M: torch.Tensor, Xc: torch.Tensor) -> torch.Tensor:
     """Apply pre-contracted ``M`` ``[n, d, d]`` in JVP mode (compiled with residual add & reduction)."""
     dt = M.dtype
     rescale = dt == torch.float16
-    fold_in, fold_out = _pure_scale(c.n2, rescale), _pure_scale(c.post2, rescale)
-    xm = Xc if fold_in else _nj(c.n2, Xc)
+    fold_in = _pure_scale(c.n2, rescale)
+    xm = Xc if fold_in else _nj(c.n2, Xc.float())
     xt = xm.transpose(0, 1)
     if rescale:
         sc = xt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         z = torch.bmm((xt / sc).to(dt), M.mT).float() * sc
     else:
-        z = torch.bmm(xt.to(dt), M.mT).float()
-    z = z.transpose(0, 1)
-    return z if fold_out else _nj(c.post2, z)
+        z = torch.bmm(xt if xt.dtype == dt else xt.to(dt), M.mT).float()
+    return _nj(c.post2, z.transpose(0, 1))
 
 
 def mlp_bmm_vjp(c: MLPChunk, M: torch.Tensor, Gc: torch.Tensor) -> torch.Tensor:
     """Apply pre-contracted ``M`` ``[n, d, d]`` in VJP mode (compiled with residual add & reduction)."""
     dt = M.dtype
     rescale = dt == torch.float16
-    fold_in, fold_out = _pure_scale(c.n2, rescale), _pure_scale(c.post2, rescale)
-    gz = Gc if fold_out else _nt(c.post2, Gc)
+    fold_in = _pure_scale(c.n2, rescale)
+    gz = Gc if c.post2 is None else _nt(c.post2, Gc.float())
     gt = gz.transpose(0, 1)
     if rescale:
         sc = gt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         gm = torch.bmm((gt / sc).to(dt), M).float() * sc
     else:
-        gm = torch.bmm(gt.to(dt), M).float()
+        gm = torch.bmm(gt if gt.dtype == dt else gt.to(dt), M).float()
     gm = gm.transpose(0, 1)
     return gm if fold_in else _nt(c.n2, gm)
 
@@ -1442,36 +1442,35 @@ def _pure_scale(n: Norm | None, rescale: bool) -> bool:
 
 
 def mlp_chunk_jvp(c: MLPChunk, Xc: torch.Tensor) -> torch.Tensor:
-    """Tiled contracted MLP JVP over all ``d`` tangents on ``n`` rows (``Xc``: ``[d, n, d]`` fp32).
+    """Tiled contracted MLP JVP over all ``d`` tangents on ``n`` rows (``Xc``: ``[d, n, d]``).
     Builds ``M`` ``[n, d, d]`` once and runs one compute-bound ``[n, d, d] @ [n, d, d]`` BMM."""
     dt = c.mlp.wd.dtype
     rescale = dt == torch.float16
-    fold_in, fold_out = _pure_scale(c.n2, rescale), _pure_scale(c.post2, rescale)
-    M = _contract_rows(c.mlp, c.n2.a.to(dt) if fold_in else None, c.post2.a.to(dt) if fold_out else None)
-    xm = Xc if fold_in else _nj(c.n2, Xc)
+    fold_in = _pure_scale(c.n2, rescale)
+    M = _contract_rows(c.mlp, c.n2.a.to(dt) if fold_in else None)
+    xm = Xc if fold_in else _nj(c.n2, Xc.float())
     xt = xm.transpose(0, 1)  # [n, d, d]
     if rescale:
         sc = xt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         z = torch.bmm((xt / sc).to(dt), M.mT).float() * sc
     else:
-        z = torch.bmm(xt.to(dt), M.mT).float()
-    z = z.transpose(0, 1)
-    return z if fold_out else _nj(c.post2, z)
+        z = torch.bmm(xt if xt.dtype == dt else xt.to(dt), M.mT).float()
+    return _nj(c.post2, z.transpose(0, 1))
 
 
 def mlp_chunk_vjp(c: MLPChunk, Gc: torch.Tensor) -> torch.Tensor:
-    """Tiled contracted MLP VJP over all ``d`` cotangents on ``n`` rows (``Gc``: ``[d, n, d]`` fp32)."""
+    """Tiled contracted MLP VJP over all ``d`` cotangents on ``n`` rows (``Gc``: ``[d, n, d]``)."""
     dt = c.mlp.wd.dtype
     rescale = dt == torch.float16
-    fold_in, fold_out = _pure_scale(c.n2, rescale), _pure_scale(c.post2, rescale)
-    M = _contract_rows(c.mlp, c.n2.a.to(dt) if fold_in else None, c.post2.a.to(dt) if fold_out else None)
-    gz = Gc if fold_out else _nt(c.post2, Gc)
+    fold_in = _pure_scale(c.n2, rescale)
+    M = _contract_rows(c.mlp, c.n2.a.to(dt) if fold_in else None)
+    gz = Gc if c.post2 is None else _nt(c.post2, Gc.float())
     gt = gz.transpose(0, 1)  # [n, d, d]
     if rescale:
         sc = gt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         gm = torch.bmm((gt / sc).to(dt), M).float() * sc
     else:
-        gm = torch.bmm(gt.to(dt), M).float()
+        gm = torch.bmm(gt if gt.dtype == dt else gt.to(dt), M).float()
     gm = gm.transpose(0, 1)
     return gm if fold_in else _nt(c.n2, gm)
 

@@ -36,12 +36,25 @@ def batch(docs) -> tuple:
 
 def _rows(path: Path, tok, seq_len: int):
     chars = max(DOC_CHARS, 8 * seq_len)  # long documents keep enough text for seq_len tokens
+    batched = hasattr(tok, "batch_encode_plus")
+    buf: list[str] = []
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if line:
-                text = json.loads(line)["text"] if line.startswith("{") else line
-                yield tok(text[:chars])["input_ids"][:seq_len]
+            if not line:
+                continue
+            text = (json.loads(line)["text"] if line.startswith("{") else line)[:chars]
+            if not batched:
+                yield tok(text)["input_ids"][:seq_len]
+                continue
+            buf.append(text)
+            if len(buf) >= 256:
+                for ids in tok(buf)["input_ids"]:
+                    yield ids[:seq_len]
+                buf.clear()
+    if buf:
+        for ids in tok(buf)["input_ids"]:
+            yield ids[:seq_len]
 
 
 def lens_docs(path: Path, tok, n: int, seq_len: int | tuple[int, ...] | list[int], min_len: int,

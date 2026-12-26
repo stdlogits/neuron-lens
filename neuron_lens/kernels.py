@@ -217,6 +217,7 @@ def _jvp(q, k, u, vmc, beta, gc, hku, tinv, qkd, kkd, qh, kh, dq, dk, dv, db, dg
         h1 = tl.zeros([BK, BV], dtype=tl.float32)
     if NK > 2:
         h2 = tl.zeros([BK, BV], dtype=tl.float32)
+    if NK > 3:
         h3 = tl.zeros([BK, BV], dtype=tl.float32)
     for c in range(NT):
         t = c * C + oc
@@ -242,7 +243,8 @@ def _jvp(q, k, u, vmc, beta, gc, hku, tinv, qkd, kkd, qh, kh, dq, dk, dv, db, dg
             dqq = tl.load(dq + i_b * sqb + r[:, None] * sqn + i_hk * sqh + ck[None, :], mask=ok[:, None], other=0.)
             dkk = tl.load(dk + i_b * skb + r[:, None] * skn + i_hk * skh + ck[None, :], mask=ok[:, None], other=0.)
             a0 += tl.dot(dqq, tl.trans(kk)) + tl.dot(qq, tl.trans(dkk))
-            a1 += tl.dot(dkk, tl.trans(kk)) + tl.dot(kk, tl.trans(dkk))
+            dk_kt = tl.dot(dkk, tl.trans(kk))
+            a1 += dk_kt + tl.trans(dk_kt)
             hs = tl.load(hku + ((i_h * NT + c) * DK + ck[:, None]) * DV + ov[None, :])
             o += tl.dot(dqq * qd[:, None], hs)
             dcu += tl.dot(dkk * qd[:, None], hs)
@@ -287,12 +289,12 @@ def _jvp(q, k, u, vmc, beta, gc, hku, tinv, qkd, kkd, qh, kh, dq, dk, dv, db, dg
 
 @triton.jit
 def _vjp_r(q, k, u, vmc, beta, gc, tinv, qkd, go, gdv, gbp, gks,
-           sgb, sgn, sgh, sdb, sdn, sdh, spv, spb, spn, ssb, ssn, ssh,
+           sgb, sgn, sgh, sdb, sdn, sdh, spv, spb, spn, ssv, ssb, ssn, ssh,
            S, N, HV: tl.constexpr, NT: tl.constexpr, C: tl.constexpr,
            DK: tl.constexpr, DV: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr):
     """``gr = L⁻ᵀ Wᵀ go``, back over the chunks: stores ``β gr`` (the values' cotangent), this
-    value block's part of β's, ``gr · (V − C U)``, and adds its part of the keys' cotangent
-    through the state, ``(u ⊙ kd) Aᵀ``, to ``gks``."""
+    value block's part of β's, ``gr · (V − C U)``, and its part of the keys' cotangent through the
+    state, ``(u ⊙ kd) Aᵀ``, into ``gks[i_v]``."""
     i_v, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // HV, i_bh % HV
     NK: tl.constexpr = DK // BK
@@ -306,6 +308,7 @@ def _vjp_r(q, k, u, vmc, beta, gc, tinv, qkd, go, gdv, gbp, gks,
         a1 = tl.zeros([BK, BV], dtype=tl.float32)
     if NK > 2:
         a2 = tl.zeros([BK, BV], dtype=tl.float32)
+    if NK > 3:
         a3 = tl.zeros([BK, BV], dtype=tl.float32)
     for i in range(NT):
         c = NT - 1 - i
@@ -335,11 +338,8 @@ def _vjp_r(q, k, u, vmc, beta, gc, tinv, qkd, go, gdv, gbp, gks,
             else:
                 ab = a3
             rhs = tl.dot(kk, ab, rhs)
-            gs = gks + i_b * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :]
-            if DV == BV:
-                tl.store(gs, tl.dot(uu, tl.trans(ab)), mask=ok[:, None])
-            else:
-                tl.atomic_add(gs, tl.dot(uu, tl.trans(ab)), mask=ok[:, None])
+            gs = gks + i_v * ssv + i_b * ssb + r[:, None] * ssn + i_h * ssh + ck[None, :]
+            tl.store(gs, tl.dot(uu, tl.trans(ab)), mask=ok[:, None])
         x = tl.where(ok[:, None], tl.dot(tl.trans(tl.load(tinv + sq)), rhs), 0.)
         bt = tl.load(beta + i_h * TP + t)
         tl.store(gdv + i_b * sdb + r[:, None] * sdn + i_h * sdh + ov[None, :], bt[:, None] * x, mask=ok[:, None])
@@ -413,14 +413,15 @@ def _vjp_k(q, k, u, gc, hku, go, gdv, gks, gq, gk, gcp,
 
 
 @triton.jit
-def _conv_rows(x, wc, sc, i_b, t, ch, N, CH: tl.constexpr, K: tl.constexpr):
+def _conv_rows(x, wc, sc, i_b, t, ch, okc, N, CH: tl.constexpr, K: tl.constexpr):
     """The causal convolution of rows ``t`` on channels ``ch``, times σ: ``[len(t), len(ch)]`` fp32."""
     acc = tl.zeros([t.shape[0], ch.shape[0]], dtype=tl.float32)
     for j in tl.static_range(K):
         src = t - (K - 1) + j
-        xs = tl.load(x + (i_b * N + src[:, None]) * CH + ch[None, :], mask=((src >= 0) & (src < N))[:, None], other=0.)
-        acc += xs.to(tl.float32) * tl.load(wc + ch * K + j)[None, :]
-    return acc * tl.load(sc + t[:, None] * CH + ch[None, :], mask=(t < N)[:, None], other=0.)
+        xs = tl.load(x + (i_b * N + src[:, None]) * CH + ch[None, :],
+                     mask=((src >= 0) & (src < N))[:, None] & okc[None, :], other=0.)
+        acc += xs.to(tl.float32) * tl.load(wc + ch * K + j, mask=okc, other=0.)[None, :]
+    return acc * tl.load(sc + t[:, None] * CH + ch[None, :], mask=(t < N)[:, None] & okc[None, :], other=0.)
 
 
 @triton.jit
@@ -431,7 +432,8 @@ def _l2(g, x0, r):
 
 @triton.jit
 def _conv_in(x, wc, sc, q0, rq0, k0, rk0, oq, okk, ov, N, SCALE: tl.constexpr, CH: tl.constexpr, HK: tl.constexpr,
-             HV: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, B, CB: tl.constexpr):
+             HV: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, PK: tl.constexpr, PV: tl.constexpr,
+             K: tl.constexpr, BT: tl.constexpr, B, CB: tl.constexpr):
     """DeltaNet's convolution of the projected tangents ``x`` (``[b, N, CH]``), times σ (identity
     rule), on one head's channels for ``BT`` rows; the queries' and keys' heads then through their
     L2 norm's derivative (the queries scaled)."""
@@ -441,26 +443,31 @@ def _conv_in(x, wc, sc, q0, rq0, k0, rk0, oq, okk, ov, N, SCALE: tl.constexpr, C
     for i_b in range(i_bb * CB, tl.minimum(i_bb * CB + CB, B)):  # CB copies: the factors stay in L1
         if i_c < 2 * HK:
             h = i_c % HK
-            od = tl.arange(0, DK)
-            g = _conv_rows(x, wc, sc, i_b, t, i_c * DK + od, N, CH, K)
+            od = tl.arange(0, PK)
+            okd = od < DK
+            m = okr & okd[None, :]
+            g = _conv_rows(x, wc, sc, i_b, t, i_c * DK + od, okd, N, CH, K)
             rows = (t[:, None] * HK + h) * DK + od[None, :]
             out = ((i_b * N + t[:, None]) * HK + h) * DK + od[None, :]
             if i_c < HK:
-                y = _l2(g, tl.load(q0 + rows, mask=okr, other=0.), tl.load(rq0 + t * HK + h, mask=t < N, other=0.)[:, None])
-                tl.store(oq + out, y * SCALE, mask=okr)
+                y = _l2(g, tl.load(q0 + rows, mask=m, other=0.), tl.load(rq0 + t * HK + h, mask=t < N, other=0.)[:, None])
+                tl.store(oq + out, y * SCALE, mask=m)
             else:
-                y = _l2(g, tl.load(k0 + rows, mask=okr, other=0.), tl.load(rk0 + t * HK + h, mask=t < N, other=0.)[:, None])
-                tl.store(okk + out, y, mask=okr)
+                y = _l2(g, tl.load(k0 + rows, mask=m, other=0.), tl.load(rk0 + t * HK + h, mask=t < N, other=0.)[:, None])
+                tl.store(okk + out, y, mask=m)
         else:  # (names apart from the branch above: dk and dv tiles may differ in shape)
             hv_ = i_c - 2 * HK
-            odv = tl.arange(0, DV)
-            gv_ = _conv_rows(x, wc, sc, i_b, t, 2 * HK * DK + hv_ * DV + odv, N, CH, K)
-            tl.store(ov + ((i_b * N + t[:, None]) * HV + hv_) * DV + odv[None, :], gv_, mask=okr)
+            odv = tl.arange(0, PV)
+            okdv = odv < DV
+            mv = okr & okdv[None, :]
+            gv_ = _conv_rows(x, wc, sc, i_b, t, 2 * HK * DK + hv_ * DV + odv, okdv, N, CH, K)
+            tl.store(ov + ((i_b * N + t[:, None]) * HV + hv_) * DV + odv[None, :], gv_, mask=mv)
 
 
 @triton.jit
 def _conv_out(gq, gk, gv, wc, sc, q0, rq0, k0, rk0, out, N, SCALE: tl.constexpr, CH: tl.constexpr, HK: tl.constexpr,
-              HV: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, B, CB: tl.constexpr):
+              HV: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, PK: tl.constexpr, PV: tl.constexpr,
+              K: tl.constexpr, BT: tl.constexpr, B, CB: tl.constexpr):
     """``_conv_in``'s transpose, from the queries', keys' (per value head, summed into their key
     head here) and values' cotangents to the projection's, in ``out``'s dtype."""
     i_t, i_c, i_bb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -469,13 +476,14 @@ def _conv_out(gq, gk, gv, wc, sc, q0, rq0, k0, rk0, out, N, SCALE: tl.constexpr,
     for i_b in range(i_bb * CB, tl.minimum(i_bb * CB + CB, B)):  # CB copies: the factors stay in L1
         if i_c < 2 * HK:
             h = i_c % HK
-            od = tl.arange(0, DK)
+            od = tl.arange(0, PK)
+            okd = od < DK
             ch = i_c * DK + od
-            acc = tl.zeros([BT, DK], dtype=tl.float32)
+            acc = tl.zeros([BT, PK], dtype=tl.float32)
             for j in tl.static_range(K):
                 src = t + (K - 1) - j
-                oks = (src < N)[:, None]
-                g = tl.zeros([BT, DK], dtype=tl.float32)
+                oks = (src < N)[:, None] & okd[None, :]
+                g = tl.zeros([BT, PK], dtype=tl.float32)
                 for rr in tl.static_range(REP):
                     vrows = ((i_b * N + src[:, None]) * HV + h * REP + rr) * DK + od[None, :]
                     if i_c < HK:
@@ -488,20 +496,21 @@ def _conv_out(gq, gk, gv, wc, sc, q0, rq0, k0, rk0, out, N, SCALE: tl.constexpr,
                 else:
                     g = _l2(g, tl.load(k0 + rows, mask=oks, other=0.), tl.load(rk0 + src * HK + h, mask=src < N, other=0.)[:, None])
                 g *= tl.load(sc + src[:, None] * CH + ch[None, :], mask=oks, other=0.)
-                acc += g * tl.load(wc + ch * K + j)[None, :]
-            tl.store(out + (i_b * N + t[:, None]) * CH + ch[None, :], acc.to(out.dtype.element_ty), mask=(t < N)[:, None])
+                acc += g * tl.load(wc + ch * K + j, mask=okd, other=0.)[None, :]
+            tl.store(out + (i_b * N + t[:, None]) * CH + ch[None, :], acc.to(out.dtype.element_ty), mask=(t < N)[:, None] & okd[None, :])
         else:  # (names apart from the branch above: dk and dv tiles may differ in shape)
             hv_ = i_c - 2 * HK
-            odv = tl.arange(0, DV)
+            odv = tl.arange(0, PV)
+            okdv = odv < DV
             chv = 2 * HK * DK + hv_ * DV + odv
-            accv = tl.zeros([BT, DV], dtype=tl.float32)
+            accv = tl.zeros([BT, PV], dtype=tl.float32)
             for j in tl.static_range(K):
                 src = t + (K - 1) - j
-                oks = (src < N)[:, None]
+                oks = (src < N)[:, None] & okdv[None, :]
                 gv_ = tl.load(gv + ((i_b * N + src[:, None]) * HV + hv_) * DV + odv[None, :], mask=oks, other=0.)
                 gv_ *= tl.load(sc + src[:, None] * CH + chv[None, :], mask=oks, other=0.)
-                accv += gv_ * tl.load(wc + chv * K + j)[None, :]
-            tl.store(out + (i_b * N + t[:, None]) * CH + chv[None, :], accv.to(out.dtype.element_ty), mask=(t < N)[:, None])
+                accv += gv_ * tl.load(wc + chv * K + j, mask=okdv, other=0.)[None, :]
+            tl.store(out + (i_b * N + t[:, None]) * CH + chv[None, :], accv.to(out.dtype.element_ty), mask=(t < N)[:, None] & okdv[None, :])
 
 
 def delta_conv_in(m, x):
@@ -515,8 +524,10 @@ def delta_conv_in(m, x):
     f32 = dict(device=x.device, dtype=torch.float32)
     oq, ok_, ov = torch.empty(b, N, hk, DK, **f32), torch.empty(b, N, hk, DK, **f32), torch.empty(b, N, hv, DV, **f32)
     BT, nw, CB = CONV["in"]
-    _conv_in[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](x, m.wc, m.sc, m.q0, m.rq0, m.k0, m.rk0, oq, ok_, ov, N, SCALE=DK ** -0.5,
-                                                   CH=CH, HK=hk, HV=hv, DK=DK, DV=DV, K=m.wc.shape[-1], BT=BT, B=b, CB=CB, num_warps=nw)
+    _conv_in[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](
+        x, m.wc, m.sc, m.q0, m.rq0, m.k0, m.rk0, oq, ok_, ov, N, SCALE=DK ** -0.5,
+        CH=CH, HK=hk, HV=hv, DK=DK, DV=DV, PK=triton.next_power_of_2(DK), PV=triton.next_power_of_2(DV),
+        K=m.wc.shape[-1], BT=BT, B=b, CB=CB, num_warps=nw)
     return oq, ok_, ov
 
 
@@ -529,8 +540,10 @@ def delta_conv_out(m, gq, gk, gv, dtype):
     assert all(t.is_contiguous() for t in (gq, gk, gv, m.wc, m.sc, m.q0, m.rq0, m.k0, m.rk0))
     out = torch.empty(b, N, CH, device=gv.device, dtype=dtype)
     BT, nw, CB = CONV["out"]
-    _conv_out[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](gq, gk, gv, m.wc, m.sc, m.q0, m.rq0, m.k0, m.rk0, out, N, SCALE=DK ** -0.5,
-                                                    CH=CH, HK=hk, HV=hv, DK=DK, DV=DV, K=m.wc.shape[-1], BT=BT, B=b, CB=CB, num_warps=nw)
+    _conv_out[(triton.cdiv(N, BT), 2 * hk + hv, triton.cdiv(b, CB))](
+        gq, gk, gv, m.wc, m.sc, m.q0, m.rq0, m.k0, m.rk0, out, N, SCALE=DK ** -0.5,
+        CH=CH, HK=hk, HV=hv, DK=DK, DV=DV, PK=triton.next_power_of_2(DK), PV=triton.next_power_of_2(DV),
+        K=m.wc.shape[-1], BT=BT, B=b, CB=CB, num_warps=nw)
     return out
 
 
@@ -547,14 +560,15 @@ def _shapes(m):
 
 
 def supports(DK: int, DV: int) -> bool:
-    """Whether the DeltaNet kernels take heads of this size: powers of two, as their blocks are (Qwen3.5's 128 and 128).
-    Other sizes (Olmo Hybrid's keys of 96 and values of 192) run ``layers.py``'s torch passes on CUDA too."""
-    return all(x > 0 and x & (x - 1) == 0 for x in (DK, DV))
+    """Whether the DeltaNet kernels take heads of this size: multiples of 16 (Qwen3.5's 128/128 and Olmo Hybrid's
+    96/192) whose largest power-of-two key divisor covers ``DK`` in at most 4 register blocks."""
+    bk, bv = DK & -DK, DV & -DV
+    return DK > 0 and DV > 0 and bk >= 16 and bv >= 16 and DK // min(32, bk) <= 4
 
 
 def _config(name, DK, DV):
     BK, BV, nw, ns = CONFIG[name]
-    BK, BV = min(BK, DK), min(BV, DV)
+    BK, BV = min(BK, DK & -DK), min(BV, DV & -DV)
     assert DK % BK == 0 and DV % BV == 0 and DK // BK <= 4, (DK, DV, BK, BV)  # states in at most 4 key blocks
     return BK, BV, dict(num_warps=nw, num_stages=ns)
 
@@ -580,13 +594,14 @@ def delta_vjp(m, go):
     _, NT, C, DK, _ = _shapes(m)
     f32 = dict(device=go.device, dtype=torch.float32)
     BK, BV, launch = _config("vjp_r", DK, DV)
-    assert DV // BV <= 2  # one value block stores to gks; two add onto zeros, either first: deterministic
-    gdv, gbp = torch.empty(b, N, hv, DV, **f32), torch.empty(DV // BV, b, N, hv, **f32)
-    gks = (torch.empty if DV == BV else torch.zeros)(b, N, hv, DK, **f32)
-    _vjp_r[(DV // BV, b * hv)](
-        m.q, m.k, m.u, m.vmc, m.beta, m.gc, m.tinv, m.qkd, go, gdv, gbp, gks,
-        *go.stride()[:3], *gdv.stride()[:3], *gbp.stride()[:3], *gks.stride()[:3],
+    nv = DV // BV
+    gdv, gbp = torch.empty(b, N, hv, DV, **f32), torch.empty(nv, b, N, hv, **f32)
+    gks_p = torch.empty(nv, b, N, hv, DK, **f32)
+    _vjp_r[(nv, b * hv)](
+        m.q, m.k, m.u, m.vmc, m.beta, m.gc, m.tinv, m.qkd, go, gdv, gbp, gks_p,
+        *go.stride()[:3], *gdv.stride()[:3], *gbp.stride()[:3], *gks_p.stride()[:4],
         m.s0, N, HV=hv, NT=NT, C=C, DK=DK, DV=DV, BK=BK, BV=BV, **launch)
+    gks = gks_p[0] if nv == 1 else gks_p.sum(0)
     BK, BV, launch = _config("vjp_k", DK, DV)
     gq, gk, gcp = torch.empty(b, N, hv, DK, **f32), torch.empty(b, N, hv, DK, **f32), torch.empty(DK // BK, b, N, hv, **f32)
     CB = VJPK_COPIES
@@ -922,15 +937,18 @@ def _(x8, sx, w8, sw, out_dtype):
 def contract_fp8_sr(wg: torch.Tensor, wu: torch.Tensor | None, wd: torch.Tensor,
                     cg: torch.Tensor, cu: torch.Tensor | None,
                     n2_a: torch.Tensor | None, post2_a: torch.Tensor | None,
-                    seed: torch.Tensor, wd8: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+                    seed: torch.Tensor, wd8: tuple[torch.Tensor, torch.Tensor] | None = None,
+                    w_max: tuple[torch.Tensor, torch.Tensor | None] | None = None) -> torch.Tensor:
     """Unbiased stochastically rounded FP8 ``layers._contract_rows`` (``use_fast_accum=False``)."""
     n, (F, D) = cg.shape[0], wg.shape
-    s_row = cg.abs().amax().float() * wg.abs().amax().float()
+    wg_max = wg.abs().amax().float() if w_max is None else w_max[0]
+    s_row = cg.abs().amax().float() * wg_max
     if wu is not None:
-        s_row = s_row + cu.abs().amax().float() * wu.abs().amax().float()
+        wu_max = wu.abs().amax().float() if w_max is None else w_max[1]
+        s_row = s_row + cu.abs().amax().float() * wu_max
     if n2_a is not None:
         s_row = s_row * n2_a.abs().amax().float()
-    s_row = (s_row * 0.5).clamp_min(1e-12) / 448.0
+    s_row = s_row.clamp_min(1e-12) / 448.0
     seed.add_(1)
     rows8 = torch.empty(n * D, F, device=wd.device, dtype=torch.float8_e4m3fn)
     BD, BF = 64, 64
@@ -939,7 +957,7 @@ def contract_fp8_sr(wg: torch.Tensor, wu: torch.Tensor | None, wd: torch.Tensor,
         cu.contiguous() if cu is not None else cg,
         n2_a.contiguous() if n2_a is not None else cg,
         rows8, 1.0 / s_row, F, n, D, HAS_U=(wu is not None), HAS_N2=(n2_a is not None),
-        seed_ptr=seed, BF=BF, BD=BD, num_warps=4)
+        seed_ptr=seed, BF=BF, BD=BD, num_warps=8)
     w8, sw = sr_fp8(wd, seed) if wd8 is None else wd8
     M = torch._scaled_mm(w8, rows8.T, scale_a=sw, scale_b=s_row, out_dtype=wd.dtype, use_fast_accum=False)
     M = M.unflatten(1, (n, D)).transpose(0, 1)

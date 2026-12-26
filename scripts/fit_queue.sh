@@ -62,6 +62,7 @@ fetch() {  # fetch <spec>: the model's weights at its revision
     hf download "$model" --revision "$rev" "${SKIP[@]}" > /dev/null
 }
 failed=0
+fetch_pid=
 specs=("$@")
 for i in "${!specs[@]}"; do
     spec="${specs[$i]}"
@@ -80,13 +81,20 @@ for i in "${!specs[@]}"; do
         [ "$rev" = main ] && upload "$model" "$stem"
         continue
     fi
+    if [ -n "$fetch_pid" ]; then
+        wait "$fetch_pid" || true
+        fetch_pid=
+    fi
     if ! fetch "$spec"; then
         echo "$(date '+%F %T') FAILED download $model at $rev"
         failed=1
         continue
     fi
     # the next model downloads while this one fits (a slow link would otherwise leave the GPU idle)
-    [ $((i + 1)) -lt ${#specs[@]} ] && { fetch "${specs[$((i + 1))]}" > /dev/null 2>&1 & }
+    if [ $((i + 1)) -lt ${#specs[@]} ]; then
+        fetch "${specs[$((i + 1))]}" > /dev/null 2>&1 &
+        fetch_pid=$!
+    fi
     if [ "$NGPU" -ge 2 ]; then
         { fit 0 scale "$model" "$stem" --revision "$rev" && fit 0 R "$model" "$stem" --revision "$rev" "${flags[@]}"; } &
         r=$!

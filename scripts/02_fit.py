@@ -104,7 +104,8 @@ def load_model(args):
              "fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16,
              "fp8": torch.bfloat16}[args.dtype]
     use_fp8 = args.dtype == "fp8"
-    if use_fp8 and (device != "cuda" or torch.cuda.get_device_capability() < (8, 9)):
+    dev = torch.device(device)
+    if use_fp8 and (dev.type != "cuda" or torch.cuda.get_device_capability(dev) < (8, 9)):
         raise SystemExit("--dtype fp8 requires a CUDA GPU with FP8 support (compute capability >= 8.9)")
     if dtype != torch.float32:
         # fp32 products in the sweeps (DeltaNet's chunked ones) in TF32 on CUDA, which keeps more precision than the
@@ -207,6 +208,8 @@ def fit(args, model, tok, device: str, dtype) -> None:
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
         kind = metric.Sums if args.lens == "scale" else Accumulator
         acc, next_doc = kind.from_state(saved["state"], acc_device), saved["next_doc"]
+        if args.lens != "scale" and not acc.weighted and next_doc < len(rows):
+            raise SystemExit(f"{path} is a legacy unweighted fit; delete or move it before fitting more docs")
     elif args.lens == "scale":
         acc, next_doc = metric.Sums(n, d, device=acc_device), 0
     else:
@@ -223,7 +226,7 @@ def fit(args, model, tok, device: str, dtype) -> None:
     saved_at = time.monotonic()
     if args.lens == "scale":
         t0 = time.perf_counter()
-        scale_batch = 64 if dev_util.is_accel(device) else 16
+        scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
 
         def on_batch(done_count: int, n_toks: int) -> None:
             nonlocal next_doc, saved_at

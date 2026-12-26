@@ -73,11 +73,12 @@ def main():
     keep = (counts >= 5).nonzero().squeeze(1)
     U = (model.embed_tokens.weight[keep].float() * model.norm.weight.float()).to(dev)  # tied W_U, final norm γ
     reads = {}
+    r_n = len(acc.sums[("out", 0)])
     for kind in ("R", "logit"):
         V = []
         for i, (L, _, _) in enumerate(poles):
             w = W[i]
-            if kind == "R" and L < n_layers - 1:
+            if kind == "R" and L < r_n:
                 J = sum(acc.sums[("out", h)][L].float() for h in (0, 1)) / sum(acc.weights)  # [d_out, d_in]
                 w = J @ w
             V.append(w)

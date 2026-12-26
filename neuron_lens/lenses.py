@@ -123,7 +123,8 @@ def load_fits(paths: list[Path], lens: str, model_id: str | None = None) -> tupl
         else:
             acc.merge(part)
     skip = {"corpus", "corpus_spec", "rows_sha256", "docs", "shard", "dim_batch"}
-    if len({repr({k: v for k, v in m.items() if k not in skip}) for m in metas}) > 1:
+    older = {"modality": "text", "basis": None, "rules": "relp", "revision": "main", "source": 0, "seq_lens": None}
+    if len({repr({k: m.get(k, older.get(k)) for k in (set(m) | set(older)) - skip}) for m in metas}) > 1:
         raise ValueError("fits disagree on more than corpus and shard")
     return metas, acc
 
