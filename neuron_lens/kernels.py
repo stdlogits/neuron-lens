@@ -153,7 +153,7 @@ def _delta_lw(qk_ptr, kk_ptr, gc_ptr, beta_ptr, L_ptr, W_ptr,
     s = i_s * BS + tl.arange(0, BS)
     tm, sm = t < T, s < T
     in_b = tm[:, None] & sm[None, :]
-    out_off = bhv * T * T + t[:, None] * T + s[None, :]
+    out_off = bhv.to(tl.int64) * T * T + t[:, None] * T + s[None, :]
     if i_s * BS > (i_t + 1) * BT - 1:
         z = tl.zeros([BT, BS], dtype=tl.float32)
         tl.store(L_ptr + out_off, z, mask=in_b)
@@ -506,9 +506,9 @@ def _conv_out(gq, gk, gv, wc, sc, q0, rq0, k0, rk0, out, N, SCALE: tl.constexpr,
             accv = tl.zeros([BT, PV], dtype=tl.float32)
             for j in tl.static_range(K):
                 src = t + (K - 1) - j
-                oks = (src < N)[:, None] & okdv[None, :]
-                gv_ = tl.load(gv + ((i_b * N + src[:, None]) * HV + hv_) * DV + odv[None, :], mask=oks, other=0.)
-                gv_ *= tl.load(sc + src[:, None] * CH + chv[None, :], mask=oks, other=0.)
+                oksv = (src < N)[:, None] & okdv[None, :]
+                gv_ = tl.load(gv + ((i_b * N + src[:, None]) * HV + hv_) * DV + odv[None, :], mask=oksv, other=0.)
+                gv_ *= tl.load(sc + src[:, None] * CH + chv[None, :], mask=oksv, other=0.)
                 accv += gv_ * tl.load(wc + chv * K + j, mask=okdv, other=0.)[None, :]
             tl.store(out + (i_b * N + t[:, None]) * CH + chv[None, :], accv.to(out.dtype.element_ty), mask=(t < N)[:, None] & okdv[None, :])
 
@@ -814,7 +814,7 @@ def _build_rows_bf16(wg_ptr, wu_ptr, cg_ptr, cu_ptr, n2_ptr, out_ptr,
         if HAS_N2:
             n2 = tl.load(n2_ptr + r * D + od, mask=dm, other=0.0).to(tl.float32)
             val = val * n2[None, :]
-        tl.store(out_ptr + (of[:, None] * N + r) * D + od[None, :], val.to(tl.bfloat16), mask=mask)
+        tl.store(out_ptr + (of[:, None].to(tl.int64) * N + r) * D + od[None, :], val.to(tl.bfloat16), mask=mask)
 
 
 @torch.library.custom_op("neuron_lens::build_rows_bf16", mutates_args=())
@@ -896,7 +896,7 @@ def _build_rows_fp8_sr(wg_ptr, wu_ptr, cg_ptr, cu_ptr, n2_ptr, out_ptr, inv_s_pt
         rs = tl.floor(ax * 512.0 + u) * (1.0 / 512.0)
         q = tl.minimum(tl.where(ax >= 0.015625, rn, rs), 448.0) * sign
         qt = tl.trans(q.to(tl.float8e4nv))
-        tl.store(out_ptr + (r * D + od[:, None]) * F + of[None, :], qt, mask=m_df)
+        tl.store(out_ptr + (r.to(tl.int64) * D + od[:, None]) * F + of[None, :], qt, mask=m_df)
 
 
 def sr_fp8(x: torch.Tensor, seed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

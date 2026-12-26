@@ -138,6 +138,8 @@ class HeadSources:
             return r - r.mean(-1, keepdim=True) if self.flow.centred else r
         start = self.flow.head_end[M - 1] if M else 0
         w = self.flow.all_heads[:, start + h * hd:start + (h + 1) * hd]
+        if M in self.flow.ov_bases:
+            w = w @ self.flow.ov_bases[M]["W"][h]
         if m.sg is not None:  # gated attention: the gate at the query, held
             w = w * m.sg[t, h * hd:(h + 1) * hd]
         o = w @ (p @ v)
@@ -215,6 +217,9 @@ class HeadSources:
         s = self.flow.scalars
         e = (R * cap["emb"][pos]).sum() * s[:M].prod()
         b = (R * self.flow.bias_in[M]).sum()
+        for l, mu_v in self.flow.ov_mu_post1.items():
+            if l < M:
+                b = b + ((R @ mu_v) * cap["attn", l][pos]).sum() * s[l:M].prod()
         if not M:
             return e, torch.zeros(0, device=self.dev), torch.zeros(0, device=self.dev), None, b
         reach = lambda key, scale, l: cap[key, l][pos] * s[l:M].prod() * (cap[scale, l][pos][:, None] if (scale, l) in cap else 1)
@@ -246,11 +251,7 @@ class HeadSources:
                         buf[E * I:] = (sh_dots * sh_u[pos]).sum(0)
                 else:
                     buf = torch.zeros(2 * self.f, device=self.dev)
-                    pos_m, neg_m = act_f > 0, act_f < 0
-                    if pos_m.any():
-                        buf.index_add_(0, col[pos_m], val[pos_m])
-                    if neg_m.any():
-                        buf.index_add_(0, col[neg_m] + self.f, val[neg_m])
+                    buf.index_add_(0, col + self.f * (act_f < 0).long(), val)
                     if sh_u is not None:
                         sh_a = sh_u[pos]
                         sh_c = sh_dots * sh_a

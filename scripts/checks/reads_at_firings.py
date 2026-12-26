@@ -321,7 +321,7 @@ def ov(dev) -> tuple[list[str], dict]:
     g = torch.Generator().manual_seed(0)
     layers = ov_neurons.layers(MODEL)
     per, unit_q, W = [], {}, ov_neurons.width(MODEL)
-    for layer in layers:
+    for li, layer in enumerate(layers):
         t0 = time.perf_counter()
         f = ov_neurons.width(MODEL, layer)
         fr = firings(neuron_table, layer, flat, start, kidx, site="ov")
@@ -366,14 +366,18 @@ def ov(dev) -> tuple[list[str], dict]:
                 stats["value_R_looked"] = mean_z(signed(rv, val_sign), unembed, k_look, ok_look, perm, cap=CAP)
         del u, wd, r, K, sw, sv
         row = detectors(layer, fr)
-        score(stats, row, fr["silent"], unit_q, ov_neurons.grid_rows(MODEL, layer), 2 * W)
+        step_q: dict[str, list[torch.Tensor]] = {}
+        score(stats, row, fr["silent"], step_q, ov_neurons.grid_rows(MODEL, layer), 2 * W)
+        for t_name, vals in step_q.items():
+            if t_name not in unit_q:
+                unit_q[t_name] = [torch.ones(2 * W) for _ in layers]
+            unit_q[t_name][li] = vals[0]
         per.append(row)
         print(f"{time.strftime('%H:%M:%S')} OV neurons L{layer}: " + " ".join(
             f"{k} {row[k]:.2f}" for k in ("silent", *OV_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
             flush=True)
     lines, bands = summary("ov", per)
-    q = {t: torch.stack(v) for t, v in unit_q.items() if len(v) == len(layers)}  # [layers, 2W]: rows on the grid
-    q |= {t: torch.stack([torch.ones(2 * W)] + v) for t, v in unit_q.items() if len(v) == len(layers) - 1}  # no R at L0
+    q = {t: torch.stack(v) for t, v in unit_q.items()}  # [layers, 2W]: rows on the grid (1.0 where absent, e.g. L0 R or ungated gate)
     return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
 
 

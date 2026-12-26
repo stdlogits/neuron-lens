@@ -506,18 +506,23 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     repo, _, branch = homes(model)
     out = DATA / "release" / "upload" / stem
     shutil.rmtree(out, ignore_errors=True)
-    facts = write_lenses(model, out, sides=tuple(s for s in sides if s in ("r", "s")))
+    lens_sides = tuple(s for s in sides if s in ("r", "s"))
+    facts = write_lenses(model, out, sides=lens_sides) if lens_sides else {}
     scale = write_scale(model, out) if "scale" in sides else None
     has_kq = write_kq_basis(model, out) if "kq" in sides else False
     has_ov = write_ov_basis(model, out) if "kq" in sides or "ov" in sides else False
-    api.create_repo(repo, private=True, exist_ok=True)
-    if branch:
-        api.create_branch(repo, branch=branch, exist_ok=True)
     pats = ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in sides else []) + \
            ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in sides else []) + \
            ([f"{stem}/scale.pt"] if "scale" in sides else []) + \
            ([f"{stem}/kq-basis.pt"] if has_kq else []) + \
            ([f"{stem}/ov-basis.pt"] if has_ov else [])
+    if not pats:
+        shutil.rmtree(out, ignore_errors=True)
+        print(f"{time.strftime('%H:%M:%S')} {stem}: nothing to upload for {', '.join(sides)}", flush=True)
+        return
+    api.create_repo(repo, private=True, exist_ok=True)
+    if branch:
+        api.create_branch(repo, branch=branch, exist_ok=True)
     api.upload_folder(repo_id=repo, folder_path=out.parent, revision=branch, allow_patterns=pats,
                       commit_message=f"{stem}: {', '.join(sides)} (3.0)")
     shutil.rmtree(out, ignore_errors=True)

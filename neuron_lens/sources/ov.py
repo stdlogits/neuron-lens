@@ -237,6 +237,7 @@ class OVSources(HeadSources):
             v_sig = sv * c  # [F, T]: SiLU(c)
             o = (A * v_sig).sum(1)
             score = (A * v_sig) * torch.where(o < 0, -1.0, 1.0)[:, None]
+            score = score.masked_fill(torch.arange(T, device=self.dev)[None] > t[:, None], -torch.inf)
             score[:, 0] = torch.where(t > 0, -torch.inf, score[:, 0])
             s_dom = score.argmax(1, keepdim=True)
             v_pos = (v_sig.gather(1, s_dom)[:, 0] > 0).float()
@@ -251,7 +252,8 @@ class OVSources(HeadSources):
             grp = getattr(at, "num_key_value_groups", 1)
             kv = h // grp
             gp = gate_proj(at)  # the gate's own projection (Olmicro), or q_proj's gate rows (Qwen3.5); None if ungated
-            v_mod = getattr(at, "v_proj", None) or at.k_proj
+            qkv_mod = getattr(at, "query_key_value", None)
+            v_mod = None if qkv_mod is not None else (getattr(at, "v_proj", None) or at.k_proj)
             own = lambda mod, i, W: (zero if mod is None or mod.bias is None else mod.bias.float()[i]) + (
                 zero if beta is None else W.float() @ beta)
             if M in self.flow.ov_bases:
@@ -269,9 +271,14 @@ class OVSources(HeadSources):
                     o_raw = torch.einsum("ft,tfd->fd", p, m.vn[kv, :T].permute(1, 0, 2))
                     o = (w_row * (o_raw - bov["mu"][h])).sum(-1)
                     rv = 1.0 if m.rv is None else m.rv[:T, :, 0][:, kv].T
-                Wv_h = v_mod.weight.view(g.kv_heads, hd, -1)[kv].float()  # [F, hd, d]
+                if qkv_mod is not None:
+                    Wv_h = qkv_mod.weight.view(g.kv_heads, 3, hd, -1)[kv, 2].float()  # [F, hd, d]
+                    vb = None if qkv_mod.bias is None else qkv_mod.bias.view(g.kv_heads, 3, hd)[kv, 2].float()
+                else:
+                    Wv_h = v_mod.weight.view(g.kv_heads, hd, -1)[kv].float()  # [F, hd, d]
+                    vb = None if v_mod.bias is None else v_mod.bias.view(g.kv_heads, hd)[kv].float()
                 Wv = torch.einsum("fc,fcd->fd", w_row, Wv_h)
-                v_bias = zero if v_mod.bias is None else (w_row * v_mod.bias.view(g.kv_heads, hd)[kv].float()).sum(-1)
+                v_bias = zero if vb is None else (w_row * vb).sum(-1)
                 mu_term = -(w_row * bov["mu"][h]).sum(-1)
                 own_v = (mu_term + v_bias + (zero if beta is None else Wv @ beta)) / o
                 r_v, w_v = back(Wv), p * rv * inv[:, 0] / o[:, None]
@@ -373,6 +380,8 @@ class OVSources(HeadSources):
                     if ov_neurons.has_ov(MODEL, l):
                         ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                         aid[di], aval[di] = keep_top(aid[di], aval[di], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
+                    if l in flow.ov_mu_post1:
+                        out["const"][di] += (r_d[od:] @ flow.ov_mu_post1[l]) * mix_d(cap["attn", l][..., None], od, Fd)[:, 0] * kd[:, 0]
             if sparse is not None:
                 os_ = os_all[l]
                 if os_ < Fs:
@@ -387,6 +396,8 @@ class OVSources(HeadSources):
                             ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                             ov_ids = ids[None] + W * (zt < 0)
                             aid[si], aval[si] = keep_top(aid[si], aval[si], ov_ids, each, RANK)
+                        if l in flow.ov_mu_post1:
+                            out["const"][si] += (r_s[os_:] @ flow.ov_mu_post1[l]) * cap["attn", l][db_s[os_:], p0[os_:]] * w0[os_:] * ks[:, 0]
                     else:
                         zp = torch.zeros_like(rw)
                         zn = torch.zeros_like(rw)
@@ -400,6 +411,10 @@ class OVSources(HeadSources):
                         if ov_neurons.has_ov(MODEL, l):
                             ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                             aid[si], aval[si] = keep_top(aid[si], aval[si], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
+                        if l in flow.ov_mu_post1:
+                            att = cap["attn", l]
+                            aw = sum(att[db_s[os_:], pos_s[os_:, tap]] * wt_s[os_:, tap] for tap in range(Ks))
+                            out["const"][si] += (r_s[os_:] @ flow.ov_mu_post1[l]) * aw * ks[:, 0]
             del z
 
             # Fires-with at layer l
@@ -596,7 +611,7 @@ class OVSources(HeadSources):
                     at_m = (fM == m).nonzero().squeeze(1)
                     j_m = fr[at_m] % per
                     r_m = j_m if acc_row is None else acc_row(m, j_m)
-                    acc_batch[m] = (fb[at_m], ft[at_m], torch.full_like(ft[at_m], -1), r_m.long())
+                    acc_batch[m] = (fb[at_m], ft[at_m], None, r_m.long())
                 acc.set_batch(acc_batch)
             cap.clear()
             try:

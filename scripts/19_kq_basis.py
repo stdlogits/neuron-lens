@@ -43,21 +43,23 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
         z = y.reshape(*y.shape[:2], -1, hd)[:, 1:]
         return z.reshape(-1, z.shape[2], hd).index_select(0, cur["idx"]).cpu()
 
+    geo = arch.layout(MODEL)
     for l in all_layers:
         lay = stack.layers[l]
         at = attention(lay)
+        hd = geo[l].head_dim
         if "k" in sides and l in layers:
             mod = getattr(at, "k_norm", None) or at.k_proj
             hooks.append(mod.register_forward_hook(
-                lambda m, x, y, key=("k", l), hd=at.head_dim: out[key].append(grab(y, hd))))
+                lambda m, x, y, key=("k", l), hd=hd: out[key].append(grab(y, hd))))
         if "q" in sides and l in layers:
             mod = getattr(at, "q_norm", None) or at.q_proj
             hooks.append(mod.register_forward_hook(
-                lambda m, x, y, key=("q", l), hd=at.head_dim: out[key].append(grab(y, hd))))
+                lambda m, x, y, key=("q", l), hd=hd: out[key].append(grab(y, hd))))
         if "ov" in sides and l in ov_layers:
             mod = anatomy.module(lay, anatomy.parts(lay).out)
             hooks.append(mod.register_forward_pre_hook(
-                lambda m, x, key=("ov", l), hd=at.head_dim: out[key].append(grab(x[0], hd))))
+                lambda m, x, key=("ov", l), hd=hd: out[key].append(grab(x[0], hd))))
     stop = stack.layers[all_layers[-1]]
 
     class Stop(Exception):

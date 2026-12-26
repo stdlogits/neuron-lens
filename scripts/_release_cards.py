@@ -545,7 +545,8 @@ def lens_files_table(fam: str, f: dict) -> str:
         rows.append("| `<folder>/kq-basis.pt` | synthetic K and Q ICA bases | per-head whitening and `logcosh` FastICA "
                     "bases (`k`, `q`) fitted on key and query activations (block-diagonal across shifted/unshifted "
                     "halves where keys are shifted), with split-half stability, kurtosis and skew |")
-    if any((FITS / f"ov_basis_{arch.stem(m)}.pt").exists() or (fam not in DELTANET and config_rows(x, "ov-neurons-reads"))
+    if any((FITS / f"ov_basis_{arch.stem(m)}.pt").exists()
+           or (any(not g.gated and not g.deltanet for g in arch.layout(m)) and config_rows(x, "ov-neurons-reads"))
            for m, x in f.items()):
         rows.append("| `<folder>/ov-basis.pt` | synthetic OV ICA basis | per-head `logcosh` FastICA basis fitted on "
                     "pre-`o_proj` attention outputs `o` for ungated heads, with split-half stability, kurtosis and skew |")
@@ -792,12 +793,15 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     t_with_len = [t for t in text if "t_max" in t]
     if seq_lens and all(t.get("seq_lens") for t in t_with_len):
         len_desc = f"stratified {' or '.join('/'.join(map(str, s)) for s in seq_lens)} tokens"
+        doc_wt = "Documents weigh by their valid positions."
     elif seq_lens:
+        fixed_t = sorted({t["t_max"] for t in t_with_len if not t.get("seq_lens")})
         len_desc = (f"stratified {' or '.join('/'.join(map(str, s)) for s in seq_lens)} tokens "
-                    f"(or the first {' or '.join(map(str, t_max))} tokens of each)")
+                    f"(or the first {' or '.join(map(str, fixed_t))} tokens of each)")
+        doc_wt = "Stratified fits weigh documents by their valid positions; fixed-length fits weigh documents equally."
     else:
         len_desc = f"the first {' or '.join(map(str, t_max))} tokens of each"
-    doc_wt = "Documents weigh by their valid positions." if seq_lens else "Documents weigh equally."
+        doc_wt = "Documents weigh equally."
     lead = next((m for m in LEAD[fam] if m in f), next(iter(f)))
     x = f[lead]
     mid = x["layers"] // 2
@@ -1276,15 +1280,15 @@ reads, the gate's shared direction). {twins} an OV neuron twin,
   DeltaNet channel's largest convolution tap; −1 and NaN on softmax attention layers). A DeltaNet channel's value row is its
   row of the fused projection with the convolution's four taps summed, a token held over the window; where the taps cancel
   to zero the row is zero and its value reads are empty.
-- **`acts`:** as an MLP neuron's, with `top_gate`, the gate's pre-activation at each top firing.
-- **`sources`:** includes `v_pos_share` on DeltaNet layers (share of top firings whose dominant `v = SiLU(conv)` is
-  positive; NaN on softmax attention layers).
+- **`acts`:** as an MLP neuron's, with `top_gate`, the gate's pre-activation at each top firing (NaN on ungated synthetic-OV layers).
 - **`drivers`:** as an MLP neuron's, the channel's activation.
 - **`firings`:** at the top firings, `before_R`, `before_S` (the residual entering the mixer), `attn_R`, `attn_S` (the
   layer's whole attention write there) and `pred` (the model's next-token logit), each with `_z`.
-- **`sources`:** the exact split of the value's (`v_`) and the gate's (`g_`) pre-activations at the first 5 top firings over
+- **`sources`:** the exact split of the value's (`v_`) and the gate's (`g_`, NaN on ungated synthetic-OV layers) pre-activations at the first 5 top firings over
   the embedding, heads, MLP neurons, OV neurons and constant terms, with the units driving each most
-  (`*_driven_mlp_*`, `*_driven_ov_*`, `*_driven_head_*`), and the MLP neuron poles firing with it (`with_mlp_*`). The gate's shares weigh
+  (`*_driven_mlp_*`, `*_driven_ov_*`, `*_driven_head_*`), and the MLP neuron poles firing with it (`with_mlp_*`). Also
+  `v_pos_share` on DeltaNet layers (share of top firings whose dominant `v = SiLU(conv)` is positive; NaN on softmax
+  attention layers). The gate's shares weigh
   each firing by its pre-activation's size: a gated attention fires with its gate near σ(0) at a few percent of its top
   firings, where a share of the gate itself means little. And what each top firing looked at, as a head's `src_pos`:
   the position whose residual gives the largest share of the channel's mixed value, past the first (`src_pos`, as
@@ -1698,7 +1702,9 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     media_load = (f'\n\nimage = pd.read_parquet(f"{{base}}/mlp_neurons/image/L33.parquet").query("neuron == 6099 and pole == 1").iloc[0]\n'
                   f'docs = pd.read_parquet(f"{{base}}/media/image_docs.parquet")\n'
                   'image[["label", "labels_str", "text_fire_rank"]], docs.loc[image["top_doc"][:4], ["labels", "link"]]') if media else ""
-    ov_load = (f'\nov = pd.read_parquet(f"{{base}}/ov_neurons/reads/L{x["layers"] - 5:02d}.parquet")\n'
+    gated_ov = [l for l, g in enumerate(arch.layout(lead)) if g.gated or g.deltanet]
+    ov_l = gated_ov[-1] if gated_ov else x["layers"] - 5
+    ov_load = (f'\nov = pd.read_parquet(f"{{base}}/ov_neurons/reads/L{ov_l:02d}.parquet")\n'
                'ov.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam in DELTANET else ""
     if fam in DELTANET and config_rows(x, "qk-neurons-acts"):
         ql = max(qk_neurons.layers(lead))

@@ -205,7 +205,7 @@ class Collector:
              "q": lambda: kq_neurons.width(MODEL, "q")}[site]()
         layers = list(range(L)) if layers is None else layers
         self.nl, self.heads, self.site = {l: i for i, l in enumerate(layers)}, heads, site  # a layer's row in the neuron buffers
-        self.has_gate = site not in ("k", "q") and not (site == "ov" and all(ov_neurons.fitted(MODEL, l) for l in layers))
+        self.has_gate = site not in ("k", "q") and not (site == "ov" and all(ov_neurons.fitted(MODEL, l) for l in ov_neurons.layers(MODEL)))
         sparse = [lay.mlp.experts for lay in model.layers if experts.sparse(lay)] if site == "mlp" else []
         self.E, self.I = (sparse[0].num_experts, sparse[0].intermediate_dim) if sparse else (0, 0)
         kvh, hd = arch.padded(MODEL)  # per-layer statistics sit in the leading block of these
@@ -255,7 +255,9 @@ class Collector:
         return {"total": self.total, "top": {k: v.cpu() for k, v in self.top.items()}, "extra": self.extra}
 
     def load(self, state: dict) -> None:
-        self.total = state["total"]
+        for k, v in state["total"].items():
+            if k in self.total:
+                self.total[k] = v
         self.top = {k: v.to(self.dev) for k, v in state["top"].items()}
         self.extra = state["extra"]
 

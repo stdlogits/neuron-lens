@@ -314,7 +314,7 @@ class HeadAccumulator:
         self.scale[l] = k
         self._buf.append(("before", l, r, vb))
         self.count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
-        if "src" in self.sites:
+        if "src" in self.sites and sp is not None:
             ok = sp >= 0
             vs, _ = self._norm_vec(x[bi, sp.clamp_min(0)])
             self._buf.append(("src", l, r, vs * ok[:, None]))

@@ -587,10 +587,17 @@ def part_of(allc: dict, cid: str) -> list:
     return [allc[chunk][int(k)]]
 
 
+def _side_signs(side: str) -> tuple:
+    if side == "mlp":
+        return arch.signs(MODEL)
+    return (1, -1) if side in SITE else (None,)
+
+
 def request(side: str, cid: str, part: list, system: str, thinking: str) -> dict:
     extra = {} if thinking == "on" else {"thinking": {"type": "disabled"}}  # allowed at effort high or below
     n = len(part)
-    what = {"mlp": f"{n} MLP neuron{'s' * (n > 1)}, {2 * n} poles", "heads": f"{n} head{'s' * (n > 1)}",
+    P_mlp = arch.n_poles(MODEL)
+    what = {"mlp": f"{n} MLP neuron{'s' * (n > 1)}, {P_mlp * n} pole{'s' * (P_mlp * n > 1)}", "heads": f"{n} head{'s' * (n > 1)}",
             "ov": f"{n} OV neuron{'s' * (n > 1)}, {2 * n} poles",
             "qk": f"{n} QK neuron{'s' * (n > 1)}, {2 * n} poles", "experts": f"{n} expert{'s' * (n > 1)}"}[side]
     return {"custom_id": cid, "params": {
@@ -607,7 +614,8 @@ def cost(usage: dict, price: dict = PRICE) -> float:
 
 def parse(side: str, text: str, part: list):
     """The request's labels, one per pole or head, or None if any is missing."""
-    want = ({(layer, n, s) for layer, n, _ in part for s in (1, -1)} if side in SITE
+    signs = _side_signs(side)
+    want = ({(layer, n, s) for layer, n, _ in part for s in signs} if side in SITE
             else {(layer, h) for layer, h, _ in part})
     fields, got = FIELDS[side], {}
     for line in text.splitlines():  # the id, then each field's label and confidence, tab-separated
@@ -819,7 +827,7 @@ def shards(args) -> None:
     side, fields = args.side, FIELDS[args.side]
     allc = chunks(side)
     unit = (lambda layer, u, p: (layer, u, p)) if side in SITE else (lambda layer, u, p: (layer, u))
-    signs = (1, -1) if side in SITE else (None,)
+    signs = _side_signs(side)
     carded = {unit(layer, u, p) for part in allc.values() for layer, u, _ in part for p in signs}
     got = {}
     for path in sorted((OUT[side] / "labels").glob("L*.jsonl")):
@@ -847,9 +855,9 @@ def shards(args) -> None:
             here = {k: v for k, v in got.items() if k[0] == layer and k in carded}
             have = {(r["layer"], r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()} if path.exists() else {}
             f = max(n for _, n, _ in (have.keys() | here.keys())) + 1
-            if len(here) < 2 * f:  # carded in part: the rest stay as they were
+            if len(here) < len(signs) * f:  # carded in part: the rest stay as they were
                 here = have | here
-            rows = [here[(layer, n, 1)] for n in range(f)] + [here[(layer, n, -1)] for n in range(f)]
+            rows = [here[(layer, n, s)] for s in signs for n in range(f)]
             write(neuron_keys(layer, f, site=SITE[side]) | columns(rows), path)
     else:
         table = (lambda t: head_table(t)) if side == "heads" else (lambda t: expert_table(t))

@@ -694,18 +694,20 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
 
 
-_PK_CACHE: dict[tuple[int, int, str], torch.Tensor] = {}
+_PK_CACHE: list[tuple[torch.Tensor, str, torch.Tensor]] = []
 
 
 def _polar_k(K: torch.Tensor, device: torch.device) -> torch.Tensor:
-    key = (K.untyped_storage().data_ptr(), K.storage_offset(), str(device))
-    pk = _PK_CACHE.get(key)
-    if pk is None:
-        if len(_PK_CACHE) >= 8:
-            _PK_CACHE.clear()
-        Kd = K.to(device)
-        pk = metric.polar(Kd) @ Kd
-        _PK_CACHE[key] = pk
+    dev_s = str(device)
+    ptr, off, shp = K.untyped_storage().data_ptr(), K.storage_offset(), K.shape
+    for ref, ds, pk in _PK_CACHE:
+        if ds == dev_s and ref.untyped_storage().data_ptr() == ptr and ref.storage_offset() == off and ref.shape == shp:
+            return pk
+    if len(_PK_CACHE) >= 4:
+        _PK_CACHE.pop(0)
+    Kd = K.to(device)
+    pk = metric.polar(Kd) @ Kd
+    _PK_CACHE.append((K, dev_s, pk))
     return pk
 
 
@@ -1033,24 +1035,32 @@ def main() -> None:
             source_tables(src, smoke=False)
             for p in STATES.values():
                 p.unlink(missing_ok=True)
+        _PK_CACHE.clear()
     if "heads" in parts:
         head_sources(args, docs)
+        _PK_CACHE.clear()
     elif "head_firings" in parts:
         acc = head_firings_collect(args, docs)
         if args.docs is None:
             head_firings_table(acc, args.device)
         else:
             print(f"head_firings smoke: {sum(int(c.sum()) for c in acc.count.values())} firings across {len(acc.layers)} layers", flush=True)
+        _PK_CACHE.clear()
     if "experts" in parts:
         expert_firings(args, docs)
+        _PK_CACHE.clear()
     if "ov" in parts:
         ov_firings(args, [l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], docs)
+        _PK_CACHE.clear()
     if "ov_through" in parts:
         ov_through(args, [l for l in ov_neurons.layers(MODEL) if lo <= l <= hi], docs)
+        _PK_CACHE.clear()
     if "qk" in parts:
         qk_firings(args, [l for l in qk_neurons.layers(MODEL) if lo <= l <= hi], docs)
+        _PK_CACHE.clear()
     if "kq" in parts:
         kq_firings(args, [l for l in kq_neurons.layers(MODEL) if lo <= l <= hi], docs)
+        _PK_CACHE.clear()
     if args.docs is not None:
         print("smoke test done: no table written", flush=True)
 

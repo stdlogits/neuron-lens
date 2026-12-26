@@ -124,9 +124,11 @@ def snapshot_cache(cache, prefix) -> list:
     for layer, pre in zip(cache.layers, prefix.layers):
         if hasattr(layer, "recurrent_states"):
             n = layer.number_of_states
+            cum_lin = getattr(pre, "cumulative_length_linear", None)
             snap.append(("rec",
                          [None if pre.conv_states[i] is None else pre.conv_states[i] for i in range(n)],
-                         [None if pre.recurrent_states[i] is None else pre.recurrent_states[i] for i in range(n)]))
+                         [None if pre.recurrent_states[i] is None else pre.recurrent_states[i] for i in range(n)],
+                         cum_lin.clone() if torch.is_tensor(cum_lin) else cum_lin))
         else:
             snap.append(("kv", layer.keys, layer.values, getattr(layer, "cumulative_length", None)))
     return snap
@@ -144,6 +146,11 @@ def restore_cache(cache, snap: list, batch: int) -> None:
                         states[i].view(src.shape[0], batch, *src.shape[1:]).copy_(src.unsqueeze(1))
                     else:
                         states[i] = src.repeat_interleave(batch, 0)
+            if entry[3] is not None:
+                if torch.is_tensor(layer.cumulative_length_linear):
+                    layer.cumulative_length_linear.copy_(entry[3])
+                else:
+                    layer.cumulative_length_linear = entry[3]
         else:
             layer.keys, layer.values = entry[1], entry[2]
             if entry[3] is not None:

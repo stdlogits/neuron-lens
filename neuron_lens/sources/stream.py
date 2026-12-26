@@ -74,10 +74,14 @@ class Stream:
         heads = [arch.head_write(lay).to(dev) for lay in self.layers]  # [d, H·hd], hd may differ by layer (Gemma 4's full-attention layers)
         d = heads[0].shape[0]
         self.ov_bases = {l: ov_neurons.basis(MODEL, l, dev) for l in range(len(self.layers)) if ov_neurons.fitted(MODEL, l)}
-        ov_mu_bias = {}
+        ov_mu_bias, self.ov_mu_post1 = {}, {}
         for l, b in self.ov_bases.items():
             Wo = heads[l].view(d, geo[l].q_heads, geo[l].head_dim)
-            ov_mu_bias[l] = torch.einsum("dhc,hc->d", Wo, b["mu"])
+            mu_v = torch.einsum("dhc,hc->d", Wo, b["mu"])
+            if anatomy.parts(self.layers[l]).post1 is not None:
+                self.ov_mu_post1[l] = mu_v  # scaled per-position by cap["attn", l]
+            else:
+                ov_mu_bias[l] = mu_v
             heads[l] = torch.einsum("dhc,hck->dhk", Wo, b["A"]).reshape(d, -1).contiguous()
         self.all_heads = joined(heads)  # a layer's sources are a prefix of these
         self.f = experts.stack_width(stack)  # a sparse layer's: its experts' neurons side by side, then its shared expert's
@@ -226,7 +230,11 @@ class Stream:
         each = (r_eff @ self.all_heads[:, :end]) * z
         heads = torch.zeros(len(r_eff), nh * self.n_heads, device=r_eff.device).index_add_(1, self.head_of[:end], each)
         pick = self.ov_pick(end)
-        return {"r_eff": r_eff, "emb": (r_eff * emb_v).sum(-1), "const": r_eff @ self.bias_mid[M] + own, "heads": heads,
+        const = r_eff @ self.bias_mid[M] + own
+        for l, mu_v in self.ov_mu_post1.items():
+            if l < nh:
+                const = const + (r_eff @ mu_v) * cap["attn", l][u] * self.scalars[l:M].prod()
+        return {"r_eff": r_eff, "emb": (r_eff * emb_v).sum(-1), "const": const, "heads": heads,
                 "ov": pick(each, z) if pick else None}
 
     def neuron_base(self, cap: dict, M: int, neuron: torch.Tensor, u: torch.Tensor) -> dict:
@@ -281,12 +289,18 @@ class Stream:
             acts = acts_raw
         else:
             acts = torch.cat([reaching("a", "mlp", l) for l in range(M)], 1)
+        bias_m = self.bias_mid[M]
+        if any(l < nh for l in self.ov_mu_post1):
+            bias_m = bias_m[None].expand(len(u), -1).clone()
+            for l, mu_v in self.ov_mu_post1.items():
+                if l < nh:
+                    bias_m.addcmul_(cap["attn", l][u][:, None], mu_v[None], value=self.scalars[l:M].prod().item())
         return split(rg, ru, x, inv, cap["emb"][u] * self.scalars[:M].prod(),
                      torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else x[:, :0],
                      acts,
                      lambda r: self.neuron_reads(r, M), self.all_heads[:, :end],
                      self.head_of[:end], nh * self.n_heads, mlp.experts.act_fn if p.sparse else mlp_act(mlp),
-                     self.bias_mid[M], b0, self.ov_pick(end))
+                     bias_m, b0, self.ov_pick(end))
 
     def ov_pick(self, end: int) -> Callable | None:
         """For ``split``: the OV neurons' parts at one position each, a column's pole its activation's sign."""
@@ -323,8 +337,9 @@ def split(rg: torch.Tensor, ru: torch.Tensor | None, x: torch.Tensor, inv: torch
         r_eff = (inv / g[:, None]) * rg
         each = (r_eff @ wos) * z
         heads = torch.zeros(len(rg), n_heads, device=z.device).index_add_(1, head_of, each)
+        bc = (r_eff * bias).sum(-1) if bias.dim() == 2 else r_eff @ bias
         return {"g": g, "a": act(g), "emb": (r_eff * emb).sum(-1),
-                "const": r_eff @ bias + b0 / g, "heads": heads,
+                "const": bc + b0 / g, "heads": heads,
                 "mlp": downs(r_eff) * acts, "ov": ov(each, z) if ov else None}
     g, u = (rg * x).sum(-1) * inv[:, 0], (ru * x).sum(-1) * inv[:, 0]
     a = act(g) * u
@@ -333,7 +348,8 @@ def split(rg: torch.Tensor, ru: torch.Tensor | None, x: torch.Tensor, inv: torch
     r_eff = (0.5 * inv / g[:, None]) * rg + (0.5 * inv / u[:, None]) * ru
     each = (r_eff @ wos) * z
     heads = torch.zeros(len(rg), n_heads, device=z.device).index_add_(1, head_of, each)
-    return {"g": g, "a": a, "emb": (r_eff * emb).sum(-1), "const": r_eff @ bias, "heads": heads,
+    bc = (r_eff * bias).sum(-1) if bias.dim() == 2 else r_eff @ bias
+    return {"g": g, "a": a, "emb": (r_eff * emb).sum(-1), "const": bc, "heads": heads,
             "mlp": downs(r_eff) * acts, "ov": ov(each, z) if ov else None}
 
 

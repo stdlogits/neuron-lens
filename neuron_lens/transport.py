@@ -137,7 +137,7 @@ def _step(step, device: torch.device):
     spent half its time between the matrix products) and MPS (2.0-3.5× on Apple Silicon), eager
     on CPU. Shapes stay fixed, so full-length documents keep kernels specialized to them: after
     a shorter document, a shape-generic compile made them 10% slower. Past dynamo's recompile
-    limit (8 shapes), rarer document lengths run eagerly."""
+    limit (64 shapes), rarer document lengths run eagerly."""
     return _compiled(step) if device.type in ("cuda", "mps") else step
 
 

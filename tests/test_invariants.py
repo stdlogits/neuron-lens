@@ -155,3 +155,77 @@ def test_key_writes_and_k_feeds_respect_lens_padding():
     f1 = kq_neurons.k_feeds(make_state(1.0), b, t, g, c, lens=lens)
     f2 = kq_neurons.k_feeds(make_state(99.0), b, t, g, c, lens=lens)
     assert torch.allclose(f1, f2, atol=1e-6)
+
+
+def test_fp16_mlp_vjp_and_jvp_zero_tangents_stay_finite():
+    from neuron_lens import layers
+    d, f, n = 8, 12, 4
+    mlp = layers.DenseMLP(
+        wg=torch.randn(f, d, dtype=torch.float16),
+        wu=None,
+        wd=torch.randn(d, f, dtype=torch.float16),
+        cg=torch.randn(n, f, dtype=torch.float16),
+        cu=None,
+    )
+    chunk = layers.MLPChunk(n2=None, mlp=mlp, post2=None, s=1.0)
+    zeros = torch.zeros(d, n, d, dtype=torch.float16)
+    M = layers._contract_rows(mlp, None)
+    assert torch.isfinite(layers.mlp_bmm_vjp(chunk, M, zeros)).all()
+    assert torch.isfinite(layers.mlp_bmm_jvp(chunk, M, zeros)).all()
+    assert torch.isfinite(layers.mlp_chunk_vjp(chunk, zeros)).all()
+    assert torch.isfinite(layers.mlp_chunk_jvp(chunk, zeros)).all()
+
+
+def test_drivers_cache_restore_resets_deltanet_cumulative_length():
+    import importlib.util
+    from pathlib import Path
+    from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
+
+    spec = importlib.util.spec_from_file_location("drivers_mod", Path("scripts/07_drivers.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    torch.manual_seed(6)
+    cfg = Qwen3_5TextConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=16,
+        linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=16, linear_value_head_dim=16,
+        linear_conv_kernel_dim=4, layer_types=["linear_attention", "full_attention"],
+    )
+    model = Qwen3_5TextModel(cfg).eval()
+    prefix_ids = torch.randint(0, 64, (2, 6))
+    suffix_ids = torch.randint(0, 64, (2, 4)).repeat_interleave(3, 0)
+    with torch.inference_mode():
+        pre = model(input_ids=prefix_ids, use_cache=True).past_key_values
+        cache = model(input_ids=prefix_ids, use_cache=True).past_key_values
+        mod.repeat(cache, 3)
+        snap = mod.snapshot_cache(cache, pre)
+        y0 = model(input_ids=suffix_ids, past_key_values=cache, use_cache=True).last_hidden_state.clone()
+        mod.restore_cache(cache, snap, 3)
+        y1 = model(input_ids=suffix_ids, past_key_values=cache, use_cache=True).last_hidden_state.clone()
+    assert torch.allclose(y0, y1, atol=1e-6)
+
+
+def test_edges_unit_columns_sign_grid_and_imports():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("edges_mod", Path("scripts/16_edges.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert hasattr(mod, "experts")
+
+    # 3 units in layer 0: unit 0 normal (+1,-1), unit 1 neg-A (-1,+1), unit 2 one-sided (+1,+1)
+    sign_grid = torch.tensor([[[1, -1, 1], [-1, 1, 1]]], dtype=torch.int8)  # [L=1, 2, n=3]
+    lists = (
+        torch.tensor([[0.5, 0.4, 0.3, 0.2]]),
+        torch.tensor([[0, 1, 1, 2]]),
+        torch.tensor([[1.0, 2.0, -3.0, -4.0]]),
+        torch.tensor([[0.5, 0.6, -0.7, -0.8]]),
+    )
+    cols = {}
+    mod.unit_columns(cols, "v_out_ov", lists, 3, "v", sign_grid)
+    poles = cols["v_out_ov_pole"].to_pylist()[0]
+    cos = cols["v_out_ov_cos"].to_pylist()[0]
+    assert poles == [1, -1, 1, 0]
+    assert torch.allclose(torch.tensor(cos), torch.tensor([0.5, 0.6, 0.7, -0.8]))

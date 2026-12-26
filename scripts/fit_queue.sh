@@ -119,7 +119,11 @@ from huggingface_hub import scan_cache_dir
 print(sum(r.size_on_disk for r in scan_cache_dir().repos if r.repo_type == "model" and r.repo_id == sys.argv[1]) >> 30)
 EOF
 )
-    if [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
+    next_model=
+    if [ $((i + 1)) -lt ${#specs[@]} ]; then
+        next_model="${specs[$((i + 1))]%%@*}"
+    fi
+    if [ "$model" != "$next_model" ] && [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
         echo "$(date '+%F %T') dropped $model from the cache"
     fi
 done

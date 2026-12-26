@@ -222,9 +222,14 @@ def _lens(kind: str, fit: str) -> torch.Tensor:
 
 
 def _head_write_lens(side: str, fit: str) -> torch.Tensor:
-    key = (f"hw_{side}", fit)
+    if not arch.parallel(MODEL):
+        return _lens(f"{side}_mid", fit)
+    out = _lens(f"{side}_out", fit)
+    if side != "R":
+        return out
+    key = ("hw_R", fit)
     if key not in _LENS_CACHE:
-        _LENS_CACHE[key] = arch.head_write_lens(MODEL, side, fit)
+        _LENS_CACHE[key] = torch.cat([out, torch.eye(out.shape[-1])[None]])
     return _LENS_CACHE[key]
 
 
@@ -398,6 +403,19 @@ def ov_reads(layers: list[int], dev) -> None:
                 st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), TOP)
                 for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
                     out(x, keep[torch.cat([st[kind, 1][0], st[kind, 1][0]])], torch.cat([st[kind, 1][1], st[kind, 1][1]]))
+            elif bool((sgn[:f] == -sgn[f:]).all()):
+                c_pos = c * sgn[:f, None].to(dev)
+                if layer:
+                    r = layer_reads(metric.to_vector(c_pos, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=signs, k=TOP,
+                                    kz=TOP, softcap=CAP, centre=CENTRE)
+                    out(f"{name}_R", keep[by_sign(r["ids"], signs)], by_sign(r["probs"], signs))
+                    out(f"{name}_R_z", keep[by_sign(r["zids"], signs)], by_sign(r["z"], signs))
+                else:
+                    empty(cols, f"{name}_R", 2 * f)
+                cs = c_pos @ K_in if K_in is not None else c_pos
+                st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, TOP)
+                for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
+                    out(x, keep[torch.cat([st[kind, s][0] for s in signs])], torch.cat([st[kind, s][1] for s in signs]))
             else:
                 csgn = torch.cat([c, c]) * sgn[:, None].to(dev)
                 if layer:
@@ -578,6 +596,7 @@ def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool 
 
 
 def heads(dev) -> None:
+    _READOUT_CACHE.clear()
     dev_util.enable_tf32(dev)
     geo = arch.layout(MODEL)
     L, H = len(geo), arch.max_heads(MODEL)  # a grid of heads, each layer's first (Qwen3.5's DeltaNet layers have more)
@@ -757,11 +776,12 @@ def heads(dev) -> None:
     (SUMMARY / f"reads_{STEM}.json").write_text(json.dumps(table))
 
 
-EXPERT_BLOCK = 2**31  # entries of an expert block's token maps, A and B ([V, experts, 2I] each), at a time
+EXPERT_BLOCK = 2**27  # max fp32 entries per expert block (~512 MB), further bounded by device memory
 
 
 def experts_reads(layers: list[int], dev) -> None:
     """``experts/reads.parquet`` (module docstring), the rows of ``layers`` in place of the file's rows for them."""
+    _READOUT_CACHE.clear()
     dev_util.enable_tf32(dev)
     keep = kept()
     V = len(keep)
@@ -860,7 +880,9 @@ def experts_reads(layers: list[int], dev) -> None:
             del BA, C_XR
             read_stats[k] = (R, R_bar, G_R)
         z = {k: torch.zeros(n_exp, V, dtype=torch.float16) for k in reads}
-        step = max(1, EXPERT_BLOCK // (V * I))
+        mem = dev_util.total_memory(dev)
+        eb_cap = min(EXPERT_BLOCK, mem // 64) if mem else EXPERT_BLOCK
+        step = max(1, eb_cap // (V * I))
         for e0 in range(0, n_exp, step):
             e1 = min(e0 + step, n_exp)
             eb = e1 - e0
@@ -868,13 +890,13 @@ def experts_reads(layers: list[int], dev) -> None:
             B = (X @ We.reshape(-1, d).T).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
             Wd_flat = Wd.transpose(0, 1).reshape(d, eb * I)
             for k, (R, R_bar, G_R) in read_stats.items():
-                A = (R @ Wd_flat).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
                 abar = torch.einsum("d,edi->ei", R_bar, Wd)  # [eb, I]
                 cov = torch.bmm(Wd.transpose(1, 2), torch.einsum("ab,ebi->eai", G_R, Wd))  # [eb, I, I]
                 var = (torch.bmm(B, cov) * B).sum(-1)  # [eb, V]
-                num = (A * B).sum(-1) - (B * abar[:, None, :]).sum(-1)
+                A = (R @ Wd_flat).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
+                num = (A * B).sum(-1) - torch.bmm(B, abar[:, :, None]).squeeze(-1)
                 z[k][e0:e1] = (num / var.clamp_min(1e-30).sqrt()).half().cpu()
-                del A
+                del A, var, num
             del B, Wd_flat
         del W_eff, W_down, read_stats, reads
         for k in ("ov_R", "ov_S"):

@@ -303,9 +303,9 @@ def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.T
         flat_e = exp.reshape(-1)
         order = torch.argsort(flat_e, stable=True)
         r_idx = order // k
-        if W.is_cuda and W.device == dev:
+        if W.is_cuda and W.device == dev and W.dtype == torch.float32 and torch.cuda.get_device_capability(dev)[0] >= 8:
             offs = torch.bincount(flat_e, minlength=E).cumsum(0).to(torch.int32)
-            packed = F.grouped_mm(r[r_idx].to(W.dtype), W, offs=offs).float()
+            packed = F.grouped_mm(r[r_idx], W, offs=offs)
         else:
             counts = torch.bincount(flat_e, minlength=E).tolist()
             packed = torch.empty(N * k, I, device=dev, dtype=torch.float32)

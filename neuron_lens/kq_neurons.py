@@ -207,23 +207,27 @@ def fastica_batched(Zs: list[torch.Tensor], seeds: list[int], max_iter: int = 40
 
 
 def _whiten_heads(X: torch.Tensor, rank_tol: float, dev) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]]:
-    """Batched ``_whiten`` across all ``H`` heads of ``X`` ``[N, H, d]`` in one covariance BMM + batched ``eigh``."""
+    """Batched ``_whiten`` across heads of ``X`` ``[N, H, d]``, chunked to ~2 GiB fp64 peak."""
     dev = torch.device(dev)
     f64_dev = _dev.f64_device(dev)
     N, H, d = X.shape
-    Xd = X.transpose(0, 1).to(f64_dev).double()  # [H, N, d]
-    mu = Xd.mean(1)  # [H, d]
-    Xc = Xd - mu[:, None]
-    cov = torch.bmm(Xc.mT, Xc) / max(N - 1, 1)
-    e, U = torch.linalg.eigh(cov)
-    e, U = e.flip(-1), U.flip(-1)
-    mu_c, U_c = mu.cpu(), U.cpu()
+    chunk_h = max(1, (2 * 2**30) // max(1, N * d * 8))
     out = []
-    for g in range(H):
-        rank = max(1, int((e[g] > rank_tol * e[g, 0].clamp_min(1e-30)).sum().item()))
-        s = e[g, :rank].clamp_min(1e-30).sqrt()
-        Z = (Xc[g] @ (U[g, :, :rank] / s[None])).float().to(dev)
-        out.append((mu_c[g], s.cpu(), U_c[g], rank, Z))
+    for h0 in range(0, H, chunk_h):
+        h1 = min(h0 + chunk_h, H)
+        Xd = X[:, h0:h1].transpose(0, 1).to(f64_dev, dtype=torch.float64, copy=True)  # [c, N, d]
+        mu = Xd.mean(1)  # [c, d]
+        Xd.sub_(mu[:, None])
+        cov = torch.bmm(Xd.mT, Xd) / max(N - 1, 1)
+        e, U = torch.linalg.eigh(cov)
+        e, U = e.flip(-1), U.flip(-1)
+        mu_c, U_c = mu.cpu(), U.cpu()
+        for g in range(h1 - h0):
+            rank = max(1, int((e[g] > rank_tol * e[g, 0].clamp_min(1e-30)).sum().item()))
+            s = e[g, :rank].clamp_min(1e-30).sqrt()
+            Z = (Xd[g] @ (U[g, :, :rank] / s[None])).float().to(dev)
+            out.append((mu_c[g], s.cpu(), U_c[g], rank, Z))
+        del Xd, cov, e, U
     return out
 
 

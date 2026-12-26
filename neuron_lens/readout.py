@@ -89,16 +89,20 @@ def _linear_stats(t: torch.Tensor, mat: torch.Tensor, vchunk: int = 16384, floor
     """Per-row mean and std of ``mat @ t`` (``mat`` ``[V, d]``, ``t`` ``[d, n]``) using the ``[d, d]`` centred Gram
     matrix of live (finite, non-zero) columns of ``t``, avoiding an extra ``[V, n]`` matrix product, catastrophic
     cancellation, and dead/NaN column poisoning."""
-    tf = t.float()
+    tf = t if t.dtype == torch.float32 else t.float()
     live = torch.isfinite(tf).all(0) & (tf.norm(dim=0) > 0)
-    V = mat.shape[0]
+    V, d = mat.shape
     if not live.any():
         return torch.zeros(V, device=mat.device, dtype=torch.float32), torch.ones(V, device=mat.device, dtype=torch.float32)
-    tf = tf[:, live]
+    if not live.all():
+        tf = tf[:, live]
     n = tf.shape[1]
     t_mean = tf.mean(1)
-    tc = tf - t_mean[:, None]
-    G = (tc @ tc.T) / n  # [d, d]
+    G = torch.zeros(d, d, device=tf.device, dtype=torch.float32)
+    for s in range(0, n, 16384):
+        tc = tf[:, s:s + 16384] - t_mean[:, None]
+        G.addmm_(tc, tc.T)
+    G.div_(n)
     mean = torch.empty(V, device=mat.device, dtype=torch.float32)
     var = torch.empty(V, device=mat.device, dtype=torch.float32)
     for s in range(0, V, vchunk):

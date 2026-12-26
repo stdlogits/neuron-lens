@@ -83,7 +83,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, device as dev_util, heads as head_ops, kq_neurons, metric, ov_neurons, qk_neurons
+from neuron_lens import anatomy, arch, corpus, device as dev_util, experts, heads as head_ops, kq_neurons, metric, ov_neurons, qk_neurons
 from neuron_lens.catalog import (
     MODEL,
     TOP,
@@ -636,16 +636,30 @@ def ov_tables(e: dict) -> None:
     def by_pole(x: tuple, sgn: torch.Tensor) -> tuple:
         return tuple(torch.cat([t, t]) * (sgn[:, None] if i >= 2 else 1) for i, t in enumerate(x))
 
+    L = len(arch.layout(MODEL))
+    sign_grid = {c: torch.ones((L, 2, n), dtype=torch.int8) for c in chs}
+    if "v" in sign_grid:
+        sign_grid["v"][:, 1] = -1
+    signs_by_m = {}
+    for m in ov_neurons.layers(MODEL):
+        val_sign, gate_sign = ov_signs(m)
+        signs_by_m[m] = {"v": val_sign, "g": gate_sign}
+        wm = e["w"][m]
+        sign_grid["v"][m, 0, :wm] = val_sign[:wm].to(torch.int8)
+        sign_grid["v"][m, 1, :wm] = val_sign[wm:].to(torch.int8)
+        if "g" in sign_grid:
+            sign_grid["g"][m, 0, :wm] = gate_sign[:wm].to(torch.int8)
+            sign_grid["g"][m, 1, :wm] = gate_sign[wm:].to(torch.int8)
+
     for m in ov_neurons.layers(MODEL):
         cols = neuron_keys(m, e["w"][m], site="ov")
-        val_sign, gate_sign = ov_signs(m)
-        signs_by = {"v": val_sign, "g": gate_sign}
+        signs_by = signs_by_m[m]
         for c in chs:  # a unit's in-lists on both its poles' rows, signed by ov_signs (DeltaNet A-sign, SiLU(v), neg_lobe)
             columns(cols, f"{c}_in_mlp", by_pole(e["a_in"][c][m], signs_by[c]), f)
             columns(cols, f"{c}_in_ov", by_pole(e["a_in_ov"][c][m], signs_by[c]), n, 2)
         columns(cols, "out_mlp", e["a_out"][m], f)
         for c in chs:
-            unit_columns(cols, f"{c}_out_ov", e["a_out_ov"][c][m], n, c)
+            unit_columns(cols, f"{c}_out_ov", e["a_out_ov"][c][m], n, c, sign_grid[c])
         write(cols, neuron_table("edges", m, site="ov"))
     for m in range(len(e["n_in_ov"])):
         t = pq.read_table(neuron_table("edges", m))
@@ -653,11 +667,16 @@ def ov_tables(e: dict) -> None:
         cols = {c: t.column(c) for c in keep}
         columns(cols, "in_ov", e["n_in_ov"][m], n, 2)
         for c in chs:
-            unit_columns(cols, f"{c}_out_ov", e["n_out_ov"][c][m], n, c)
+            unit_columns(cols, f"{c}_out_ov", e["n_out_ov"][c][m], n, c, sign_grid[c])
         write(cols, neuron_table("edges", m))
+    gated_m = {m for m in ov_neurons.layers(MODEL) if not ov_neurons.fitted(MODEL, m)}
     lines = [f"OV neuron edges, {MODEL}: share of OV neuron poles with an edge, median top |cos|"]
-    pairs_log = [(f"mlp_to_ov_{c}", e["a_in"][c]) for c in chs] + [(f"ov_to_ov_{c}", e["a_in_ov"][c]) for c in chs] + [("ov_to_mlp", e["a_out"])]
+    pairs_log = ([(f"mlp_to_ov_{c}", {m: v for m, v in e["a_in"][c].items() if c != "g" or m in gated_m}) for c in chs]
+                 + [(f"ov_to_ov_{c}", {m: v for m, v in e["a_in_ov"][c].items() if c != "g" or m in gated_m}) for c in chs]
+                 + [("ov_to_mlp", e["a_out"])])
     for name, lists in pairs_log:
+        if not lists:
+            continue
         s_, _, _, cs = (torch.cat([v[i] for v in lists.values()]) for i in range(4))
         has = s_[:, 0] >= 0
         lines.append(f"  {name:15s} {has.float().mean().item():5.2f}  "
@@ -740,7 +759,8 @@ def read_tables(e: dict) -> None:
             for s in ("kq" if qk else site):  # a unit's in-lists on both its poles' rows, signed by the pole
                 pre = f"{s}_" if qk else ""
                 columns(cols, f"{pre}in_mlp", by_pole(e["q_in"][s][t]), f)
-                columns(cols, f"{pre}in_ov", by_pole(e["q_in_ov"][s][t]), na, 2)
+                if na:
+                    columns(cols, f"{pre}in_ov", by_pole(e["q_in_ov"][s][t]), na, 2)
             write(cols, neuron_table("edges", t, site=site))
     out = {s: f"{s}_out_qk" if qk else f"out_{s}" for s in "kq"}
     gone = tuple(f"{n}_" for n in out.values())
@@ -893,7 +913,7 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
         w, act = write_poles(l, dev)
         n_writes.append(w.to(store))
         n_acts.append(act.to(store))
-    src_cache, alive, out_top = {}, {}, {}
+    L_in_cache, alive, out_top = {}, {}, {}
     eff = {}  # each layer's experts' effective ranks in their own write metric
     t0 = time.perf_counter()
     for m in range(L):
@@ -906,8 +926,9 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
             I = x["L_in"].shape[-1]
             src = torch.bmm(n_writes[m][:, :E * I].to(dev).view(d, E, I).permute(1, 0, 2), x["L_in"]) * alive[m][:, None, None]
             eff[m] = (1 / _factor_stats(src, metric.s2(MODEL, "out", m, dev).sqrt())[1])[alive[m]].cpu()
-            src_cache[m] = src.to(store)
             del src
+            if m < L - 1:
+                L_in_cache[m] = x["L_in"].to(store)
             o_flat = x["o"].reshape(E * I, d)
             rnorm, q2 = _recv_stats(x["o"], s_mid)
             r_unit = x["r"] / metric.cov_norm(x["r"], s2_mid).clamp_min(1e-30)
@@ -968,8 +989,10 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
         h_rows_m = m * H + torch.arange(Hm, device=dev)
         n_in = to(n_in_expert[m], dev)
         for l in sources:
-            src = src_cache[l].to(dev)  # [E, d, I]; 0 where never routed
-            I = src.shape[-1]
+            L_in_l = L_in_cache[l].to(dev)
+            I = L_in_l.shape[-1]
+            src = torch.bmm(n_writes[l][:, :E * I].to(dev).view(d, E, I).permute(1, 0, 2), L_in_l) * alive[l][:, None, None]
+            del L_in_l
             src_flat = src.permute(1, 0, 2).reshape(d, E * I)
             gain = (mlp_scale[l] * scalars[l + 1:m].prod()).item()
             src_ids = l * E + torch.arange(E, device=dev)
@@ -1091,17 +1114,28 @@ def expert_edge_tables(e: dict) -> None:
     (SUMMARY / f"edges_experts_{STEM}.log").write_text("\n".join(lines) + "\n")
 
 
-def unit_columns(cols: dict, side: str, lists: tuple, n: int, channel: str) -> None:
+def unit_columns(cols: dict, side: str, lists: tuple, n: int, channel: str,
+                 sign_grid: torch.Tensor | None = None) -> None:
     """A list of OV or QK neurons (ids ``layer · n + unit``) as targets, ``side`` the list's name (``v_out_ov``): a value
-    edge names the pole it pushes (its cos's sign) with ``_cos`` and ``_push`` positive; a gate edge has pole 0, its cos
-    signed."""
+    edge names the pole it pushes (its cos's sign, oriented by ``sign_grid`` ``[L, 2, n]`` when given) with ``_cos`` and
+    ``_push`` positive; where both poles share a sign (a gate edge, or a one-sided DeltaNet value), pole is 0 and cos is
+    signed toward that shared direction."""
     score, ids, push, cos = lists
     ok = score >= 0
     ids = torch.where(ok, ids, -1)
-    pole = torch.where(cos >= 0, 1, -1) if channel == "v" else torch.zeros_like(ids)
-    sign = pole if channel == "v" else torch.ones_like(ids)
-    cols[f"{side}_layer"] = fixed(torch.where(ok, ids.div(n, rounding_mode="floor"), -1).to(torch.int16))
-    cols[f"{side}_neuron"] = fixed(torch.where(ok, ids % n, -1).to(neuron_dtype(n)))
+    layer = ids.div(n, rounding_mode="floor")
+    unit = ids % n
+    if sign_grid is not None:
+        sp = sign_grid[layer.clamp_min(0), 0, unit.clamp_min(0)].to(cos.dtype)
+        sm = sign_grid[layer.clamp_min(0), 1, unit.clamp_min(0)].to(cos.dtype)
+        opp = sp != sm
+        pole = torch.where(opp, torch.where(cos >= 0, sp, sm), 0.0).to(torch.int8)
+        sign = torch.where(opp, torch.where(cos >= 0, 1.0, -1.0), sp)
+    else:
+        pole = (torch.where(cos >= 0, 1, -1) if channel == "v" else torch.zeros_like(ids)).to(torch.int8)
+        sign = pole.to(cos.dtype) if channel == "v" else torch.ones_like(cos)
+    cols[f"{side}_layer"] = fixed(torch.where(ok, layer, -1).to(torch.int16))
+    cols[f"{side}_neuron"] = fixed(torch.where(ok, unit, -1).to(neuron_dtype(n)))
     cols[f"{side}_pole"] = fixed(torch.where(ok, pole, 0).to(torch.int8))
     cols[f"{side}_push"] = fixed(torch.where(ok, sign * push, float("nan")))
     cols[f"{side}_cos"] = fixed(torch.where(ok, sign * cos, float("nan")))

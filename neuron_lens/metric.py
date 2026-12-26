@@ -72,8 +72,9 @@ class Sums:
         if centre:  # a LayerNorm reads the centred residual
             v = v - v.mean(-1, keepdim=True)
         v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True).clamp_min(TINY))
-        self.sums[point][half, layer] += v.sum(0)
-        self.sums[point + "_sq"][half, layer] += v.pow(2).sum(0)
+        dev = self.sums[point].device
+        self.sums[point][half, layer] += v.sum(0).to(dev)
+        self.sums[point + "_sq"][half, layer] += v.pow(2).sum(0).to(dev)
 
     def sigma(self, halves=(0, 1)) -> dict:
         n = self.sums["n"][list(halves)].sum()

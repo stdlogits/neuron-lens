@@ -1055,6 +1055,7 @@ def resident(model, i: int) -> None:
             t.data = g
         o.prefetched = o.prefetched_ts = o.ready = None
     else:
+        o.prefetched = o.prefetched_ts = o.ready = None
         for t, h in o.host[i]:
             t.data = h.to(o.device, non_blocking=True)
     o.on = i
@@ -1401,6 +1402,7 @@ def mlp_bmm_jvp(c: MLPChunk, M: torch.Tensor, Xc: torch.Tensor) -> torch.Tensor:
     xm = Xc if fold_in else _nj(c.n2, Xc.float())
     xt = xm.transpose(0, 1)
     if rescale:
+        xt = xt.float()
         sc = xt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         z = torch.bmm((xt / sc).to(dt), M.mT).float() * sc
     else:
@@ -1416,6 +1418,7 @@ def mlp_bmm_vjp(c: MLPChunk, M: torch.Tensor, Gc: torch.Tensor) -> torch.Tensor:
     gz = Gc if c.post2 is None else _nt(c.post2, Gc.float())
     gt = gz.transpose(0, 1)
     if rescale:
+        gt = gt.float()
         sc = gt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         gm = torch.bmm((gt / sc).to(dt), M).float() * sc
     else:
@@ -1451,6 +1454,7 @@ def mlp_chunk_jvp(c: MLPChunk, Xc: torch.Tensor) -> torch.Tensor:
     xm = Xc if fold_in else _nj(c.n2, Xc.float())
     xt = xm.transpose(0, 1)  # [n, d, d]
     if rescale:
+        xt = xt.float()
         sc = xt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         z = torch.bmm((xt / sc).to(dt), M.mT).float() * sc
     else:
@@ -1467,6 +1471,7 @@ def mlp_chunk_vjp(c: MLPChunk, Gc: torch.Tensor) -> torch.Tensor:
     gz = Gc if c.post2 is None else _nt(c.post2, Gc.float())
     gt = gz.transpose(0, 1)  # [n, d, d]
     if rescale:
+        gt = gt.float()
         sc = gt.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1e-30)
         gm = torch.bmm((gt / sc).to(dt), M).float() * sc
     else:
