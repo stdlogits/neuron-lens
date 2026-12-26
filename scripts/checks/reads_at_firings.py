@@ -86,6 +86,7 @@ from neuron_lens.catalog import (
     kept_index,
     lobe_signs,
     neuron_table,
+    ov_signs,
     silent_floor,
 )
 from neuron_lens.heads import norm_derivative
@@ -318,20 +319,21 @@ def ov(dev) -> tuple[list[str], dict]:
         perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(2)])
         u = ov_neurons.units(MODEL, layer, dev)  # as 08_reads.py
         wd, s2 = u["write"], u["s2"]
-        poled = lambda x: half(torch.cat([x, -x]))  # noqa: E731  # both poles' rows of a signed direction
-        both = lambda x: half(torch.cat([x, x]))  # noqa: E731  # the gate, open on both poles
+        val_sign, gate_sign = ov_signs(layer)
+        poled = lambda x: half(torch.cat([x, -x]))  # noqa: E731  # both poles' rows of a signed write direction
+        signed = lambda x, s: half(torch.cat([x, x]) * s[:, None].to(x.device))  # noqa: E731
         unit = lambda x: x / x.norm(dim=1, keepdim=True).clamp_min(1e-30)  # noqa: E731
         r = rms_norm_columns(transport(wd, J_w[layer] if layer < len(J_w) else None), gamma, centre=CENTRE).T
         K = K_w[layer].to(dev)
         sw = unit(wd.T @ (metric.polar(K) @ K))
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         sv = unit(u["value"] @ K_in) if K_in is not None else unit(u["value"])
-        stats = {"value_S": mean_z(poled(sv), emb, k_sum, k_sum >= 0, perm),
+        stats = {"value_S": mean_z(signed(sv, val_sign), emb, k_sum, k_sum >= 0, perm),
                  "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm),
                  "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
         if u["gate"] is not None:
             sg = unit(u["gate"] @ K_in) if K_in is not None else unit(u["gate"])
-            stats["gate_S"] = mean_z(both(sg), emb, fr["cur"], fr["ok_cur"], perm)
+            stats["gate_S"] = mean_z(signed(sg, gate_sign), emb, fr["cur"], fr["ok_cur"], perm)
         src = neuron_table("sources", layer, site="ov")
         looked = src.exists()
         if looked:  # the token each top firing looked at
@@ -339,17 +341,17 @@ def ov(dev) -> tuple[list[str], dict]:
             t = torch.where(sp >= 0, firing_tokens(flat, start, fr["doc"], sp.clamp_min(0)), -1).long()
             k_look = torch.where(t >= 0, kidx[t.clamp_min(0)], -1)
             ok_look = fr["fired"] & (k_look >= 0)
-            stats |= {"value_S_looked": mean_z(poled(sv), emb, k_look, ok_look, perm),
+            stats |= {"value_S_looked": mean_z(signed(sv, val_sign), emb, k_look, ok_look, perm),
                       "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm)}
         if layer:  # the read rows as vectors in the metric through the R-lens from the attention's input
             J, G = J_out[layer - 1].to(dev), metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2)
             rv = rms_norm_columns(transport(metric.to_vector(u["value"], G).T, J), gamma, centre=CENTRE).T
-            stats["value_R"] = mean_z(poled(rv), unembed, k_sum, k_sum >= 0, perm)
+            stats["value_R"] = mean_z(signed(rv, val_sign), unembed, k_sum, k_sum >= 0, perm)
             if u["gate"] is not None:
                 rg = rms_norm_columns(transport(metric.to_vector(u["gate"], G).T, J), gamma, centre=CENTRE).T
-                stats["gate_R"] = mean_z(both(rg), unembed, k_drv, k_drv >= 0, perm)
+                stats["gate_R"] = mean_z(signed(rg, gate_sign), unembed, k_drv, k_drv >= 0, perm)
             if looked:
-                stats["value_R_looked"] = mean_z(poled(rv), unembed, k_look, ok_look, perm)
+                stats["value_R_looked"] = mean_z(signed(rv, val_sign), unembed, k_look, ok_look, perm)
         del u, wd, r, K, sw, sv
         row = detectors(layer, fr)
         score(stats, row, fr["silent"], unit_q, ov_neurons.grid_rows(MODEL, layer), 2 * W)

@@ -174,6 +174,7 @@ from neuron_lens.catalog import (
     neuron_keys,
     neuron_table,
     neuron_type,
+    ov_signs,
     put,
     write,
     write_heads,
@@ -207,6 +208,16 @@ SIGNS, CENTRE = arch.signs(MODEL), arch.centred(MODEL)  # the poles; a LayerNorm
 def by_sign(x: dict, signs: tuple[int, ...] = SIGNS) -> torch.Tensor:
     """A per-sign read (``{sign: tensor}``) as the table's rows, poles in order."""
     return torch.cat([x[s] for s in signs])
+
+
+def pick_sign(x: dict, sgn: torch.Tensor) -> torch.Tensor:
+    """Select per-pole rows ``[2f, ...]`` from ``{1: [f, ...], -1: [f, ...]}`` using ``sgn`` ``[2f]`` (+1 or −1)."""
+    pos = torch.cat([x[1], x[1]])
+    if -1 not in x:
+        return pos
+    neg = torch.cat([x[-1], x[-1]])
+    mask = sgn.to(pos.device) > 0
+    return torch.where(mask.view(-1, *([1] * (pos.ndim - 1))), pos, neg)
 
 
 def readout(dev) -> tuple:
@@ -316,15 +327,19 @@ def ov_reads(layers: list[int], dev) -> None:
         u = ov_neurons.units(MODEL, layer, dev)
         wd, s2 = u["write"], u["s2"]
         f = wd.shape[1]
+        val_sign, gate_sign = ov_signs(layer)
+        pole_sign = torch.cat([torch.ones(f), -torch.ones(f)])
         cols = neuron_keys(layer, f, site="ov")
         write_columns(cols, wd, signs, null, unembed, gamma)
         w = wd.T / metric.vec_norm(wd.T, s2)
         cv = (w * u["value"]).sum(1).cpu()
-        cols["cos_write_value"] = pa.array(torch.cat([cv, cv]).numpy())  # a pole reads ±v̂ and writes ±w: one cosine
+        cols["cos_write_value"] = pa.array((pole_sign * val_sign * torch.cat([cv, cv])).numpy())
+        cols["v_lag"] = pa.array(torch.cat([u["v_lag"], u["v_lag"]]).to(torch.int8).cpu().numpy())
+        cols["v_tap"] = pa.array(torch.cat([u["v_tap"], u["v_tap"]]).cpu().numpy())
         if u["gate"] is not None:
             cg = (w * u["gate"]).sum(1).cpu()
             cols["gate_shared"] = pa.array(torch.cat([u["gate_shared"].cpu()] * 2).numpy())
-            cols["cos_write_gate"] = pa.array(torch.cat([cg, -cg]).numpy())
+            cols["cos_write_gate"] = pa.array((pole_sign * gate_sign * torch.cat([cg, cg])).numpy())
         if ov_neurons.fitted(MODEL, layer):
             bov = ov_neurons.basis(MODEL, layer)
             for k in ("live", "stability", "kurtosis"):
@@ -340,25 +355,27 @@ def ov_reads(layers: list[int], dev) -> None:
         st = s_tops(sw / sw.norm(dim=1, keepdim=True), emb, signs, TOP)
         for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
             put(cols, name, keep[torch.cat([st[kind, x][0] for x in signs])], torch.cat([st[kind, x][1] for x in signs]))
-        # the read rows: the value on the pole's sign, and (when gated) the gate's own part open on both
+        # the read rows: per-pole signed value and gate (ov_signs accounts for DeltaNet A-sign, SiLU(v), and silu(z) neg_lobe)
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
-        read_sides = (("value", u["value"], signs),) + ((("gate", u["gate"], (1,)),) if u["gate"] is not None else ())
-        for name, c, sg in read_sides:
-            rows = lambda x: x if len(sg) == 2 else torch.cat([x, x])  # noqa: E731  # both poles' rows
+        read_sides = (("value", u["value"], val_sign),) + ((("gate", u["gate"], gate_sign),) if u["gate"] is not None else ())
+        for name, c, sgn in read_sides:
+            sg = (1,) if (sgn > 0).all() else (1, -1)
             dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]  # a zero row
             out = lambda x, ids, val: put_live(cols, x, ids, val, dead)  # noqa: E731
             if layer:
                 r = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=sg, k=TOP,
                                 kz=TOP, softcap=CAP, centre=CENTRE)
-                out(f"{name}_R", keep[rows(by_sign(r["ids"], sg))], rows(by_sign(r["probs"], sg)))
-                out(f"{name}_R_z", keep[rows(by_sign(r["zids"], sg))], rows(by_sign(r["z"], sg)))
+                out(f"{name}_R", keep[pick_sign(r["ids"], sgn)], pick_sign(r["probs"], sgn))
+                out(f"{name}_R_z", keep[pick_sign(r["zids"], sgn)], pick_sign(r["z"], sgn))
             else:
                 empty(cols, f"{name}_R", 2 * f)
             cs = c @ K_in if K_in is not None else c
             st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, sg, TOP)
             for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
-                out(x, keep[rows(torch.cat([st[kind, y][0] for y in sg]))], rows(torch.cat([st[kind, y][1] for y in sg])))
+                ids = pick_sign({y: st[kind, y][0] for y in sg}, sgn)
+                vals = pick_sign({y: st[kind, y][1] for y in sg}, sgn)
+                out(x, keep[ids], vals)
         write(cols, neuron_table("reads", layer, site="ov"))
         print(f"{time.strftime('%H:%M:%S')} OV neurons L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s",
               flush=True)

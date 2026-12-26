@@ -1237,12 +1237,17 @@ reads, the gate's shared direction). {twins} an OV neuron twin,
   MLP neuron's write at the MLP input; `value_R`, `value_S`, its value row (what the channel carries from the positions its
   head attends to) at the attention's input, through the R-lens as a vector in the metric (from L1; empty at L0) and
   through the S-lens; `gate_R`, `gate_S`, the gate row's own part (its head's shared direction projected out), the same
-  way: when the channel opens. Also `w_norm`, `null_share`, `vocab_skew`, `vocab_kurt` as an MLP neuron's; `gate_shared`, the
-  gate row's cosine with its head's shared direction; `cos_write_value` (positive where the channel writes toward what it
-  carries, a copy) and `cos_write_gate`. A DeltaNet channel's value row is its row of the fused projection with the
-  convolution's four taps summed, a token held over the window; where the taps cancel to zero the row is zero and its
-  value reads are empty.
+  way: when the channel opens. On DeltaNet layers, `value` takes each pole's empirical sign of `v = SiLU(conv(W_v x))` at
+  its top firings (`sources`' `v_pos_share >= 0.5`, handling signed `A` and negative-`A` heads) and `gate` flips for poles
+  riding `silu(z)`'s negative lobe (`acts`' `neg_lobe > 0.5`). Also `w_norm`, `null_share`, `vocab_skew`, `vocab_kurt` as
+  an MLP neuron's; `gate_shared`, the gate row's cosine with its head's shared direction; `cos_write_value` (positive where
+  the channel writes toward what it carries, a copy), `cos_write_gate`, and `v_lag` / `v_tap` (the lag and L1 share of a
+  DeltaNet channel's largest convolution tap; −1 and NaN on softmax attention layers). A DeltaNet channel's value row is its
+  row of the fused projection with the convolution's four taps summed, a token held over the window; where the taps cancel
+  to zero the row is zero and its value reads are empty.
 - **`acts`:** as an MLP neuron's, with `top_gate`, the gate's pre-activation at each top firing.
+- **`sources`:** includes `v_pos_share` on DeltaNet layers (share of top firings whose dominant `v = SiLU(conv)` is
+  positive; NaN on softmax attention layers).
 - **`drivers`:** as an MLP neuron's, the channel's activation.
 - **`firings`:** at the top firings, `before_R`, `before_S` (the residual entering the mixer), `attn_R`, `attn_S` (the
   layer's whole attention write there) and `pred` (the model's next-token logit), each with `_z`.

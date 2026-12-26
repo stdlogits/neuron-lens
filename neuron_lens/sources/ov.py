@@ -108,6 +108,8 @@ class OVSources(HeadSources):
         self.accumulators(2 * W)
         self.src_pos = torch.full((self.L * 2 * W, TOP), -1, dtype=torch.int32)
         self.src_share = torch.full((self.L * 2 * W, TOP), float("nan"))
+        self.v_pos = torch.zeros(self.L * 2 * W, device=dev)  # DeltaNet: top firings with dominant SiLU(conv(v)) > 0
+        self.v_tot = torch.zeros(self.L * 2 * W, device=dev)  # DeltaNet: top firings counted per row
         self.looked = torch.zeros(self.L, 4, device=dev)  # per layer: firings, at their own position, 1-3 back, shares' sum
         self.docs, self.buf = None, []
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])  # [L + 1]: the scalars' products up to a layer
@@ -160,6 +162,9 @@ class OVSources(HeadSources):
         sh = part.gather(1, at[:, None])[:, 0]
         back = t - at
         self.looked[m] += torch.stack([torch.ones_like(back), back == 0, (back > 0) & (back <= 3), sh], 1).float().sum(0)
+        if "v_pos" in reads:
+            self.v_pos.index_add_(0, rows, reads["v_pos"])
+            self.v_tot.index_add_(0, rows, torch.ones_like(reads["v_pos"]))
         keep = rank < N_CONTEXTS
         if prep is not None and keep.any():
             self.read_into(m, prep, torch.full_like(t[keep], bi), t[keep], rows[keep])
@@ -229,7 +234,10 @@ class OVSources(HeadSources):
             c = c_all[:T, col].T  # [F, T]
             sv = torch.sigmoid(c)  # SiLU's ratio, held
             A = A_all[h, t, :T]  # [F, T]
-            o = (A * sv * c).sum(1)
+            v_sig = sv * c  # [F, T]: SiLU(c)
+            o = (A * v_sig).sum(1)
+            s_dom = (A * v_sig).abs().argmax(1, keepdim=True)
+            v_pos = (v_sig.gather(1, s_dom)[:, 0] > 0).float()
             coef = layers._conv_t((A * sv).T[None], mix.conv1d.weight.squeeze(1)[col].float())[0].T
             parts = layers.delta_parts(mix)
             r_v, w_v, own_v = back(parts.qkv[col]), coef * inv[:, 0] / o[:, None], zero
@@ -285,7 +293,8 @@ class OVSources(HeadSources):
         pre = (r_g * y[t]).sum(-1) * inv[t, 0] + own_g  # the gate's pre-activation
         sg = torch.where(pre < 0, -1.0, 1.0)
         return {"v": (r_v, w_v, own_v, torch.ones(F_, device=self.dev)),
-                "g": (r_g, (t[:, None], (inv[t, 0] * sg)[:, None]), own_g * sg, pre.abs())}
+                "g": (r_g, (t[:, None], (inv[t, 0] * sg)[:, None]), own_g * sg, pre.abs()),
+                **({"v_pos": v_pos} if g.deltanet else {})}
 
     def split_rows(self, cap: dict, Ms: torch.Tensor, r: torch.Tensor, db: torch.Tensor,
                    fw: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -605,7 +614,8 @@ class OVSources(HeadSources):
                             continue
                         idx = idx[keep_s]
                         k_len = len(idx)
-                        for c, (rr, ww, oo, wt) in enumerate(reads.values()):  # per layer, each channel's rows: sorted by layer
+                        for c, name in enumerate(self.channels):  # per layer, each channel's rows: sorted by layer
+                            rr, ww, oo, wt = reads[name]
                             rr, oo, wt = rr[keep_s], oo[keep_s], wt[keep_s]
                             row_ids = torch.arange(n_rows, n_rows + k_len, device=dev)
                             if isinstance(ww, tuple):
@@ -683,6 +693,8 @@ class OVSources(HeadSources):
         cols = self.columns([layer]) | (self.read_through_columns(layer) if self.QW or self.kq else {})
         cols = {k: v.take(pa.array(here.numpy())) for k, v in cols.items()}
         cols = neuron_keys(layer, ov_neurons.width(MODEL, layer), site="ov") | cols
+        vp, vt = self.v_pos[rows].cpu(), self.v_tot[rows].cpu()
+        cols["v_pos_share"] = pa.array(torch.where(vt > 0, vp / vt.clamp_min(1), float("nan")).numpy())
         t = pq.read_table(neuron_table("acts", layer, site="ov"), columns=["top_doc", "top_pos"])
         return cols | self.looked_columns(column(t, "top_doc").long(), column(t, "top_pos").long(), sp, self.src_share[rows])
 

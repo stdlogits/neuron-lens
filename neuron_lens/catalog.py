@@ -145,6 +145,32 @@ def lobe_signs(layer: int, model: str = MODEL) -> torch.Tensor:
     return 1 - 2 * (torch.from_numpy(t.column(0).to_numpy().copy()) > 0.5).float()
 
 
+def ov_signs(layer: int, model: str = MODEL) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(value_sign, gate_sign)``, each ``[2f]`` (+1 or −1) for layer ``layer``'s OV neuron poles.
+    On gated-attention and synthetic OV layers, value takes the pole's sign and gate is positive (+1).
+    On Gated DeltaNet layers, ``A`` is signed (head-level ``W_q → −W_q, W_out → −W_out`` symmetry and
+    ``allow_neg_eigval``) and both ``v = SiLU(conv(W_v x))`` and ``silu(z)`` are one-sided: ``gate_sign``
+    flips for poles riding ``silu(z)``'s negative lobe (``acts``' ``neg_lobe > 0.5``), and ``value_sign``
+    takes each pole's empirical sign of ``v`` at its top firings (``sources``' ``v_pos_share >= 0.5``,
+    falling back to ``pole_sign * gate_sign`` where ``v_pos_share`` is absent or NaN)."""
+    from neuron_lens import arch, ov_neurons
+    f = ov_neurons.width(model, layer)
+    pole_sign = torch.cat([torch.ones(f), -torch.ones(f)])
+    gate_sign = torch.ones(2 * f)
+    if not arch.layout(model)[layer].deltanet:
+        return pole_sign, gate_sign
+    acts = neuron_table("acts", layer, model, site="ov")
+    if acts.exists():
+        nl = torch.from_numpy(pq.read_table(acts, columns=["neg_lobe"]).column(0).to_numpy().copy())
+        gate_sign = 1 - 2 * (nl > 0.5).float()
+    val_sign = pole_sign * gate_sign
+    src = neuron_table("sources", layer, model, site="ov")
+    if src.exists() and "v_pos_share" in pq.read_schema(src).names:
+        vp = torch.from_numpy(pq.read_table(src, columns=["v_pos_share"]).column(0).to_numpy().copy())
+        val_sign = torch.where(vp.isnan(), val_sign, torch.where(vp >= 0.5, 1.0, -1.0))
+    return val_sign, gate_sign
+
+
 def head_table(table: str, model: str = MODEL):
     return catalog_dir(model) / "heads" / f"{table}.parquet"
 

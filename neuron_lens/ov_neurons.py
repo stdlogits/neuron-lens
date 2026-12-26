@@ -149,39 +149,49 @@ def _gate_rows(model_id: str, lay: arch.Layer, dev) -> torch.Tensor:
 def directions(model_id: str, layer: int, dev="cpu") -> dict:
     """Layer ``layer``'s OV neurons' directions in fp32 (``centre``d where the model's norms centre):
     ``write`` ``[d, n]``, ``value`` ``[n, d]`` and ``gate`` ``[n, d]`` (or ``None`` for ungated synthetic OV neurons,
-    each times the mixer's input norm's scale)."""
+    each times the mixer's input norm's scale), plus ``v_lag`` ``[n]`` (int8: lag of the largest conv tap on a
+    DeltaNet layer, −1 elsewhere) and ``v_tap`` ``[n]`` (that tap's share of the taps' L1 weight, NaN elsewhere)."""
     lay = arch.layout(model_id)[layer]
     Wv, Wo = arch.ov(model_id, lay, dev)
     hd = lay.head_dim
+    n_units = lay.q_heads * hd
     h = torch.arange(lay.q_heads)
     v = h if lay.deltanet else h // (lay.q_heads // lay.kv_heads)
     value = Wv[(v[:, None] * hd + torch.arange(hd)).flatten().to(Wv.device)]
+    if lay.deltanet:
+        vtaps = arch._delta_rows(model_id, lay, dev)["taps"][-n_units:]  # [Hv·dv, K], lag 0 first
+        v_lag = vtaps.abs().argmax(-1).to(torch.int8)
+        v_tap = vtaps.abs().gather(1, v_lag.long()[:, None])[:, 0] / vtaps.abs().sum(-1).clamp_min(1e-30)
+    else:
+        v_lag = torch.full((n_units,), -1, dtype=torch.int8, device=dev)
+        v_tap = torch.full((n_units,), float("nan"), device=dev)
     if fitted(model_id, layer):
         b = basis(model_id, layer, dev)
         write = torch.einsum("dhc,hck->dhk", Wo.view(-1, lay.q_heads, hd), b["A"]).flatten(1)
         val = torch.einsum("hcd,hdx->hcx", b["W"], value.view(lay.q_heads, hd, -1)).flatten(0, 1)
-        return {"write": write, "value": val, "gate": None}
+        return {"write": write, "value": val, "gate": None, "v_lag": v_lag, "v_tap": v_tap}
     g1 = arch.norm_scale(model_id, lay, anatomy.layer_parts(model_id, lay.index).n1, dev)
     gate = arch.centre(arch._scaled_rows(_gate_rows(model_id, lay, dev), g1), model_id)
-    return {"write": Wo, "value": value, "gate": gate}
+    return {"write": Wo, "value": value, "gate": gate, "v_lag": v_lag, "v_tap": v_tap}
 
 
 def units(model_id: str, layer: int, dev="cpu") -> dict:
     """``directions`` for the reads: ``value`` and ``gate`` at unit length in the metric ``s2`` (``σ / |γ|`` at the
     attention's input), ``gate`` without its head's shared direction (the mean of the head's unit gate rows, projected
-    out in the metric) and ``gate_shared`` ``[n]`` the full row's cosine with that direction; ``write``, ``s2``.
-    For ungated synthetic OV neurons, ``gate``, ``gate_shared`` and ``shared`` are ``None``."""
+    out in the metric) and ``gate_shared`` ``[n]`` the full row's cosine with that direction; ``write``, ``s2``,
+    ``v_lag`` and ``v_tap``. For ungated synthetic OV neurons, ``gate``, ``gate_shared`` and ``shared`` are ``None``."""
     lay = arch.layout(model_id)[layer]
     d = directions(model_id, layer, dev)
     s2 = metric.s2(model_id, "in", layer, dev)
     unit = lambda x: x / metric.cov_norm(x, s2).clamp_min(1e-30)  # noqa: E731
     if d["gate"] is None:
         return {"write": d["write"], "value": unit(d["value"]), "gate": None,
-                "gate_shared": None, "shared": None, "s2": s2}
+                "gate_shared": None, "shared": None, "s2": s2, "v_lag": d["v_lag"], "v_tap": d["v_tap"]}
     g = unit(d["gate"]).view(lay.q_heads, lay.head_dim, -1)
     shared = g.mean(1, keepdim=True)  # [H, 1, d]
     ip = lambda a, b: (a * metric.vector(b, s2)).sum(-1, keepdim=True)  # noqa: E731
     gate_shared = (ip(g, shared) / ip(shared, shared).sqrt()).flatten()
     own = g - ip(g, shared) / ip(shared, shared) * shared
     return {"write": d["write"], "value": unit(d["value"]), "gate": unit(own.flatten(0, 1)),
-            "gate_shared": gate_shared, "shared": unit(shared.squeeze(1)), "s2": s2}
+            "gate_shared": gate_shared, "shared": unit(shared.squeeze(1)), "s2": s2,
+            "v_lag": d["v_lag"], "v_tap": d["v_tap"]}
