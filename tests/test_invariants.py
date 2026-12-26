@@ -88,6 +88,10 @@ def test_whiten_heads_matches_single_head():
     # Force one head to have rank deficiency
     X[:, 2, -2:] = X[:, 2, :2]
     got = kq_neurons._whiten_heads(X, 1e-4, "cpu")
+    if torch.backends.mps.is_available():
+        got_mps = kq_neurons._whiten_heads(X.to("mps"), 1e-4, "mps")
+        for (_, s0, _, r0, _), (_, s1, _, r1, _) in zip(got, got_mps):
+            assert r0 == r1 and torch.allclose(s0, s1, atol=1e-5)
     for h in range(H):
         Xd = X[:, h].double()
         mu = Xd.mean(0)

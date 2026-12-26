@@ -46,7 +46,7 @@ def _tril_inv_16(L_ptr, out_ptr, stride_m, stride_r, T, NB, C: tl.constexpr):
     oc = tl.arange(0, C)
     r = blk * C + oc
     in_b = (r[:, None] < T) & (r[None, :] < T)
-    base = m * stride_m + r[:, None] * stride_r + r[None, :]
+    base = m.to(tl.int64) * stride_m + r[:, None] * stride_r + r[None, :]
     L = tl.load(L_ptr + base, mask=in_b, other=0.0).to(tl.float32)
     L = tl.where(oc[:, None] > oc[None, :], L, tl.where(oc[:, None] == oc[None, :], 1.0, 0.0))
     inv = tl.where(oc[:, None] == oc[None, :], 1.0, 0.0)
@@ -170,7 +170,7 @@ def _delta_lw(qk_ptr, kk_ptr, gc_ptr, beta_ptr, L_ptr, W_ptr,
     diag = (s[None, :] == t[:, None]) & in_b
     diff = tl.where(causal, gc_t[:, None] - gc_s[None, :], -1e9)
     gam = tl.where(causal, tl.exp(diff), 0.0)
-    in_off = bhk * T * T + t[:, None] * T + s[None, :]
+    in_off = bhk.to(tl.int64) * T * T + t[:, None] * T + s[None, :]
     qk = tl.load(qk_ptr + in_off, mask=causal, other=0.0).to(tl.float32)
     kk = tl.load(kk_ptr + in_off, mask=strict, other=0.0).to(tl.float32)
     W_val = qk * gam

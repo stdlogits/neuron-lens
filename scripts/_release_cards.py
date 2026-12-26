@@ -546,7 +546,8 @@ def lens_files_table(fam: str, f: dict) -> str:
                     "bases (`k`, `q`) fitted on key and query activations (block-diagonal across shifted/unshifted "
                     "halves where keys are shifted), with split-half stability, kurtosis and skew |")
     if any((FITS / f"ov_basis_{arch.stem(m)}.pt").exists()
-           or (any(not g.gated and not g.deltanet for g in arch.layout(m)) and config_rows(x, "ov-neurons-reads"))
+           or config_rows(x, "ov-neurons-reads") > sum(
+               2 * g.q_heads * g.head_dim for g in arch.layout(m) if g.gated or g.deltanet)
            for m, x in f.items()):
         rows.append("| `<folder>/ov-basis.pt` | synthetic OV ICA basis | per-head `logcosh` FastICA basis fitted on "
                     "pre-`o_proj` attention outputs `o` for ungated heads, with split-half stability, kurtosis and skew |")

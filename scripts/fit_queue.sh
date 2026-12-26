@@ -121,7 +121,8 @@ EOF
 )
     next_model=
     if [ $((i + 1)) -lt ${#specs[@]} ]; then
-        next_model="${specs[$((i + 1))]%%@*}"
+        next_head="${specs[$((i + 1))]%%:*}"
+        next_model="${next_head%%@*}"
     fi
     if [ "$model" != "$next_model" ] && [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
         echo "$(date '+%F %T') dropped $model from the cache"

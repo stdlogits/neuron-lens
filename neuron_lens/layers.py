@@ -1387,7 +1387,7 @@ def contract_chunk_fp8(c: MLPChunk, seed: torch.Tensor, wd8: tuple,
                        w_max: tuple[torch.Tensor, torch.Tensor | None] | None = None) -> torch.Tensor:
     """Build ``M`` ``[n, d, d]`` (bf16) for ``c`` via unbiased stochastic-rounded FP8 (``use_fast_accum=False``)."""
     dt = c.mlp.wd.dtype
-    fold_in = _pure_scale(c.n2, False)
+    fold_in = _pure_scale(c.n2, dt == torch.float16)
     return kernels.contract_fp8_sr(
         c.mlp.wg, c.mlp.wu, c.mlp.wd, c.mlp.cg, c.mlp.cu,
         c.n2.a.to(dt) if fold_in else None, None,

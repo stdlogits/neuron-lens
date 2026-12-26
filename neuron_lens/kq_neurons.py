@@ -215,7 +215,7 @@ def _whiten_heads(X: torch.Tensor, rank_tol: float, dev) -> list[tuple[torch.Ten
     out = []
     for h0 in range(0, H, chunk_h):
         h1 = min(h0 + chunk_h, H)
-        Xd = X[:, h0:h1].transpose(0, 1).to(f64_dev, dtype=torch.float64, copy=True)  # [c, N, d]
+        Xd = X[:, h0:h1].transpose(0, 1).to(f64_dev).to(dtype=torch.float64, copy=True)  # [c, N, d]
         mu = Xd.mean(1)  # [c, d]
         Xd.sub_(mu[:, None])
         cov = torch.bmm(Xd.mT, Xd) / max(N - 1, 1)
