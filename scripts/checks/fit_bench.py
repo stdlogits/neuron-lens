@@ -20,13 +20,13 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.arch import half_dtype
+from neuron_lens.models.arch import half_dtype
 
-from neuron_lens.corpus import lens_docs
-from neuron_lens.layers import CHUNK, offload
+from neuron_lens.data.corpus import lens_docs
+from neuron_lens.estimator.layers import CHUNK, offload
 from neuron_lens.paths import CORPUS_DIR
-from neuron_lens.rules import attention
-from neuron_lens.transport import (
+from neuron_lens.estimator.rules import attention
+from neuron_lens.estimator.transport import (
     SKIP_FIRST,
     TARGETS,
     Accumulator,

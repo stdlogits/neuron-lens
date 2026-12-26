@@ -28,7 +28,7 @@ decides which earlier position it reads, its OV circuit what it writes from ther
 
 **OV neurons.** Where a head's output is gated elementwise (Qwen3.5's gated attention and Gated DeltaNet), each of
 its output channels is a unit too, an OV neuron: coordinate `n = h · d_head + c` of the output projection's input, the
-gate applied (`neuron_lens/ov_neurons.py`). An ungated head has no channel basis (`W_V → A W_V`, `W_O → W_O A⁻¹`
+gate applied (`neuron_lens/units/ov.py`). An ungated head has no channel basis (`W_V → A W_V`, `W_O → W_O A⁻¹`
 leaves it unchanged), but `A` would have to commute with every gate the model produces, so the gate fixes one, and
 each channel is a GLU across positions, `z_n(t) = σ(g_n · x̂_t) Σ_s p_ts (v_n · x̂_s)` (DeltaNet: the output norm's
 channel times `silu(z_n)`, with `o = A v`). It reads its value row at the positions its head attends to and its gate row
@@ -38,7 +38,7 @@ reads, the gate's shared direction), the OV neuron what is its own, and the cata
 neuron. An expert is listed as a head is (Sparse MLPs in the catalog).
 
 **QK neurons.** A Gated DeltaNet layer keeps, per key head, a memory `S` of `d_k` rows, one *slot* per key channel
-(`neuron_lens/qk_neurons.py`). At each token the key's channel `c` writes slot `c` with the write strength `β`, and
+(`neuron_lens/units/qk.py`). At each token the key's channel `c` writes slot `c` with the write strength `β`, and
 the query's channel `c` reads it: the layer's readout is `Σ_c q̂_c S[c, :]`, gated and normed, and an OV neuron
 `(v, j)` splits exactly over its key head's slots. Rotating `q̂` and `k̂` together leaves the layer unchanged, but each
 channel passes its own convolution and SiLU before its head's L2 norm, so the channels are a basis the model can use,
@@ -61,7 +61,7 @@ across layers.
 ## The lenses: one estimator in two directions
 
 Both lenses average a Jacobian of the residual stream over a corpus and read it with a token matrix
-(`neuron_lens/transport.py`). `h_L(t)` is layer `L`'s residual at position `t`, `h_⋆` the R-lens's target, the
+(`neuron_lens/estimator/transport.py`). `h_L(t)` is layer `L`'s residual at position `t`, `h_⋆` the R-lens's target, the
 penultimate layer's output (the residual entering the last block, before the final norm), `e(s)` the token embedding
 at `s`.
 
@@ -84,7 +84,7 @@ One pass per basis direction of the fixed end covers every layer at the other, s
 **The lens rule:** `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention
 outputs. A read anywhere else extrapolates, and the catalog ships none.
 
-- **The R-lens ends at the penultimate layer.** It is fitted on the model cut before its last block (`02_fit.py
+- **The R-lens ends at the penultimate layer.** It is fitted on the model cut before its last block (`pipeline/fit_lenses.py
   --layers <n − 1>`), and a read applies the model's own final norm and unembedding to that residual; the last block
   never runs on a read. From the target on (that layer's writes and the last block's units) the read is the logit lens
   (`lenses.means` pads the fitted maps with the identity). The lens through the whole model is, to 0.5-5.5% at every
@@ -112,14 +112,14 @@ outputs. A read anywhere else extrapolates, and the catalog ships none.
 - **Hand-written layer maps, by component.** Under the rules each decoder layer is, for a given
   document, a fixed linear map: the norms scale each position, the MLP scales its gate and up
   projections per position and neuron, and attention keeps its true derivative.
-  `neuron_lens/layers.py` writes each component once (RMSNorms and LayerNorms, softmax attention with
+  `neuron_lens/estimator/layers/` writes each component once (RMSNorms and LayerNorms, softmax attention with
   grouped heads or one fused projection, projection biases, q/k and value norms, partial RoPE,
   sliding-window and bidirectional masks and an output gate, Gated DeltaNet, dense MLPs gated or not,
   sparse MLPs, sequential and parallel blocks) and composes every model's layers from what they hold,
   so Qwen3, Gemma 4, Qwen3.5, GPT-NeoX and the OLMo family share one implementation. `linearize` runs the model once per
   document and keeps those constants; `jvp` applies a layer's map to a block of tangents and `vjp` its
   transpose to cotangents, as a few matrix products. The R-lens's map is exactly the transpose of the
-  S-lens's. `neuron_lens/rules.py` applies the same rules to the model as autograd patches, by
+  S-lens's. `neuron_lens/estimator/rules.py` applies the same rules to the model as autograd patches, by
   operation, the tests' reference; `layers.check` refuses what the components don't cover
   (other norms or activations, Qwen3-Next's fused DeltaNet projections, convolution biases).
   Supporting another architecture means composing it from these components, adding one where a part
@@ -134,7 +134,7 @@ outputs. A read anywhere else extrapolates, and the catalog ships none.
 - **Fit files** (`data/fits/<lens>-<model>[-<revision>]-L<layers>-<corpus>[-T<len>][-s<i>of<n>].pt`, a revision for a
   training checkpoint) hold even- and odd-half sums per target. Fits save every 10 minutes, resume when rerun (also onto a longer prefix of the
   corpus), and shard across GPUs (`--shard i/n`); `lenses.load_fits` adds shards and halves.
-  `04_export_rlens.py` writes an R-lens to its own Drowse home under `data/lenses/<name>/`, both
+  `pipeline/export_rlens.py` writes an R-lens to its own Drowse home under `data/lenses/<name>/`, both
   targets with their split-half differences.
 
 ## Cost and precision
@@ -187,13 +187,13 @@ Fused projections and CUDA graphs gave nothing more.
 
 ## The lenses of record
 
-- **R-lens:** both targets fitted to the penultimate layer with `02_fit.py --lens R --layers <n − 1>` on the first
+- **R-lens:** both targets fitted to the penultimate layer with `pipeline/fit_lenses.py --lens R --layers <n − 1>` on the first
   1,000 rows of DCLM-shuffled, 128 tokens each (512 for DeltaNet models), on one H100 in bf16; released as
   `<model>/r-lens/{lens,mid}.pt`. Split-half 0.06 or less at every layer of Qwen3-1.7B's (§1, §30). Drowse holds whole-model R-lenses
-  only, so `04_export_rlens.py` exports the whole-model fits (`--layers <n>`) of the earlier releases, which the
+  only, so `pipeline/export_rlens.py` exports the whole-model fits (`--layers <n>`) of the earlier releases, which the
   checks compare against.
-- **S-lens:** the same documents, `02_fit.py --lens S`; split-half 0.00-0.05.
-- **Scale:** the same documents, `02_fit.py --lens scale` (forward passes only, a minute or two on an M5 Max): the
+- **S-lens:** the same documents, `pipeline/fit_lenses.py --lens S`; split-half 0.00-0.05.
+- **Scale:** the same documents, `pipeline/fit_lenses.py --lens scale` (forward passes only, a minute or two on an M5 Max): the
   residual's per-coordinate σ at every norm's input, the metric that turns a covector into a vector (Reading
   MLP neurons); split-half 0.01-0.04.
 - **For comparison:** an R-lens fitted on 500 UltraChat conversations (findings §1), and,
@@ -208,14 +208,14 @@ concentrate in a shared subspace, the J-space, loosely a global workspace (Gurne
 Hub tokens, which top many reads at once from the lens's geometry, are another cause; layer-contrastive
 reads remove them.
 
-**Replacing a lens of record:** fit, export to a new home, rerun `08_reads.py` and the stages after it,
-record the comparison in the findings, and rerun `12_release.py`.
+**Replacing a lens of record:** fit, export to a new home, rerun `pipeline/reads.py` and the stages after it,
+record the comparison in the findings, and rerun `release/publish.py`.
 
 ## Reading MLP neurons
 
-`08_reads.py` reads every pole from the weights, with `w = ±W_down[:, n]`, `c = â ± b̂` (the read covector:
+`pipeline/reads.py` reads every pole from the weights, with `w = ±W_down[:, n]`, `c = â ± b̂` (the read covector:
 gate and up rows times the MLP input norm's weight, each at unit length in the residual's metric), `v = (S # Q⁻¹) c`
-its vector for the R-lens (below), and `norm` the final RMSNorm with its weight (`neuron_lens/readout.py`):
+its vector for the R-lens (below), and `norm` the final RMSNorm with its weight (`neuron_lens/units/readout.py`):
 
 | columns | read |
 |---|---|
@@ -224,22 +224,22 @@ its vector for the R-lens (below), and `norm` the final RMSNorm with its weight 
 | `read_R` | `softmax(W_U · norm(J_L^mid v))`: what the residual says when it drives the pole |
 | `read_S` | `c · K_L^mid (W_E[v] − ē)`: the input tokens that drive the pole |
 | `w_norm`, `cos_gate_up` | `‖W_down[:, n]‖`, `cos(a, b)` in the metric |
-| `cos_write_gate`, `cos_write_up` | the cosine in the metric of the pole's write with the gate and up sides of what it reads (`mlp_neurons.write_cosines`): positive where it writes toward them; continuous, and at chance about ±1/√d (§6) |
+| `cos_write_gate`, `cos_write_up` | the cosine in the metric of the pole's write with the gate and up sides of what it reads (`units.mlp.write_cosines`): positive where it writes toward them; continuous, and at chance about ±1/√d (§6) |
 | `vocab_skew`, `vocab_kurt` | of the pole's logit-lens logits: prediction and suppression neurons (Gurnee et al. 2024; §5) |
 | `null_share` | the write's share in the bottom 1% of singular directions of `W_U diag(γ)`: entropy neurons (Stolfo et al. 2024; §9) |
 
-- **The residual's metric** (`neuron_lens/metric.py`, §29). A read row is a covector (what a unit applies to the
+- **The residual's metric** (`neuron_lens/estimator/metric.py`, §29). A read row is a covector (what a unit applies to the
   residual), a write a vector; the R-lens transports vectors and the S-lens pulls back covectors. Pairing the two kinds
   needs nothing more, but turning one into the other, or comparing two of a kind, needs a metric, and the raw basis
   has none to offer: rescaling a residual coordinate, with every norm's weight compensating, leaves the model nearly
   unchanged, and Gemma 4's coordinate scales span 80-1,600× (Qwen3-8B's 3-6×). In the frame a norm reads,
   `y = γ ⊙ x / rms`, the coordinates don't move with that rescaling, so the map is built there: `v = s² ⊙ c` with
   `s² = σ / |γ|`, `σ` the residual's per-coordinate standard deviation where that norm reads it (`x / rms`, over the
-  text lens's documents: `02_fit.py --lens scale`, `data/fits/scale-<model>-L<layers>-dclm.pt`, released as
+  text lens's documents: `pipeline/fit_lenses.py --lens scale`, `data/fits/scale-<model>-L<layers>-dclm.pt`, released as
   `<model>/scale.pt`). For an MLP neuron, `v` is its raw rows times the residual's scale, `σ ⊙ (ŵ_gate ± ŵ_up)`: between
   the row itself in the norm's frame (`w / γ`, which needs a floor where `γ ≈ 0`) and the diagonal Haufe pattern
   (`σ² γ ⊙ w`; Haufe et al. 2014). The same metric gives the cosines their lengths, the orthogonal writes their
-  projection, and `16_edges.py` its cosines and pushes. A read row read through the R-lens (`read_R`; an OV
+  projection, and `pipeline/edges.py` its cosines and pushes. A read row read through the R-lens (`read_R`; an OV
   neuron's `value_R`, `gate_R`; a head's `gate_R`, `beta_R`, `decay_R`, and `qk_self_R`'s query; an expert's
   `router_R`) goes one step further, through the R-lens's polar factor taken in that metric, `v = (S # Q⁻¹) c`
   (`metric.read_metric`, the geometric mean), with `S = diag(s²)` and `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄`
@@ -263,15 +263,15 @@ its vector for the R-lens (below), and `norm` the final RMSNorm with its weight 
   (whitening, the within-token discriminant) and the model's downstream reads (the next layer's rows, the logit
   pullback) read them worse than the transpose (§29).
 - **Orthogonal writes** (`write_orth_R`, `write_orth_S`, each with `_z`): the write minus its parts along the
-  neuron's gate and up patterns (`s² ⊙ â`, `s² ⊙ b̂`), so that neither row reads it (`mlp_neurons.orthogonal_write`),
+  neuron's gate and up patterns (`s² ⊙ â`, `s² ⊙ b̂`), so that neither row reads it (`units.mlp.orthogonal_write`),
   the part that adds something beyond anything it reads (§6). The idea of reading this part is [Matthew
   Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty)'s.
 - **The negative lobe.** A pole whose top firings ride SiLU's negative lobe (the gate below zero, `acts`'
-  `neg_lobe` past a half) reads the up row alone, `∓b̂` (`mlp_neurons.read_rows`): SiLU is nearly flat there, so the
+  `neg_lobe` past a half) reads the up row alone, `∓b̂` (`units.mlp.read_rows`): SiLU is nearly flat there, so the
   activation follows `up`, and which way of the gate raises it varies from pole to pole. Its `read_*` and in-edges
   follow; `cos_write_gate` and `cos_write_up` take each row on the side its firings sit (§7). A pole on the negative
   lobe under a quarter of its partner's `act_top` is a faint shadow of it, and its label card leaves out its input read
-  (`10_labels.py`).
+  (`pipeline/labels.py`).
 - **Layer-contrastive reads** (`_z`) z-score each token's score across the layer's poles (S-lens rows
   as unit vectors), which removes hub tokens. Raw `read_S` keeps literal tokens early; `read_S_z`
   gives concepts later but loses the literal peak token.
@@ -314,7 +314,7 @@ A head's token maps are read between its own read and write points (§10): a tok
 
 ## Reading OV neurons
 
-`08_reads.py --parts ov` reads each OV neuron pole as an MLP neuron's, at the attention's two points: its input
+`pipeline/reads.py --parts ov` reads each OV neuron pole as an MLP neuron's, at the attention's two points: its input
 (layer `L − 1`'s output, the embeddings at L0) and the MLP input it writes (`ov_neurons/reads/L<layer>.parquet`).
 
 | columns | read |
@@ -327,24 +327,24 @@ A head's token maps are read between its own read and write points (§10): a tok
 | `w_norm`, `null_share`, `vocab_skew`, `vocab_kurt` | as an MLP neuron's |
 
 A DeltaNet channel's value row is its own row of the fused projection with the convolution's four taps summed (a
-token held over the window), and its gate row is `z`'s. `06_activations.py --site ov` gives an OV neuron an MLP
-neuron's statistics (`ov_neurons/acts`), and `07_drivers.py` its exact drivers.
+token held over the window), and its gate row is `z`'s. `pipeline/activations.py --site ov` gives an OV neuron an MLP
+neuron's statistics (`ov_neurons/acts`), and `pipeline/drivers.py` its exact drivers.
 
 ## Reading QK neurons
 
-`08_reads.py --parts qk` reads each side's row of the mixer's input projection on the pole's sign, at the layer's
+`pipeline/reads.py --parts qk` reads each side's row of the mixer's input projection on the pole's sign, at the layer's
 input (`qk_neurons/reads/L<layer>.parquet`): through the R-lens at `L − 1`'s output as a vector `(S # Q⁻¹) r` (from
 L1) and through the S-lens there, as an OV neuron's value row. A row is the projection's times the convolution's
 taps summed, a token held over the window, as the heads' QK reads take them; the largest tap's sign differs from the
 sum's in 0-6% of channels (Olmicro-275M, Qwen3.5-2B). `k_lag`, `q_lag` give the largest tap's lag (keys mostly look one
 token back, queries at their own token) and `k_tap`, `q_tap` its share of the taps. The two lenses hit rows nearly
-independently (§34), so the card shows both. `06_activations.py --site qk` runs the delta rule exactly beside the
-model and collects both sides as MLP neurons are collected (`qk_neurons/acts`), and `07_drivers.py` gives each side's
+independently (§34), so the card shows both. `pipeline/activations.py --site qk` runs the delta rule exactly beside the
+model and collects both sides as MLP neurons are collected (`qk_neurons/acts`), and `pipeline/drivers.py` gives each side's
 exact drivers, the delta rule continued from the memory and convolution state each document's prefix left.
 
 ## Reading tokens
 
-`18_tokens.py` reads each kept token's two rows end to end (`tokens/reads.parquet`, §28). The S-lens's `out` target at
+`pipeline/tokens.py` reads each kept token's two rows end to end (`tokens/reads.parquet`, §28). The S-lens's `out` target at
 the penultimate layer is the corpus-averaged map `T` from the embeddings to the R-lens's target, the same double sum
 over position pairs an R-lens seeded at the embeddings would be, so it needs no new fit. `write_R` (what the token makes
 the model say, here and later): its centred embedding row through `T`, read as a write is, `softmax(W_U · norm(T x_v))`.
@@ -355,20 +355,20 @@ the comparisons stay in `checks/token_rows.py`.
 
 ## Activations, drivers and tests
 
-- **Activations** (`06_activations.py`): one bf16 pass with eager attention over the activation
+- **Activations** (`pipeline/activations.py`): one bf16 pass with eager attention over the activation
   corpora (below), hooking each `down_proj` input and each head's output. Per pole: exact counts of
   `|act|` on a quarter-octave grid from 2⁻¹⁰ to 2¹⁰, which give `rate` (past `act_top / 4`) and the
   quantiles; the top firing in each document, keeping the 64 best, each with its gate pre-activation
   (`top_gate`; `neg_lobe`, the share below zero); position 0 from every kept token run
   alone. Per head, the same for the output norm `‖W_O^h z‖`, plus attention patterns (sink, previous,
   self); induction and duplicate-token scores from 64 random sequences said twice (what its firings write is
-  `heads/firings`' `attn_R`, from `17_firings.py`). Per OV neuron (Qwen3.5: `--site ov`, a pass of its own),
+  `heads/firings`' `attn_R`, from `pipeline/firings.py`). Per OV neuron (Qwen3.5: `--site ov`, a pass of its own),
   the MLP neurons' statistics of its activation, the output projection's input. Per QK neuron (`--site qk`, a pass of
   its own), the same statistics of each side, `k_*` and `q_*`, with `top_gate` holding the key's `β̄` or the query's
   `q̂_c` at each top firing. `cur_mode`, `next_mode` (neurons) and `cur_mode`, `src_mode`
   (heads): the share of top firings on the most common peak (or query) token, before the most common next
   token, or attending most to the most common token.
-- **Firing reads** (`17_firings.py`, the `firings` table). Per pole, the mean over its top firings of the residual
+- **Firing reads** (`pipeline/firings.py`, the `firings` table). Per pole, the mean over its top firings of the residual
   entering the MLP (`before`, through `mid`), the layer's MLP output there (`mlp`, through `out`), and the final residual through the unembedding (`pred`, the model's mean next-token
   logit), each with a `_z` variant across the layer's poles that fired (a pole with no firing has −1, NaN and an empty preview). Each firing is scaled by its own residual's RMS. They average over every top firing, so they stay off the label cards.
   An OV neuron's (`--parts ov`, `ov_neurons/firings`) are the residual entering its layer's mixer (`before`,
@@ -385,12 +385,12 @@ the comparisons stay in `checks/token_rows.py`.
   `1 + parallel` times itself). `orthogonal = √(‖c‖²‖w‖² − (c · w)²)` is what it adds off that direction, on the same scale. Both are means
   over the pole's firings, cannot be read from the weights alone (scaling `up` against `down` leaves the model unchanged but not
   `‖w‖ / ‖r‖`), and neither depends on the size of the input. `parallel` needs no metric on the residual; `orthogonal` uses the Euclidean one the lenses read in.
-- **Sources** (`17_firings.py`, the same pass, the `sources` table). The exact RelP split of each of a pole's first 5
+- **Sources** (`pipeline/firings.py`, the same pass, the `sources` table). The exact RelP split of each of a pole's first 5
   top firings over the embedding, heads and upstream MLP neurons (`driven_mlp_*`), and the upstream MLP poles active
   there by lift over their rate (`with_mlp_*`). The residual is a sum of writes for any model: `sources.Stream` takes
   each write as the residual sees it, times what rescales it at that position (a norm after the attention or the MLP)
   and the layer scalars it passes through.
-- **Head sources** (`17_firings.py --parts heads`, `heads/sources`). The same split with a head as the target, at each head's
+- **Head sources** (`pipeline/firings.py --parts heads`, `heads/sources`). The same split with a head as the target, at each head's
   first 5 top firings, through each of its inputs. At one firing each input is a read of the residual entering the layer,
   so `sources.HeadSources` hands it to the same sum of writes. *Value* (`v_*`, what it copies): with the pattern and the norms'
   scales held the output `o` is linear in the residual at every attended position; a source's share is its part of `o`
@@ -400,7 +400,7 @@ the comparisons stay in `checks/token_rows.py`.
   for the score, and tells the pattern to first order. A source's activation sign at each position gives its pole. These
   are Elhage et al.'s Q-, K- and V-composition (2021) measured at firings. No checkpoints: the pass runs only the documents
   holding such a firing, in minutes.
-- **OV neuron sources** (`17_firings.py --parts ov`, `ov_neurons/sources`). The same split at each OV
+- **OV neuron sources** (`pipeline/firings.py --parts ov`, `ov_neurons/sources`). The same split at each OV
   neuron pole's first 5 top firings, through its two inputs. *Value* (`v_*`): with the pattern, the norms' scales and
   the gate held, the activation is `gate · o_c`, `o_c = Σ_s p_s (v_c · x̂_s)` its own channel of what the head mixes
   (DeltaNet: `Σ_s A_ts` over the convolution's taps), linear in the residual at every attended position; a source's
@@ -408,8 +408,8 @@ the comparisons stay in `checks/token_rows.py`.
   Each is a rank-one read of the residual entering the layer, so `sources.OVSources` splits a document's firings
   together in one pass over the layers upstream, eight documents at a time (nearly every document holds some
   OV neuron's top firing).
-- **QK neuron sources** (`17_firings.py --parts qk`, `qk_neurons/sources`). The memory's columns are
-  pseudo-values (`U = L⁻¹ diag(β) V`, which `layers.py` already uses), so the slot at `t` is `S_t = Σ_{r≤t} Γ_tr k̂_r u_rᵀ`
+- **QK neuron sources** (`pipeline/firings.py --parts qk`, `qk_neurons/sources`). The memory's columns are
+  pseudo-values (`U = L⁻¹ diag(β) V`, which `estimator/layers/` already uses), so the slot at `t` is `S_t = Σ_{r≤t} Γ_tr k̂_r u_rᵀ`
   and a read splits exactly over the positions that wrote it, `q̂_{t,c} Γ_tr k̂_{r,c} u_r`, each writer's share its part
   along the whole (summing to 1). The split is diagonal in the channel: no pairs of query-side and key-side features, as
   a softmax head's bilinear score has. Per side, each input is its channel of the convolution with SiLU's ratio, the
@@ -421,7 +421,7 @@ the comparisons stay in `checks/token_rows.py`.
 - **OV neurons as sources.** In a model with OV neurons, every list of heads driving a unit (the MLP neurons', the
   heads' per channel and the OV neurons' per channel) has a twin, `driven_ov_*`: the same parts kept by OV neuron,
   each in the pole its activation's sign gives. Which units fire with a unit (`with_mlp_*`) lists MLP poles only.
-- **Drivers** (`07_drivers.py`): every kept token at position 24 of 8 documents (4 web, 2 code, 2 chat),
+- **Drivers** (`pipeline/drivers.py`): every kept token at position 24 of 8 documents (4 web, 2 code, 2 chat),
   before the documents' own next 16 tokens. Per pole, the 64 tokens with the largest mean activation at
   the token and summed over the 16 after; per head, the largest output norm at the token (`drivers`) and
   the most attention received from the 16 after (`keys`); per QK neuron pole, each side's activation, as an MLP pole's.
@@ -436,8 +436,8 @@ the comparisons stay in `checks/token_rows.py`.
 
 ## Edges
 
-`16_edges.py` links poles through the residual stream, from the weights. A pole A of layer
-`L` writes `±w_A` (`mlp_neurons.directions`), and that write reaches every later MLP input; a pole B of layer
+`pipeline/edges.py` links poles through the residual stream, from the weights. A pole A of layer
+`L` writes `±w_A` (`units.mlp.directions`), and that write reaches every later MLP input; a pole B of layer
 `M > L` reads `c = â ± b̂` after the norm. The edge is `cos(w_A, c_B)`, and its `push` is
 `cos · act_top_A · ‖w_A‖ · gain / rms_M`, the move of one of A's top firings along B's read direction in B's
 normalized input (`rms_M` the median RMS of the residual entering layer M's MLP; `gain` is 1 for Qwen3, and for
@@ -450,18 +450,18 @@ at its top firings over the embedding, every head and every upstream neuron (Rel
 scale and the activation's ratio held, the half rule over gate and up), which shows how far the edges name what
 drives it (§12).
 
-`16_edges.py` also catalogues direct weight edges involving attention heads (`attn -> MLP`, `MLP -> attn`, and
+`pipeline/edges.py` also catalogues direct weight edges involving attention heads (`attn -> MLP`, `MLP -> attn`, and
 `attn -> attn` per receiving channel `v, q, k`) in `mlp_neurons/edges/L<layer>.parquet` (`in_head_*`,
 `{v,q,k}_out_head_*`) and `heads/edges.parquet` (`{v,q,k}_in_mlp_*`, `out_mlp_*`, `{v,q,k}_in_head_*`,
 `{v,q,k}_out_head_*`). Each head is represented by gauge-invariant, GQA-distinct factored operators
-(`neuron_lens.heads.operators`) — folding the orthogonal half-gram square roots `(V S_in² Vᵀ)^½`, `(Oᵀ S_w⁻² O)^½`,
+(`neuron_lens.units.heads.operators`) — folding the orthogonal half-gram square roots `(V S_in² Vᵀ)^½`, `(Oᵀ S_w⁻² O)^½`,
 `(K S_in² Kᵀ)^½`, `(Q S_in² Qᵀ)^½`, plus activation-averaged q/k/v norm derivatives, per-head RoPE offset rotations and
 output/SiLU gates where `acts.pt` is present. Edges involving heads use the unsigned Frobenius composition cosine
 `cos = ‖B A‖_F / (‖B‖_F ‖A‖_F)` in the receiving site's metric (`mid` for MLPs, `in` for heads), filtered by a
 Haar-rotation tail-matched floor matching the `5σ` upper-tail probability for each pair's effective ranks
 (`cos_floor`), and ranked by modeled RMS `push = cos · a_t · gain / rms_t`.
 
-`16_edges.py --site ov` adds OV neurons, rank one as an MLP pole is: a write (the output projection's column,
+`pipeline/edges.py --site ov` adds OV neurons, rank one as an MLP pole is: a write (the output projection's column,
 landing at the layer's MLP input) and two reads at the mixer's input, the value row (`v`, signed by pole) and the gate
 row's own part (`g`, both poles alike). Their edges are pole edges, in the receiving site's metric, in
 `ov_neurons/edges/L<layer>.parquet` (`{v,g}_in_mlp_*` from earlier MLP poles, `{v,g}_in_ov_*` from earlier OV neurons,
@@ -469,14 +469,14 @@ row's own part (`g`, both poles alike). Their edges are pole edges, in the recei
 read one value row with opposite signs and share its gate row, so an edge into an OV neuron is an edge into the unit: a
 value edge names the pole it pushes, and a gate edge has pole 0 (it opens both, or closes both).
 
-`16_edges.py --site qk` adds QK neurons, rank one on each side at the mixer's input: the key row and the query row,
+`pipeline/edges.py --site qk` adds QK neurons, rank one on each side at the mixer's input: the key row and the query row,
 each signed by pole as a value row is (`qk_neurons/edges/L<layer>.parquet`: `{k,q}_in_mlp_*` from earlier MLP poles,
 `{k,q}_in_ov_*` from earlier OV neurons), and the MLP and OV neurons' tables gain `{k,q}_out_qk_*`. A QK neuron's write
 is its context's, so it has no weight edges out; what it feeds is its sources' `q_feeds_ov_*`.
 
 ## Labels
 
-`10_labels.py` writes an evidence card per neuron (both poles) or per head and has Claude Haiku 5.5 label each through
+`pipeline/labels.py` writes an evidence card per neuron (both poles) or per head and has Claude Haiku 5.5 label each through
 the Message Batches API: where the unit fires, what it writes when amplified (and for heads, what it attends to), each
 with a confidence. A pole's card shows the one input read and one write read its model's reading plan names for its
 depth (24 tokens each, without strengths), the tokens the two share, and its first 5 top contexts; a head's card its
@@ -489,7 +489,7 @@ write, and its top contexts with each read's top writer marked); it is labelled 
 
 **Cards stay leak-free.** Scoring uses a unit's top documents past the first 5 (`N_CONTEXTS`), so nothing on a card may
 summarize them: no peak-token counts or agreement shares over all top documents, no ablation in top contexts. Scoring
-contexts end at the firing token. `checks/relabel_check.py --poles all` and `10_labels.py check` score the catalog's
+contexts end at the firing token. `checks/relabel_check.py --poles all` and `pipeline/labels.py check` score the catalog's
 MLP neuron, OV neuron, head and expert labels by detection, `checks/simulate_labels.py` by simulation, and
 `checks/lens_blind.py` and `checks/haiku_blind.py` the blind test's arms by detection and steering (§13).
 
@@ -497,18 +497,18 @@ MLP neuron, OV neuron, head and expert labels by detection, `checks/simulate_lab
 
 Undertrained tokens drive some early MLP neurons to huge activations (L2 mlp6311 + reaches 132.7 on `�`).
 Every token read covers only `catalog.kept()`: tokens seen 5+ times in the four activation corpora
-(87.9M tokens; `03_token_counts.py`), without byte-fallback pieces, 103,830 of 151,669. A DCLM-only
+(87.9M tokens; `pipeline/token_counts.py`), without byte-fallback pieces, 103,830 of 151,669. A DCLM-only
 count would keep 36,008 and drop most Chinese tokens.
 
 ## Corpora
 
-**Lens corpus** (`01_lens_corpus.py`): rows `[0, 1000)` of
+**Lens corpus** (`pipeline/lens_corpus.py`): rows `[0, 1000)` of
 [`HuggingFaceFW/dclm_100BT-shuffled`](https://huggingface.co/datasets/HuggingFaceFW/dclm_100BT-shuffled)
 at revision `2fa015e4`, row ids in `data/corpus/dclm.provenance.json`. The set is globally shuffled, so
 its first rows are a uniform sample, and a larger `--docs` extends the same list. Fits use each
 document's first 128 tokens.
 
-**Activation corpora** (`05_act_corpus.py`, provenance in `data/corpus/act-<slice>.provenance.json`),
+**Activation corpora** (`pipeline/act_corpus.py`, provenance in `data/corpus/act-<slice>.provenance.json`),
 up to 256 tokens a document:
 
 | slice | source | documents | positions |
@@ -529,9 +529,9 @@ dataset written by ChatGPT on both sides.
 The second model is the base model `google/gemma-4-12B` (`gemma4_unified`): 48 decoder layers, a
 3,840-dimensional residual stream, 15,360 GELU-tanh MLP neurons and 16 query heads a layer, 262,144
 tokens, and image and audio inputs. `NEURON_LENS_MODEL=google/gemma-4-12B` selects it for every
-stage. `neuron_lens/arch.py` holds its geometry, `neuron_lens/mlp_neurons.py` its MLP neurons' directions,
-`neuron_lens/media.py` its image and audio documents (and `multimodal_embeds`, their residual input);
-its layers are composed from `neuron_lens/layers.py`'s components. The
+stage. `neuron_lens/models/arch.py` holds its geometry, `neuron_lens/units/mlp.py` its MLP neurons' directions,
+`neuron_lens/data/media.py` its image and audio documents (and `multimodal_embeds`, their residual input);
+its layers are composed from `neuron_lens/estimator/layers/`'s components. The
 tables, tests and conventions are Qwen3-8B's, with these differences:
 
 - **The write and read.** The MLP output passes a post-feedforward RMSNorm before the residual, and
@@ -580,12 +580,12 @@ frames of 640 samples `RMSNorm → Linear`. Under the LN rule both are linear ma
 the residual maps back exactly to pixels or samples. The patch embedder has rank 2,041; frames reach
 a 640-dimensional subspace.
 
-- **Documents** (`neuron_lens/media.py`). An image is 384 × 384 pixels, 64 slots of 48 × 48 patches
+- **Documents** (`neuron_lens/data/media.py`). An image is 384 × 384 pixels, 64 slots of 48 × 48 patches
   (an 8 × 8 grid); a sound is the middle 2.56 s of a clip at 16 kHz, 64 slots of 40 ms. Each sits in
   a short text prompt. In sliding layers an image's slots attend to each other both ways, as the model
   does for one image. Clips with a digitally silent frame are skipped: it embeds to zero, where every
   norm's derivative is `1/√ε`.
-- **Media lenses** (`02_fit.py --modality image|audio`). The R-lens seeds every position from the
+- **Media lenses** (`pipeline/fit_lenses.py --modality image|audio`). The R-lens seeds every position from the
   first slot on and averages its sources over the slots; the S-lens seeds only the subspace the
   embedder reaches (`basis`: 2,048 directions for images, 640 for audio), which is exact for media
   inputs and costs 0.1-0.3 of a text document, and averages its targets over the slots. Images: COCO
@@ -593,7 +593,7 @@ a 640-dimensional subspace.
   RelP's rules beat the true derivative on held-out images and sounds too (`checks/rule_diag.py`). The
   R-lens can't be seeded in a subspace the same way: writes are read along the unembedding's
   low-energy directions too.
-- **Exemplars** (`13_media_activations.py`, collections in `neuron_lens/media_sets.py`). 49,694
+- **Exemplars** (`pipeline/media/activations.py`, collections in `neuron_lens/data/media_sets.py`). 49,694
   images and 49,703 sounds streamed from 49 and 11 labelled Hub datasets with seed-0 shuffles, plus
   synthetic probes with exact labels, each labelled `source:label`. Images are centre-cropped,
   documents and drawings letterboxed. Per pole: its mean activation over each document's slots; each
@@ -603,11 +603,11 @@ a 640-dimensional subspace.
   documents. `data/corpus/media-{image,audio}.provenance.json` lists every source with its split,
   revision, sample size and license; `media/<modality>_docs.parquet` has each document's row and the
   SHA-1 of its bytes.
-- **Reads** (`14_media_tables.py`). A pole's read direction through the media S-lens `mid`, mapped back
+- **Reads** (`pipeline/media/tables.py`). A pole's read direction through the media S-lens `mid`, mapped back
   through the embedder: `read_png` (a 48 × 48 patch, ±3 standard deviations around grey) or
   `read_wave` (640 samples). Its write through the media R-lens: `write_R`, what it makes the model
   say in image or audio contexts. A read is one slot pattern summed over the slots, not a map of where.
-- **Optimised reads** (`15_media_optimised.py`). For the 48 poles a layer (L0-L35) with the strongest
+- **Optimised reads** (`pipeline/media/optimised.py`). For the 48 poles a layer (L0-L35) with the strongest
   reliable label: one pattern in all 64 slots, started from the read and optimised by gradient ascent
   through the model (24 Adam steps over 128 images or clips; at most 8% of the pixel range, or 0.3 of
   each frame's RMS), scored by its gain on 8 held-out documents.
@@ -621,7 +621,7 @@ The third model, `Qwen/Qwen3.5-35B-A3B`, is a hybrid and a mixture of experts: 4
 32 value heads of 128) and 10 gated softmax-attention layers (16 query heads, 2 key-value heads of
 256, RoPE on the first 64 dimensions of each head). Every layer's MLP is 256 experts of 512 neurons,
 the router's top 8 weighted by its softmax renormalised over them, plus a shared expert of 512
-behind a sigmoid gate. `neuron_lens/layers.py` gains two components for it, Gated DeltaNet and the
+behind a sigmoid gate. `neuron_lens/estimator/layers/` gains two components for it, Gated DeltaNet and the
 sparse MLP, and the output gate on attention (Qwen3.5-9B's dense layers are covered too). The catalog
 stages read its DeltaNet heads and its experts' neurons (below, and "Sparse MLPs in the catalog"); no catalog has
 been run on a full model yet.
@@ -636,7 +636,7 @@ been run on a full model yet.
   `d_k × d_v` state per tangent and head. The decay's tangent moves `Γ` by `Γ_ts (dgc_t − dgc_s)`,
   and `L⁻¹` is a forward substitution with each chunk's `(I + diag(β) C)⁻¹` held, so cost and
   memory grow linearly with length. On CUDA the passes run as Triton kernels
-  (`neuron_lens/kernels.py`, products in TF32); the torch passes in `layers.py` are their
+  (`neuron_lens/estimator/kernels/cuda.py`, products in TF32); the torch passes in `estimator/layers/` are their
   reference and run elsewhere, and on CUDA too for heads whose sizes aren't powers of two (`kernels.supports`: Olmo
   Hybrid's keys of 96 and values of 192). Against the same kernels with exact fp32 products, one
   document's estimates move by a median 0.5% per layer for the R-lens and 0.2% for the S-lens
@@ -715,7 +715,7 @@ been run on a full model yet.
 ### Sparse MLPs in the catalog
 
 Qwen3.5-35B-A3B, Qwen3-30B-A3B and OLMoE-1B-7B run through the catalog's MLP neuron stages as dense models do
-(`neuron_lens/experts.py`).
+(`neuron_lens/models/experts.py`).
 
 - **MLP neurons.** A sparse layer's neurons are its experts' side by side, then its shared expert's: neuron `e · I + i`
   is neuron `i` of expert `e`, and `E · I + j` the shared expert's `j` (Qwen3.5-35B-A3B: 256 × 512 + 512 = 131,584 a
@@ -763,7 +763,7 @@ Qwen3.5-35B-A3B, Qwen3-30B-A3B and OLMoE-1B-7B run through the catalog's MLP neu
     to later ones, scored as heads' edges are; the neuron and head tables gain the reverse lists. The mean maps'
     effective ranks in the metrics, `(Σσ²)² / Σσ⁴`, go to `data/summary/edges_experts_<model>.log`.
   - `experts/labels` (10): `fires`, `routed` and `writes`, from a card with its router read at a neuron's input depth and
-    its OV read at a head's. `10_labels.py check --side experts` tests them blind as the heads' are: `fires` and
+    its OV read at a head's. `pipeline/labels.py check --side experts` tests them blind as the heads' are: `fires` and
     `routed` against held-out firings, `writes` against what the expert's own output promotes there (`out_R_z`).
 - **Scale.** The MLP neuron stages grow with the neurons, twelve times Qwen3-8B's for the 35B-A3B. `06` keeps 290 MB of
   device buffers a layer (11.6 GB for 40 layers beside 67 GB of weights and the heads' statistics) and runs in layer
@@ -780,7 +780,7 @@ same order, and keeps 154 checkpoints of each run (steps 0, 1, 2, 4, …, 512, t
 143,000; each a branch of the model's repo, `main` the last). It is the size ladder without
 Qwen3's confounds (findings §20): one data order, sizes trained from scratch, and checkpoints that
 compare sizes at equal tokens. The estimator and the catalog stages cover its architecture; three facts in
-`arch.py` (`n_poles`, `parallel`, `centred`) carry the differences, which the stages read instead of branching on
+`models/arch.py` (`n_poles`, `parallel`, `centred`) carry the differences, which the stages read instead of branching on
 the model.
 
 - **Architecture.** LayerNorms with biases; attention through one fused `query_key_value`
@@ -805,22 +805,22 @@ the model.
   Jacobian's at cosine 0.38-0.73 from L3 and 0.71-0.88 from L9 (against about 0 and 0.05-0.27; autograd under
   `relp_rules` on the real model, 8 documents), and in a 400-document fit the steering check's r rises from 0.05-0.38 to
   0.27-0.82 at L0-L11. A smaller mode stays at L0-L5 (0.41-0.85 of the lens), which the brute-force check puts on the
-  identity rule; it is open. The catalog's QK reads (`08_reads.py`) read the queries and keys the same way, through the
-  input norm's true derivative averaged over positions (`06_activations.py`'s `in_r`, `in_m`), as Qwen3's and Gemma 4's
+  identity rule; it is open. The catalog's QK reads (`pipeline/reads.py`) read the queries and keys the same way, through the
+  input norm's true derivative averaged over positions (`pipeline/activations.py`'s `in_r`, `in_m`), as Qwen3's and Gemma 4's
   go through their q/k norms'.
 - **Parallel blocks.** The MLP reads what the attention reads, so `mid`, the residual the MLP reads,
   is the layer's input: `mid[L]` is `out[L − 1]` for both lenses (the R-lens's `mid[0]` is its
   read of the embeddings, the S-lens's the identity). The fits keep both targets, so every
   stage reads Pythia's lenses as it reads the others'. Both sublayers write `out`, so a read of a
   head's write that takes the R-lens's `mid` on the other models takes its `out` here (`arch.head_write_lens`).
-- **Checkpoints.** `02_fit.py --revision step<N>` fits a checkpoint, written as
-  `<lens>-pythia-<size>-step<N>-L<layers>-dclm.pt`; `fit_queue.sh` takes `model@step<N>`.
+- **Checkpoints.** `pipeline/fit_lenses.py --revision step<N>` fits a checkpoint, written as
+  `<lens>-pythia-<size>-step<N>-L<layers>-dclm.pt`; `scripts/ops/fit_queue.sh` takes `model@step<N>`.
   The release has no place for checkpoints yet, so the queue keeps them local.
 - **MLP neurons.** One pole each: GELU's negative side is a dip to −0.17, not a second direction as
   SwiGLU's negative `up` is, so a neuron is read from its positive side only, and a table has `f` rows a layer
   (`pole` always +1). The input row plays the gate's part; columns that need an up row (`cos_write_up`,
   `cos_gate_up`) stay, as NaN. A firing is an activation past a quarter of `act_top` on the positive side (the
-  dip is no firing), while `06_activations.py`'s counts keep both signs, which the quantiles need.
+  dip is no firing), while `pipeline/activations.py`'s counts keep both signs, which the quantiles need.
 - **LayerNorm in the reads.** A LayerNorm reads the centred residual, so read rows (a neuron's input row, a head's
   `W_Q`, `W_K`, `W_V` times `γ`) have their means subtracted, writes too (their mean reaches no reader), and the
   final readout centres each column before its norm (`readout`'s `centre`; the final norm's bias, the same for
@@ -838,7 +838,7 @@ the model.
 ## OLMo (in progress)
 
 OLMo 2 and 3, OLMoE, Olmo Hybrid and Olmicro (AI2's open models, which publish their data and their training
-checkpoints) are composed from `layers.py`'s components and run through every stage. `tests/test_olmo.py` checks tiny random models of OLMo 3 (OLMo 2's layers beside sliding
+checkpoints) are composed from `estimator/layers/`'s components and run through every stage. `tests/test_olmo.py` checks tiny random models of OLMo 3 (OLMo 2's layers beside sliding
 ones), OLMoE and Olmo Hybrid against brute-force Jacobians and `tests/test_olmicro.py` Olmicro's, and OLMo-2-0425-1B has run every stage on smoke fits. OLMo 3 7B's
 lenses are released (split-half 0.00-0.07 for both lenses, 0.01 for the scale), and findings §25 follows its
 checkpoints ([relict-experiment](https://github.com/stdlogits/relict-experiment)). Olmo Hybrid and Olmicro are families of their own (`olmo-hybrid`, `olmicro`,
@@ -848,7 +848,7 @@ Instruct-DPO's reading plan, whose labels the other three take.
 
 - **Norms on the outputs.** OLMo 2 and 3 norm only their sublayers' outputs (`h + norm(attn(h))`), so each sublayer
   reads the residual itself, the third layout `anatomy.parts` knows, and `post_attention_layernorm` is the attention
-  output's norm rather than the MLP's input norm. A layer's input norms are optional in `layers.py`.
+  output's norm rather than the MLP's input norm. A layer's input norms are optional in `estimator/layers/`.
 - **q/k norms over the whole projection:** one rsqrt a position across every head, with its true derivative, where
   Qwen3's and Gemma 4's run per head.
 - **RoPE per layer type.** OLMo 3's sliding-window layers and its YaRN-scaled full layers each get their own table,
@@ -861,9 +861,9 @@ Instruct-DPO's reading plan, whose labels the other three take.
   The checkpoints store its convolution as three (`q_conv1d`, `k_conv1d`, `v_conv1d`), which transformers
   concatenates as it loads them; the reads from weights alone (`arch._delta_rows`) concatenate them the same way.
 - **Olmicro** (275M to 2.7B, four DeltaNet layers to each attention layer, Olmo Hybrid's DeltaNet) ships modelling
-  code pinned to older transformers, so `neuron_lens/olmicro.py` rebuilds it from transformers' Olmo Hybrid parts,
+  code pinned to older transformers, so `neuron_lens/models/olmicro.py` rebuilds it from transformers' Olmo Hybrid parts,
   loads the checkpoints' three convolutions as one, and registers it with the Auto classes when the package is
-  imported. On the 275M its logits match the checkpoint's own code to 4·10⁻⁵ (of 25), and `layers.py`'s forward
+  imported. On the 275M its logits match the checkpoint's own code to 4·10⁻⁵ (of 25), and `estimator/layers/`'s forward
   pass matches the model's to 10⁻⁶. It differs from Olmo Hybrid in four places:
   - **peri-norm**, a norm on each sublayer's input and output (`ffn_layernorm` the MLP's input norm), which
     `anatomy.parts` reads as Gemma 4's sandwich;
@@ -871,14 +871,14 @@ Instruct-DPO's reading plan, whose labels the other three take.
     output; `anatomy.embed` gives the residual's input, and `arch.embed_rows` the rows a token read starts from
     (Gemma 4's `√d` scaling goes through it too);
   - **a gate of its own:** the attention's output gate `σ(W_g x)` has its own projection (`attn_gate`), where
-    Qwen3.5's rides in `q_proj`; `layers.py` interleaves its rows with the query's per head, as Qwen3.5's are, so
+    Qwen3.5's rides in `q_proj`; `estimator/layers/` interleaves its rows with the query's per head, as Qwen3.5's are, so
     `Attention` keeps one layout, and `arch.Layer.gate_own` tells the OV neuron stages where the gate is read;
   - **q/k norms per head**, where Olmo Hybrid's run over the whole projection.
 - **OV neurons of two widths.** Olmicro's DeltaNet layers have twice the OV neurons its attention layers have (8
   value heads of 256 against 8 heads of 128), so OV neuron poles sit on a grid of the widest
   layer's width `W`, as heads sit on `arch.max_heads`: pole `n` of layer `L` is id `L · 2W + n`, `+ W` for its `−`
   pole, in the stages' lists of units (sources, edges), while each layer's tables list the units it has, `+` poles
-  then `−` (`ov_neurons.width`, `grid_rows`). `06_activations.py` pads a narrower layer's activations to the grid
+  then `−` (`units.ov.width`, `grid_rows`). `pipeline/activations.py` pads a narrower layer's activations to the grid
   and leaves the padding out of its tables. A model whose gated layers share one width (Qwen3.5) has the same ids
   as before.
 

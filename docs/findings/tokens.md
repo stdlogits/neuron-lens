@@ -14,7 +14,7 @@ every S-lens holds the model's token map up to the last block. Read forward, a t
 through it and is read as the R-lens reads a write, `W_U (γ ⊙ norm(T x_v))`, z-scored per output token over every kept
 row: what the token makes the model say, at its position and later. Read backward, an output token's covector
 `γ ⊙ W_U[u]` is pulled back through `T` and read against the centred embeddings (z per input token over every kept
-output token): which input tokens make the model say it. The catalog's token reads (`18_tokens.py`) are these. The
+output token): which input tokens make the model say it. The catalog's token reads (`pipeline/tokens.py`) are these. The
 logit lens (`T = I`) is one comparison; `T − I`, the part through the blocks, reads like `T`. The other is the whole
 model's map, the S-lens's last `out` (`T` followed by the last block's averaged map; `token_rows.py --whole`).
 Qwen3-1.7B (tied embeddings) and Qwen3-8B (untied), 51 rows and 30 output tokens chosen by hand.

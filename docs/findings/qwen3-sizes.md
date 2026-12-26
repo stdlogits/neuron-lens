@@ -7,7 +7,7 @@ three lineages rather than five sizes (§20).
 
 ### §19. The Qwen3 family: what changes with size
 
-**Setup** (`scripts/catalog_queue.sh` on two H100s, Qwen3-8B's stages and precision). Nine more catalogs: the post-trained
+**Setup** (`scripts/ops/catalog_queue.sh` on two H100s, Qwen3-8B's stages and precision). Nine more catalogs: the post-trained
 Qwen3-0.6B, 1.7B, 4B and 14B, and the bases 0.6B, 1.7B, 4B, 8B and 14B (Qwen's dense bases go up to 14B). Each model has
 its own R-lens, S-lens and scale, fitted on the same 1,000 DCLM documents as Qwen3-8B's (split-half 0.06 or less at every
 layer of every one), and its catalog covers the same 63,990 activation documents (a base renders the chat slice with its

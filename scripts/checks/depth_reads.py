@@ -41,11 +41,11 @@ import random
 import statistics
 from pathlib import Path
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, N_CONTEXTS, SITES, load_layer, silent_floor, tokenizer
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, N_CONTEXTS, SITES, load_layer, silent_floor, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
-spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parents[1] / "10_labels.py")
+spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parents[1] / "pipeline" / "labels.py")
 lb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lb)
 

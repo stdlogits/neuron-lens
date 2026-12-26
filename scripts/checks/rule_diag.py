@@ -31,10 +31,10 @@ from media_lens import EPS, SLOTS, images, processed, sounds, stack, to  # noqa:
 from media_reads import MODEL, audio_reads, pixel_reads  # noqa: E402
 
 from neuron_lens import device as dev_util  # noqa: E402
-from neuron_lens.media import multimodal_embeds  # noqa: E402
+from neuron_lens.data.media import multimodal_embeds  # noqa: E402
 from neuron_lens.paths import DATA  # noqa: E402
-from neuron_lens.rules import _norm, relp_rules  # noqa: E402
-from neuron_lens.transport import SKIP_FIRST, decoder_stack, input_reads_doc  # noqa: E402
+from neuron_lens.estimator.rules import _norm, relp_rules  # noqa: E402
+from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack, input_reads_doc  # noqa: E402
 
 OUT = DATA / "summary" / "gemma4_media"
 

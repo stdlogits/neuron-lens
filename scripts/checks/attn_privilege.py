@@ -26,11 +26,13 @@ import time
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import anatomy, arch, device as dev_util, ov_neurons
-from neuron_lens.catalog import MODEL
-from neuron_lens.corpus import lens_docs
+from neuron_lens import device as dev_util
+from neuron_lens.models import anatomy, arch
+from neuron_lens.units import ov as ov_neurons
+from neuron_lens.data.catalog import MODEL
+from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.transport import decoder_stack
+from neuron_lens.estimator.transport import decoder_stack
 
 SEQ, SKIP = 512, 4
 

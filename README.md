@@ -622,19 +622,19 @@ tokens = pd.read_parquet("hf://datasets/stdlogits/neuron-lens-qwen3/qwen3-1.7b/t
 tokens.query("token_str == ' Paris'")[["write_R_z_str", "read_S_z_str"]]
 ```
 
-Browse a local copy with `python -m neuron_lens.catalog show 8 344 +`, `head 20 17` or `search 'Bible|圣经'`.
+Browse a local copy with `python -m neuron_lens.data.catalog show 8 344 +`, `head 20 17` or `search 'Bible|圣经'`.
 [Drowse](https://github.com/stdlogits/drowse) holds whole-model R-lenses only, so the R-lens of record doesn't load
-there; `04_export_rlens.py` exports a whole-model fit to a Drowse home.
+there; `scripts/pipeline/export_rlens.py` exports a whole-model fit to a Drowse home.
 
-For Gemma 4 12B, with this package installed (`neuron_lens.weights.tensors` reads only the named weights from the
+For Gemma 4 12B, with this package installed (`neuron_lens.models.weights.tensors` reads only the named weights from the
 checkpoint, so no model is loaded), read an MLP neuron's write:
 
 ```python
 import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
-from neuron_lens.mlp_neurons import directions
-from neuron_lens.weights import tensors
+from neuron_lens.units.mlp import directions
+from neuron_lens.models.weights import tensors
 
 M = "google/gemma-4-12B"
 tok = AutoTokenizer.from_pretrained(M)
@@ -668,28 +668,29 @@ Qwen3-8B's unless marked; Gemma 4's lens fits take about 1.5× as long.
 
 | script | what | cost |
 |---|---|---|
-| `01_lens_corpus.py` | the lens corpus: the first 1,000 rows of DCLM-shuffled at a pinned revision | minutes |
-| `02_fit.py` | fit the R-lens, S-lens or scale (`--lens R\|S\|scale`, and for Gemma 4 `--modality image\|audio`), on 128-token documents; the R-lens ends at the penultimate layer unless `--layers` sets another target; resumable, shardable across GPUs, detachable | ~3 h per text lens on one H100; 45-90 min per media lens |
-| `05_act_corpus.py` | the activation corpora: web (held out from the lens), Chinese, Python, chat | minutes |
-| `03_token_counts.py` | token counts over the activation corpora, which set the kept tokens | minutes |
-| `04_export_rlens.py` | export a whole-model R-lens fit to a Drowse home | minutes |
-| `06_activations.py` | one pass for every MLP neuron and head (`--site ov`: OV neurons; `--site qk`: QK neurons): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
-| `17_firings.py` | one pass over every unit's top firings (`--parts mlp,heads,ov,qk,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
-| `07_drivers.py` | every kept token swept through 8 real documents: MLP neuron, head, OV neuron and QK neuron drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
-| `08_reads.py` | weight-only reads of every unit through both lenses | 5-7 min on an H100, ~10 min per side on a Mac |
+| `pipeline/lens_corpus.py` | the lens corpus: the first 1,000 rows of DCLM-shuffled at a pinned revision | minutes |
+| `pipeline/fit_lenses.py` | fit the R-lens, S-lens or covariance (`--lens R\|S\|cov`, or joint `cov,R,S`, and for Gemma 4 `--modality image\|audio`); the R-lens ends at the penultimate layer unless `--layers` sets another target; resumable, shardable across GPUs, detachable | ~3 h per text lens on one H100; 45-90 min per media lens |
+| `pipeline/act_corpus.py` | the activation corpora: web (held out from the lens), Chinese, Python, chat | minutes |
+| `pipeline/token_counts.py` | token counts over the activation corpora, which set the kept tokens | minutes |
+| `pipeline/export_rlens.py` | export a whole-model R-lens fit to a Drowse home | minutes |
+| `pipeline/fit_bases.py` | fit ICA synthetic channel bases (`--sides k,q,ov`) for ungated softmax layers | minutes |
+| `pipeline/activations.py` | one pass for every MLP neuron and head (`--site mlp,ov,qk,k,q`): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
+| `pipeline/firings.py` | one pass over every unit's top firings (`--parts mlp,heads,ov,qk,kq,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
+| `pipeline/drivers.py` | every kept token swept through 8 real documents: MLP neuron, head, OV neuron, QK neuron and synthetic K/Q drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
+| `pipeline/reads.py` | weight-only reads of every unit through both lenses | 5-7 min on an H100, ~10 min per side on a Mac |
 | `checks/reads_at_firings.py` | each read scored against the tokens around a unit's firings (findings §8) | |
-| `16_edges.py` | every unit's strongest direct weight edges (`--site ov`, `--site qk`, `--site experts`) | minutes |
-| `18_tokens.py` | every kept token's embedding and unembedding rows read end to end (`tokens/reads`) | |
-| `10_labels.py` | a label for every MLP neuron, OV neuron, QK neuron and head by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its OV neurons (Batch API) |
-| `13_media_activations.py` | Gemma 4: every pole's activation over the labelled images and sounds; its exemplars | 25-40 min per modality on an H100, and 220 GB of RAM for the images |
-| `14_media_tables.py` | Gemma 4: the per-layer image and audio tables | ~15 min on an H100 |
-| `15_media_optimised.py` | Gemma 4: the optimised patches and sounds | ~25 min per modality on an H100 |
-| `11_figures.py` | every figure in `docs/figures/` | seconds |
-| `12_release.py` | release a model's lenses and catalog into its family's repos and rebuild both family cards (`--dry-run` first) | |
+| `pipeline/edges.py` | every unit's strongest direct weight edges (`--site ov`, `--site qk`, `--site experts`) | minutes |
+| `pipeline/tokens.py` | every kept token's embedding and unembedding rows read end to end (`tokens/reads`) | |
+| `pipeline/labels.py` | a label for every MLP neuron, OV neuron, QK neuron and head by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its OV neurons (Batch API) |
+| `pipeline/media/activations.py` | Gemma 4: every pole's activation over the labelled images and sounds; its exemplars | 25-40 min per modality on an H100, and 220 GB of RAM for the images |
+| `pipeline/media/tables.py` | Gemma 4: the per-layer image and audio tables | ~15 min on an H100 |
+| `pipeline/media/optimised.py` | Gemma 4: the optimised patches and sounds | ~25 min per modality on an H100 |
+| `pipeline/figures.py` | every figure in `docs/figures/` | seconds |
+| `release/publish.py` | release a model's lenses and catalog into its family's repos and rebuild both family cards (`--dry-run` first) | |
 
 An Apple-silicon Mac runs everything but the lens fits and the GPU passes, which want a CUDA card (24 GB is enough for
-the text passes). On a GPU machine, `scripts/catalog_box.sh` sets up and runs the catalog's GPU stages in order
-(`scripts/catalog_queue.sh`, one queue per GPU), and `scripts/fit_queue.sh` fits a list of models' lenses.
+the text passes). On a GPU machine, `scripts/ops/catalog_box.sh` sets up and runs the catalog's GPU stages in order
+(`scripts/ops/catalog_queue.sh`, one queue per GPU; `scripts/ops/multi_gpu_queue.sh` for multi-GPU LPT scheduling), and `scripts/ops/fit_queue.sh` fits a list of models' lenses.
 `scripts/checks/` holds the analyses behind the findings, each named in its findings section. [AGENTS.md](AGENTS.md)
 describes the package and has the working notes.
 
@@ -697,28 +698,28 @@ describes the package and has the working notes.
 
 ```bash
 export NEURON_LENS_MODEL=google/gemma-4-12B   # or google/gemma-4-12B-it
-python scripts/02_fit.py --model $NEURON_LENS_MODEL --lens R --docs 1000             # and --lens S, --lens scale
-python scripts/02_fit.py --model $NEURON_LENS_MODEL --lens S --modality image --docs 1000
-python scripts/02_fit.py --model $NEURON_LENS_MODEL --lens S --modality audio --docs 2000
-python scripts/02_fit.py --model $NEURON_LENS_MODEL --lens R --modality image --docs 512 --dim-batch 512
-python scripts/02_fit.py --model $NEURON_LENS_MODEL --lens R --modality audio --docs 512 --dim-batch 512
-python scripts/05_act_corpus.py --docs chat=8000    # Gemma's chat slice; the other slices are Qwen3-8B's
-python scripts/03_token_counts.py
-python scripts/06_activations.py --batch-docs 64
-python scripts/17_firings.py
-python scripts/07_drivers.py --batch 128
-python scripts/08_reads.py
+python scripts/pipeline/fit_lenses.py --model $NEURON_LENS_MODEL --lens cov,R,S --docs 512
+python scripts/pipeline/fit_lenses.py --model $NEURON_LENS_MODEL --lens S --modality image --docs 1000
+python scripts/pipeline/fit_lenses.py --model $NEURON_LENS_MODEL --lens S --modality audio --docs 2000
+python scripts/pipeline/fit_lenses.py --model $NEURON_LENS_MODEL --lens R --modality image --docs 512 --dim-batch 512
+python scripts/pipeline/fit_lenses.py --model $NEURON_LENS_MODEL --lens R --modality audio --docs 512 --dim-batch 512
+python scripts/pipeline/act_corpus.py --docs chat=8000    # Gemma's chat slice; the other slices are Qwen3-8B's
+python scripts/pipeline/token_counts.py
+python scripts/pipeline/activations.py --batch-docs 64
+python scripts/pipeline/firings.py
+python scripts/pipeline/drivers.py --batch 128
+python scripts/pipeline/reads.py
 python scripts/checks/reads_at_firings.py
-python scripts/16_edges.py
-python scripts/18_tokens.py
-python scripts/13_media_activations.py --modalities audio --batch 32   # then image: one at a time
+python scripts/pipeline/edges.py
+python scripts/pipeline/tokens.py
+python scripts/pipeline/media/activations.py --modalities audio --batch 32   # then image: one at a time
 python scripts/checks/crossmodal.py
-python scripts/14_media_tables.py
-python scripts/15_media_optimised.py --modality image                   # and audio
+python scripts/pipeline/media/tables.py
+python scripts/pipeline/media/optimised.py --modality image                  # and audio
 python scripts/checks/head_media.py
 python scripts/checks/causal_lens.py measure --per-layer 24
 python scripts/checks/causal_lens.py score --lenses logit,hub
-python scripts/11_figures.py && python scripts/12_release.py --dry-run   # the family's cards; then without --dry-run
+python scripts/pipeline/figures.py && python scripts/release/publish.py --dry-run   # the family's cards; then without --dry-run
 ```
 
 </details>

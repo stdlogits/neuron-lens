@@ -45,7 +45,7 @@ def cards(args) -> None:
     import torch
     from transformers import AutoTokenizer
 
-    from neuron_lens.catalog import (
+    from neuron_lens.data.catalog import (
         HELD_OUT,
         N_CONTEXTS,
         acts_path,
@@ -54,7 +54,7 @@ def cards(args) -> None:
         load_layer,
     )
 
-    spec = importlib.util.spec_from_file_location("labels", HERE.parent / "10_labels.py")
+    spec = importlib.util.spec_from_file_location("labels", HERE.parent / "pipeline" / "labels.py")
     labels = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(labels)
     rng = random.Random(args.seed)

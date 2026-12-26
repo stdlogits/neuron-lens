@@ -5,8 +5,8 @@ input, so ``mid`` is the layer's input)."""
 import torch
 from transformers import GPTNeoXConfig, GPTNeoXModel
 
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, N_LAYERS = 32, 3
 

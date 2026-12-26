@@ -30,8 +30,8 @@ site's [Guide](https://neuron-lens.com/guide) walks through using it.
 | Which neurons respond to a concept, a language or a behaviour? | The explorer's search (labels, reads and firing tokens, any language), or the MCP tool `search_units`. |
 | What does a gated attention head's output channel do? | Qwen3.5's and Olmicro's OV neurons: each channel of a gated attention or Gated DeltaNet layer's output, catalogued as an MLP neuron is (`ov_neurons/` tables; [§31](findings/ov-neurons.md#31-ov-neurons-a-gate-makes-a-heads-channels-units)). |
 | What does a token lead the model to say, or which inputs make it say a token? | The catalog's `tokens/reads` table: every kept token's embedding and unembedding rows read end to end ([§28](findings/tokens.md#28-token-rows-read-end-to-end)). |
-| How do I find out what the neurons of my own model do? | Fit the R-lens and S-lens with this repository (`scripts/02_fit.py`), then run the pipeline below. Lenses already fitted are on the Hub. |
-| How do I label neurons automatically? | `scripts/10_labels.py`: Claude Haiku 5.5 on the Batch API (about $34 for every neuron and head of Qwen3-8B), from cards holding the reads the model's reading plan trusts at that depth and the unit's top firings, checked blind ([§13](findings/labels.md#13-labels-from-the-evidence)). |
+| How do I find out what the neurons of my own model do? | Fit the R-lens and S-lens with this repository (`scripts/pipeline/fit_lenses.py`), then run the pipeline below. Lenses already fitted are on the Hub. |
+| How do I label neurons automatically? | `scripts/pipeline/labels.py`: Claude Haiku 5.5 on the Batch API (about $34 for every neuron and head of Qwen3-8B), from cards holding the reads the model's reading plan trusts at that depth and the unit's top firings, checked blind ([§13](findings/labels.md#13-labels-from-the-evidence)). |
 | How do I read a neuron from its weights, without running the model? | The R-lens (what a direction makes the model say) and the S-lens (which input tokens put it there): README, "Using the release", reads one in a few lines. |
 | How do I get started with neurons in language models? | The site's [About](https://neuron-lens.com/about) (what neurons and heads do, how each is read, with real units), then the README's background on the logit lens, J-lens, R-lens, K-lens and S-lens. |
 | Is there neuron-level data I can analyse or train on? | The catalog: Parquet tables of reads, activation statistics and top firings, exact drivers, connections and labels for every pole and head, by model and layer. |
@@ -108,25 +108,24 @@ Measured on Qwen3-8B (README, Findings):
   README, "Using the release", reads an MLP neuron's write and its input drivers with them.
   [Drowse](https://github.com/stdlogits/drowse) holds whole-model R-lenses only, so the R-lens of record doesn't load
   there.
-- **A local copy:** `python -m neuron_lens.catalog show 8 344 +`, `head 20 17`, or `search 'Bible|圣经'`.
+- **A local copy:** `python -m neuron_lens.data.catalog show 8 344 +`, `head 20 17`, or `search 'Bible|圣经'`.
 
 ## Running it on another model
 
 The pipeline reads models built like the ones catalogued: Qwen3 (dense or mixture-of-experts), Qwen3.5, Gemma 4,
-OLMo 3, Olmo Hybrid, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`). Another architecture needs its geometry described in `neuron_lens/arch.py`.
+OLMo 3, Olmo Hybrid, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`). Another architecture needs its geometry described in `neuron_lens/models/arch.py`.
 
 ```bash
 uv pip install -e .
 export NEURON_LENS_MODEL=Qwen/Qwen3-8B        # any model the pipeline reads
-python scripts/02_fit.py --lens R --model $NEURON_LENS_MODEL --docs 1000 --device cuda       # ends at the penultimate layer
-python scripts/02_fit.py --lens S --model $NEURON_LENS_MODEL --docs 1000 --device cuda
-python scripts/02_fit.py --lens scale --model $NEURON_LENS_MODEL --docs 1000 --device cuda   # the residual's metric
+python scripts/pipeline/fit_lenses.py --lens cov,R,S --model $NEURON_LENS_MODEL --docs 512 --device cuda
 ```
 
-Then the stages in the README's "Reproducing" table, in order: the activation corpora and token counts (`05`, `03`), one
-pass over them (`06`), firings and sources (`17`), exact drivers (`07`), weight reads (`08`), edges (`16`), token reads
-(`18`), labels (`10`), and the release (`12`). Each stage's cost is in the table. A CUDA card runs the fits and passes
-(24 GB is enough for the text passes of an 8B model); an Apple-silicon Mac runs the rest.
+Then the stages in the README's "Reproducing" table, in order: the activation corpora and token counts (`act_corpus.py`,
+`token_counts.py`), synthetic channel bases (`fit_bases.py`), one pass over the corpora (`activations.py`), firings and
+sources (`firings.py`), exact drivers (`drivers.py`), weight reads (`reads.py`), edges (`edges.py`), token reads
+(`tokens.py`), labels (`labels.py`), and the release (`release/publish.py`). Each stage's cost is in the table. A CUDA
+card runs the fits and passes (24 GB is enough for the text passes of an 8B model); an Apple-silicon Mac runs the rest.
 
 ## Uses in safety, alignment and interpretability research
 
@@ -143,7 +142,7 @@ pass over them (`06`), firings and sources (`17`), exact drivers (`07`), weight 
   mind, traced exactly through Qwen3-8B's neurons and heads; removing the top units flips the answers where random units
   don't ([§26](https://github.com/stdlogits/task-circuits-experiment/blob/main/docs/findings.md#26-circuits-by-task-ten-kinds-of-question-traced)).
 - **Steer and monitor** with directions read from the weights first ([§3](findings/reading-neurons.md#3-a-writes-lens-read-predicts-what-steering-it-does));
-  Drowse steers models and monitors traits with whole-model R-lenses (`scripts/04_export_rlens.py` exports one).
+  Drowse steers models and monitors traits with whole-model R-lenses (`scripts/pipeline/export_rlens.py` exports one).
 - **Know the limits:** some directions the R-lens barely reads ([§21](https://github.com/stdlogits/residual-geometry-experiment/blob/main/docs/findings.md#21-the-dark-sector-what-the-r-lens-barely-reads));
   lenses are averages over contexts, so a write read is a pole's average push, not what one firing does
   ([§4](findings/reading-neurons.md#4-one-firing-is-one-sample-of-a-write)); labels are a model's reading of the evidence.

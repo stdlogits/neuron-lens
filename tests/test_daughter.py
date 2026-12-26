@@ -8,9 +8,9 @@
 import torch
 import torch.nn.functional as F
 
-from neuron_lens.daughter import DaughterConfig, DaughterForCausalLM, DaughterModel
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from neuron_lens.models.daughter import DaughterConfig, DaughterForCausalLM, DaughterModel
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, N_LAYERS = 16, 2
 
@@ -117,7 +117,7 @@ def test_kv_cache_matches_uncached():
 
 def test_head_sources_shift_exact():
     """``HeadSources.reads`` decomposes shifted half-key attention scores to 1.0."""
-    from neuron_lens import layers as Lmod
+    from neuron_lens.estimator import layers as Lmod
     from neuron_lens.sources import _input_norm
     model = tiny_model()
     ids = torch.randint(0, 32, (24,))
@@ -150,7 +150,7 @@ def test_head_sources_shift_exact():
 def test_copy_r_lens_matches_brute_force():
     """``daughter_reads.copy_r_lens_doc`` matches brute-force autograd under RelP for all four copy-head targets
     (``copy_gate``, ``copy_lag``, ``vocab_pre``, ``logp``) at both ``mid`` and ``out`` of every layer."""
-    from neuron_lens.daughter_reads import CopyAccumulator, copy_r_lens_doc
+    from neuron_lens.models.daughter_reads import CopyAccumulator, copy_r_lens_doc
     torch.manual_seed(3)
     V = 12
     cfg = DaughterConfig(
@@ -241,7 +241,7 @@ def test_synthetic_kq_ov_exact_and_autograd():
     2. Synthetic OV basis reconstructs ``o_proj`` output exactly (``W_O mu + (W_O A) o_ov == W_O o``);
     3. ``q_feeds``, ``k_feeds`` (both shifted ``prev`` and unshifted ``cur`` channels), and ``ov_drivers`` match
        exact first-order autograd of the synthetic OV activations wrt attention logits."""
-    from neuron_lens import kq_neurons, ov_neurons
+    from neuron_lens.units import kq as kq_neurons, ov as ov_neurons
     model = tiny_model()
     at = model.layers[0].self_attn
     B, T, H, hd, shift = 2, 14, 2, D, D // 2

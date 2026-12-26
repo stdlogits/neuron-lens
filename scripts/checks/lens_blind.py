@@ -61,8 +61,9 @@ from statistics import mean, median
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, device as dev_util
-from neuron_lens.catalog import (
+from neuron_lens import device as dev_util
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import (
     MODEL,
     HELD_OUT,
     N_CONTEXTS,
@@ -81,7 +82,7 @@ def pole_id(l: int, n: int, s: int) -> str:
     return f"L{l} mlp{n} {'+' if s > 0 else '−'}"
 
 
-from neuron_lens.stats import auroc
+from neuron_lens.data.stats import auroc
 
 
 BANDS = arch.bands(MODEL)  # the depth bands (arch.depth_bands)

@@ -14,11 +14,11 @@ import re
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, TOP, kept, neuron_table, tokenizer
-from neuron_lens.mlp_neurons import directions
-from neuron_lens.readout import s_tops
-from neuron_lens.weights import tensors
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, TOP, kept, neuron_table, tokenizer
+from neuron_lens.units.mlp import directions
+from neuron_lens.units.readout import s_tops
+from neuron_lens.models.weights import tensors
 
 SILENT = 0.05  # act_top under this: near-silent, as 10_labels.py
 SAMPLE = 1500  # poles per layer for the percentile

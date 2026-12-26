@@ -73,8 +73,10 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, experts, metric, ov_neurons
-from neuron_lens.catalog import (
+from neuron_lens.estimator import metric
+from neuron_lens.models import arch, experts
+from neuron_lens.units import ov as ov_neurons
+from neuron_lens.data.catalog import (
     MODEL,
     acts_path,
     column,
@@ -89,13 +91,13 @@ from neuron_lens.catalog import (
     ov_signs,
     silent_floor,
 )
-from neuron_lens.heads import norm_derivative
-from neuron_lens.heads import weights as head_weights
-from neuron_lens.mlp_neurons import orthogonal_write, poles, softcap
+from neuron_lens.units.heads import norm_derivative
+from neuron_lens.units.heads import weights as head_weights
+from neuron_lens.units.mlp import orthogonal_write, poles, softcap
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.readout import rms_norm_columns, transport
-from neuron_lens.stats import bh, null_p
-from neuron_lens.weights import tensors
+from neuron_lens.units.readout import rms_norm_columns, transport
+from neuron_lens.data.stats import bh, null_p
+from neuron_lens.models.weights import tensors
 
 R_FIT, S_FIT = arch.fits(MODEL)
 STEM = MODEL.split("/")[-1].lower()

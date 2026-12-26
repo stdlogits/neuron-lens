@@ -51,9 +51,9 @@ import torch
 from causal_lens import CAUSAL
 from lens_blind import pole_id
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, N_CONTEXTS, kept, load_layer, vocab
-from neuron_lens.known import EXTERNAL, KNOWN
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, N_CONTEXTS, kept, load_layer, vocab
+from neuron_lens.data.known import EXTERNAL, KNOWN
 from neuron_lens.paths import DATA, LIBRARY, SUMMARY
 
 NAME = arch.stem(MODEL)

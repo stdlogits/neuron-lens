@@ -32,11 +32,12 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, device as dev_util
-from neuron_lens.catalog import lobe_signs
-from neuron_lens.mlp_neurons import poles
+from neuron_lens import device as dev_util
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import lobe_signs
+from neuron_lens.units.mlp import poles
 from neuron_lens.paths import DATA, FITS
-from neuron_lens.transport import Accumulator, decoder_stack
+from neuron_lens.estimator.transport import Accumulator, decoder_stack
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 STEM = arch.stem(MODEL)

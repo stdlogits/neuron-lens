@@ -10,8 +10,8 @@ kernels = pytest.importorskip("neuron_lens.kernels")
 q35 = pytest.importorskip("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
-from neuron_lens import layers
-from neuron_lens.transport import SKIP_FIRST
+from neuron_lens.estimator import layers
+from neuron_lens.estimator.transport import SKIP_FIRST
 
 
 def delta_map(dk, dv, T):
@@ -123,7 +123,7 @@ def test_qk_sides_match_loop(dk, dv):
     """The QK neurons' delta rule on CUDA (``kernels.delta_sides``) against the torch loop on the CPU, both in fp32:
     every output ``qk_neurons.sides`` gives with ``keep`` and ``final``, and 07's continuation of a prefix's state
     against the whole documents."""
-    from neuron_lens import qk_neurons
+    from neuron_lens.units import qk as qk_neurons
     la = delta_layer(dk, dv)
     with torch.no_grad():  # decays and write strengths away from their initialisations
         la.A_log.copy_(torch.empty_like(la.A_log).uniform_(0.02, 0.5).log())
@@ -209,7 +209,7 @@ def test_build_rows_bf16_matches_reference():
 
 def test_experts_grouped_mm_matches_loop():
     from types import SimpleNamespace
-    from neuron_lens import experts
+    from neuron_lens.models import experts
     torch.manual_seed(0)
     n, d, E, I, k = 128, 128, 16, 64, 4
     x = torch.randn(n, d, device="cuda", dtype=torch.bfloat16)

@@ -38,12 +38,12 @@ import pyarrow.parquet as pq
 import torch
 from torch import nn
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, documents, kept, neuron_table, tokenizer, vocab
-from neuron_lens.corpus import act_file, lens_docs
-from neuron_lens.lenses import load_lens
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, documents, kept, neuron_table, tokenizer, vocab
+from neuron_lens.data.corpus import act_file, lens_docs
+from neuron_lens.estimator.lenses import load_lens
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.weights import _weight_map, tensors
+from neuron_lens.models.weights import _weight_map, tensors
 
 STEM = arch.stem(MODEL)
 OUT = DATA / "exploration" / "loom"
@@ -94,7 +94,7 @@ class MTP(nn.Module):
 
 
 def arch_stack(lm):
-    from neuron_lens.transport import decoder_stack
+    from neuron_lens.estimator.transport import decoder_stack
     return decoder_stack(lm)
 
 
@@ -387,7 +387,7 @@ def acts_rows(poles) -> dict:
 
 @torch.no_grad()
 def read(args) -> None:
-    from neuron_lens.mlp_neurons import directions
+    from neuron_lens.units.mlp import directions
     dev = device()
     r = Reader(dev)
     maps = lens_maps()
@@ -439,7 +439,7 @@ def steer(args) -> None:
     so every phrase token is read from a pushed position; the change in each phrase token's log-prob against the same
     sequence unsteered, averaged over the contexts. Scored phrases: the
     pole's own chains in every arm, and the chains of ``--others`` other sampled poles of its layer."""
-    from neuron_lens.mlp_neurons import directions
+    from neuron_lens.units.mlp import directions
     dev = device()
     lm, stack = arch.load_model(MODEL, dev, eager=False)
     tok = tokenizer(MODEL)

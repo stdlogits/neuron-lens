@@ -43,12 +43,13 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoProcessor
 
-from neuron_lens import arch, device as dev_util
-from neuron_lens.stats import bh, spearman
-from neuron_lens.catalog import catalog_dir, head_keys, head_table, write_heads
-from neuron_lens.media import labelled_images, processed, slot_token, sounds
+from neuron_lens import device as dev_util
+from neuron_lens.models import arch
+from neuron_lens.data.stats import bh, spearman
+from neuron_lens.data.catalog import catalog_dir, head_keys, head_table, write_heads
+from neuron_lens.data.media import labelled_images, processed, slot_token, sounds
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.readout import rms_norm_columns, transport
+from neuron_lens.units.readout import rms_norm_columns, transport
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 PERMS = 200
@@ -116,7 +117,7 @@ def main() -> None:
     L, H = len(geo), geo[0].q_heads
     d = stack.config.hidden_size
     nm = arch.names(MODEL)
-    from neuron_lens.weights import tensors
+    from neuron_lens.models.weights import tensors
     w = tensors(MODEL, sorted(set(nm.values())))
     unembed = w[nm["unembed"]].to(dev, torch.float16)
     gamma = w[nm["norm"]].to(dev, torch.float32)

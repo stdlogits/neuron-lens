@@ -71,10 +71,11 @@ import torch
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import spearmanr
 
-from neuron_lens import anatomy, arch, device as dev_util
-from neuron_lens.catalog import MODEL, SITES, catalog_dir, neuron_table
+from neuron_lens import device as dev_util
+from neuron_lens.models import anatomy, arch
+from neuron_lens.data.catalog import MODEL, SITES, catalog_dir, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.weights import tensors
+from neuron_lens.models.weights import tensors
 
 PARENTS = {"Qwen/Qwen3-4B": "Qwen/Qwen3-8B", "Qwen/Qwen3-0.6B": "Qwen/Qwen3-1.7B",
            "Qwen/Qwen3.5-4B": "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-0.8B": "Qwen/Qwen3.5-2B"}
@@ -654,7 +655,7 @@ def lineage_tables() -> tuple[list[str], dict]:
     class but not one by one: no single neuron named), and on the parent's side ``cut`` (no child). A pole maps to the
     same pole: a pair's up rows never point clearly apart (a swap of the poles needs ``up`` and ``down`` to flip
     together; the few negative cosines are within 0.2 of zero, against +0.2 to +0.4 for a typical pair)."""
-    from neuron_lens.catalog import neuron_keys, write
+    from neuron_lens.data.catalog import neuron_keys, write
     sv = torch.load(OUT)
     act = torch.load(COACT)["layers"]
     F, PF = CFG.intermediate_size, PCFG.intermediate_size
@@ -727,7 +728,7 @@ def unit_ranks(layer: int, site: str, ch: dict) -> tuple[dict[str, torch.Tensor]
     ``n`` in a DeltaNet; a QK neuron its key row and query row ``n``."""
     if site == "qk":
         return {"key": ch["k"]["rank"], "query": ch["q"]["rank"]}, (ch["k"]["same"] < 0) & (ch["q"]["same"] < 0)
-    from neuron_lens import ov_neurons
+    from neuron_lens.units import ov as ov_neurons
     lay = LAY[layer]
     n = torch.arange(ov_neurons.width(MODEL, layer))
     v = n if lay.deltanet else n // lay.head_dim // (lay.q_heads // lay.kv_heads) * lay.head_dim + n % lay.head_dim
@@ -744,8 +745,8 @@ def unit_tables(ch: dict) -> tuple[list[str], dict]:
     among all its layer's parent rows of the kind (``by`` names them: ``value``, ``gate``, ``write``, or ``key``,
     ``query``), ``supported`` where one has it in its top 4, ``provisional`` otherwise (the index alone, from the heads
     and channels kept in order)."""
-    from neuron_lens import ov_neurons, qk_neurons
-    from neuron_lens.catalog import neuron_keys, write
+    from neuron_lens.units import ov as ov_neurons, qk as qk_neurons
+    from neuron_lens.data.catalog import neuron_keys, write
     lines, counts = [], {}
     for site, names in UNIT_ROWS.items():
         width = (ov_neurons if site == "ov" else qk_neurons).width
@@ -784,8 +785,8 @@ STATS = {"pearson": False, "spearman": True}
 
 
 def coact(dev: str, n_docs: int, group: int) -> tuple[list[str], dict, dict]:
-    from neuron_lens.catalog import tokenizer
-    from neuron_lens.corpus import _rows, act_file
+    from neuron_lens.data.catalog import tokenizer
+    from neuron_lens.data.corpus import _rows, act_file
     torch.backends.cuda.matmul.allow_tf32 = True
     tok = tokenizer(MODEL)
     ids = []

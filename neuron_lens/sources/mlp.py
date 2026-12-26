@@ -3,8 +3,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, experts, layers
-from neuron_lens.catalog import (
+from neuron_lens.estimator import layers
+from neuron_lens.models import arch, experts
+from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
     column,
@@ -13,7 +14,7 @@ from neuron_lens.catalog import (
     neuron_keys,
     neuron_table,
 )
-from neuron_lens.firings import firing_plan
+from neuron_lens.data.firings import firing_plan
 from neuron_lens.sources.stream import (
     FIRE,
     PIECE,

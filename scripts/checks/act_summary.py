@@ -15,7 +15,7 @@ import argparse
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.catalog import MODEL, SITES, catalog_dir
+from neuron_lens.data.catalog import MODEL, SITES, catalog_dir
 from neuron_lens.paths import SUMMARY
 
 

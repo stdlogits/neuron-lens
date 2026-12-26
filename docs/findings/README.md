@@ -37,7 +37,7 @@ against controls, and its limits; the methods are in [design.md](../design.md) a
 
 Numbers are medians or means over a layer's poles unless stated. Each setup names its script: a pipeline stage
 (`scripts/NN_*.py`) or a check (`scripts/checks/`). Compact outputs are in `data/summary/`, and figures are drawn by
-`scripts/11_figures.py`. Firings and token swaps are samples of what a unit does: a test against them says whether a read
+`scripts/pipeline/figures.py`. Firings and token swaps are samples of what a unit does: a test against them says whether a read
 names that target, not whether the read is right (§4, §8).
 
 **Terms.** A *neuron* is an MLP neuron, an OV neuron (§31) or a QK neuron (§34). A *pole* is one sign of its activation

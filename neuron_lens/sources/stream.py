@@ -4,9 +4,10 @@ from collections.abc import Callable
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, experts, ov_neurons
-from neuron_lens.catalog import MODEL, TOP, fixed, neuron_dtype, neuron_table
-from neuron_lens.rules import is_centred, mlp_act, norm_eps, norm_weight
+from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.units import ov as ov_neurons
+from neuron_lens.data.catalog import MODEL, TOP, fixed, neuron_dtype, neuron_table
+from neuron_lens.estimator.rules import is_centred, mlp_act, norm_eps, norm_weight
 
 RANK = 256  # candidates kept per firing for driven-by
 RANK_WITH = 1024  # ... and for fires-with, where a source shared by several firings needs to survive each

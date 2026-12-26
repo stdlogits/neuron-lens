@@ -38,8 +38,8 @@ control.
 - **Gated DeltaNet's channels are units of the same kind:** its output is the output norm's channel times `silu(z)`, an
   elementwise gate.
 
-**What the catalog reads** (`08_reads.py`, `checks/reads_at_firings.py --parts ov`; Qwen3.5-2B, 98,304 poles in 24
-layers). Each OV neuron has the three directions of `neuron_lens.ov_neurons`: its value row, read at the
+**What the catalog reads** (`pipeline/reads.py`, `checks/reads_at_firings.py --parts ov`; Qwen3.5-2B, 98,304 poles in 24
+layers). Each OV neuron has the three directions of `neuron_lens.units.ov`: its value row, read at the
 positions its head attends to; its gate row less its head's shared direction, read at its own position; and its column
 of the output projection, its write. The census asks of each what it asks of an MLP neuron's (§8): whether its read
 names the tokens it should, against mismatched pairs, at a 5% false discovery rate. The value's reads are tested against
@@ -158,7 +158,7 @@ position and the value the positions the head attends to, so their joint maximum
   `value_R` in every band (above) while `value_R` is the more coherent list from the MLP neurons' input edge to the
   motor band. The plan follows coherence.
 
-**What a firing looked at** (`17_firings.py --parts ov`, `neuron_lens.sources.OVSources`; Qwen3.5-0.8B, 2B and 4B,
+**What a firing looked at** (`pipeline/firings.py --parts ov`, `neuron_lens.sources.OVSources`; Qwen3.5-0.8B, 2B and 4B,
 every top firing of every pole). A channel's mixed value at a firing is a sum over earlier positions: each position's
 weight (a gated attention's attention weight; in a DeltaNet, the position's weight through the convolution and the delta
 rule's state) times the value row's read of the residual there. The catalog keeps, at each top firing, the position with

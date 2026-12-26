@@ -7,7 +7,7 @@ four kinds of text.
 
 ### §1. The lenses: stability and corpus dependence
 
-**Setup.** Both lenses are fitted by `02_fit.py` on the first 1,000 rows of DCLM-shuffled, 128 tokens each, in bf16 with
+**Setup.** Both lenses are fitted by `pipeline/fit_lenses.py` on the first 1,000 rows of DCLM-shuffled, 128 tokens each, in bf16 with
 fp32 sums on one H100 (about 11.5 s a document per lens). The documents alternate between an even and an odd half; the
 split-half difference is `‖even − odd‖ / ‖mean‖` (Frobenius) per layer. Neuron-by-neuron agreement is from
 `checks/lens_compare.py` over 12 layers; the J-lens is Neuronpedia's (461 wikitext prompts).
@@ -67,7 +67,7 @@ corpus, not freedom from it; the chat lens is one alternative.
 
 ### §2. Activations over 15M positions
 
-**Setup.** `06_activations.py`, one bf16 pass with eager attention (about 70 minutes on an RTX 4090) over every document
+**Setup.** `pipeline/activations.py`, one bf16 pass with eager attention (about 70 minutes on an RTX 4090) over every document
 of four slices, up to 256 tokens each, from position 1: 15.4M positions in all.
 
 | slice | source | documents | positions |
@@ -124,7 +124,7 @@ synthetic dataset.
 ### §30. Where the R-lens ends
 
 **Setup.** On Qwen3-1.7B (28 layers), three R-lenses on the same 1,000 DCLM documents: the *whole-model* lens of the
-earlier releases (`02_fit.py --layers 28`, its target the last layer's output), the *penultimate* lens (`--layers 27`,
+earlier releases (`pipeline/fit_lenses.py --layers 28`, its target the last layer's output), the *penultimate* lens (`--layers 27`,
 its target the residual entering the last block, read by the model's own final norm and unembedding; split-half 0.06 or
 less at every layer), and the *composite*, the penultimate lens followed by the whole-model lens's map from that residual
 to the last layer's output, `J_whole[26] @ J_pen[L]` (the unembedding pulled back through the last block's averaged map;

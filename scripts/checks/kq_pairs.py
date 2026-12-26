@@ -25,9 +25,10 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from neuron_lens import arch, kq_neurons
-from neuron_lens.catalog import MODEL
-from neuron_lens.heads import rope_mean
+from neuron_lens.models import arch
+from neuron_lens.units import kq as kq_neurons
+from neuron_lens.data.catalog import MODEL
+from neuron_lens.units.heads import rope_mean
 from neuron_lens.paths import DATA, SUMMARY
 
 

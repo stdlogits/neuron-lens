@@ -29,8 +29,8 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import (
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import (
     HELD_OUT,
     MODEL,
     N_CONTEXTS,
@@ -40,7 +40,7 @@ from neuron_lens.catalog import (
 )
 from neuron_lens.paths import DATA, SUMMARY
 
-spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parent.parent / "10_labels.py")
+spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parent.parent / "pipeline" / "labels.py")
 labels = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(labels)
 
@@ -193,7 +193,7 @@ def pearson(x: list[float], y: list[float]) -> float:
 
 
 def spearman(x: list[float], y: list[float]) -> float:
-    from neuron_lens.stats import average_ranks
+    from neuron_lens.data.stats import average_ranks
     return pearson(average_ranks(x).tolist(), average_ranks(y).tolist())
 
 

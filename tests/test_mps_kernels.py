@@ -7,7 +7,9 @@ import torch
 if not torch.backends.mps.is_available():
     pytest.skip("the MPS kernels run on Apple Silicon MPS", allow_module_level=True)
 
-from neuron_lens import layers, mps_kernels, qk_neurons, transport
+from neuron_lens.estimator import layers, transport
+from neuron_lens.estimator.kernels import mps as mps_kernels
+from neuron_lens.units import qk as qk_neurons
 
 if not mps_kernels.available():
     pytest.skip("torch.mps.compile_shader unavailable", allow_module_level=True)

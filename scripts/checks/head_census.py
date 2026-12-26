@@ -40,13 +40,13 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, acts_path, head_table, kept, kept_index
-from neuron_lens.heads import own_token_z
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, acts_path, head_table, kept, kept_index
+from neuron_lens.units.heads import own_token_z
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.readout import rms_norm_columns, transport
-from neuron_lens.stats import bh, null_p, spearman
-from neuron_lens.weights import tensors
+from neuron_lens.units.readout import rms_norm_columns, transport
+from neuron_lens.data.stats import bh, null_p, spearman
+from neuron_lens.models.weights import tensors
 
 STEM = arch.stem(MODEL)
 TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"

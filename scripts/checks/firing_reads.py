@@ -17,8 +17,8 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, column, firing_tokens, flat_tokens, kept, neuron_table
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, column, firing_tokens, flat_tokens, kept, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 
 STEM = arch.stem(MODEL)

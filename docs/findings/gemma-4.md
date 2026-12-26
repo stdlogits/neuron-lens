@@ -97,12 +97,12 @@ an 8 × 8 grid of them, 384 pixels a side) or 40 ms frame of 16 kHz audio (64 of
 the residual stream through a few norms and one linear map. So the lenses can be fitted on images and
 sounds, and a neuron's read direction can be carried back to pixels or samples.
 
-**Setup.** *Media lenses* (`02_fit.py --modality image|audio`): both lenses fitted on media documents
+**Setup.** *Media lenses* (`pipeline/fit_lenses.py --modality image|audio`): both lenses fitted on media documents
 (a short prompt around one image or sound), seeded and read at its 64 slots: COCO 2014 validation
 images (1,000 for the S-lens, 512 for the R-lens, which ends at the penultimate layer: §30) and ESC-50 clips (1,615 and 512). The S-lenses are
 seeded only in the subspace the embedder reaches (2,048 directions for images, the patch embedder's
 rank being 2,041; 640 for audio), which is exact and cuts their cost to 0.1-0.3 of a text document's.
-Their maps match autograd to 1e-6. *Exemplars* (`13_media_activations.py`): every pole's mean
+Their maps match autograd to 1e-6. *Exemplars* (`pipeline/media/activations.py`): every pole's mean
 activation over the slots of 49,694 labelled images (2,805 labels, from 49 datasets: ImageNet,
 Places365, food, cars, sketches, documents, charts, art, medical scans, …, plus manga pages and
 synthetic gratings, shapes and scripts) and 49,703 labelled sounds (1,167 labels, from 11 datasets:
@@ -125,7 +125,7 @@ AUROC scores it on the odd documents after choosing it on the even ones.
   (checkerboards, gratings, click trains at a given rate, scripts by writing system); later ones are objects, scenes and
   languages. Audio labels hold less well in the later bands.
 
-**Reads in pixels and samples** (`14_media_tables.py`, tested by `checks/media_lens.py`). A pole's
+**Reads in pixels and samples** (`pipeline/media/tables.py`, tested by `checks/media_lens.py`). A pole's
 read direction through the media S-lens, mapped back through the embedder, is a 48 × 48 patch
 (`read_png`) or 640 samples (`read_wave`): what the direction looks like as input. To test it, a read
 is added to 32 held-out images or sounds, and the pole's change is ranked among its changes under 191
@@ -147,7 +147,7 @@ groups, which split Gemma 4's association band where the embedder's reach ends:
   past the first layers, what aligns with the read direction at the input is not what makes the
   neuron fire. The audio read is at chance on both counts.
 - **Optimised reads drive the neuron.** Starting from the read, gradient ascent through the model
-  (`15_media_optimised.py`: one pattern tiled over all 64 slots, at 8% of the pixel range or 0.3 of a
+  (`pipeline/media/optimised.py`: one pattern tiled over all 64 slots, at 8% of the pixel range or 0.3 of a
   frame's RMS, 24 Adam steps over 128 images or clips) finds a patch or a 40 ms frame that raises its
   pole on held-out inputs through L23. For the catalog's 48 best-labelled poles a layer (L0-L35), it
   raises the pole on 8 held-out documents for 87% and 59% of image poles in the association and workspace bands (49% at
@@ -306,7 +306,7 @@ side.
   read through the whole-model lens, which on the base names drivers and next tokens as the penultimate one does).
 
 So Gemma 4 12B's base gets labels of its own, while Qwen3's and Qwen3.5's bases take their siblings'
-and OLMo 3's base and checkpoints take its Instruct's (`10_labels.py inherit`), and each Gemma has its own reading plan
+and OLMo 3's base and checkpoints take its Instruct's (`pipeline/labels.py inherit`), and each Gemma has its own reading plan
 (§8).
 
 **Limits.** One Gemma pair, two Qwen3 pairs and one Qwen3.5 pair (the other sizes are taken to follow their family's);

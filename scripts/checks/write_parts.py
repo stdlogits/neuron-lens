@@ -29,13 +29,13 @@ from transformers import AutoModelForCausalLM
 sys.path.insert(0, str(Path(__file__).parent))
 from causal_lens import random_neurons  # noqa: E402
 
-from neuron_lens import arch  # noqa: E402
-from neuron_lens.catalog import MODEL, column, documents, kept, neuron_table, vocab  # noqa: E402
-from neuron_lens import metric  # noqa: E402
-from neuron_lens.mlp_neurons import directions, orthogonal_write  # noqa: E402
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_table, vocab  # noqa: E402
+from neuron_lens.estimator import metric
+from neuron_lens.units.mlp import directions, orthogonal_write  # noqa: E402
 from neuron_lens.paths import DATA, SUMMARY  # noqa: E402
-from neuron_lens.readout import rms_norm_columns  # noqa: E402
-from neuron_lens.stats import pearson  # noqa: E402
+from neuron_lens.units.readout import rms_norm_columns  # noqa: E402
+from neuron_lens.data.stats import pearson  # noqa: E402
 
 STEM = arch.stem(MODEL)
 OUT = SUMMARY / "write_parts"

@@ -37,12 +37,12 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, TOP, neuron_table
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, TOP, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.transport import decoder_stack
+from neuron_lens.estimator.transport import decoder_stack
 
-spec = importlib.util.spec_from_file_location("drivers", Path(__file__).resolve().parents[1] / "07_drivers.py")
+spec = importlib.util.spec_from_file_location("drivers", Path(__file__).resolve().parents[1] / "pipeline" / "drivers.py")
 drivers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(drivers)
 

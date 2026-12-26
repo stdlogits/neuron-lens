@@ -36,7 +36,7 @@ scalar is the model's own); log-probs are after the final softcap; no named pole
 
     python scripts/checks/causal_lens.py measure
     python scripts/checks/causal_lens.py score  # logit, J (Qwen3-8B) and record
-    python scripts/02_fit.py --lens R --model Qwen/Qwen3-8B --corpus act-chat-qwen3-8b.jsonl --docs 500 --targets out
+    python scripts/pipeline/fit_lenses.py --lens R --model Qwen/Qwen3-8B --corpus act-chat-qwen3-8b.jsonl --docs 500 --targets out
     python scripts/checks/causal_lens.py score --lenses record#even,record#odd,fit:r-qwen3-8b-L35-act-chat-qwen3-8b \
         --tag chat-vs-dclm  # §1: the chat lens against the halves of the lens of record
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py measure --per-layer 24
@@ -52,13 +52,13 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import anatomy, arch, experts
-from neuron_lens.catalog import MODEL, column, documents, neuron_table
-from neuron_lens.corpus import act_file, act_slices, lens_docs
-from neuron_lens.known import EXTERNAL, KNOWN
+from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
+from neuron_lens.data.corpus import act_file, act_slices, lens_docs
+from neuron_lens.data.known import EXTERNAL, KNOWN
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
-from neuron_lens.rules import norm_weight
-from neuron_lens.stats import pearson
+from neuron_lens.estimator.rules import norm_weight
+from neuron_lens.data.stats import pearson
 
 SKIP_FIRST = 16
 WINDOW = 8
@@ -159,7 +159,7 @@ def measure(args) -> None:
     tok = AutoTokenizer.from_pretrained(args.model)
     lm = AutoModelForCausalLM.from_pretrained(args.model, dtype=arch.half_dtype(AutoConfig.from_pretrained(args.model)))
     lm = lm.to(device).eval().requires_grad_(False)
-    from neuron_lens.transport import decoder_stack
+    from neuron_lens.estimator.transport import decoder_stack
     model, lm_head = decoder_stack(lm), lm.get_output_embeddings()
     NP = len(SIGNS)
     L, f = len(model.layers), experts.stack_width(model)  # a sparse layer's experts' neurons, then its shared expert's
@@ -311,10 +311,10 @@ def overlap(a: torch.Tensor, b: torch.Tensor, k: int = 10) -> torch.Tensor:
 
 
 def score(args) -> None:
-    from neuron_lens.lenses import load_lens
-    from neuron_lens.readout import rms_norm_columns, transport
-    from neuron_lens.mlp_neurons import directions
-    from neuron_lens.weights import tensors
+    from neuron_lens.estimator.lenses import load_lens
+    from neuron_lens.units.readout import rms_norm_columns, transport
+    from neuron_lens.units.mlp import directions
+    from neuron_lens.models.weights import tensors
 
     saved = torch.load(CAUSAL / f"{arch.stem(args.model)}-causal.pt", weights_only=False)
     picks = saved["picks"]

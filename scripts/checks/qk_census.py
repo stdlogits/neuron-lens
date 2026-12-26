@@ -43,19 +43,22 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, device as dev_util, metric, qk_neurons
-from neuron_lens.catalog import MODEL
-from neuron_lens.corpus import lens_docs
+from neuron_lens import device as dev_util
+from neuron_lens.estimator import metric
+from neuron_lens.models import arch
+from neuron_lens.units import qk as qk_neurons
+from neuron_lens.data.catalog import MODEL
+from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.rules import delta_parts
-from neuron_lens.transport import decoder_stack
+from neuron_lens.estimator.rules import delta_parts
+from neuron_lens.estimator.transport import decoder_stack
 
 SEQ, SKIP, BATCH = 512, 4, 8
 TOPF, TOPR, MINC, LIFT, ROLL = 32, 64, 8, 0.2, 37
 ALIVE, SHARE = 0.005, 0.1  # alive: a side carries ≥ SHARE of its head at ≥ ALIVE of positions
 EVERY = 8  # the readout's participation ratio at every EVERY-th position
 
-spec = importlib.util.spec_from_file_location("reads08", Path(__file__).resolve().parents[1] / "08_reads.py")
+spec = importlib.util.spec_from_file_location("reads08", Path(__file__).resolve().parents[1] / "pipeline" / "reads.py")
 reads08 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reads08)
 

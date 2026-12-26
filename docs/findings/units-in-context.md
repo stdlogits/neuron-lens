@@ -77,7 +77,7 @@ A head moves information between positions: its QK circuit decides which earlier
 its OV circuit what it writes from there. Both can be read from the weights over the whole vocabulary,
 one token at a time.
 
-**Patterns** (`06_activations.py`, eager attention). Sink, previous-token and self attention from
+**Patterns** (`pipeline/activations.py`, eager attention). Sink, previous-token and self attention from
 queries at 16+; induction and duplicate-token scores from 64 sequences of 64 random kept tokens said
 twice. Qwen3-8B copies such a sequence almost perfectly (13.55 nats a token on the first copy, 0.09 on
 the second). It has 33 induction heads (score past 0.3; strongest L13Q13 0.99, L22Q23 0.97), 33
@@ -225,7 +225,7 @@ input unchanged, so the direct path from one pole to a later one is a number fro
 section builds those edges for Qwen3-8B and asks how much of what drives a pole when it fires they name.
 
 **Setup.**
-- **Edges** (`16_edges.py`; weights only, fp32, minutes). For a pole A of layer L and a pole B of a later layer M: `cos`,
+- **Edges** (`pipeline/edges.py`; weights only, fp32, minutes). For a pole A of layer L and a pole B of a later layer M: `cos`,
   the cosine of A's write `±W_down[:, n]` with B's read direction (`â ± b̂`, or the up row for a negative-lobe pole, §7) in
   the residual's metric at B's MLP input (§29), and `push = cos · act_top_A · ‖w_A‖ / rms_M`, how far one of A's top firings moves B's normalized MLP
   input along B's read direction (`rms_M`: the median RMS of the residual entering layer M's MLP over
@@ -285,7 +285,7 @@ over every upstream neuron, in the pole it is in, between its push and its contr
   because a source's contribution is its activation times its wiring, and the top of the product is not the top of either
   factor. Contributions are diffuse: in a 160-pole probe the top 16 carried only 1-5% of the summed absolute contribution.
 
-**Into a head** (`17_firings.py --parts heads`, the `heads/sources` table; H100). A head's firing reduces to a read of the
+**Into a head** (`pipeline/firings.py --parts heads`, the `heads/sources` table; H100). A head's firing reduces to a read of the
 residual entering its layer through each input (design.md): the value at the positions it attends to, and the query and
 keys through the score margin between its most attended key and the mean of them (equal to the log-probability margin to
 5·10⁻⁶). Every head's first 5 top firings (5,760 in Qwen3-8B, 3,840 in Gemma 4); the shares sum to 1 within 1.3·10⁻³.

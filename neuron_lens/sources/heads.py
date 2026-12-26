@@ -6,8 +6,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, experts, layers
-from neuron_lens.catalog import (
+from neuron_lens.data import corpus
+from neuron_lens.estimator import layers
+from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
     TOP,
@@ -17,8 +19,8 @@ from neuron_lens.catalog import (
     head_rows,
     head_table,
 )
-from neuron_lens.firings import firing_plan
-from neuron_lens.rules import attention, norm_eps, norm_weight
+from neuron_lens.data.firings import firing_plan
+from neuron_lens.estimator.rules import attention, norm_eps, norm_weight
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.stream import (
     CHANNELS,

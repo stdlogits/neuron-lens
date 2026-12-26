@@ -29,11 +29,11 @@ import json
 
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, kept, tokenizer
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, kept, tokenizer
 from neuron_lens.paths import SUMMARY
-from neuron_lens.readout import _linear_stats, layer_logit_stats, rms_norm_columns
-from neuron_lens.weights import tensors
+from neuron_lens.units.readout import _linear_stats, layer_logit_stats, rms_norm_columns
+from neuron_lens.models.weights import tensors
 
 STEM = arch.stem(MODEL)
 K = 16

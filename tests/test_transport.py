@@ -4,8 +4,8 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3Model, Qwen3MoeConfig, Qwen3MoeModel
 
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import (
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import (
     SKIP_FIRST,
     Accumulator,
     r_lens_doc,
@@ -115,7 +115,7 @@ def test_position_weighted_accumulator_and_stratified_docs(tmp_path):
     """Variable-length documents weight by valid position count across both contracted and uncontracted sweeps,
     and stratified ``lens_docs`` is pair-balanced across halves and prefix-stable for resume."""
     import json
-    from neuron_lens.corpus import lens_docs
+    from neuron_lens.data.corpus import lens_docs
 
     # Position weighting: two documents of different valid lengths must equal their valid-position-weighted average
     # on both the contracted (dense) and uncontracted (MoE) sweeps.

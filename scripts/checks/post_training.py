@@ -40,8 +40,8 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import (
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import (
     MODEL,
     SITES,
     column,
@@ -51,9 +51,9 @@ from neuron_lens.catalog import (
     neuron_table,
     tokenizer,
 )
-from neuron_lens.mlp_neurons import poles
+from neuron_lens.units.mlp import poles
 from neuron_lens.paths import SUMMARY
-from neuron_lens.readout import (
+from neuron_lens.units.readout import (
     _linear_stats,
     layer_logit_stats,
     layer_reads,
@@ -61,8 +61,8 @@ from neuron_lens.readout import (
     rms_norm_columns,
     transport,
 )
-from neuron_lens.stats import bh, null_p
-from neuron_lens.weights import tensors
+from neuron_lens.data.stats import bh, null_p
+from neuron_lens.models.weights import tensors
 
 POST, BASE = MODEL, MODEL + "-Base"
 STEM = arch.stem(POST)

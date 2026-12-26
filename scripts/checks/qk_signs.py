@@ -22,11 +22,13 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, device as dev_util, qk_neurons
-from neuron_lens.catalog import MODEL, column, documents, neuron_table
-from neuron_lens.corpus import lens_docs
+from neuron_lens import device as dev_util
+from neuron_lens.models import arch
+from neuron_lens.units import qk as qk_neurons
+from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
+from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.transport import decoder_stack
+from neuron_lens.estimator.transport import decoder_stack
 
 SEQ, SKIP, BATCH, WRITERS = 512, 4, 8, 3
 

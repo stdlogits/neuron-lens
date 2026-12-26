@@ -9,8 +9,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import anatomy, arch, corpus, experts, kq_neurons, layers, ov_neurons, qk_neurons
-from neuron_lens.catalog import (
+from neuron_lens.data import corpus
+from neuron_lens.estimator import layers
+from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
+from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
     TOP,
@@ -21,7 +24,7 @@ from neuron_lens.catalog import (
     neuron_table,
     tokenizer,
 )
-from neuron_lens.rules import attention, gate_proj, norm_weight
+from neuron_lens.estimator.rules import attention, gate_proj, norm_weight
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.heads import HeadSources
 from neuron_lens.sources.stream import (

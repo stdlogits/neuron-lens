@@ -20,11 +20,11 @@ import random
 import torch
 from transformers import AutoTokenizer
 
-from neuron_lens.catalog import kept
-from neuron_lens.known import KNOWN
-from neuron_lens.lenses import load_lens
-from neuron_lens.readout import layer_logit_stats, read, read_z
-from neuron_lens.weights import down_proj, readout_names, tensors
+from neuron_lens.data.catalog import kept
+from neuron_lens.data.known import KNOWN
+from neuron_lens.estimator.lenses import load_lens
+from neuron_lens.units.readout import layer_logit_stats, read, read_z
+from neuron_lens.models.weights import down_proj, readout_names, tensors
 
 MODEL = "Qwen/Qwen3-8B"
 

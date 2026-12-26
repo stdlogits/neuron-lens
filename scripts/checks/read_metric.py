@@ -34,12 +34,13 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, metric
-from neuron_lens.catalog import MODEL, TOP, column, firing_tokens, flat_tokens, kept, kept_index, lobe_signs, neuron_table
-from neuron_lens.mlp_neurons import directions, read_rows, softcap
+from neuron_lens.estimator import metric
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, TOP, column, firing_tokens, flat_tokens, kept, kept_index, lobe_signs, neuron_table
+from neuron_lens.units.mlp import directions, read_rows, softcap
 from neuron_lens.paths import SUMMARY
-from neuron_lens.readout import layer_reads, rms_norm_columns, transport
-from neuron_lens.weights import tensors
+from neuron_lens.units.readout import layer_reads, rms_norm_columns, transport
+from neuron_lens.models.weights import tensors
 
 STEM = arch.stem(MODEL)
 CFG = arch.text_config(MODEL)

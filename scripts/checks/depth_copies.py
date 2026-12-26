@@ -25,10 +25,10 @@ import json
 import numpy as np
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL
 from neuron_lens.paths import SUMMARY
-from neuron_lens.weights import _weight_map, tensors
+from neuron_lens.models.weights import _weight_map, tensors
 
 STEM = arch.stem(MODEL)
 CFG = arch.text_config(MODEL)

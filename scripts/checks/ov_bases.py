@@ -35,11 +35,12 @@ import torch
 from scipy.optimize import linear_sum_assignment
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import arch, kq_neurons
-from neuron_lens.catalog import MODEL
-from neuron_lens.corpus import lens_docs
+from neuron_lens.models import arch
+from neuron_lens.units import kq as kq_neurons
+from neuron_lens.data.catalog import MODEL
+from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.transport import decoder_stack
+from neuron_lens.estimator.transport import decoder_stack
 
 SEQ, SKIP = 512, 4
 

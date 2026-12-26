@@ -30,11 +30,11 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from neuron_lens import arch
-from neuron_lens.catalog import HELD_OUT, MODEL, N_CONTEXTS, context, documents, neuron_table, tokenizer
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import HELD_OUT, MODEL, N_CONTEXTS, context, documents, neuron_table, tokenizer
 from neuron_lens.paths import SUMMARY
 
-spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parent.parent / "10_labels.py")
+spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parent.parent / "pipeline" / "labels.py")
 labels = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(labels)
 

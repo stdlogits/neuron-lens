@@ -5,10 +5,11 @@ output gate has its own projection, and embeddings that enter the residual throu
 the norm's output (``anatomy.embed``)."""
 import torch
 
-from neuron_lens import anatomy, layers
-from neuron_lens.olmicro import OlmicroConfig, OlmicroModel
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from neuron_lens.estimator import layers
+from neuron_lens.models import anatomy
+from neuron_lens.models.olmicro import OlmicroConfig, OlmicroModel
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, V = 16, 50
 TYPES = ["linear_attention", "linear_attention", "full_attention", "linear_attention"]

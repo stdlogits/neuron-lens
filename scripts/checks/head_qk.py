@@ -49,13 +49,13 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, acts_path, doc_tokens, head_table, kept, vocab
-from neuron_lens.heads import norm_derivative, rope_mean
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, head_table, kept, vocab
+from neuron_lens.units.heads import norm_derivative, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.stats import centered_ranks
-from neuron_lens.transport import SKIP_FIRST
-from neuron_lens.weights import tensors
+from neuron_lens.data.stats import centered_ranks
+from neuron_lens.estimator.transport import SKIP_FIRST
+from neuron_lens.models.weights import tensors
 
 STEM = arch.stem(MODEL)
 TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"

@@ -20,7 +20,7 @@ through the last block's averaged map).
 ``data/summary/lens_ends_<model>.{json,log}`` (each part its own keys).
 
     python scripts/checks/lens_ends.py distance --whole <stem>
-    NEURON_LENS_DATA=<dir> NEURON_LENS_FITS=composite,home python scripts/checks/lens_ends.py run scripts/08_reads.py --parts mlp
+    NEURON_LENS_DATA=<dir> NEURON_LENS_FITS=composite,home python scripts/checks/lens_ends.py run scripts/pipeline/reads.py --parts mlp
     python scripts/checks/lens_ends.py han --roots <whole-lens data dir>,<penultimate data dir>
 """
 import argparse
@@ -34,8 +34,9 @@ import numpy as np
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch, lenses
-from neuron_lens.catalog import MODEL, SITES, kept, tokenizer
+from neuron_lens.estimator import lenses
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, SITES, kept, tokenizer
 from neuron_lens.paths import SUMMARY
 
 STEM = arch.stem(MODEL)

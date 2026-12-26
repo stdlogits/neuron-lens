@@ -12,9 +12,9 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
-from neuron_lens import layers
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from neuron_lens.estimator import layers
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, V = 16, 50
 TYPES = ["linear_attention", "linear_attention", "full_attention", "linear_attention"]

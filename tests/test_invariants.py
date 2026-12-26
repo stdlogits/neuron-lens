@@ -2,8 +2,9 @@
 import pytest
 import torch
 
-from neuron_lens import firings, kq_neurons, qk_neurons, readout, stats
-from neuron_lens.transport import Accumulator
+from neuron_lens.data import firings, stats
+from neuron_lens.units import kq as kq_neurons, qk as qk_neurons, readout
+from neuron_lens.estimator.transport import Accumulator
 
 
 def test_accumulator_weighted_merge_roundtrip():
@@ -155,7 +156,7 @@ def test_key_writes_and_k_feeds_respect_lens_padding():
 
 
 def test_fp16_mlp_vjp_and_jvp_zero_tangents_stay_finite():
-    from neuron_lens import layers
+    from neuron_lens.estimator import layers
     d, f, n = 8, 12, 4
     mlp = layers.DenseMLP(
         wg=torch.randn(f, d, dtype=torch.float16),
@@ -178,7 +179,7 @@ def test_drivers_cache_restore_resets_deltanet_cumulative_length():
     from pathlib import Path
     from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
 
-    spec = importlib.util.spec_from_file_location("drivers_mod", Path("scripts/07_drivers.py"))
+    spec = importlib.util.spec_from_file_location("drivers_mod", Path("scripts/pipeline/drivers.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
@@ -207,7 +208,7 @@ def test_edges_unit_columns_sign_grid_and_imports():
     import importlib.util
     from pathlib import Path
 
-    spec = importlib.util.spec_from_file_location("edges_mod", Path("scripts/16_edges.py"))
+    spec = importlib.util.spec_from_file_location("edges_mod", Path("scripts/pipeline/edges.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert hasattr(mod, "experts")
@@ -229,7 +230,7 @@ def test_edges_unit_columns_sign_grid_and_imports():
 
 
 def test_full_covariance_metric_invariants():
-    from neuron_lens import metric
+    from neuron_lens.estimator import metric
 
     torch.manual_seed(7)
     d = 12
@@ -300,7 +301,7 @@ def test_full_covariance_metric_invariants():
 
 def test_ngrams_exact_corpus_counts_and_dedup():
     import numpy as np
-    from neuron_lens import ngrams
+    from neuron_lens.data import ngrams
 
     # 3 short documents with deliberate boundary tokens to verify zero cross-doc bleed
     docs = [
@@ -420,7 +421,8 @@ def test_kq_rope_exact_attend_feeds_drivers_and_pairs():
         Qwen3_5TextConfig,
         Qwen3_5TextModel,
     )
-    from neuron_lens import heads as head_ops, layers as L
+    from neuron_lens.estimator import layers as L
+    from neuron_lens.units import heads as head_ops
 
     def rand_split_basis(n_heads: int, hd: int, mask: torch.Tensor, seed: int):
         g = torch.Generator().manual_seed(seed)
@@ -602,7 +604,7 @@ def test_joint_rs_cov_matches_separate_passes():
     matches separate ``metric.scale_docs``, ``r_lens_doc``, and ``s_lens_doc`` to fp32 precision on both
     RMSNorm hybrid (Qwen3.5) and parallel LayerNorm (GPT-NeoX) stacks."""
     from transformers import GPTNeoXConfig, GPTNeoXModel, Qwen3_5TextConfig, Qwen3_5TextModel
-    from neuron_lens import metric, transport
+    from neuron_lens.estimator import metric, transport
 
     torch.manual_seed(19)
     models = [
@@ -658,7 +660,8 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     and ``heads`` produces identical accumulators, source splits, writes, and matches as standalone passes."""
     from types import SimpleNamespace
     from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
-    from neuron_lens import arch, sources
+    from neuron_lens import sources
+    from neuron_lens.models import arch
     from neuron_lens.sources import fused as fused_mod, heads as heads_mod, ov as ov_mod, qk as qk_mod, stream as stream_mod
 
     torch.manual_seed(23)
@@ -702,7 +705,7 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     })
     monkeypatch.setattr(qk_neurons, "layers", lambda m: [0])
     monkeypatch.setattr(qk_neurons, "width", lambda m, layer=None: 0 if layer == 1 else 24)
-    from neuron_lens import ov_neurons
+    from neuron_lens.units import ov as ov_neurons
     monkeypatch.setattr(ov_neurons, "layers", lambda m: [0, 1])
     monkeypatch.setattr(ov_neurons, "has_ov", lambda m, layer: True)
     monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: False)

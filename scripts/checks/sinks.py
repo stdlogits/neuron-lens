@@ -26,7 +26,7 @@ bf16 kernels round differently with the batch shape, so the L0 trigger is also r
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens.corpus import act_file, lens_docs
+from neuron_lens.data.corpus import act_file, lens_docs
 from neuron_lens.paths import SUMMARY
 
 MODEL = "Qwen/Qwen3-8B"

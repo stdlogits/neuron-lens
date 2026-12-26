@@ -4,7 +4,7 @@ One of the [findings](README.md), whose index lists every section by number and 
 
 ### §29. The residual's metric
 
-**The residual's units** (`neuron_lens.metric`, `checks/read_metric.py`, `checks/polar_metrics.py`; design.md). [Matthew
+**The residual's units** (`neuron_lens.estimator.metric`, `checks/read_metric.py`, `checks/polar_metrics.py`; design.md). [Matthew
 Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) noticed that Gemma 4's input reads, taken in the raw basis,
 were junk while its write reads were fine.
 
@@ -18,7 +18,7 @@ were junk while its write reads were fine.
   head's R-lens query (`qk_self_R`) and the cosines between a write and its neuron's read rows.
 - **The fix: a metric that moves with the units.** In the frame a norm reads, `y = γ ⊙ x / rms`, the coordinates don't
   move, so a vector built there and mapped back is free of them: `v = s² ⊙ c`, `s² = σ / |γ|`, with σ the residual's
-  standard deviation per coordinate where the norm reads it (`02_fit.py --lens scale`, the lens's 1,000 documents,
+  standard deviation per coordinate where the norm reads it (`pipeline/fit_lenses.py --lens scale`, the lens's 1,000 documents,
   split-half 0.01-0.04). For a pole that is `σ ⊙ w` in the norm's frame (`w` the raw row): the row times the residual's
   scale, between the row itself (`w / γ`, which needs a floor where γ ≈ 0) and the diagonal Haufe pattern (`σ²γ ⊙ w`). Net
   of chance on the exact drivers (as in §15) / the share of the read's top 64 in what the R-lens reads from the residual at

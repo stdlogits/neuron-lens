@@ -3,7 +3,8 @@ from contextlib import contextmanager
 
 import torch
 
-from neuron_lens import anatomy, arch, device as _dev, weights
+from neuron_lens import device as _dev
+from neuron_lens.models import anatomy, arch, weights
 
 
 class Fp32Cast:
@@ -107,7 +108,7 @@ def load_fp32_stack(model_id: str, device: str, offload: int | None = None, cast
     weights. Otherwise the whole stack loads directly in fp32."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from neuron_lens.transport import decoder_stack
+    from neuron_lens.estimator.transport import decoder_stack
 
     dev = torch.device(device)
     if cast is None:

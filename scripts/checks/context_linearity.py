@@ -61,13 +61,13 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from causal_lens import CAUSAL, random_neurons
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, column, documents, kept, neuron_table
-from neuron_lens.mlp_neurons import directions
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_table
+from neuron_lens.units.mlp import directions
 from neuron_lens.paths import SUMMARY
-from neuron_lens.readout import rms_norm_columns, transport
-from neuron_lens.stats import pearson
-from neuron_lens.weights import tensors
+from neuron_lens.units.readout import rms_norm_columns, transport
+from neuron_lens.data.stats import pearson
+from neuron_lens.models.weights import tensors
 
 STEM = arch.stem(MODEL)
 PER_LAYER = 32  # §3's random picks
@@ -112,7 +112,7 @@ class Reads:
 
 @torch.inference_mode()
 def measure(args) -> None:
-    from neuron_lens.transport import decoder_stack
+    from neuron_lens.estimator.transport import decoder_stack
 
     dev, dtype = args.device, DTYPES[args.dtype]
     torch.backends.cuda.matmul.allow_tf32 = True

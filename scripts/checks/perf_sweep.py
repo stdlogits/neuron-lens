@@ -42,10 +42,10 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 sys.path.insert(0, str(Path(__file__).parent))
 from fit_bench import flops  # noqa: E402
 
-from neuron_lens import layers, transport  # noqa: E402
-from neuron_lens.corpus import lens_docs  # noqa: E402
+from neuron_lens.estimator import layers, transport
+from neuron_lens.data.corpus import lens_docs  # noqa: E402
 from neuron_lens.paths import CORPUS_DIR, DATA  # noqa: E402
-from neuron_lens.transport import SKIP_FIRST, TARGETS, Accumulator, decoder_stack, target_layers  # noqa: E402
+from neuron_lens.estimator.transport import SKIP_FIRST, TARGETS, Accumulator, decoder_stack, target_layers  # noqa: E402
 
 _STEP = transport._step
 

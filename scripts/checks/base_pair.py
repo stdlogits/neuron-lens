@@ -30,9 +30,9 @@ import pyarrow.parquet as pq
 
 import torch
 
-from neuron_lens import anatomy, arch, weights
-from neuron_lens.catalog import neuron_table, tokenizer
-from neuron_lens.corpus import _rows, act_file
+from neuron_lens.models import anatomy, arch, weights
+from neuron_lens.data.catalog import neuron_table, tokenizer
+from neuron_lens.data.corpus import _rows, act_file
 from neuron_lens.paths import DATA, SUMMARY
 
 SEQ, SAMPLE = 256, 256
@@ -42,7 +42,7 @@ MATRICES = (("down", "mlp.down_proj", 0), ("gate", "mlp.gate_proj", 1), ("up", "
 
 def acts(base: str, post: str, docs: int, dev: str, batch: int) -> tuple[dict, list[str]]:
     from transformers import AutoModelForCausalLM
-    from neuron_lens.transport import decoder_stack
+    from neuron_lens.estimator.transport import decoder_stack
     tok = tokenizer(post)
     ids = []
     for name in ("dclm", "zh", "code"):

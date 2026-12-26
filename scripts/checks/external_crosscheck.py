@@ -16,9 +16,9 @@ from collections import defaultdict
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens.catalog import entry
-from neuron_lens.corpus import lens_docs
-from neuron_lens.known import EXTERNAL, SOURCES
+from neuron_lens.data.catalog import entry
+from neuron_lens.data.corpus import lens_docs
+from neuron_lens.data.known import EXTERNAL, SOURCES
 from neuron_lens.paths import CORPUS_DIR, LIBRARY, SUMMARY
 
 MODEL = "Qwen/Qwen3-8B"

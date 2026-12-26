@@ -41,8 +41,8 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, head_table, kept, tokenizer
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, head_table, kept, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
 REP_SEQS, REP_LEN, BATCH = 64, 64, 16  # 06_activations.py's repeated-token pass

@@ -37,16 +37,16 @@ import numpy as np
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoProcessor, AutoTokenizer
 
-from neuron_lens.corpus import lens_docs
+from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, DATA
-from neuron_lens.transport import SKIP_FIRST, decoder_stack, input_reads_doc
+from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack, input_reads_doc
 
 MODEL = "google/gemma-4-12B"
 OUT = DATA / "summary" / "gemma4_media"
 GRID, FRAMES, SLOTS = 8, 64, 64
 
 
-from neuron_lens.stats import auroc_groups as auroc
+from neuron_lens.data.stats import auroc_groups as auroc
 
 
 def centre(v):

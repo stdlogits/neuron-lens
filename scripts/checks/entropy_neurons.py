@@ -30,11 +30,11 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens.catalog import neuron_table
-from neuron_lens.corpus import act_file, lens_docs
+from neuron_lens.data.catalog import neuron_table
+from neuron_lens.data.corpus import act_file, lens_docs
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.stats import pearson
-from neuron_lens.weights import down_proj, readout_names, tensors
+from neuron_lens.data.stats import pearson
+from neuron_lens.models.weights import down_proj, readout_names, tensors
 
 MODEL = "Qwen/Qwen3-8B"
 NULL_SHARE = 0.01  # as in 08_reads.py

@@ -52,8 +52,9 @@ import pyarrow.parquet as pq
 import torch
 
 from causal_lens import CAUSAL, random_neurons
-from neuron_lens import anatomy, arch, experts, metric
-from neuron_lens.catalog import (
+from neuron_lens.estimator import metric
+from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
     column,
@@ -66,7 +67,7 @@ from neuron_lens.catalog import (
 )
 from neuron_lens.paths import SUMMARY
 from neuron_lens.sources import Stream, load_fp32_stack, restore_fp32
-from neuron_lens.stats import spearman
+from neuron_lens.data.stats import spearman
 
 STEM = arch.stem(MODEL)
 SIGNS = arch.signs(MODEL)

@@ -34,12 +34,12 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoConfig
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, acts_path, head_table, kept, kept_index
-from neuron_lens.lenses import load_fits
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, acts_path, head_table, kept, kept_index
+from neuron_lens.estimator.lenses import load_fits
 from neuron_lens.paths import FITS, SUMMARY
-from neuron_lens.stats import centered_ranks, spearman
-from neuron_lens.weights import readout_names, tensors
+from neuron_lens.data.stats import centered_ranks, spearman
+from neuron_lens.models.weights import readout_names, tensors
 
 STEM = MODEL.split("/")[-1].lower()
 ACTS = acts_path()

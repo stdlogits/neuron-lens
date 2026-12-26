@@ -20,10 +20,12 @@ import json
 
 import torch
 
-from neuron_lens import anatomy, arch, corpus, kq_neurons
-from neuron_lens.catalog import MODEL, documents
+from neuron_lens.data import corpus
+from neuron_lens.models import anatomy, arch
+from neuron_lens.units import kq as kq_neurons
+from neuron_lens.data.catalog import MODEL, documents
 from neuron_lens.paths import SUMMARY
-from neuron_lens.rules import attention
+from neuron_lens.estimator.rules import attention
 
 
 def capture(docs, device, batch_docs=32):

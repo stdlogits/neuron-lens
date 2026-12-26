@@ -24,7 +24,7 @@ in the model's home, which holds no halves) against the first, per lens, target 
 Writes ``data/summary/doc_length_<model>.{json,log}``.
 
     python scripts/checks/doc_length.py corpus --models Qwen/Qwen3.5-0.8B,Qwen/Qwen3-0.6B
-    python scripts/02_fit.py --lens R --model Qwen/Qwen3.5-0.8B --corpus dclm-long-qwen3.5-0.8b.jsonl --docs 1000 \\
+    python scripts/pipeline/fit_lenses.py --lens R --model Qwen/Qwen3.5-0.8B --corpus dclm-long-qwen3.5-0.8b.jsonl --docs 1000 \\
         --seq-len 256 --device cuda   # and 512, 128; S likewise; Qwen3-0.6B at 512 and 128
     NEURON_LENS_MODEL=Qwen/Qwen3.5-0.8B python scripts/checks/doc_length.py compare --show 12 \\
         --r r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T512,r-qwen3.5-0.8b-L23-dclm-long-qwen3.5-0.8b-T256,... \\
@@ -41,14 +41,14 @@ import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 
-from neuron_lens import arch
-from neuron_lens.catalog import MODEL, vocab
-from neuron_lens.corpus import DOC_CHARS, lens_docs, rows_sha256
-from neuron_lens.lenses import load_fits, means
-from neuron_lens.mlp_neurons import directions, softcap
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import MODEL, vocab
+from neuron_lens.data.corpus import DOC_CHARS, lens_docs, rows_sha256
+from neuron_lens.estimator.lenses import load_fits, means
+from neuron_lens.units.mlp import directions, softcap
 from neuron_lens.paths import CORPUS_DIR, FITS, SUMMARY
-from neuron_lens.readout import layer_reads, load as load_readout, s_tops
-from neuron_lens.transport import SKIP_FIRST
+from neuron_lens.units.readout import layer_reads, load as load_readout, s_tops
+from neuron_lens.estimator.transport import SKIP_FIRST
 
 STEM = arch.stem(MODEL)
 HOME = {"R_out": "r-lens/lens.pt", "R_mid": "r-lens/mid.pt", "S_out": "s-lens/out.pt", "S_mid": "s-lens/mid.pt"}

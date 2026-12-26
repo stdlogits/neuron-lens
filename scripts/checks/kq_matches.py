@@ -18,8 +18,9 @@ import json
 import numpy as np
 import pyarrow.parquet as pq
 
-from neuron_lens import arch, kq_neurons
-from neuron_lens.catalog import MODEL, column, documents, neuron_table
+from neuron_lens.models import arch
+from neuron_lens.units import kq as kq_neurons
+from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
 from neuron_lens.paths import SUMMARY
 
 

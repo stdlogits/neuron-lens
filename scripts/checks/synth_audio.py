@@ -22,9 +22,9 @@ from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 from neuron_lens import device as dev_util
-from neuron_lens.media import PROMPT, sounds
+from neuron_lens.data.media import PROMPT, sounds
 from neuron_lens.paths import DATA
-from neuron_lens.transport import decoder_stack
+from neuron_lens.estimator.transport import decoder_stack
 
 MODEL = "google/gemma-4-12B"
 OUT = DATA / "summary" / "gemma4_media" / "synth_audio"

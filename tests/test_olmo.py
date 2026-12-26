@@ -13,9 +13,9 @@ from transformers import (
     OlmoeModel,
 )
 
-from neuron_lens import layers
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import (
+from neuron_lens.estimator import layers
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import (
     SKIP_FIRST,
     Accumulator,
     r_lens_doc,

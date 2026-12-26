@@ -49,8 +49,8 @@ import pyarrow.parquet as pq
 import torch
 from describe_cards import NAME, OUT
 
-from neuron_lens import arch
-from neuron_lens.catalog import (
+from neuron_lens.models import arch
+from neuron_lens.data.catalog import (
     MODEL,
     HELD_OUT,
     N_CONTEXTS,

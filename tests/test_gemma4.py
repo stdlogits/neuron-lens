@@ -8,8 +8,8 @@ import torch
 gemma = pytest.importorskip("transformers.models.gemma4_unified.modeling_gemma4_unified")
 from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
 
-from neuron_lens.rules import relp_rules
-from neuron_lens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from neuron_lens.estimator.rules import relp_rules
+from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, N_LAYERS, V = 16, 4, 50
 TYPES = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]

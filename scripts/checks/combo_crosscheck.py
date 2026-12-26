@@ -31,10 +31,10 @@ import torch
 from library_crosscheck import LIBRARY, best_rank, name_tokens
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens.lenses import load_lens
+from neuron_lens.estimator.lenses import load_lens
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.readout import rms_norm_columns, transport
-from neuron_lens.weights import down_proj, readout_names, tensors
+from neuron_lens.units.readout import rms_norm_columns, transport
+from neuron_lens.models.weights import down_proj, readout_names, tensors
 
 MODEL = "Qwen/Qwen3-8B"
 SOURCE = LIBRARY.parent

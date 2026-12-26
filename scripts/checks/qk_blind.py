@@ -50,12 +50,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from neuron_lens import arch, device as dev_util, metric, qk_neurons
-from neuron_lens.catalog import MODEL
-from neuron_lens.corpus import lens_docs
+from neuron_lens import device as dev_util
+from neuron_lens.estimator import metric
+from neuron_lens.models import arch
+from neuron_lens.units import qk as qk_neurons
+from neuron_lens.data.catalog import MODEL
+from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
-from neuron_lens.readout import layer_reads, s_tops
-from neuron_lens.rules import delta_parts
+from neuron_lens.units.readout import layer_reads, s_tops
+from neuron_lens.estimator.rules import delta_parts
 
 OUT = DATA / "blind" / "qk"
 SEQ, SKIP, BATCH, MINC, NCTX, NTOK, NRET, PER_BATCH = 512, 4, 8, 8, 6, 10, 32, 16
@@ -178,8 +181,8 @@ def unit_pass(m, x: torch.Tensor, a: Units, docs: list[int], ids: torch.Tensor, 
 def cards(args) -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    from neuron_lens.transport import decoder_stack
-    spec = importlib.util.spec_from_file_location("reads08", Path(__file__).resolve().parents[1] / "08_reads.py")
+    from neuron_lens.estimator.transport import decoder_stack
+    spec = importlib.util.spec_from_file_location("reads08", Path(__file__).resolve().parents[1] / "pipeline" / "reads.py")
     reads08 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reads08)
     dev, stem = args.device, arch.stem(MODEL)
@@ -335,7 +338,7 @@ def cards(args) -> None:
 
 # ---------------------------------------------------------------- score
 
-from neuron_lens.stats import auroc_groups as auc, spearman
+from neuron_lens.data.stats import auroc_groups as auc, spearman
 
 
 def score(args) -> None:

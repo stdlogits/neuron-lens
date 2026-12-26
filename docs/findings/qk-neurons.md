@@ -108,7 +108,7 @@ layers:
 - **By eye the R-lens glosses a class.** Olmicro-2.7B L20 qk983's key fires at place names (*The USA⟦ spends⟧*): S reads
   *rural / African / economies*, R reads *where / 's / whose*, what follows.
 
-**The exact split** (`neuron_lens/qk_neurons.py`, `17_firings.py --parts qk`). The memory's columns are
+**The exact split** (`neuron_lens/units/qk.py`, `pipeline/firings.py --parts qk`). The memory's columns are
 pseudo-values, `U = L⁻¹ diag(β) V`, so the slot at `t` is `S_t = Σ_{r≤t} Γ_tr k̂_r u_rᵀ`, a linear attention over
 prediction errors. A read splits exactly over the positions that wrote its slot, `q̂_{t,c} Γ_tr k̂_{r,c} u_r`, and an
 OV neuron's activation over its key head's QK neurons, with the norms' scales held. On Olmicro-275M a read's

@@ -7,7 +7,7 @@ against the tokens that drive it (§7), and which read to trust at each depth (�
 
 ### §3. A write's lens read predicts what steering it does
 
-**Setup** (`checks/causal_lens.py`, MPS, bf16). 32 random neurons per layer plus the named ones (`neuron_lens/known.py`),
+**Setup** (`checks/causal_lens.py`, MPS, bf16). 32 random neurons per layer plus the named ones (`neuron_lens/data/known.py`),
 1,194 neurons, both poles. **Steering** adds `±α·W_down[:, n]` to layer `L`'s MLP output at positions 16-63 of 16 DCLM
 documents of 64 tokens, at 1× and 4× the pole's `act_top`, and records the mean change in log-probabilities. **Score:**
 Pearson r over the tokens seen 5+ times between that change and a lens's logits for the write. **Control:** the next
@@ -160,7 +160,7 @@ orthogonal to its input.
 
 **Setup** (`checks/write_parts.py`; Qwen3-8B, MPS, fp32). Weights, 512 random neurons a layer: the cosine of a neuron's
 write with its gate and up rows, and the top 12 of the R-lens read of the write, orthogonal to the read direction `â ± b̂`
-or to the whole gate-up plane (`mlp_neurons.orthogonal_write`). Census, §3's random picks, 16 neurons a layer at even
+or to the whole gate-up plane (`units.mlp.orthogonal_write`). Census, §3's random picks, 16 neurons a layer at even
 layers L4-L34, both poles (511 live poles): the pole's write added at positions 16+ of 16 documents at 1× `act_top`
 (§3's protocol), split into the part along `â ± b̂` and the rest; and removing the same parts of real firings (8 top
 firings, 8 positions after each). Blind Sonnet ratings of two token lists per pole (same concept, related but distinct,
@@ -196,14 +196,14 @@ are in `data/summary/write_parts/`.
   and husbands; with what it reads removed, its write reads parenting, childbirth and family education (育儿, 生育, 家庭教育).
 - **In the residual's metric** (§29). The measurements above split the write in the raw basis, removing the parts along
   the gate and up rows themselves. The catalog's `write_orth_*` remove the rows as vectors, `s² ⊙ a` and `s² ⊙ b`
-  (`mlp_neurons.orthogonal_write`): still a write neither row reads, with a different part taken out. The cosines move
+  (`units.mlp.orthogonal_write`): still a write neither row reads, with a different part taken out. The cosines move
   by 0.02 at most, but the rest of the write keeps less of what the whole write's R-lens read names through L22 (the
   last column, over every `+` pole), and the two splits agree from L26. The massive-activation coordinates, where `s²`
   reaches 10⁵× its median, don't cause it: clipping `s²` at its 99th percentile changes the kept share by 0.02 at most.
   In the census, `write_orth_R` passes for 29% of L28-L35's poles (§8; under the whole-model lens, 23% with this split
   and 25% with the Euclidean one). The steering and blind ratings were not rerun with the metric's split.
 
-**How much a pole amplifies** (`parallel`, `orthogonal` in the `firings` table, `17_firings.py`; design.md): the factor a
+**How much a pole amplifies** (`parallel`, `orthogonal` in the `firings` table, `pipeline/firings.py`; design.md): the factor a
 firing adds along what its neuron reads, and what it adds off that direction, on the same scale. Medians over poles that
 aren't quiet, Qwen3-8B by band (sensory, association, workspace, motor): `parallel` +0.13, +0.51, +0.35 and 0.00 (below
 zero for 24%, 6%, 17% and 50% of poles), `orthogonal` 1.1-3.0. Association and workspace poles amplify the part they read;
@@ -228,12 +228,12 @@ Early neurons are best read from what drives them. This section asks which weigh
 depth.
 
 **Setup.**
-- **The reads** (`08_reads.py`) of a pole's read direction `c = â ± b̂`: `read_S`, the S-lens to the MLP input, scores
+- **The reads** (`pipeline/reads.py`) of a pole's read direction `c = â ± b̂`: `read_S`, the S-lens to the MLP input, scores
   token `v` by `c · K_L (W_E[v] − mean(W_E))` (which input tokens drive the pole); `read_R`, the R-lens from the MLP input
   (what the residual says when it drives the pole), of the read direction made a vector by the residual's metric (§29);
   each also layer-contrastive (`_z`). Gate and up rows are nearly orthogonal (median cosine 0.00 ± 0.005 at every layer,
   except L2), so each pole has a distinct direction.
-- **Exact drivers** (`07_drivers.py`): every kept token at position 24 of 8 real documents (4 web, 2 code, 2 chat),
+- **Exact drivers** (`pipeline/drivers.py`): every kept token at position 24 of 8 real documents (4 web, 2 code, 2 chat),
   followed by the documents' own next 16 tokens; per pole, the 64 tokens with the largest activation at the token, and
   summed over the 16 after. An fp32 rerun through L9 shares 98-99% of a pole's top 20 on average at the token (94-99%
   summed; `checks/drivers_precision.py`); later layers are unchecked.
@@ -298,7 +298,7 @@ negative lobe (the gate below zero; 14% at L4, 2% or less from L5). SiLU is near
 `â ± b̂` points the wrong way. For active poles with `neg_lobe` (`acts`) past a half, the rank of a pole's most frequent
 firing token in its S-lens read, among the kept tokens (50 is chance), is 16-48 at Qwen3-8B's L0-L4 and 40-61 at Gemma 4's
 L0-L10 with `â ± b̂`, 52-84 and 39-60 with its negative, and 71-81 and 63-82 with the up row alone, `∓b̂`, which the
-catalog uses (`mlp_neurons.read_rows`); ordinary poles reach 69-95 and 75-95 with `â ± b̂`. The edges agree (§12): with
+catalog uses (`units.mlp.read_rows`); ordinary poles reach 69-95 and 75-95 with `â ± b̂`. The edges agree (§12): with
 `â ± b̂`, an edge's push ranks the upstream neurons' contributions at Spearman −0.27, −0.61 and 0.52 at L1-L3, and with the
 up row at 0.80, 0.77 and 0.80 (0.86-0.91 from L4).
 - **The reads stay hard to interpret by eye.** In `read_S_z` at Qwen3-8B's L1-L4 a firing token is in the top 64 for 9-19%

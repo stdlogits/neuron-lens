@@ -37,10 +37,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from media_reads import MODEL, audio_reads, pixel_reads  # noqa: E402
 
 from neuron_lens import device as dev_util  # noqa: E402
-from neuron_lens.media import multimodal_embeds  # noqa: E402
-from neuron_lens.media import PROMPT, SIDE, images, processed, sounds  # noqa: E402,F401
+from neuron_lens.data.media import multimodal_embeds  # noqa: E402
+from neuron_lens.data.media import PROMPT, SIDE, images, processed, sounds  # noqa: E402,F401
 from neuron_lens.paths import DATA  # noqa: E402
-from neuron_lens.transport import SKIP_FIRST, decoder_stack, input_reads_doc  # noqa: E402
+from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack, input_reads_doc  # noqa: E402
 
 OUT = DATA / "summary" / "gemma4_media"
 SLOTS = 64

@@ -40,7 +40,7 @@ import pyarrow.parquet as pq
 from library_crosscheck import GROUPS, LIBRARY, MODEL, name_tokens
 from transformers import AutoTokenizer
 
-from neuron_lens.catalog import neuron_table
+from neuron_lens.data.catalog import neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 
 JUDGE = DATA / "judge"

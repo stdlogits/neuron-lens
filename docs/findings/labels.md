@@ -74,7 +74,7 @@ scores 0.66-0.78 (one written from the lenses, 0.52). Writes chance is 0.5.
 - **14% of firing poles defeat every arm**, 16 of 20 at L9-L35: code identifiers and punctuation, word and name
   fragments and digits, and positions just before a predictable word, whose held-out firings vary in surface form.
 
-**The catalog's labels** (`10_labels.py`). Claude Haiku 5.5 (Batch API, effort low, no thinking, 10 neurons a request)
+**The catalog's labels** (`pipeline/labels.py`). Claude Haiku 5.5 (Batch API, effort low, no thinking, 10 neurons a request)
 labels every MLP neuron pole and head of Qwen3-0.6B, 1.7B, 4B, 8B and 14B, Qwen3.5-0.8B, 2B, 4B and 9B with their OV
 neurons (§31), Gemma 4 12B and its IT, and OLMo 3 7B Instruct: 8,990,720 MLP neuron poles, 720,896 OV neuron poles and
 9,824 heads for $427 (Qwen3-8B $34, Gemma 4 12B $70). A pole's card shows the one input read and one write read its
@@ -94,7 +94,7 @@ labeller refuses some requests outright, more often for some models' cards than 
 the same way with their OV neurons, and the labelled models with a Gated DeltaNet with their QK neurons. Bases and OLMo
 3's other checkpoints take their sibling's labels (§32), and Olmo Hybrid's other checkpoints its Instruct DPO's.
 
-**Checked blind** (`checks/relabel_check.py --poles all`, `10_labels.py check`). Claude Sonnet 5.5 sees a firing label and
+**Checked blind** (`checks/relabel_check.py --poles all`, `pipeline/labels.py check`). Claude Sonnet 5.5 sees a firing label and
 8 contexts, 4 of the pole's held-out top firings (ranks 6-24, off every card) and 4 of another firing pole of its layer,
 a harder contrast than quiet text; AUROC per pole, on 150 random firing poles a model. Where the same model was labelled
 before from a richer card (the firing rate, the other lens's agreement and a note on peaked writes) and prompt (a depth
@@ -208,7 +208,7 @@ for firing only.
 
 How do labels from other methods compare with the catalog? The main outside source is the [Neuron
 Persona Library](https://neuronpersonas.com) (by jfonsecarivera), 34,220 rows, each a pole whose push
-on "Who are you?" made the model claim a persona, named by Claude Haiku. `neuron_lens/known.py` holds
+on "Who are you?" made the model claim a persona, named by Claude Haiku. `neuron_lens/data/known.py` holds
 smaller sets: six steering-verified persona neurons from a persona-steering experiment of ours on this model, and
 published neurons from Sudarsh, Sauers, Muyu He and Kazemi et al.
 
