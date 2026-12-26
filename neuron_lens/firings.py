@@ -26,7 +26,7 @@ weight ``ρ`` at the firing (its shared expert's gate, for a shared neuron), hel
 import torch
 
 from neuron_lens import anatomy, arch, device as _dev, experts
-from neuron_lens.rules import final_norm, is_centred, mlp_act
+from neuron_lens.rules import act_factor, final_norm, is_centred, mlp_act
 
 SITES = ("before", "mlp", "pred")
 HEAD_SITES = ("before", "src", "attn", "pred")
@@ -174,11 +174,11 @@ class Accumulator:
         g = ((gather(w["gate"]) * w["norm"] * x).sum(-1) - w["gm"][n] * xs) * k
         if w["up"] is None:  # ungated: the identity rule, c = φ(g) k r
             g = g + w["b"][n]
-            c = w["act"](g) / g * k
+            c = act_factor(w["act"], g) * k
             par = c * w["gw"][n]
             return torch.stack([par, (c.square() * w["gg"][n] * w["ww"][n] - par.square()).clamp_min(0).sqrt()], 1)
         u = ((gather(w["up"]) * w["norm"] * x).sum(-1) - w["um"][n] * xs) * k
-        s = w["act"](g) / g
+        s = act_factor(w["act"], g)
         if "rho" in w:  # a sparse MLP's neuron: times its routing weight (or its shared expert's gate) there
             s = s * w["rho"](x * w["norm"] * k[:, None], n)
         cg, cu = 0.5 * s * u * k, 0.5 * s * g * k  # the read at this firing: c = cg r_gate + cu r_up
@@ -314,11 +314,11 @@ class HeadAccumulator:
         self.scale[l] = k
         self._buf.append(("before", l, r, vb))
         self.count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
-        ok = sp >= 0
-        if "src" in self.sites and ok.any():
-            vs, _ = self._norm_vec(x[bi[ok], sp[ok]])
-            self._buf.append(("src", l, r[ok], vs))
-            self.src_count[l].index_add_(0, r[ok], torch.ones(int(ok.sum()), device=r.device))
+        if "src" in self.sites:
+            ok = sp >= 0
+            vs, _ = self._norm_vec(x[bi, sp.clamp_min(0)])
+            self._buf.append(("src", l, r, vs * ok[:, None]))
+            self.src_count[l].index_add_(0, r, ok.float())
 
     def attn(self, l: int, out) -> None:
         bi, p, _, r = self.batch[l]

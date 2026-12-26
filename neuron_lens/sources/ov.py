@@ -236,7 +236,9 @@ class OVSources(HeadSources):
             A = A_all[h, t, :T]  # [F, T]
             v_sig = sv * c  # [F, T]: SiLU(c)
             o = (A * v_sig).sum(1)
-            s_dom = (A * v_sig).abs().argmax(1, keepdim=True)
+            score = (A * v_sig) * torch.where(o < 0, -1.0, 1.0)[:, None]
+            score[:, 0] = torch.where(t > 0, -torch.inf, score[:, 0])
+            s_dom = score.argmax(1, keepdim=True)
             v_pos = (v_sig.gather(1, s_dom)[:, 0] > 0).float()
             coef = layers._conv_t((A * sv).T[None], mix.conv1d.weight.squeeze(1)[col].float())[0].T
             parts = layers.delta_parts(mix)
@@ -353,11 +355,15 @@ class OVSources(HeadSources):
         starts, geo = [0, *flow.head_end[:-1]], arch.layout(MODEL)
         f_arange = torch.arange(f, device=dev)
         max_M = int(Ms.max())
+        l_grid = torch.arange(max_M, device=dev)
+        od_all = torch.searchsorted(Ms_d, l_grid, right=True).tolist() if dense is not None else None
+        os_all = torch.searchsorted(Ms_s, l_grid, right=True).tolist() if sparse is not None else None
+        w0_all = torch.searchsorted(Mw, l_grid, right=True).tolist()
         for l in range(max_M):
             a0, a1 = starts[l], flow.head_end[l]
             z = cap["z", l] * (cap["attn", l][..., None] if ("attn", l) in cap else 1)
             if dense is not None:
-                od = int(torch.searchsorted(Ms_d, l, right=True))
+                od = od_all[l]
                 if od < Fd:
                     kd = (sc[Ms_d[od:]] / sc[l])[:, None]
                     rw = (r_d[od:] @ flow.all_heads[:, a0:a1]) * kd
@@ -368,7 +374,7 @@ class OVSources(HeadSources):
                         ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
                         aid[di], aval[di] = keep_top(aid[di], aval[di], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
             if sparse is not None:
-                os_ = int(torch.searchsorted(Ms_s, l, right=True))
+                os_ = os_all[l]
                 if os_ < Fs:
                     ks = (sc[Ms_s[os_:]] / sc[l])[:, None]
                     rw = (r_s[os_:] @ flow.all_heads[:, a0:a1]) * ks
@@ -397,7 +403,7 @@ class OVSources(HeadSources):
             del z
 
             # Fires-with at layer l
-            w0_idx = int(torch.searchsorted(Mw, l, right=True))
+            w0_idx = w0_all[l]
             tp, irp = self.thresh_pos[l * f:(l + 1) * f], self.inv_rate_pos[l * f:(l + 1) * f]
             tn = self.thresh_neg[l * f:(l + 1) * f] if P == 2 else None
             irn = self.inv_rate_neg[l * f:(l + 1) * f] if P == 2 else None
@@ -601,10 +607,11 @@ class OVSources(HeadSources):
             R, own, wts, Ms, ch, fi, db, seen = [], [], [], [], [], [], [], []
             d_pos, d_wt, s_pos_i, s_pos, s_wt = [], [], [], [], []
             n_rows = 0
-            for m in fM.unique().tolist():
+            for m in fM.unique_consecutive().tolist():
                 at_m = (fM == m).nonzero().squeeze(1)
                 with fp32_layer(self.stack, m, mixer_parts(self.flow.layers[m])):  # each layer's mixer upcast once a batch
                     bs = fb[at_m].unique().tolist()
+                    self._bs_lens = torch.tensor([lens[b] for b in bs], device=dev)
                     prep = self.prepare(m, bs, cap)
                     for bi, idx, y, inv in self.groups(m, bs, at_m, fb, cap, lens):
                         reads = self.doc_reads(m, prep, bi, fr[idx] % per, ft[idx], y, inv)
@@ -615,6 +622,8 @@ class OVSources(HeadSources):
                         idx = idx[keep_s]
                         k_len = len(idx)
                         for c, name in enumerate(self.channels):  # per layer, each channel's rows: sorted by layer
+                            if name not in reads:
+                                continue
                             rr, ww, oo, wt = reads[name]
                             rr, oo, wt = rr[keep_s], oo[keep_s], wt[keep_s]
                             row_ids = torch.arange(n_rows, n_rows + k_len, device=dev)
@@ -690,7 +699,9 @@ class OVSources(HeadSources):
         here = ov_neurons.grid_rows(MODEL, layer)  # the layer's own rows of the grid's
         rows = layer * self.per_layer + here
         sp = self.src_pos[rows].long()
-        cols = self.columns([layer]) | (self.read_through_columns(layer) if self.QW or self.kq else {})
+        unsplit = (lambda c: torch.ones(self.L * self.per_layer, dtype=torch.bool) if c == "g" else None) \
+            if ov_neurons.fitted(MODEL, layer) else (lambda c: None)
+        cols = self.columns([layer], unsplit=unsplit) | (self.read_through_columns(layer) if self.QW or self.kq else {})
         cols = {k: v.take(pa.array(here.numpy())) for k, v in cols.items()}
         cols = neuron_keys(layer, ov_neurons.width(MODEL, layer), site="ov") | cols
         vp, vt = self.v_pos[rows].cpu(), self.v_tot[rows].cpu()

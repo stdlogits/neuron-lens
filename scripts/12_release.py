@@ -86,6 +86,7 @@ import sys
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _release_cards import (  # noqa: E402
+    COMING,
     DATA_FIGURES,
     FAMILY_MODELS,
     FIGURES,
@@ -152,6 +153,7 @@ def side_facts(fs, root: str, side: str) -> dict:
     repo, rev = p["dataset_id"].split("@")
     return ({"R_docs": p["n_prompts"], "R": spread(p["split_half"]), "R_mid": spread(q["split_half"]), "corpus": repo,
              "revision": rev, "rows_sha": p["rows_sha256"][:16], "t_max": p["t_max"]}
+            | ({"seq_lens": p["seq_lens"]} if p.get("seq_lens") else {})
             | ({"R_target": p["target_layer"]} if "target_layer" in p else {}))
 
 
@@ -577,7 +579,7 @@ def main() -> None:
     ap.add_argument("--branch", default=None, help="the branch of the family's repos to upload to (default: the home's)")
     ap.add_argument("--tables", default=None, help="only these catalog tables (or all), to the model's home "
                                                    "(homes; --branch overrides), without the cards")
-    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, scale), to the model's home, without the cards")
+    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, scale, kq, ov), to the model's home, without the cards")
     ap.add_argument("--dry-run", action="store_true", help="build the files and cards, list what the upload would delete or change, upload nothing")
     ap.add_argument("--from-branch", default=None, help="release the model's folders as this branch of the family's repos holds "
                                                         "them, not this machine's: copied on the Hub")
@@ -600,7 +602,7 @@ def main() -> None:
     parts = set(filter(None, args.parts.split(",")))
     if parts - set(PARTS):
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")
-    if args.from_branch and parts & {"r", "s", "scale", "kq"}:
+    if args.from_branch and parts & {"r", "s", "scale", "kq", "ov"}:
         raise ValueError("--from-branch copies whole folders: --parts lenses, catalog or both")
     fam, stem = arch.family(MODEL), arch.stem(MODEL)
     if MODEL not in FAMILY_MODELS[fam]:
@@ -648,7 +650,7 @@ def main() -> None:
     if not parts and not args.hub_facts:
         record(MODEL)  # its geometry, for a model new to the cards
     f = family_facts(fam)
-    sent = ({"lenses"} if parts & {"lenses", "r", "s", "scale", "kq"} else set()) | ({"catalog"} if "catalog" in parts else set())
+    sent = ({"lenses"} if parts & {"lenses", "r", "s", "scale", "kq", "ov"} else set()) | ({"catalog"} if "catalog" in parts else set())
     if sent:  # what this run sends, its home holds once it is done
         f[MODEL]["held"] = f[MODEL].get("held", {}) | dict.fromkeys(sent, True)
     f_lens, f_cat = on_card(f, "lenses"), on_card(f, "catalog")
@@ -686,7 +688,7 @@ def main() -> None:
         copy_branch(lens_repo, "model", stem, args.from_branch, branch, dry_run=False)
     api.upload_folder(repo_id=lens_repo, folder_path=lens_root, revision=branch, allow_patterns=["README.md", "figures/*"] + lens_files,
                       delete_patterns=["figures/*"] + ([f"{stem}/**"] if "lenses" in parts and not args.from_branch else []),
-                      commit_message=f"{stem}: {', '.join(sorted(parts & {'lenses', 'r', 's', 'scale'}))}, cards and figures"
+                      commit_message=f"{stem}: {', '.join(sorted(parts & {'lenses', 'r', 's', 'scale', 'kq', 'ov'}))}, cards and figures"
                       if lens_files else "Cards and figures")
     lens_rev = api.repo_info(lens_repo, revision=branch).sha[:10]
     print(f"{time.strftime('%H:%M:%S')} {lens_repo}@{branch or 'main'} at {lens_rev}", flush=True)

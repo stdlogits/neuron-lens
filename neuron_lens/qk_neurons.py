@@ -190,17 +190,21 @@ def ov_split(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, a: torch.Tens
     return un.q[b[:, None], t[:, None], c[:, 0]] * S * un.gate[b, t, v, j][:, None]
 
 
-def key_writes(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+def key_writes(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor,
+               lens: torch.Tensor | None = None) -> torch.Tensor:
     """``[F, Hv, dv]``: what keys ``n`` ``[F]`` at positions ``t`` of document ``b`` (one, or one per firing ``[F]``)
     write, as the document's reads of their slots take it: ``k̂_{t,c} u_t`` passed to the output projection by every
-    later read, ``Σ_{t' ≥ t} q̂_{t',c} Γ_{t't} k̂_{t,c} u_t ⊙ gate_{t'}`` (0 off the key head's value heads), each read's
-    term in its OV neurons' activations, exactly."""
+    later read, ``Σ_{t' ≥ t} q̂_{t',c} Γ_{t't} k̂_{t,c} u_t ⊙ gate_{t'}`` (0 off the key head's value heads, and masked
+    past each document's real length ``lens`` when provided), each read's term in its OV neurons' activations, exactly."""
     b, docs = _docs(b, t)
     Hv, T = un.u.shape[1], un.u.shape[2]
     own = (torch.arange(Hv, device=t.device)[None] // un.rep) == (n // un.dk)[:, None]
     G = un.gc[b]  # [F, Hv, T]
-    early = torch.arange(T, device=t.device)[None] < t[:, None]  # [F, T]
-    ahead = (G - G.gather(2, t[:, None, None].expand(-1, Hv, 1))).masked_fill(early[:, None], float("-inf")).exp()  # Γ_{t't}
+    ar = torch.arange(T, device=t.device)[None]
+    drop = ar < t[:, None]  # [F, T]
+    if lens is not None:
+        drop = drop | (ar >= lens[b][:, None])
+    ahead = (G - G.gather(2, t[:, None, None].expand(-1, Hv, 1))).masked_fill(drop[:, None], float("-inf")).exp()  # Γ_{t't}
     w = un.q[b, :, n][:, None, :] * ahead * own[..., None]  # [F, Hv, T']
     gate = w.new_empty(len(t), Hv, un.u.shape[-1])
     for d, i in docs:

@@ -146,6 +146,14 @@ def weights(model_id: str, lay, st: dict, dev) -> dict:
         sq, sk, sv = sig[:kvh * kd] / n_q, sig[kvh * kd:2 * kvh * kd] / n_k, sig[2 * kvh * kd:2 * kvh * kd + H * hd] / n_k
         out["Wq"] = out["Wq"] * sq.view(kvh, kd).repeat_interleave(H // kvh, 0).flatten()[:, None]
         out["Wk"], out["Wv"] = out["Wk"] * sk[:, None], out["Wv"] * sv[:, None]
+        # Orient DeltaNet heads by their empirical sign of A (for W_O) and q·k (for W_Q), removing the q→−q, W_O→−W_O
+        # gauge ambiguity so copy/suppress and QK self-similarity signs match softmax heads.
+        if "qk_sign" in st:
+            qk_sgn = torch.where(st["qk_sign"][lay.index, :H].to(dev) < 0, -1.0, 1.0)
+            out["Wq"] = out["Wq"] * qk_sgn.repeat_interleave(kd)[:, None]
+        if "a_sign" in st:
+            a_sgn = torch.where(st["a_sign"][lay.index, :H].to(dev) < 0, -1.0, 1.0)
+            out["Wo"] = out["Wo"] * a_sgn.repeat_interleave(hd)
     if lay.gated:
         out["Wo"] = out["Wo"] * (st["og"][lay.index, :H, :hd].float().to(dev) / n_q).flatten()
     return out

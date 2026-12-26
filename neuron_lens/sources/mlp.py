@@ -72,7 +72,7 @@ class Sources:
         self.at, self.pending = None, {}
 
     def hooks(self) -> list:
-        return self.flow.hooks(self.cap, lambda h: h[self.at])
+        return self.flow.hooks(self.cap, lambda h: h[self.at], upto=max(self.layers) if self.layers else None)
 
     def locate(self, a: int, b: int, T: int) -> None:
         """Documents ``a..b`` (rows ``0..``, ``T`` tokens): the positions some firing sits at, for the hooks to keep."""
@@ -224,9 +224,8 @@ class Sources:
                 th_u = tp[col_u]
                 fires_u = (act_uf >= th_u) & (th_u > 0)
                 ir_u = irp[col_u]
-            max_fires = int(fires_u.sum(1).max()) if U else 0
-            if max_fires > 0:
-                kw = min(RANK_WITH, max_fires)
+            if U:
+                kw = min(RANK_WITH, col_u.shape[1])
                 wl_u, wj_u = torch.where(fires_u, ir_u, 0.0).topk(kw, dim=1)
                 wc_u = col_u.gather(1, wj_u)
                 wp_u = (l * P * f + wc_u + (f * neg_u.gather(1, wj_u).long() if neg_u is not None else 0)).int()
@@ -241,9 +240,8 @@ class Sources:
             d["mlp"].index_add_(0, r_gpu, nm)
             d["err"] = torch.maximum(d["err"], (non_n + nm - 1).abs().amax())
             dp, dv = drv_pid[a_m:b_m], drv_val[a_m:b_m]
-            K_m = int((dp[0] >= 0).sum())
             idx = torch.arange(self.pending[M][2], self.pending[M][2] + len(r_gpu))
-            self.held[M].put(idx, "driven", dp[:, :K_m], dv[:, :K_m])
+            self.held[M].put(idx, "driven", dp, dv)
             self.held[M].put(idx, "with", torch.where(wit_lift[a_m:b_m] > 0, wit_pid[a_m:b_m], -1))
 
     def _col_to_pid(self, col: torch.Tensor, neg: torch.Tensor | None) -> torch.Tensor:
@@ -285,13 +283,10 @@ class Sources:
             fires = (acts >= thresh) & (thresh > 0)
             inv_rate = self.inv_rate_pos[:Mf]
         self.held[M].put(idx, "driven", top_pid, s["mlp"].gather(1, top))
-        # Sparse fires-with: when few columns fire per row (typical), filter via nonzero instead of dense topk over M·f.
         lift = torch.where(fires, inv_rate, 0.0)
         top_w = lift.topk(min(RANK_WITH, Mf), dim=1).indices
-        n, k = fires.gather(1, top_w).nonzero(as_tuple=True)
-        col_w = top_w[n, k]
-        pid_w = torch.full(top_w.shape, -1, dtype=torch.int32, device=top_w.device)
-        pid_w[n, k] = self._col_to_pid(col_w, neg[n, col_w] if neg is not None else None).int()
+        fired_w = fires.gather(1, top_w)
+        pid_w = torch.where(fired_w, self._col_to_pid(top_w, neg.gather(1, top_w) if neg is not None else None).int(), -1)
         self.held[M].put(idx, "with", pid_w)
 
     def state(self) -> dict:

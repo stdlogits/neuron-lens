@@ -123,11 +123,12 @@ class Stream:
         top = vals.abs().topk(min(k, 2 * K), dim=1).indices
         return torch.cat([ids, ids + self.ov_width])[top], vals.gather(1, top)
 
-    def hooks(self, cap: dict, at: Callable, upto: int | None = None) -> list:
+    def hooks(self, cap: dict, at: Callable, upto: int | None = None, need_x: bool = True) -> list:
         """Forward hooks filling ``cap`` during a pass, each value at the positions ``at`` picks from a
         ``[B, T, ...]`` tensor: ``"emb"``; per layer, ``("z", l)`` the heads' pre-``o_proj`` outputs, ``("x", l)`` the
-        residual entering the MLP's norm, ``("a", l)`` the activations and, where a norm follows,
-        ``("attn", l)`` and ``("mlp", l)`` its scale. ``upto``: stop at that layer's MLP input."""
+        residual entering the MLP's norm (skipped when ``need_x=False``, e.g. for head/OV/QK/KQ sources), ``("a", l)``
+        the activations and, where a norm follows, ``("attn", l)`` and ``("mlp", l)`` its scale. ``upto``: stop at that
+        layer's MLP input (or mixer input when ``need_x=False``)."""
         def store(key):
             return lambda mod, a: cap.__setitem__(key, at(a[0]).float())
 
@@ -142,12 +143,15 @@ class Stream:
                     cap[key] = at(v)
             return hook
         out = [self.input.register_forward_hook(lambda mod, a, o: cap.__setitem__("emb", at(o).float()))]
-        for l, lay in enumerate(self.layers[:None if upto is None else upto + 1]):
-            out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(
-                store_ov(l) if l in self.ov_bases else store(("z", l))))
-            out.append(anatomy.module(lay, anatomy.parts(lay).mixer).register_forward_hook(  # (attention or a DeltaNet)
-                scale(("attn", l), lambda o, lay=lay: arch.attn_scale(lay, o))))
-            out.append(arch.mid_point(lay).register_forward_pre_hook(store(("x", l))))
+        end = len(self.layers) if upto is None else upto + 1
+        for l, lay in enumerate(self.layers[:end]):
+            if l < end - 1 or need_x or upto is None:
+                out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(
+                    store_ov(l) if l in self.ov_bases else store(("z", l))))
+                out.append(anatomy.module(lay, anatomy.parts(lay).mixer).register_forward_hook(  # (attention or a DeltaNet)
+                    scale(("attn", l), lambda o, lay=lay: arch.attn_scale(lay, o))))
+            if need_x:
+                out.append(arch.mid_point(lay).register_forward_pre_hook(store(("x", l))))
             if l != upto and experts.sparse(lay):  # the activations at the picked positions alone (experts.Picked)
                 out += self._sparse_hook(cap, at, l, lay)
                 out.append(lay.mlp.register_forward_hook(scale(("mlp", l), lambda o, lay=lay: arch.mlp_scale(lay, o))))
@@ -342,8 +346,8 @@ def merged(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_ids: int
 
 
 def top_by_row(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_rows: int, k: int,
-               score: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-    """``([n_rows, k] ids, vals)``: each row's ``k`` entries by largest ``score`` (default ``|vals|``),
+               score: torch.Tensor | None = None, *extras: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """``([n_rows, k] ids, vals, *extras)``: each row's ``k`` entries by largest ``score`` (default ``|vals|``),
     ``−1`` and NaN where it has fewer."""
     score = vals.abs() if score is None else score
     first = score.argsort(descending=True, stable=True)
@@ -352,9 +356,15 @@ def top_by_row(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_rows
     counts = torch.bincount(r, minlength=n_rows)
     rank = torch.arange(len(r)) - (counts.cumsum(0)[r] - counts[r])
     keep = rank < k
-    out_i, out_v = torch.full((n_rows, k), -1, dtype=ids.dtype), torch.full((n_rows, k), float("nan"), dtype=vals.dtype)
-    out_i[r[keep], rank[keep]], out_v[r[keep], rank[keep]] = ids[order][keep], vals[order][keep]
-    return out_i, out_v
+    rk, rnk, ord_k = r[keep], rank[keep], order[keep]
+    out_i = torch.full((n_rows, k), -1, dtype=ids.dtype)
+    out_i[rk, rnk] = ids[ord_k]
+    outs = [out_i]
+    for arr in (vals, *extras):
+        out_v = torch.full((n_rows, k), float("nan"), dtype=arr.dtype)
+        out_v[rk, rnk] = arr[ord_k]
+        outs.append(out_v)
+    return tuple(outs)
 
 
 def mean_top(entries: list, n: torch.Tensor, n_ids: int, row0: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -379,8 +389,7 @@ def fires_with(r: torch.Tensor, ids: torch.Tensor, n: torch.Tensor, rate: torch.
     rows, uids, total = rows[enough], uids[enough], total[enough]
     co = total / n[rows]
     lift = co / rate[uids].clamp_min(floor)
-    wi, wl = top_by_row(rows, uids, lift, n_rows, TOP)
-    return wi, wl, top_by_row(rows, uids, co, n_rows, TOP, score=lift)[1]
+    return top_by_row(rows, uids, lift, n_rows, TOP, lift, co)
 
 
 def by_id(ids: torch.Tensor, vals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -140,7 +140,7 @@ class QKSources(OVSources):
                 self.buf.append((self.feeds[m], rows[q][keep], ids, v))
         k = ~q
         if k.any():
-            vec[k] = qk_neurons.key_writes(prep, bi[k], t[k], n[k]).flatten(1) @ Wo.T
+            vec[k] = qk_neurons.key_writes(prep, bi[k], t[k], n[k], lens=getattr(self, "_bs_lens", None)).flatten(1) @ Wo.T
         self.wbuf.append((m, j, vec / rms[:, None], rank < N_CONTEXTS))
         return at, sh
 
@@ -253,7 +253,8 @@ class KQSources(OVSources):
         sg = torch.where(pre < 0, -1.0, 1.0)
         return r, inv[bi, t, 0] * rms * sg, own * sg, pre.abs()
 
-    def look(self, m: int, prep: kq_neurons.State, bi: torch.Tensor, rows: torch.Tensor, t: torch.Tensor) -> None:
+    def look(self, m: int, prep: kq_neurons.State, bi: torch.Tensor, rows: torch.Tensor, t: torch.Tensor,
+             lens: torch.Tensor | None = None) -> None:
         """The OV neurons each split firing moves (``feeds_ov_*``)."""
         q, n = self.unit(rows % self.per_layer)
         hd, dev = prep.o.shape[-1], self.dev
@@ -267,7 +268,7 @@ class KQSources(OVSources):
                 f = kq_neurons.q_feeds(prep, b_, t_, u // hd, u % hd)  # [F, hd]: the head's OV neurons
                 ids = (u // hd * hd)[:, None] + units
             else:
-                f = kq_neurons.k_feeds(prep, b_, t_, u // hd, u % hd).flatten(1)  # [F, rep · hd]: the heads reading it
+                f = kq_neurons.k_feeds(prep, b_, t_, u // hd, u % hd, lens=lens).flatten(1)  # [F, rep · hd]: the heads reading it
                 heads = (u // hd)[:, None] * prep.rep + torch.arange(prep.rep, device=dev)
                 ids = ((heads * hd)[..., None] + units).flatten(1)
             p2 = f.pow(2)
@@ -288,7 +289,7 @@ class KQSources(OVSources):
         if not len(uniq):
             return
         pick = lambda h: h[self.at].unsqueeze(0)  # [1, U, ...]: 1-hot positions only
-        hooks = self.flow.hooks(cap, pick)
+        hooks = self.flow.hooks(cap, pick, upto=max(self.layers) if self.layers else None, need_x=False)
         for l in self.layers:
             lay = self.flow.layers[l]
             ln = _input_norm(lay)
@@ -359,7 +360,7 @@ class KQSources(OVSources):
                 with fp32_layer(self.stack, m, mixer_parts(lay)):
                     y_b = cap["y", m][bs]
                     prep = kq_neurons.attend(attention(lay), layers._normed(_input_norm(lay), y_b)[0],
-                                             self.bases[m], need_ov=has_split)
+                                             self.bases[m], need_ov=has_split, ov_basis=self.flow.ov_bases.get(m))
                     if matcher is not None:
                         bi_all = torch.searchsorted(bs, fb[at_m])
                         matcher.match_state(m, prep, lens[bs], bi_all, ft[at_m], fr[at_m] % per, fk[at_m],
@@ -369,7 +370,7 @@ class KQSources(OVSources):
                         bi_s = torch.searchsorted(bs, fb[idx])
                         inv_b = self.input_scale(y_b, m)
                         rr, wp, oo, wt = self.doc_reads(m, prep, bi_s, fr[idx] % per, ft[idx], y_b, inv_b)
-                        self.look(m, prep, bi_s, fr[idx], ft[idx])
+                        self.look(m, prep, bi_s, fr[idx], ft[idx], lens=lens[bs])
                         R.append(rr), Wpos.append(wp), own.append(oo), wts.append(wt)
                         Ms.append(torch.full_like(idx, m)), Upos.append(u_of[idx]), Fr_s.append(fr[idx])
             self.flush()

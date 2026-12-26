@@ -186,6 +186,8 @@ def buffers(L: int, nl: int, f: int, E: int, I: int, H: int, kvh: int, hd: int, 
             "in_r": ((L,), False, False), "in_m": ((L, dn, dn), False, False),  # the input norm, without q/k norms
             "og": ((L, H, hd), False, False),  # an output gate's factor per channel (gated attention, DeltaNet), else 0
             "sig": ((L, C), False, False),  # a DeltaNet's SiLU factor per convolution channel
+            "a_sign": ((L, H), False, False),  # a DeltaNet head's |A|-weighted mean sign of A (for W_O orientation)
+            "qk_sign": ((L, H), False, False),  # a DeltaNet head's |A|-weighted mean sign of q·k (for W_Q orientation)
             "recv": ((L, H, V), False, False), "pairs": ((V,), False, False), "occ": ((V,), False, False)}
 
 
@@ -310,8 +312,9 @@ class Collector:
         v, i = torch.cat([self.top["val"][li, p][:, cols], ext[:, cols]]).topk(TOP, dim=0)
         self.top["val"][li, p][:, cols] = v
         new = {"doc": doc[:, None].expand(-1, len(cols)), "pos": pos[:, cols].to(torch.int16)}
-        if gate_at is not None:
-            new["gate"] = gate_at[:, cols].half()
+        if self.has_gate:
+            new["gate"] = (torch.full((ext.shape[0], len(cols)), float("nan"), dtype=torch.float16, device=ext.device)
+                           if gate_at is None else gate_at[:, cols].half())
         for k, x in new.items():
             self.top[k][li, p][:, cols] = torch.cat([self.top[k][li, p][:, cols], x]).gather(0, i)
 
@@ -358,7 +361,7 @@ class Collector:
                 self.seg["sum"][li] += xc.sum(0)
                 self.seg["sumsq"][li] += xc.pow(2).sum(0)
             self.count(self.seg["count"][li], xb)
-        gate = self.stash.pop(("gate", l)) if self.has_gate else None  # [B, T, f]: the gate's pre-activation
+        gate = self.stash.pop(("gate", l), None) if self.has_gate else None  # [B, T, f]: the gate's pre-activation (None on ungated synthetic OV)
         nm = ~m[..., None]
         for p, sign in enumerate(self.signs):
             if sign > 0:
@@ -561,8 +564,10 @@ class Collector:
         if self.mode == "main":
             g, qv, kv, inv = self.geo[l], self.ctx["qv"], self.ctx["kv"], self.ctx["inv_rho"]
             hv, hk, dk = g.q_heads, g.kv_heads, g.kd
+            rq_k = {}
             for side, x0, valid in (("q", p.q0, qv), ("k", p.k0, kv)):
                 r = torch.rsqrt(x0.pow(2).sum(-1) + 1e-6)  # [B, T, Hk]: layers._l2's
+                rq_k[side] = r
                 w = (valid * inv)[..., None]
                 xt = x0.permute(2, 0, 1, 3).reshape(hk, -1, dk)
                 rw = (r.pow(3) * w).permute(2, 0, 1).reshape(hk, -1, 1)
@@ -578,6 +583,13 @@ class Collector:
             self.seg["sig"][l, :kd] += (s[..., :kd] * qv[..., None]).sum((0, 1))
             self.seg["sig"][l, kd:s.shape[-1]] += (s[..., kd:] * kv[..., None]).sum((0, 1))
             self.seg["og"][l, :hv, :g.head_dim] += (p.gate * qv[..., None, None]).sum((0, 1))
+            # Head-level sign orientation of A (for W_O) and q·k (for W_Q), weighted by |A| on non-sink valid pairs.
+            pair_valid = qv[:, None, :, None] * kv[:, None, None, :]
+            self.seg["a_sign"][l, :hv] += (p.A * pair_valid).sum((0, 2, 3))
+            qh = (p.q0 * rq_k["q"][..., None]).transpose(1, 2)
+            kh = (p.k0 * rq_k["k"][..., None]).transpose(1, 2)
+            qk_s = (qh @ kh.mT).sign().repeat_interleave(hv // hk, 1)
+            self.seg["qk_sign"][l, :hv] += (qk_s * p.A.abs() * pair_valid).sum((0, 2, 3))
         a = p.A.abs()
         self.attention(l, a / a.sum(-1, keepdim=True).clamp_min(1e-30), out)
 
@@ -628,7 +640,8 @@ class Collector:
         af.div_(rest)
         af.mul_(qv[:, None, :, None])
         af.mul_(kv[:, None, None, :])
-        recv = (af * torch.arange(T, device=a.device)[None, None, :, None]).sum(2)  # [B, H, T]: per key, times t keys
+        ar = torch.arange(T, device=a.device, dtype=torch.float32)
+        recv = (ar[None, None, None, :] @ af).squeeze(2)  # [B, H, T]: per key, times t keys (avoids [B,H,T,T] temp)
         self.seg["recv"][l, :H].index_add_(1, self.ctx["ids"].flatten(), recv.transpose(0, 1).reshape(H, -1))
         self.seg["offset"][l, :H, :T].index_add_(1, self.ctx["delta"][:T, :T].flatten(), af.sum(0).reshape(H, -1))
 
@@ -1108,7 +1121,8 @@ def _neuron_layer(li: int) -> None:
     # silu(z)); gated attention's σ has none
     lobed = site == "mlp" or (site == "ov" and arch.layout(MODEL)[layer].deltanet)
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in SLICES],
-                           "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts")
+                           "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts",
+                           "cur_mode", "next_mode")
            if not (k == "neg_lobe" and (site in ("qk", "k", "q") or "gate" not in top))}
     P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
     for p in range(P):
@@ -1135,13 +1149,17 @@ def _neuron_layer(li: int) -> None:
         val_l, peak_l, foll_l = val.T.tolist(), peak.T.tolist(), following.T.tolist()
         docs_l, poss_l = docs.T.tolist(), poss.T.tolist()
         before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
+        cur_m, nxt_m = [], []
         for nn in range(f):
             vr, pr, fr, dn, pn = val_l[nn], peak_l[nn], foll_l[nn], docs_l[nn], poss_l[nn]
             fired = [j for j, v in enumerate(vr) if v > 0]
             c = Counter(pr[j] for j in fired)
             acc["peak_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
-            c = Counter(fr[j] for j in fired if fr[j] >= 0)
+            cur_m.append((c.most_common(1)[0][1] / len(fired)) if fired else 0.0)
+            f_nxt = [fr[j] for j in fired if fr[j] >= 0]
+            c = Counter(f_nxt)
             acc["next_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
+            nxt_m.append((c.most_common(1)[0][1] / len(f_nxt)) if f_nxt else 0.0)
             f5 = fired[:N_CONTEXTS]
             ctx_n.append(len(f5))
             for j in f5:
@@ -1156,6 +1174,8 @@ def _neuron_layer(li: int) -> None:
                 before_seqs.append(flat_np[s0:e0].tolist())
                 mid_toks.append(int(flat_np[e0]))
                 after_seqs.append(flat_np[e0 + 1:e1].tolist())
+        acc["cur_mode"].append(torch.tensor(cur_m, dtype=torch.float32))
+        acc["next_mode"].append(torch.tensor(nxt_m, dtype=torch.float32))
         b_dec = tok.batch_decode(before_seqs) if before_seqs else []
         a_dec = tok.batch_decode(after_seqs) if after_seqs else []
         idx = 0
@@ -1177,7 +1197,6 @@ def _neuron_layer(li: int) -> None:
                                                 if fv_l[p][j][nn] > float("-inf"))
                                      for p in range(P) for nn in range(f)])
     cols["first_chat"] = pa.array(torch.cat([s * extra["first_chat"][li][own] for s in site_signs(MODEL, site)]).numpy())
-    cols |= {k: pa.array(v.float().numpy()) for k, v in neuron_modes(saved, top).items()}
     if site == "qk":  # 4W rows (+: key sides, query sides; −: the same) → a row per pole, each column twice
         W = f // 2
         rows = 2 * W * torch.arange(2).view(2, 1, 1) + W * torch.arange(2).view(1, 2, 1) + torch.arange(W)  # [pole, side, n]

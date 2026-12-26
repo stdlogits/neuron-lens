@@ -62,7 +62,7 @@ LABELLER = {"daughter": "Gemini 4 Neon"}
 def labeller(fam: str) -> str:
     return LABELLER.get(fam, "Claude Haiku 5.5")
 DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
-PARTS = ("lenses", "r", "s", "scale", "kq", "catalog")
+PARTS = ("lenses", "r", "s", "scale", "kq", "ov", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
 FIGURES = ROOT / "docs" / "figures"
@@ -590,21 +590,28 @@ def rules_text(fam: str) -> str:
                f"each factor's change (β = {HALF_RULE_BETA})")
     norms = "LayerNorms hold their `rsqrt` constant and keep their centring" if fam == "pythia" else "decoder-layer RMSNorms hold their `rsqrt` constant"
     extra = {"gemma-4": " Attention, the q/k/v norms and RoPE keep their true derivative.",
+             "qwen3": (" Attention, the q/k norms and RoPE keep their true derivative; in sparse layers the router's "
+                       "weights over its chosen experts keep their true derivative and read the MLP input norm's true "
+                       "derivative."),
              "qwen3.5": (" Softmax attention, its q/k norms and RoPE keep their true derivative, and so do Gated DeltaNet's "
-                         "mixing matrix `A` (through q, k, β and the decay), its L2 norms, a router's weights over its "
-                         "chosen experts and the shared expert's gate. DeltaNet's per-head output norm takes the norm rule, the "
-                         "SiLU after its convolution the activation rule, and the elementwise output gates, DeltaNet's "
-                         "`norm(o) · silu(z)` and gated attention's `o · σ(gate)`, the half rule."),
+                         "mixing matrix `A` (through q, k, β and the decay), its L2 norms, its per-head output norm, "
+                         "gated attention's `o · σ(gate)`, a router's weights over its chosen experts and the shared "
+                         "expert's gate. Un-normed mixing and routing controls (gated attention's gate, DeltaNet's `a`/`b` "
+                         "and the MoE router and shared gate) read their input norm's true derivative; the SiLU after "
+                         "DeltaNet's convolution takes the activation rule, and DeltaNet's `norm(o) · silu(z)` takes "
+                         "β_o = 0.5 on `norm(o)` and β_z = 1.0 on `silu(z)`."),
              "olmo-hybrid": (" Softmax attention (which has no RoPE) and its q/k norms keep their true derivative, and so do "
-                             "Gated DeltaNet's mixing matrix `A` (through q, k, β and the decay) and its L2 norms. DeltaNet's "
-                             "per-head output norm takes the norm rule, the SiLU after its convolution the activation rule, and "
-                             "its elementwise output gate, `norm(o) · silu(z)`, the half rule."),
-             "olmicro": (" Softmax attention (which has no RoPE) and its per-head q/k norms keep their true derivative, and so "
-                         "do Gated DeltaNet's mixing matrix `A` (through q, k, β and the decay) and its L2 norms. DeltaNet's "
-                         "per-head output norm takes the norm rule, the SiLU after its convolution the activation rule, and the "
-                         "elementwise output gates, DeltaNet's `norm(o) · silu(z)` and gated attention's `o · σ(gate)`, the "
-                         "half rule."),
-             "pythia": " Attention and RoPE keep their true derivative.",
+                             "Gated DeltaNet's mixing matrix `A` (through q, k, β and the decay), its L2 norms and its "
+                             "per-head output norm, with `a`/`b` reading the input norm's true derivative. The SiLU after "
+                             "its convolution takes the activation rule, and `norm(o) · silu(z)` takes β_o = 0.5 on "
+                             "`norm(o)` and β_z = 1.0 on `silu(z)`."),
+             "olmicro": (" Softmax attention (which has no RoPE), its per-head q/k norms and its output gate `o · σ(gate)` "
+                         "keep their true derivative, and so do Gated DeltaNet's mixing matrix `A` (through q, k, β and "
+                         "the decay), its L2 norms and its per-head output norm; un-normed controls (gated attention's "
+                         "gate and DeltaNet's `a`/`b`) read the input norm's true derivative. The SiLU after DeltaNet's "
+                         "convolution takes the activation rule, and DeltaNet's `norm(o) · silu(z)` takes β_o = 0.5 on "
+                         "`norm(o)` and β_z = 1.0 on `silu(z)`."),
+             "pythia": " Attention and RoPE keep their true derivative, with queries and keys reading the input norm's true derivative.",
              "daughter": " Attention (with shifted half-keys, fixed causal positional biases, no RoPE and no q/k norms) keeps its true derivative, with queries and keys reading the input norm's true derivative."}.get(fam, " Attention, the q/k norms and RoPE keep their true derivative.")
     return (f"- **The rules:** {norms}; {mlp}.{extra} Under the rules each layer is a fixed linear map per document, and the "
             "R-lens's backward map is exactly the transpose of the S-lens's forward one.")
@@ -653,7 +660,7 @@ Qwen3.5 interleaves three Gated DeltaNet layers with one gated softmax-attention
 attention: per value head its output is `o = A v`, with `A` the delta rule's mixing matrix (through the queries, keys,
 the write strength β and the decay), a matrix that does not depend on `v`, so the lens maps push tangents through it as
 through softmax attention's pattern. Its value heads are the catalog's heads. Its text lenses are fitted on the same
-128-token documents as every family's: a DeltaNet model's lenses move less with the documents' length than a softmax
+text documents as every family's: a DeltaNet model's lenses move less with the documents' length than a softmax
 model's do (§33).
 
 Both mixers gate their output elementwise (gated attention by `σ(gate)`, DeltaNet by its output norm and `silu(z)`), and
@@ -782,9 +789,15 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     docs = sorted({t[k] for t in text for k in ("R_docs", "S_docs") if k in t})
     t_max = sorted({t["t_max"] for t in text if "t_max" in t})
     seq_lens = sorted({tuple(t["seq_lens"]) for t in text if t.get("seq_lens")})
-    len_desc = (f"stratified {' or '.join('/'.join(map(str, s)) for s in seq_lens)} tokens"
-                if seq_lens and len(seq_lens) == len({t.get("t_max") for t in text if "t_max" in t})
-                else f"the first {' or '.join(map(str, t_max))} tokens of each")
+    t_with_len = [t for t in text if "t_max" in t]
+    if seq_lens and all(t.get("seq_lens") for t in t_with_len):
+        len_desc = f"stratified {' or '.join('/'.join(map(str, s)) for s in seq_lens)} tokens"
+    elif seq_lens:
+        len_desc = (f"stratified {' or '.join('/'.join(map(str, s)) for s in seq_lens)} tokens "
+                    f"(or the first {' or '.join(map(str, t_max))} tokens of each)")
+    else:
+        len_desc = f"the first {' or '.join(map(str, t_max))} tokens of each"
+    doc_wt = "Documents weigh by their valid positions." if seq_lens else "Documents weigh equally."
     lead = next((m for m in LEAD[fam] if m in f), next(iter(f)))
     x = f[lead]
     mid = x["layers"] // 2
@@ -896,7 +909,7 @@ K_L = mean_t Σ_{{s ≤ t}}  ∂h_L(t) / ∂e(s)              S-lens, forward mo
 
 - **Text:** {'1,000 128-character Chinese poems generated by [`Sauers/daughter-eim1`](https://huggingface.co/Sauers/daughter-eim1) (`data/corpus/daughter.jsonl`, reproducible seeds)' if fam == 'daughter' else f"the first {' or '.join(f'{n:,}' for n in docs)} rows of [`{corpus}`](https://huggingface.co/datasets/{corpus}) (revision `{t0.get('revision', '–')}`), {len_desc}."}{media_fit}
 - Seeds at every position from {SKIP_FIRST} to `T − 2`{' (for media, at the slots)' if gemma else ''}: the attention-sink positions and the
-  last are left out. Documents weigh equally.
+  last are left out. {doc_wt}
 - {'fp32 (639K params) with fp32 sums' if fam == 'daughter' else f"bf16{' (Pythia: fp16)' if fam == 'pythia' else ''} on one H100 with fp32 sums"}, by hand-written layer maps tested
   against autograd Jacobians under the same rules.
 
@@ -1188,7 +1201,7 @@ The labels tables of {listing(map(name, ms))}, by {who}: {fields}, each with a c
 def ov_neurons_text(fam: str, f: dict) -> str:
     if fam not in DELTANET and not any(config_rows(x, "ov-neurons-acts") for x in f.values()):
         return ""
-    if fam not in DELTANET:
+    if fam == "daughter":
         return """
 ## Synthetic OV, K and Q neurons
 
@@ -1209,6 +1222,24 @@ saved in `rs-lenses-daughter` as `kq-basis.pt` and `ov-basis.pt`):
   Includes `reads` (with `M` partners `pairs_*`, `beta`, `shifted`, and basis stats `live`/`stability`/`kurtosis`/`skew`),
   `acts`, `drivers`, `firings`, `sources` (exact RelP drivers, attention matches `match_*`, and first-order
   `feeds_ov_*` into the synthetic OV neurons), and `edges`.
+"""
+    if fam not in DELTANET:
+        has_kq = any(config_rows(x, "k-neurons-acts") for x in f.values())
+        kq_bullet = (
+            "\n- **Synthetic K and Q neurons (`k-neurons-<table>`, `q-neurons-<table>`):** per-head `logcosh` FastICA bases "
+            "fitted on unrotated keys and queries (`kq-basis.pt`), with `reads` (`pairs_*`, `beta`, `live`/`stability`/`kurtosis`/`skew`), "
+            "`acts`, `drivers`, `firings`, `sources` (exact RelP drivers, `match_*`, and `feeds_ov_*`), and `edges`."
+            if has_kq else "")
+        return f"""
+## Synthetic OV neurons{', K and Q neurons' if has_kq else ''}
+
+Ungated softmax attention heads lack a canonical channel basis, so we fit a per-head `logcosh` FastICA basis on their
+pre-`o_proj` outputs `o` (`19_kq_basis.py --sides {'k,q,' if has_kq else ''}ov`, saved in `{public(fam)[0]}` as `ov-basis.pt`):
+
+- **Synthetic OV neurons (`ov-neurons-<table>`):** one fused ICA basis per head fitted on `o`, so each channel's value
+  activation passes unchanged through the attention weights to its output activation and writes `W_O a_c` into the
+  residual (with `+` and `−` poles, oriented by positive skew and ordered by split-half stability). Every MLP neuron
+  table has an `ov_neurons` twin (`reads`, `acts`, `drivers`, `firings`, `sources`, `edges`).{kq_bullet}
 """
     m, j = pick(fam, "reads_at_firings", f)
     census = ""

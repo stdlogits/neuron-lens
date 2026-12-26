@@ -396,7 +396,7 @@ def ov_through(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         path = neuron_table("sources", l, site="ov")
         old = pq.read_table(path)
         cols = {k: old.column(k) for k in old.column_names if not k.startswith(("driven_qk_", "driven_k_", "driven_q_"))}
-        at = next((i for i, k in enumerate(cols) if k.startswith("src_")), len(cols))  # where --parts ov puts them
+        at = next((i for i, k in enumerate(cols) if k == "v_pos_share" or k.startswith("src_")), len(cols))  # where --parts ov puts them
         items = list(cols.items())
         write(dict(items[:at] + list(new.items()) + items[at:]), path)
         print(f"{time.strftime('%H:%M:%S')} ov_neurons/sources L{l}: read through", flush=True)
@@ -514,7 +514,7 @@ class KQMatcher:
                 den = terms.clamp_min(0).sum(1)
                 own = terms.gather(1, t_s[:, None])[:, 0]
                 best, s = terms.masked_fill((ar[None] >= t_s[:, None]) | (ar[None] == 0), -torch.inf).max(1)
-                ok = best > -torch.inf
+                ok = best > 0
                 is_prev = (c < prep.shift) if prep.shift > 0 else torch.zeros_like(c, dtype=torch.bool)
                 mpos = torch.where(ok, torch.where(is_prev, (s - 1).clamp_min(-1), s), -1)
                 mhead = torch.full_like(s, -1)
@@ -542,7 +542,7 @@ class KQMatcher:
                 hq = hs.gather(1, hi_[:, None])[:, 0]
                 full = p[bi_s, hq, tq] * lam[bi_s, tq, hq, c][:, None] * (K[bi_s, :, g, c] - Kbar[bi_s, tq, g, c][:, None])
                 full = full.masked_fill((ar[None] > tq[:, None]) | (ar[None] == 0), 0.0)
-                ok = best > -torch.inf
+                ok = best > 0
                 share = torch.where(ok, share_of(best, full.clamp_min(0).sum(1)), float("nan"))
                 mpos, mhead = torch.where(ok, tq, -1), torch.where(ok, hq, -1)
                 parts = M[hq, :, c] * Q[bi_s, tq, hq] * Kdiff.gather(1, tq[:, None])
@@ -694,6 +694,21 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
 
 
+_PK_CACHE: dict[tuple[int, int, str], torch.Tensor] = {}
+
+
+def _polar_k(K: torch.Tensor, device: torch.device) -> torch.Tensor:
+    key = (K.untyped_storage().data_ptr(), K.storage_offset(), str(device))
+    pk = _PK_CACHE.get(key)
+    if pk is None:
+        if len(_PK_CACHE) >= 8:
+            _PK_CACHE.clear()
+        Kd = K.to(device)
+        pk = metric.polar(Kd) @ Kd
+        _PK_CACHE[key] = pk
+    return pk
+
+
 def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J, K, rd: tuple) -> None:
     """``<site>_R``, ``_R_z``, ``_S``, ``_S_z`` of mean vectors ``vec`` ``[rows that fired, d]`` (``fired`` ``[rows]``)
     through lenses ``J`` and ``K``: with no lens, the S side alone, of the embedding (the residual entering L0); for
@@ -718,8 +733,7 @@ def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J,
         r = layer_reads(vec.T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=arch.centred(MODEL))
         add(f"{site}_R", r["ids"][1], r["probs"][1])
         add(f"{site}_R_z", r["zids"][1], r["z"][1])
-        K = K.to(vec.device)
-        cov = vec @ (metric.polar(K) @ K)  # a vector against the footprints' rotation (§29)
+        cov = vec @ _polar_k(K, vec.device)  # a vector against the footprints' rotation (§29)
     s = s_tops(cov / cov.norm(dim=1, keepdim=True).clamp_min(1e-9), emb, (1,), TOP)
     for kind, name in (("raw", f"{site}_S"), ("z", f"{site}_S_z")):
         add(name, s[kind, 1][0], s[kind, 1][1])

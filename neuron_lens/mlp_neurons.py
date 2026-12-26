@@ -156,7 +156,7 @@ def poles(model_id: str, layer: int, lobe: torch.Tensor, dev="cpu", J: torch.Ten
     (``[f, d]``: one pole a neuron)."""
     w = directions(model_id, layer, dev)
     s2 = metric.s2(model_id, "mid", layer, dev)
-    a, b = (w[k] / metric.cov_norm(w[k], s2) if k in w else None for k in ("gate", "up"))
+    a, b = (w[k] / metric.cov_norm(w[k], s2).clamp_min(1e-30) if k in w else None for k in ("gate", "up"))
     cov = a if b is None else read_rows(a, b, lobe)
     out = {"write": w["write"], "a": a, "b": b, "cov": cov, "s2": s2}
     if J is not None:
@@ -173,7 +173,7 @@ def write_cosines(write: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lobe: t
     rows (``poles``' unit ``a``, ``b``), each on the side its firings sit (the gate below zero on the negative lobe, ``up``
     opposite the pole there), positive where the pole writes toward them. Ungated (``b`` None): ``[f]`` with the input
     row, and NaN for ``up``."""
-    w = write.T / metric.vec_norm(write.T, s2)
+    w = write.T / metric.vec_norm(write.T, s2).clamp_min(1e-30)
     x = (w * a).sum(1)
     if b is None:
         return x, torch.full_like(x, float("nan"))

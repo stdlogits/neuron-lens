@@ -37,21 +37,26 @@ def main() -> None:
     ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     dev, t0 = args.device, time.perf_counter()
+    dev_util.enable_tf32(dev)
     keep, U, g, emb_h = load_readout(MODEL, dev)
     n = arch.text_config(MODEL).num_hidden_layers
-    X = emb_h.float()  # [V, d] the centred rows
-    T = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])[n - 2].float().to(dev)  # embeddings → the penultimate output
-    r = layer_reads((T @ X.T), U, g, None, signs=(1,), k=TOP, kz=TOP, softcap=softcap(MODEL),
+    target = n - 1 if arch.is_daughter(MODEL) else n - 2  # penultimate output (Daughter's R-lens ends at the final output)
+    T = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])[target].float().to(dev)
+    TX = T @ emb_h.float().T  # [d, V]
+    r = layer_reads(TX, U, g, None, signs=(1,), k=TOP, kz=TOP, softcap=softcap(MODEL),
                     centre=arch.centred(MODEL))
+    del TX
     cols = {"token": pa.array(keep.numpy().astype("int32")),
-            "token_str": pa.array([tokenizer().decode([i]) for i in keep.tolist()])}
+            "token_str": pa.array(tokenizer().batch_decode([[i] for i in keep.tolist()]))}
     counts = torch.load(arch.counts_path(MODEL), weights_only=True)["counts"]
     cols["count"] = pa.array(counts[keep].numpy())
     put(cols, "write_R", keep[r["ids"][1]], r["probs"][1])
     put(cols, "write_R_z", keep[r["zids"][1]], r["z"][1])
     del r
-    P = arch.centre(U.float() * g, MODEL) @ T  # [V, d]: each kept token's covector, pulled back to the embeddings
-    P = P / P.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    P = torch.empty(len(keep), T.shape[1], device=dev, dtype=torch.float32)
+    for s0 in range(0, len(keep), 16384):
+        chunk = arch.centre(U[s0:s0 + 16384].float() * g, MODEL) @ T
+        P[s0:s0 + 16384] = chunk / chunk.norm(dim=1, keepdim=True).clamp_min(1e-12)
     s = s_tops(P, emb_h, (1,), TOP)
     put(cols, "read_S", keep[s["raw", 1][0]], s["raw", 1][1])
     put(cols, "read_S_z", keep[s["z", 1][0]], s["z", 1][1])

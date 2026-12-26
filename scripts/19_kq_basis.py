@@ -37,22 +37,27 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
     dev_util.enable_tf32(device)
     lm, stack = arch.load_model(MODEL, device, eager=False)
     out = {(side, l): [] for side in sides for l in (ov_layers if side == "ov" else layers)}
-    parity, hooks = [], []
+    parity, hooks, cur = [], [], {}
+
+    def grab(y, hd):
+        z = y.reshape(*y.shape[:2], -1, hd)[:, 1:]
+        return z.reshape(-1, z.shape[2], hd).index_select(0, cur["idx"]).cpu()
+
     for l in all_layers:
         lay = stack.layers[l]
         at = attention(lay)
         if "k" in sides and l in layers:
             mod = getattr(at, "k_norm", None) or at.k_proj
             hooks.append(mod.register_forward_hook(
-                lambda m, x, y, key=("k", l), hd=at.head_dim: out[key].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:])))
+                lambda m, x, y, key=("k", l), hd=at.head_dim: out[key].append(grab(y, hd))))
         if "q" in sides and l in layers:
             mod = getattr(at, "q_norm", None) or at.q_proj
             hooks.append(mod.register_forward_hook(
-                lambda m, x, y, key=("q", l), hd=at.head_dim: out[key].append(y.reshape(*y.shape[:2], -1, hd)[:, 1:])))
+                lambda m, x, y, key=("q", l), hd=at.head_dim: out[key].append(grab(y, hd))))
         if "ov" in sides and l in ov_layers:
             mod = anatomy.module(lay, anatomy.parts(lay).out)
             hooks.append(mod.register_forward_pre_hook(
-                lambda m, x, key=("ov", l), hd=at.head_dim: out[key].append(x[0].reshape(*x[0].shape[:2], -1, hd)[:, 1:])))
+                lambda m, x, key=("ov", l), hd=at.head_dim: out[key].append(grab(x[0], hd))))
     stop = stack.layers[all_layers[-1]]
 
     class Stop(Exception):
@@ -66,15 +71,13 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str]) -> tupl
         batch = docs[a:a + batch_docs]
         ids, mask = corpus.batch(batch)
         T = ids.shape[1]
+        real = mask[:, 1:].bool()
+        cur["idx"] = real.reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device)
         with torch.inference_mode():
             try:
                 stack(input_ids=ids.to(device), attention_mask=mask.to(device), use_cache=False)
             except Stop:
                 pass
-        real = mask[:, 1:].bool()
-        real_dev = real.to(device)
-        for key in out:
-            out[key][-1] = out[key][-1][real_dev].cpu()
         parity.append((torch.arange(a, a + len(batch)) % 2)[:, None].expand(-1, T - 1)[real])
     for h in hooks:
         h.remove()
@@ -103,7 +106,9 @@ def main() -> None:
     old_ov = json.loads(p_ov.read_text()) if p_ov.exists() else {}
     summary_kq = {side: old_kq.get(side, {}) for side in kq_neurons.SIDES}
     summary_ov = old_ov.get("ov", {})
-    for (side, l), X in X_all.items():
+    for key in list(X_all):
+        side, l = key
+        X = X_all.pop(key)
         t0 = time.perf_counter()
         split_at = kq_neurons.shift_dims(MODEL, l) if side in ("k", "q") else 0
         heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_at=split_at)

@@ -120,14 +120,16 @@ inputs() {  # inputs <model>: its chat slice (05_act_corpus.py; a provenance rec
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/03_token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <qk> <kq> <layers>"
+props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <layers>"
     python - "$1" <<'EOF'
 import sys
 from neuron_lens import anatomy, arch, kq_neurons, ov_neurons, qk_neurons
 m = sys.argv[1]
-n = arch.text_config(m).num_hidden_layers
+geo = arch.layout(m)
+n = len(geo)
+ungated_attn = int(any(not g.gated and not g.deltanet for g in geo))
 print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(ov_neurons.layers(m))),
-      int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))), n)
+      ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))), n)
 EOF
 }
 groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b each
@@ -165,7 +167,9 @@ for i in "${!specs[@]}"; do
             { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue.log"; continue; }
         up "lenses_$s" "$m" --lenses r,s,scale
     fi
-    read -r sparse gated qk kq n <<< "$(props "$m")"
+    read -r sparse gated ungated_attn qk kq n <<< "$(props "$m")"
+    has_ov=0
+    { [ "$gated" = 1 ] || [ "$ungated_attn" = 1 ]; } && has_ov=1
     have() { [ "$(ls "data/catalog/$s/mlp_neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
     groups=("0-$((n - 1))")
     [ "$sparse" = 1 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
@@ -195,21 +199,33 @@ for i in "${!specs[@]}"; do
         fi
         continue
     fi
-    if [ "${APPEND-}" = kq ]; then  # K and Q neurons into a released catalog, and the tables that gain their columns
-        { [ "$released" = released ] && [ "$kq" = 1 ]; } ||
-            { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with no-RoPE softmax attention"; continue; }
-        run "kq_basis_$s" "$m" python scripts/19_kq_basis.py --batch-docs "$ACTS_BATCH" || continue
-        up "kq_basis_$s" "$m" --lenses kq
-        run "acts_kq_$s" "$m" python scripts/06_activations.py --site k,q --batch-docs "$ACTS_BATCH" || continue
+    if [ "${APPEND-}" = kq ]; then  # K and Q neurons (and synthetic OV when ungated) into a released catalog
+        { [ "$released" = released ] && { [ "$kq" = 1 ] || [ "$ungated_attn" = 1 ]; }; } ||
+            { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with no-RoPE or ungated softmax attention"; continue; }
+        basis_sides=()
+        [ "$kq" = 1 ] && basis_sides+=(k q)
+        [ "$ungated_attn" = 1 ] && basis_sides+=(ov)
+        sides_csv="$(IFS=,; echo "${basis_sides[*]}")"
+        run "kq_basis_$s" "$m" python scripts/19_kq_basis.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || continue
+        up "kq_basis_$s" "$m" --lenses "$([ "$kq" = 1 ] && echo kq || echo ov)"
+        sites_list=()
+        [ "$kq" = 1 ] && sites_list+=(k q)
+        [ "$ungated_attn" = 1 ] && sites_list+=(ov)
+        sites_csv="$(IFS=,; echo "${sites_list[*]}")"
+        run "acts_kq_$s" "$m" python scripts/06_activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" || continue
         up "acts_kq_$s" "$m" --tables acts
-        run "firings_kq_$s" "$m" python scripts/17_firings.py --parts kq --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue
-        [ "$gated" = 1 ] && { run "firings_ov_through_$s" "$m" python scripts/17_firings.py --parts ov_through \
+        [ "$ungated_attn" = 1 ] && { run "firings_ov_$s" "$m" python scripts/17_firings.py --parts ov --batch-docs "$FIRINGS_BATCH" \
+            --source-batch "$src_batch" "${ov_offload[@]}" || continue; }
+        [ "$kq" = 1 ] && { run "firings_kq_$s" "$m" python scripts/17_firings.py --parts kq --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue; }
+        [ "$gated" = 1 ] && [ "$kq" = 1 ] && [ "$ungated_attn" = 0 ] && { run "firings_ov_through_$s" "$m" python scripts/17_firings.py --parts ov_through \
             --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || continue; }
         up "firings_kq_$s" "$m" --tables firings,sources
-        run "drivers_kq_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --only kq &&
+        only_drv="$(if [ "$kq" = 1 ] && [ "$ungated_attn" = 1 ]; then echo synthetic; elif [ "$kq" = 1 ]; then echo kq; else echo ov; fi)"
+        run "drivers_kq_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --only "$only_drv" &&
             up "drivers_kq_$s" "$m" --tables drivers
-        run "reads_kq_$s" "$m" python scripts/08_reads.py --parts k,q && up "reads_kq_$s" "$m" --tables reads
-        run "edges_kq_$s" "$m" python scripts/16_edges.py --site kq && up "edges_kq_$s" "$m" --tables edges
+        run "reads_kq_$s" "$m" python scripts/08_reads.py --parts "$sites_csv" && up "reads_kq_$s" "$m" --tables reads
+        [ "$ungated_attn" = 1 ] && { run "edges_ov_$s" "$m" python scripts/16_edges.py --site ov && up "edges_ov_$s" "$m" --tables edges; }
+        [ "$kq" = 1 ] && { run "edges_kq_$s" "$m" python scripts/16_edges.py --site kq && up "edges_kq_$s" "$m" --tables edges; }
         if [ "${DROP:-0}" = 1 ] && hf cache rm -y "model/$m" > /dev/null; then
             echo "$(date '+%F %T') dropped $m from the cache"
         fi
@@ -228,12 +244,16 @@ for i in "${!specs[@]}"; do
         [ $ok = 1 ] || continue
         up "acts_$s" "$m" --tables acts,docs
     fi
-    if [ "$kq" = 1 ]; then
-        run "kq_basis_$s" "$m" python scripts/19_kq_basis.py --batch-docs "$ACTS_BATCH" || continue
-        up "kq_basis_$s" "$m" --lenses kq
+    basis_sides=()
+    [ "$kq" = 1 ] && basis_sides+=(k q)
+    [ "$ungated_attn" = 1 ] && basis_sides+=(ov)
+    if [ "${#basis_sides[@]}" -gt 0 ]; then
+        sides_csv="$(IFS=,; echo "${basis_sides[*]}")"
+        run "kq_basis_$s" "$m" python scripts/19_kq_basis.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || continue
+        up "kq_basis_$s" "$m" --lenses "$([ "$kq" = 1 ] && echo kq || echo ov)"
     fi
     extra_sites=()
-    [ "$gated" = 1 ] && extra_sites+=(ov)
+    [ "$has_ov" = 1 ] && extra_sites+=(ov)
     [ "$qk" = 1 ] && extra_sites+=(qk)
     [ "$kq" = 1 ] && extra_sites+=(k q)
     if [ "${#extra_sites[@]}" -gt 0 ]; then
@@ -257,7 +277,7 @@ for i in "${!specs[@]}"; do
         run "firings_$s" "$m" python scripts/17_firings.py --batch-docs "$FIRINGS_BATCH" \
             --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" || ok=0
     fi
-    [ "$gated" = 1 ] && [ $ok = 1 ] &&
+    [ "$has_ov" = 1 ] && [ $ok = 1 ] &&
         { run "firings_ov_$s" "$m" python scripts/17_firings.py --parts ov --batch-docs "$FIRINGS_BATCH" \
             --source-batch "$src_batch" "${ov_offload[@]}" || ok=0; }
     [ "$qk" = 1 ] && [ $ok = 1 ] &&
@@ -268,11 +288,11 @@ for i in "${!specs[@]}"; do
             "${ov_offload[@]}" || ok=0; }
     [ $ok = 1 ] || continue
     up "firings_$s" "$m" --tables firings,sources
-    # 07: exact drivers (lens-free: a released catalog's stay; a gated mixer's OV neurons and a sparse model's experts
-    # ride the heads group)
+    # 07: exact drivers (lens-free: a released catalog's stay; a gated or synthetic-OV model's OV neurons and a sparse
+    # model's experts ride the heads group)
     ok=1
     if have drivers; then
-        { [ "$gated" = 1 ] || [ "$sparse" = 1 ] || [ "$kq" = 1 ]; } &&
+        { [ "$has_ov" = 1 ] || [ "$sparse" = 1 ] || [ "$kq" = 1 ]; } &&
             { run "drivers_heads_$s" "$m" python scripts/07_drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 || ok=0; }
     else
         for g in "${groups[@]}"; do
@@ -290,7 +310,7 @@ for i in "${!specs[@]}"; do
         run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
             run "edges_context_score_$s" "$m" python scripts/checks/edges_in_context.py score
     fi
-    [ "$gated" = 1 ] && run "edges_ov_$s" "$m" python scripts/16_edges.py --site ov && up "edges_ov_$s" "$m" --tables edges
+    [ "$has_ov" = 1 ] && run "edges_ov_$s" "$m" python scripts/16_edges.py --site ov && up "edges_ov_$s" "$m" --tables edges
     [ "$qk" = 1 ] && run "edges_qk_$s" "$m" python scripts/16_edges.py --site qk && up "edges_qk_$s" "$m" --tables edges
     [ "$kq" = 1 ] && run "edges_kq_$s" "$m" python scripts/16_edges.py --site kq && up "edges_kq_$s" "$m" --tables edges
     [ "$sparse" = 1 ] && run "edges_experts_$s" "$m" python scripts/16_edges.py --site experts &&

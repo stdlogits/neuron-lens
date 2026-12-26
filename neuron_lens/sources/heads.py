@@ -102,7 +102,8 @@ class HeadSources:
                     only_layers: set[int] | list[int] | None = None) -> list:
         """The stream's hooks over a pass's every position (``at``: the first document, or the batch; not with ``stream``
         False), and ``("y", l)``, the residual the heads read: their input norm's input, or the layer's."""
-        hooks = self.flow.hooks(cap, at) if stream else []
+        upto = max(only_layers) if only_layers else None
+        hooks = self.flow.hooks(cap, at, upto=upto, need_x=False) if stream else []
         want = None if only_layers is None else set(only_layers)
         for l, lay in enumerate(self.flow.layers):
             if want is not None and l not in want:

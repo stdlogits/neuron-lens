@@ -87,13 +87,18 @@ def read(
 
 def _linear_stats(t: torch.Tensor, mat: torch.Tensor, vchunk: int = 16384, floor: float = 1e-8) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row mean and std of ``mat @ t`` (``mat`` ``[V, d]``, ``t`` ``[d, n]``) using the ``[d, d]`` centred Gram
-    matrix of ``t``, avoiding an extra ``[V, n]`` matrix product and avoiding catastrophic cancellation."""
-    n = t.shape[1]
+    matrix of live (finite, non-zero) columns of ``t``, avoiding an extra ``[V, n]`` matrix product, catastrophic
+    cancellation, and dead/NaN column poisoning."""
     tf = t.float()
+    live = torch.isfinite(tf).all(0) & (tf.norm(dim=0) > 0)
+    V = mat.shape[0]
+    if not live.any():
+        return torch.zeros(V, device=mat.device, dtype=torch.float32), torch.ones(V, device=mat.device, dtype=torch.float32)
+    tf = tf[:, live]
+    n = tf.shape[1]
     t_mean = tf.mean(1)
     tc = tf - t_mean[:, None]
     G = (tc @ tc.T) / n  # [d, d]
-    V = mat.shape[0]
     mean = torch.empty(V, device=mat.device, dtype=torch.float32)
     var = torch.empty(V, device=mat.device, dtype=torch.float32)
     for s in range(0, V, vchunk):
@@ -203,25 +208,38 @@ def layer_reads(
         def block(s: int) -> torch.Tensor:
             return (t[:, s:s + chunk].T.to(unembed.dtype) @ unembed.T).float()
     else:
-        # Softcap is nonlinear: keep the product whole where it fits WHOLE, else chunk twice.
-        logits = t.T.to(unembed.dtype) @ unembed.T if unembed.shape[0] * n <= WHOLE else None
-        if logits is not None:
-            for s in range(0, n, chunk):
-                logits[s:s + chunk] = (torch.tanh(logits[s:s + chunk].float() / softcap) * softcap).to(logits.dtype)
+        # Softcap is nonlinear: fuse tanh and live-column moment accumulation into a single pass, capping the
+        # whole-logits buffer to a fraction of device memory.
+        from neuron_lens import device as _dev
+        mem = _dev.total_memory(unembed.device)
+        cap_entries = min(WHOLE, mem // 16) if mem else WHOLE
+        live = torch.isfinite(t).all(0) & (t.norm(dim=0) > 0)
+        n_live = int(live.sum())
+        logits = t.T.to(unembed.dtype) @ unembed.T if unembed.shape[0] * n <= cap_entries else None
+        total = torch.zeros(unembed.shape[0], device=unembed.device)
+        sq = torch.zeros_like(total)
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            lg = (logits[s:e].float() if logits is not None else (t[:, s:e].T.to(unembed.dtype) @ unembed.T).float())
+            lg = torch.tanh(lg / softcap) * softcap
+            if logits is not None:
+                logits[s:e] = lg.to(logits.dtype)
+            ls = live[s:e]
+            if ls.any():
+                lgl = lg[ls] if not ls.all() else lg
+                total += lgl.sum(0)
+                sq += lgl.pow(2).sum(0)
+        if n_live > 0:
+            mean = total / n_live
+            std = (sq / n_live - mean.pow(2)).clamp_min(1e-8).sqrt()
+        else:
+            mean, std = total, torch.ones_like(total)
 
         def block(s: int) -> torch.Tensor:
             if logits is not None:
                 return logits[s:s + chunk].float()
             lg = t[:, s:s + chunk].T.to(unembed.dtype) @ unembed.T
             return (torch.tanh(lg.float() / softcap) * softcap).to(lg.dtype).float()
-        total = torch.zeros(unembed.shape[0], device=unembed.device)
-        sq = torch.zeros_like(total)
-        for s in range(0, n, chunk):
-            lg = block(s)
-            total += lg.sum(0)
-            sq += lg.pow(2).sum(0)
-        mean = total / n
-        std = (sq / n - mean.pow(2)).clamp_min(1e-8).sqrt()
     out = {"ids": {s: [] for s in signs}, "probs": {s: [] for s in signs},
            "zids": {s: [] for s in signs}, "z": {s: [] for s in signs}}
     if moments:

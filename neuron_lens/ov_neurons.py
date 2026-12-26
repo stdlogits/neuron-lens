@@ -190,8 +190,9 @@ def units(model_id: str, layer: int, dev="cpu") -> dict:
     g = unit(d["gate"]).view(lay.q_heads, lay.head_dim, -1)
     shared = g.mean(1, keepdim=True)  # [H, 1, d]
     ip = lambda a, b: (a * metric.vector(b, s2)).sum(-1, keepdim=True)  # noqa: E731
-    gate_shared = (ip(g, shared) / ip(shared, shared).sqrt()).flatten()
-    own = g - ip(g, shared) / ip(shared, shared) * shared
+    ss = ip(shared, shared).clamp_min(1e-30)
+    gate_shared = (ip(g, shared) / ss.sqrt()).flatten()
+    own = g - ip(g, shared) / ss * shared
     return {"write": d["write"], "value": unit(d["value"]), "gate": unit(own.flatten(0, 1)),
             "gate_shared": gate_shared, "shared": unit(shared.squeeze(1)), "s2": s2,
             "v_lag": d["v_lag"], "v_tap": d["v_tap"]}

@@ -304,20 +304,23 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
 
     reads = [at_depth("in", layer), at_depth("out", layer)]
     t = load_layer(layer)
-    f = t.num_rows // 2  # rows: the + poles of MLP neurons 0..f-1, then the − poles
+    P = arch.n_poles(MODEL)
+    f = t.num_rows // P  # rows: the + poles of MLP neurons 0..f-1, then the − poles (if P == 2)
     hub = hubs(t, reads)
     rows = t.select(["act_top", "contexts"] + [b + "_ids" for b in reads]).to_pylist()
-    lobe = t.column("neg_lobe").to_pylist()
+    lobe = t.column("neg_lobe").to_pylist() if "neg_lobe" in t.column_names else [0.0] * t.num_rows
     quiet = silent_floor(t.column("act_top").to_pylist(), layer)
     with open(OUT["mlp"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
-            if flipped and lobe[n] <= 0.5 and lobe[f + n] <= 0.5:
+            if flipped and (P == 1 or (lobe[n] <= 0.5 and lobe[f + n] <= 0.5)):
                 continue
             lines = [f"## layer {layer}, MLP neuron {n}"]
-            for pole, r, partner, on_lobe in ((1, rows[n], rows[f + n], lobe[n]), (-1, rows[f + n], rows[n], lobe[f + n])):
+            poles = ((1, rows[n], rows[f + n], lobe[n]), (-1, rows[f + n], rows[n], lobe[f + n])) if P == 2 else (
+                (1, rows[n], None, 0.0),)
+            for pole, r, partner, on_lobe in poles:
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 # a faint shadow of the other pole (§7): its input read would name what that pole fires on
-                shadow = on_lobe > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
+                shadow = partner is not None and on_lobe > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
                 toks = {b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]] for b in reads}
                 stems = {b: {stem(x) for x in toks[b]} - {""} for b in reads}
                 for b in reads[shadow:]:
@@ -348,8 +351,9 @@ def cards_ov_layer(layer: int) -> int:
     out = at_depth("out", layer)
     reads = arch.ov_reads(PLAN["plan"], layer)
     values, gate = reads["value"], reads["gate"][0]
-    used = [*values, gate, out]
     t = load_layer(layer, site="ov")
+    has_gate = arch.layout(MODEL)[layer].gated and (gate + "_ids") in t.column_names
+    used = [*values, *([gate] if has_gate else []), out]
     f = t.num_rows // 2
     hub = hubs(t, used)
     ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
@@ -357,8 +361,8 @@ def cards_ov_layer(layer: int) -> int:
     qlab = {(r["neuron"], r["pole"]): r for r in pq.read_table(qpath, columns=["neuron", "pole", "key", "query"]).to_pylist()} \
         if "driven_qk_neuron" in t.column_names and qpath.exists() else {}
     through = [f"driven_qk_{x}" for x in ("neuron", "pole", "share")] if qlab else []
-    extra = [c for c in ("v_lag", "v_pos_share") if c in t.column_names]
-    rows = t.select(["act_top", "neg_lobe", ctx] + [b + "_ids" for b in used] + through + extra).to_pylist()
+    extra = [c for c in ("neg_lobe", "v_lag", "v_pos_share") if c in t.column_names]
+    rows = t.select(["act_top", ctx] + [b + "_ids" for b in used] + through + extra).to_pylist()
     kind = kinds()[layer]
     quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="ov")
 
@@ -375,16 +379,18 @@ def cards_ov_layer(layer: int) -> int:
                 else "(empty: the channel's value row is zero)"
             v_lag = r0.get("v_lag", -1)
             lag_note = "" if v_lag is None or v_lag < 0 else " (at its own token)" if v_lag == 0 else f" (mostly from the token {v_lag} back)"
-            same_gate = (r0["neg_lobe"] > 0.5) == (r1["neg_lobe"] > 0.5)
+            nl0, nl1 = (r0.get("neg_lobe") or 0.0), (r1.get("neg_lobe") or 0.0)
+            same_gate = has_gate and (nl0 > 0.5) == (nl1 > 0.5)
             lines = [f"## layer {layer}, OV neuron {n}{kind}{lag_note}"]
             if same_gate:
-                nl_tag = " (both poles, SiLU negative lobe)" if r0["neg_lobe"] > 0.5 else " (both poles)"
+                nl_tag = " (both poles, SiLU negative lobe)" if nl0 > 0.5 else " (both poles)"
                 lines.append(f"{READ[gate]}{nl_tag}: " + shown(r0, gate))
             for pole, r, partner in ((1, r0, r1), (-1, r1, r0)):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
-                shadow = r["neg_lobe"] > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
-                if not same_gate and not shadow:
-                    nl_tag = " (SiLU negative lobe)" if r["neg_lobe"] > 0.5 else ""
+                nl = r.get("neg_lobe") or 0.0
+                shadow = has_gate and nl > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
+                if has_gate and not same_gate and not shadow:
+                    nl_tag = " (SiLU negative lobe)" if nl > 0.5 else ""
                     lines.append(f"{READ[gate]}{nl_tag}: " + shown(r, gate))
                 vp = r.get("v_pos_share")
                 v_neg = vp is not None and vp == vp and vp < 0.5
@@ -392,7 +398,8 @@ def cards_ov_layer(layer: int) -> int:
                     tag = " (value on SiLU negative lobe)" if (v_neg and b in values) else ""
                     lines.append(f"{READ[b]}{tag}: " + shown(r, b))
                 lines += [] if shadow or not qlab else read_through(r)
-                lines += [] if shadow else shared(stems(r0 if same_gate else r, gate).union(*(stems(r, b) for b in values)), stems(r, out))
+                in_stems = (stems(r0 if same_gate else r, gate) if has_gate else set()).union(*(stems(r, b) for b in values))
+                lines += [] if shadow else shared(in_stems, stems(r, out))
                 lines += context_lines(r[ctx], r["act_top"] < quiet)
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer

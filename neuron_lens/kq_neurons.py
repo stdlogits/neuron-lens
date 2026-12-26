@@ -206,20 +206,25 @@ def fastica_batched(Zs: list[torch.Tensor], seeds: list[int], max_iter: int = 40
     return out  # type: ignore[return-value]
 
 
-def _whiten(X: torch.Tensor, rank_tol: float, dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]:
-    """Mean, eigenvalues/vectors (descending), live rank, and whitened ``Z`` ``[N, rank]`` (fp32 on ``dev``).
-    Runs covariance and ``eigh`` in fp64 on CUDA when ``dev`` is CUDA, else on CPU."""
+def _whiten_heads(X: torch.Tensor, rank_tol: float, dev) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]]:
+    """Batched ``_whiten`` across all ``H`` heads of ``X`` ``[N, H, d]`` in one covariance BMM + batched ``eigh``."""
     dev = torch.device(dev)
     f64_dev = _dev.f64_device(dev)
-    Xd = X.to(f64_dev).double()
-    mu = Xd.mean(0)
-    Xc = Xd - mu
-    e, U = torch.linalg.eigh(Xc.T @ Xc / max(len(X) - 1, 1))
-    e, U = e.flip(0), U.flip(1)
-    rank = max(1, int((e > rank_tol * e[0].clamp_min(1e-30)).sum().item()))
-    s = e[:rank].clamp_min(1e-30).sqrt()
-    Z = (Xc @ (U[:, :rank] / s[None])).float().to(dev)
-    return mu.cpu(), s.cpu(), U.cpu(), rank, Z
+    N, H, d = X.shape
+    Xd = X.transpose(0, 1).to(f64_dev).double()  # [H, N, d]
+    mu = Xd.mean(1)  # [H, d]
+    Xc = Xd - mu[:, None]
+    cov = torch.bmm(Xc.mT, Xc) / max(N - 1, 1)
+    e, U = torch.linalg.eigh(cov)
+    e, U = e.flip(-1), U.flip(-1)
+    mu_c, U_c = mu.cpu(), U.cpu()
+    out = []
+    for g in range(H):
+        rank = max(1, int((e[g] > rank_tol * e[g, 0].clamp_min(1e-30)).sum().item()))
+        s = e[g, :rank].clamp_min(1e-30).sqrt()
+        Z = (Xc[g] @ (U[g, :, :rank] / s[None])).float().to(dev)
+        out.append((mu_c[g], s.cpu(), U_c[g], rank, Z))
+    return out
 
 
 def fit(X: torch.Tensor, seed: int = 0, rank_tol: float = 1e-4, dev="cpu") -> dict:
@@ -228,7 +233,7 @@ def fit(X: torch.Tensor, seed: int = 0, rank_tol: float = 1e-4, dev="cpu") -> di
     ``iters``, fp64. Components whiten the live subspace (the covariance's eigenvalues past ``rank_tol`` of the largest),
     each with unit variance over ``X``; the null space completes the basis orthonormally after them, at rows ``rank`` on.
     Unoriented and unordered (``finish``)."""
-    mu, s, U, rank, Z = _whiten(X, rank_tol, dev)
+    mu, s, U, rank, Z = _whiten_heads(X[:, None, :], rank_tol, dev)[0]
     R, iters = fastica(Z, seed)
     W = torch.cat([(R / s[None]) @ U[:, :rank].T, U[:, rank:].T])
     A = torch.cat([(U[:, :rank] * s[None]) @ R.T, U[:, rank:]], 1)
@@ -268,7 +273,7 @@ def fit_heads(X: torch.Tensor, parity: torch.Tensor, rank_tol: float = 1e-4, dev
     splits = []
     for mask, seed in ((None, 0), (parity == 0, 1), (parity == 1, 2)):
         Xs = X if mask is None else X[mask]
-        whitened = [_whiten(Xs[:, g], rank_tol, dev) for g in range(H)]
+        whitened = _whiten_heads(Xs, rank_tol, dev)
         ics = fastica_batched([w[4] for w in whitened], [seed] * H)
         res = []
         for (mu, s, U, rank, _), (R, iters) in zip(whitened, ics):
@@ -506,20 +511,23 @@ def q_feeds(s: State, bi, t, h, c) -> torch.Tensor:
     return f if s.sg is None else f * s.sg[bi, t, h]
 
 
-def k_feeds(s: State, bi, t, g, c) -> torch.Tensor:
+def k_feeds(s: State, bi, t, g, c, lens: torch.Tensor | None = None) -> torch.Tensor:
     """``[F, rep, hd]``: K neurons ``(g, c)`` at keys ``t`` of documents ``bi``, each one's first-order part of the OV
-    neurons of every query head reading ``g``, summed over the later queries ``u`` (module docstring):
+    neurons of every query head reading ``g``, summed over the later queries ``u`` (masked past ``lens`` when provided):
     ``Σ_u σ_ch(u) p_ut λ_c(u) (K_c(t) − K̄_c(u)) (v_t,ch − ō_ch(u))``. For shifted leading channels (``c < s.shift``),
-    the key produced at token ``t`` occupies key slot ``t + 1`` (empty when ``t + 1 == T``)."""
+    the key produced at token ``t`` occupies key slot ``t + 1`` (empty when ``t + 1 == len``)."""
     T = s.K.shape[1]
     hs = g[:, None] * s.rep + torch.arange(s.rep, device=g.device)  # [F, rep]
     b2 = bi[:, None]
     is_prev = (c < s.shift) if s.shift > 0 else torch.zeros_like(c, dtype=torch.bool)
     slot = torch.where(is_prev, t + 1, t)
-    valid = slot < T
+    lim = T if lens is None else lens[bi]
+    valid = slot < lim
     slot_c = slot.clamp_max(T - 1)
     w = s.p[b2, hs, :, slot_c[:, None]] * s.lam[b2, :, hs, c[:, None]] * (
         s.K_raw[bi, t, g, c][:, None] - s.Kbar[bi, :, g, c])[:, None]
+    if lens is not None:
+        w = w * (torch.arange(T, device=g.device)[None, None, :] < lens[bi][:, None, None])
     if not valid.all():
         w = w * valid[:, None, None]
     gate = 1.0 if s.sg is None else s.sg[b2, :, hs]  # [F, rep, T, hd]

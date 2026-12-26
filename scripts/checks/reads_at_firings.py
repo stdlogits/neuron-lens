@@ -91,7 +91,7 @@ from neuron_lens.catalog import (
 )
 from neuron_lens.heads import norm_derivative
 from neuron_lens.heads import weights as head_weights
-from neuron_lens.mlp_neurons import orthogonal_write, poles
+from neuron_lens.mlp_neurons import orthogonal_write, poles, softcap
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.readout import rms_norm_columns, transport
 from neuron_lens.stats import bh, null_p
@@ -108,6 +108,7 @@ FDR = 0.05
 NULL_Q = 0.99
 CHUNK = 2048
 BANDS = tuple(arch.bands(MODEL))
+CAP = softcap(MODEL)
 SIGNS, CENTRE = arch.signs(MODEL), arch.centred(MODEL)  # the poles; a LayerNorm's centring  # Qwen3-8B's five, else quarters
 TESTS = ("read_R", "read_S", "write_R", "write_S", "write_orth_R", "write_orth_S")
 OV_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S", "value_R_looked", "value_S_looked",
@@ -118,19 +119,28 @@ PATTERN = {"prev": 0.5, "self": 0.5, "induction": 0.3, "duplicate": 0.3}
 
 
 def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor,
-           perm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+           perm: torch.Tensor, cap: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Each row's mean z over its usable tokens, where a token's score under a row is
-    ``table[token] · vecs[row]``, z-scored per token across the rows; and the same for the rows in
-    ``perm`` order, scored on each row's own tokens (the mismatched pairs)."""
+    ``table[token] · vecs[row]`` (passed through ``cap · tanh(x / cap)`` when ``cap`` is given, as Gemma 4's
+    logits), z-scored per token across the rows; and the same for the rows in ``perm`` order, scored on each
+    row's own tokens (the mismatched pairs)."""
     # a zero row reads nothing (a DeltaNet channel's taps summing to zero; a dead neuron, 41% of Qwen3.5-35B-A3B's
     # layer-0 expert neurons, whose weights under 1e-30 underflow its norm), and normalising one gives NaN, which would poison every token's moments
     dev = vecs.device
     live = torch.isfinite(vecs).all(1) & (vecs.float().norm(dim=1) > 0)
     vecs = torch.where(live[:, None], vecs, 0)
     n = int(live.sum())
+    if n == 0:
+        nan = torch.full((len(vecs),), torch.nan)
+        return nan, nan.clone()
     s1, s2 = torch.zeros(len(table), device=dev), torch.zeros(len(table), device=dev)
     for s in range(0, len(vecs), CHUNK):
         sc = (vecs[s:s + CHUNK] @ table.T).float()
+        if cap is not None:
+            sc = torch.tanh(sc / cap) * cap
+        ls = live[s:s + CHUNK]
+        if not ls.all():
+            sc = sc[ls]
         s1 += sc.sum(0)
         s2 += sc.pow(2).sum(0)
     mean = s1 / n
@@ -142,10 +152,12 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
         for s in range(0, len(v), CHUNK):
             tt = t[s:s + CHUNK].to(dev)
             g = torch.einsum("ckd,cd->ck", table[tt], v[s:s + CHUNK]).float()
+            if cap is not None:
+                g = torch.tanh(g / cap) * cap
             z[s:s + CHUNK] = ((g - mean[tt]) / std[tt]).cpu()
         stat = (z * ok).sum(1) / ok.sum(1).clamp_min(1)
-        live = v.float().norm(dim=1).cpu() > 0
-        out.append(torch.where((ok.sum(1) >= MIN_FIRINGS) & live, stat, torch.nan))
+        live_v = v.float().norm(dim=1).cpu() > 0
+        out.append(torch.where((ok.sum(1) >= MIN_FIRINGS) & live_v, stat, torch.nan))
     return out[0], out[1]
 
 
@@ -274,21 +286,21 @@ def mlp(dev) -> tuple[list[str], dict]:
         K = K_out[layer].to(dev)
         PK = metric.polar(K) @ K  # as 08_reads.py: writes against the footprints' rotation
         sw = wd.T @ PK
-        sw = sw / sw.norm(dim=1, keepdim=True)
+        sw = sw / sw.norm(dim=1, keepdim=True).clamp_min(1e-30)
         orth = orthogonal_write(wd, p["a"], p["b"], p["s2"])
         ro = rms_norm_columns(transport(orth, J_out[layer] if layer < len(J_out) else None), gamma, centre=CENTRE).T
         so = orth.T @ PK
-        so = so / so.norm(dim=1, keepdim=True)
+        so = so / so.norm(dim=1, keepdim=True).clamp_min(1e-30)
         c = p["cov"]
         rr = rms_norm_columns(transport(p["vec"].T, J_mid[layer]), gamma, centre=CENTRE).T
         cs = c @ K_mid[layer].to(dev)
         del p, K, PK
         poled = lambda x: half(torch.cat([sg * x for sg in SIGNS]))  # a write's poles
-        stats = {"write_R": mean_z(poled(r), unembed, k_nxt, ok_nxt, perm),
+        stats = {"write_R": mean_z(poled(r), unembed, k_nxt, ok_nxt, perm, cap=CAP),
                  "write_S": mean_z(poled(sw), emb, k_cur, ok_cur, perm),
-                 "read_R": mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm),
-                 "read_S": mean_z(half(cs / cs.norm(dim=1, keepdim=True)), emb, k_cur, ok_cur, perm),
-                 "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm),
+                 "read_R": mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm, cap=CAP),
+                 "read_S": mean_z(half(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)), emb, k_cur, ok_cur, perm),
+                 "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm, cap=CAP),
                  "write_orth_S": mean_z(poled(so), emb, k_cur, ok_cur, perm)}
         row = detectors(layer, fr)
         score(stats, row, silent, unit_q)
@@ -329,7 +341,7 @@ def ov(dev) -> tuple[list[str], dict]:
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         sv = unit(u["value"] @ K_in) if K_in is not None else unit(u["value"])
         stats = {"value_S": mean_z(signed(sv, val_sign), emb, k_sum, k_sum >= 0, perm),
-                 "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm),
+                 "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm, cap=CAP),
                  "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
         if u["gate"] is not None:
             sg = unit(u["gate"] @ K_in) if K_in is not None else unit(u["gate"])
@@ -342,16 +354,16 @@ def ov(dev) -> tuple[list[str], dict]:
             k_look = torch.where(t >= 0, kidx[t.clamp_min(0)], -1)
             ok_look = fr["fired"] & (k_look >= 0)
             stats |= {"value_S_looked": mean_z(signed(sv, val_sign), emb, k_look, ok_look, perm),
-                      "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm)}
+                      "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm, cap=CAP)}
         if layer:  # the read rows as vectors in the metric through the R-lens from the attention's input
             J, G = J_out[layer - 1].to(dev), metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2)
             rv = rms_norm_columns(transport(metric.to_vector(u["value"], G).T, J), gamma, centre=CENTRE).T
-            stats["value_R"] = mean_z(signed(rv, val_sign), unembed, k_sum, k_sum >= 0, perm)
+            stats["value_R"] = mean_z(signed(rv, val_sign), unembed, k_sum, k_sum >= 0, perm, cap=CAP)
             if u["gate"] is not None:
                 rg = rms_norm_columns(transport(metric.to_vector(u["gate"], G).T, J), gamma, centre=CENTRE).T
-                stats["gate_R"] = mean_z(signed(rg, gate_sign), unembed, k_drv, k_drv >= 0, perm)
+                stats["gate_R"] = mean_z(signed(rg, gate_sign), unembed, k_drv, k_drv >= 0, perm, cap=CAP)
             if looked:
-                stats["value_R_looked"] = mean_z(signed(rv, val_sign), unembed, k_look, ok_look, perm)
+                stats["value_R_looked"] = mean_z(signed(rv, val_sign), unembed, k_look, ok_look, perm, cap=CAP)
         del u, wd, r, K, sw, sv
         row = detectors(layer, fr)
         score(stats, row, fr["silent"], unit_q, ov_neurons.grid_rows(MODEL, layer), 2 * W)
