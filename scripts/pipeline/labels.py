@@ -96,6 +96,7 @@ import argparse
 import collections
 import itertools
 import json
+import math
 import os
 import random
 import re
@@ -313,7 +314,7 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
     f = t.num_rows // P  # rows: the + poles of MLP neurons 0..f-1, then the − poles (if P == 2)
     hub = hubs(t, reads)
     rows = t.select(["act_top", "contexts"] + [b + "_ids" for b in reads]).to_pylist()
-    lobe = t.column("neg_lobe").to_pylist() if "neg_lobe" in t.column_names else [0.0] * t.num_rows
+    lobe = t.column("neg_lobe").to_pylist()
     quiet = silent_floor(t.column("act_top").to_pylist(), layer)
     with open(OUT["mlp"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
@@ -377,7 +378,7 @@ def cards_ov_layer(layer: int) -> int:
             through_map[(rec["dst_unit"], rec["dst_pole"])].append((rnk, rec["src_unit"], rec["src_pole"], rec["value"]))
         for k_m in through_map:
             through_map[k_m].sort()
-    extra = [c for c in ("live", "neg_lobe", "v_lag", "v_pos_share") if c in t.column_names]
+    extra = ["live", "neg_lobe", "v_lag"] + (["v_pos_share"] if "v_pos_share" in t.column_names else [])
     rows = t.select(["act_top", ctx] + [b + "_ids" for b in used] + extra).to_pylist()
     kind = kinds()[layer]
     quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="ov")
@@ -389,15 +390,16 @@ def cards_ov_layer(layer: int) -> int:
     with open(OUT["ov"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0, r1 = rows[n], rows[f + n]
-            if r0.get("live") is False:
+            if not r0["live"]:
                 continue
             toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
             stems = lambda r, b: {stem(x) for x in toks(r, b)} - {""}
             shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
                 else ("(empty: the channel's value row is zero)" if b.startswith("value_") else "(empty)")
-            v_lag = r0.get("v_lag", -1)
+            v_lag = r0["v_lag"]
             lag_note = "" if v_lag is None or v_lag < 0 else " (at its own token)" if v_lag == 0 else f" (mostly from the token {v_lag} back)"
-            nl0, nl1 = (r0.get("neg_lobe") or 0.0), (r1.get("neg_lobe") or 0.0)
+            nl0 = 0.0 if (r0["neg_lobe"] is None or math.isnan(r0["neg_lobe"])) else r0["neg_lobe"]
+            nl1 = 0.0 if (r1["neg_lobe"] is None or math.isnan(r1["neg_lobe"])) else r1["neg_lobe"]
             same_gate = has_gate and (nl0 > 0.5) == (nl1 > 0.5)
             lines = [f"## layer {layer}, OV neuron {n}{kind}{lag_note}"]
             if same_gate:
@@ -405,13 +407,14 @@ def cards_ov_layer(layer: int) -> int:
                 lines.append(f"{READ[gate]}{nl_tag}: " + shown(r0, gate))
             for pole, r, partner in ((1, r0, r1), (-1, r1, r0)):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
-                nl = r.get("neg_lobe") or 0.0
+                nl = r["neg_lobe"]
+                nl = 0.0 if (nl is None or math.isnan(nl)) else nl
                 shadow = has_gate and nl > 0.5 and partner["act_top"] >= quiet and r["act_top"] < SHADOW * partner["act_top"]
                 if has_gate and not same_gate and not shadow:
                     nl_tag = " (SiLU negative lobe)" if nl > 0.5 else ""
                     lines.append(f"{READ[gate]}{nl_tag}: " + shown(r, gate))
                 vp = r.get("v_pos_share")
-                v_neg = vp is not None and vp == vp and vp < 0.5
+                v_neg = vp is not None and not math.isnan(vp) and vp < 0.5
                 for b in ([out] if shadow else [*values, out]):
                     tag = " (value on SiLU negative lobe)" if (v_neg and b in values) else ""
                     lines.append(f"{READ[b]}{tag}: " + shown(r, b))
@@ -438,12 +441,11 @@ def cards_qk_layer(layer: int) -> int:
         return cache[i]
 
     reads = arch.qk_reads(PLAN["plan"], layer)
-    side_reads = {s: [b.removeprefix(f"{s}_") for b in reads[s]] for s in "kq"}
     ts = {s: load_layer(layer, site="qk", side=s) for s in "kq"}
     f = ts["k"].num_rows // 2
-    hub = {s: hubs(ts[s], [*side_reads[s], "card_write_R"]) for s in "kq"}
+    hub = {s: hubs(ts[s], [*reads[s], "card_write_R"]) for s in "kq"}
     ctx = {"k": "contexts", "q": "src_contexts" if "src_contexts" in ts["q"].column_names else "contexts"}
-    rows = {s: ts[s].select(["act_top", "lag", ctx[s]] + [b + "_ids" for b in [*side_reads[s], "card_write_R"]]).to_pylist()
+    rows = {s: ts[s].select(["act_top", "lag", ctx[s]] + [b + "_ids" for b in [*reads[s], "card_write_R"]]).to_pylist()
             for s in "kq"}
     quiet = {s: silent_floor(ts[s].column("act_top").to_pylist(), layer, site="qk") for s in "kq"}
     what = {"k": "key, where the slot is written", "q": "query, where the slot is read"}
@@ -459,7 +461,7 @@ def cards_qk_layer(layer: int) -> int:
                     r = rows[s][idx]
                     lag = r["lag"]
                     lines.append(f"{what[s]} ({'at its own token' if lag == 0 else f'mostly from the token {lag} back'}):")
-                    lines += [f"{READ[f'{s}_{b}']}: " + shown(s, r, b) for b in [*side_reads[s], "card_write_R"]]
+                    lines += [f"{READ[f'{s}_{b}']}: " + shown(s, r, b) for b in [*reads[s], "card_write_R"]]
                     lines += context_lines(r[ctx[s]], r["act_top"] < quiet[s])
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
@@ -854,8 +856,7 @@ def shards(args) -> None:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 o = json.loads(line)
-                u_id = o.get("unit", o.get("neuron", o.get("head", o.get("expert"))))
-                got[(o["layer"], u_id, o["pole"]) if side in SITE else (o["layer"], u_id)] = o
+                got[(o["layer"], o["unit"], o["pole"]) if side in SITE else (o["layer"], o["unit"])] = o
 
     def blank(key) -> dict:
         names = ("layer", "unit", "pole") if side in SITE else KEYS[side]
@@ -887,7 +888,7 @@ def shards(args) -> None:
             if side == "ov" and len(here) < len(signs) * f:
                 # Dead synthetic OV channels (live == False) were skipped at card time: fill with blank rows.
                 rpath = neuron_table("reads", layer, site="ov")
-                if rpath.exists() and "live" in pq.read_schema(rpath).names:
+                if rpath.exists():
                     live = pq.read_table(rpath, columns=["live"]).column(0).to_pylist()
                     for n in range(f):
                         if not live[n]:

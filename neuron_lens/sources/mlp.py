@@ -439,12 +439,10 @@ class Sources:
     def load(self, state: dict) -> None:
         self.dense = {}
         for l, d in state["dense"].items():
-            err = d["err"]
-            err = torch.tensor(max(err) if err else 0.0, device=self.dev) if isinstance(err, list) else err.to(self.dev)
             self.dense[l] = {
                 "heads": d["heads"].to(self.heads_dev),
                 "emb": d["emb"].to(self.dev), "mlp": d["mlp"].to(self.dev),
-                "const": d["const"].to(self.dev), "n": d["n"].to(self.dev), "err": err,
+                "const": d["const"].to(self.dev), "n": d["n"].to(self.dev), "err": d["err"].to(self.dev),
             }
         self.held = state["held"]
 

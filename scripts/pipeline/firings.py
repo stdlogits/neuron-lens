@@ -1,13 +1,14 @@
-"""What each neuron pole's top firings hold, and what drives them (pipeline stage 17; findings §12, §6): MLP neurons',
-heads', experts', OV neurons' and QK neurons', by ``--parts``.
+"""What each unit's top firings hold, and what drives them (pipeline stage 17; findings §12, §6): MLP neurons',
+heads', experts', OV neurons', QK neurons', and K/Q neurons', by ``--parts``.
 
 One forward pass over the activation documents (fp32, with TF32 matrix products on CUDA: 3.6 times the speed of
-fp32 products, and top-64 lists 99.9% the same), after ``06_activations.py`` has found the firings, fills two
-tables, a row per pole.
+fp32 products, and top-64 lists 99.9% the same), after ``activations.py`` has found the firings, fills each site's
+``firings`` table (lens reads at top firings, aggregate source shares, and looked-at/matched metadata) plus unified
+context-edge shards under ``graph/context_<site>_L<layer>.parquet`` (``neuron_lens.data.graph``).
 
-``mlp_neurons/firings/L<layer>.parquet``. Each read in ``reads`` comes from weights alone. These come from
-activations: per pole, the mean over its top firings (``acts``' ``top_doc``, ``top_pos``, where ``top_val > 0``) of
-the residual at those positions, read through the lenses:
+``mlp_neurons/firings/L<layer>.parquet`` + ``graph/context_mlp_L<layer>.parquet`` (``--parts mlp``). Each read in
+``reads`` comes from weights alone. These come from activations: per pole, the mean over its top firings (``acts``'
+``top_doc``, ``top_pos``, where ``top_val > 0``) of the residual at those positions, read through the lenses:
 
 - ``before_R``, ``before_S``: the residual entering the layer's MLP, through ``mid``: what the pole's
   input holds where it fires;
@@ -15,7 +16,7 @@ the residual at those positions, read through the lenses:
   pole fires, the pole and the MLP neurons that fire with it;
 - ``pred``: the model's own mean logit there, its prediction of what comes next.
 
-The ``_S`` reads set a vector against the S-lens's footprints, through the lens's polar factor, as ``08_reads.py``'s
+The ``_S`` reads set a vector against the S-lens's footprints, through the lens's polar factor, as ``reads.py``'s
 ``write_S`` does (``neuron_lens.metric.polar``, findings §29).
 
 Each list as in ``reads`` (``_ids``, ``_val``, ``_str``, the top ``TOP``), with a ``_z`` variant: each token's
@@ -24,134 +25,80 @@ a pole without any has ``−1``, NaN and empty previews.
 
 ``parallel``, ``orthogonal``: the pole's own write against what it reads, mean over its firings. ``parallel`` is how much
 its write amplifies (positive) or suppresses (negative) the part of the residual it reads, as a multiple of that part;
-``orthogonal`` is how much it adds off that direction, on the same scale (``neuron_lens.firings``).
+``orthogonal`` is how much it adds off that direction, on the same scale (``neuron_lens.data.firings``).
 ``pred`` is the mean logit, with the size it has (Gemma 4: the softcap on the mean, not on each firing's logits);
 the other reads are directions (scale-free, as every lens read).
 
-**On the cards.** These average over every top firing, so they must stay off the label evidence cards,
+**On the cards.** The firing lens reads average over every top firing, so they must stay off the label evidence cards,
 which hold firings past ``N_CONTEXTS`` out for scoring (AGENTS.md).
 
-``mlp_neurons/sources/L<layer>.parquet``, from L1, at each pole's first ``N_CONTEXTS`` top firings (the firings the
-cards show, so these can sit on them):
+At each pole's first ``N_CONTEXTS`` top firings (the firings the cards show), ``neuron_lens.sources.Sources`` folds
+aggregate source shares into ``mlp_neurons/firings/L<layer>.parquet`` (``n_contexts``, ``emb_share``, ``head_share``,
+``mlp_share``, ``const_share``) and writes the per-source edges into ``graph/context_mlp_L<layer>.parquet``:
 
-- **driven by** (``driven_*``): the exact split of each firing's activation over the embedding, the heads
-  and earlier MLP neurons (``neuron_lens.sources``), each upstream MLP neuron in the pole its activation's sign gives.
-  ``driven_mlp_layer``, ``driven_mlp_neuron``, ``driven_mlp_pole``, ``driven_mlp_share``: the ``TOP`` largest |mean
-  share over the firings|; ``driven_head_layer``, ``driven_head``, ``driven_head_share``: the same of the heads;
-  ``emb_share``, ``head_share``, ``mlp_share``: each kind of source's mean share (they sum to 1);
-- **fires with** (``with_mlp_*``): the earlier MLP poles active at ``act_top / 4`` or more at the pole's firings,
-  by ``with_mlp_lift``, the share of the firings where they are active over their overall ``rate``; ``with_mlp_co``, that
-  share.
+- **driven by** (``mechanism="context_driven"``): the exact split of each firing's activation over earlier MLP poles,
+  heads (and OV poles where the model has them), ranked by ``|mean share over the firings|``;
+- **fires with** (``mechanism="context_with"``): earlier MLP poles active at ``act_top / 4`` or more at the pole's
+  firings, ranked by lift (share of firings where active over overall ``rate``, with co-firing share in ``aux``).
 
-``n_contexts``: the firings used. Each list is built from ``RANK`` candidates a firing (``RANK_WITH`` for
-fires-with), a source outside them counting 0 at that firing; ``with_mlp_*`` needs a source active at two of the pole's
-firings (one, if the pole has only one), and its ``rate`` is at least one position in the corpus. Per layer in
-``data/summary/sources_<model>.json``: each kind's share and the decomposition's largest error.
-``checks/relations.py`` compares the three relations (driven by, wired to, fires with).
+Each list is built from ``RANK`` candidates a firing (``RANK_WITH`` for fires-with), a source outside them counting 0 at
+that firing; ``context_with`` needs a source active at two of the pole's firings (one, if the pole has only one), and
+its ``rate`` is at least one position in the corpus. Per layer in ``data/summary/sources_<model>.json``: each kind's
+share and the decomposition's largest error. ``checks/relations.py`` compares the three relations (driven by, wired to,
+fires with).
 
-``heads/sources.parquet``, a row per head, at each head's first ``N_CONTEXTS`` top firings (``--parts heads``, the documents
-holding one, each alone): what drives it through each input (``neuron_lens.sources``), per channel ``c`` of ``v`` (value, what it
-copies), ``q`` and ``k`` (query and key, why it looks there): ``<c>_emb_share``, ``<c>_head_share``, ``<c>_mlp_share``,
-which sum to 1; the lists ``<c>_driven_head_layer``, ``<c>_driven_head``, ``<c>_driven_head_share`` and
-``<c>_driven_mlp_layer``, ``<c>_driven_mlp_neuron``, ``<c>_driven_mlp_pole``, ``<c>_driven_mlp_share``; ``with_mlp_*``,
-the MLP poles firing at the query's position, as above.
-Per layer in ``data/summary/head_sources_<model>.json``.
+``heads/firings.parquet`` + ``graph/context_heads_L<layer>.parquet`` (``--parts heads``), a row per head: firing lens
+reads (``before_*``, ``src_*``, ``attn_*``, ``pred``, ``n_firings``) folded with aggregate source shares per channel
+``c`` of ``v`` (value, what it copies), ``q`` and ``k`` (query and key, why it looks there): ``<c>_emb_share``,
+``<c>_head_share``, ``<c>_mlp_share``, ``<c>_const_share``, and ``n_contexts`` at each head's first ``N_CONTEXTS`` top
+firings, with per-source ``context_driven`` and ``context_with`` edges in ``graph/context_heads_L<layer>.parquet``. Per
+layer in ``data/summary/head_sources_<model>.json``.
 
-``ov_neurons/firings/L<layer>.parquet`` (``--parts ov``), a row per OV neuron pole
-(``neuron_lens.ov_neurons``), from the same means at its top firings (``ov_neurons/acts``): ``before_*``, the residual
-entering the layer's mixer at the firing (what its gate reads; through the previous layer's ``out``, from L1),
-``attn_*``, the layer's whole attention output there (through the lens at the point the heads write, as ``heads/firings``'
-``attn_*``), ``pred``; ``n_firings``. An OV neuron reads its value at every position its head attends to, so the
-means read no source position (a head's ``src_*``); each firing's looked-at position is in the sources table.
+``ov_neurons/firings/L<layer>.parquet`` + ``graph/context_ov_L<layer>.parquet`` (and ``context_ov_through_L<layer>.parquet``)
+(``--parts ov``), a row per OV neuron pole (``neuron_lens.units.ov``): firing lens reads (``before_*``, ``attn_*``,
+``pred``, ``n_firings``), aggregate source shares for ``v`` (value) and ``g`` (gate), ``v_pos_share``, and looked-at
+metadata at every top firing (``src_pos``, ``src_share``, ``src_tokens``, ``src_contexts`` — the position whose residual
+gives the largest share of the channel's mixed value past position 0, marked in ``⟪ ⟫``). Per-source ``context_driven``,
+``context_with``, and read-through ``context_through`` edges (through DeltaNet QK neurons or softmax K/Q neurons;
+``driven_q_mean_share`` stays on the unit table) live in ``graph/``. Per layer in ``data/summary/ov_sources_<model>.json``.
+``--parts ov_through`` computes only the read-through edges (``graph/context_ov_through_L<layer>.parquet``) and
+``driven_q_mean_share`` in ``ov_neurons/firings/L<layer>.parquet``.
 
-``ov_neurons/sources/L<layer>.parquet`` (``--parts ov``), at each OV neuron pole's first ``N_CONTEXTS`` top
-firings, what drives it through each input (``neuron_lens.sources.OVSources``), per channel ``c`` of ``v`` (its value,
-along its own channel of what the head mixes) and ``g`` (its gate's pre-activation at the firing): the shares and lists
-the heads' table has, and ``with_mlp_*``, the MLP poles firing at the firing's position. The gate's shares weigh each
-firing by its pre-activation's size (its parts summed over the firings, over the sizes summed): a gated attention's OV
-neuron fires with its gate near ``σ(0)`` at some percent of its top firings, where shares of the gate itself are ratios
-of near-zero numbers. And at
-every top firing, what it looked at: the position whose residual gives the largest share of the channel's mixed value,
-past the first (``src_pos``, ``[TOP]`` as the acts table's ``top_doc``, −1 where none), that share (``src_share``), the
-most common tokens there (``src_tokens``) and the first ``N_CONTEXTS`` contexts with the looked-at token in ``⟪ ⟫``
-(``src_contexts``, the acts table's ``contexts`` marked as a head's are). Per layer in
-``data/summary/ov_sources_<model>.json``, the gate's error in its pre-activation's units, and ``looked``: the share of
-top firings looking at their own position (``own``) or 1-3 back (``near``), and the looked-at share's mean.
-
-``experts/firings.parquet`` and ``experts/sources.parquet`` (``--parts experts``, a sparse model's), a row per expert,
-as the heads' are, in one pass over the documents holding an expert's top firing (``06_activations.py``'s, by the norm of
-its output). The firings' means over its top firings (``neuron_lens.firings.ExpertAccumulator``): ``before_*``, the
-residual entering the MLP (what its router and its MLP neurons read; through ``mid``), ``mlp_*``, the layer's whole MLP output
-there, and ``out_*``, the expert's own output (what it writes when it fires; both through ``out``), ``pred``;
-``n_firings``. The sources at its first ``N_CONTEXTS`` firings (``neuron_lens.sources.ExpertSources``), per channel ``c``
-of ``o`` (its output, along itself) and ``r`` (its router logit's margin over the layer's experts' mean): the shares and
-lists the heads' table has, and ``with_mlp_*``, the MLP poles firing at the firing's position. Per layer in
+``experts/firings.parquet`` + ``graph/context_experts_L<layer>.parquet`` (``--parts experts``, a sparse model's), a row
+per expert, in one pass over the documents holding an expert's top firing: firing lens reads (``before_*``, ``mlp_*``,
+``write_*``, ``pred``, ``n_firings``) folded with aggregate source shares for ``o`` (output) and ``r`` (router margin),
+with ``context_driven`` and ``context_with`` edges in ``graph/context_experts_L<layer>.parquet``. Per layer in
 ``data/summary/expert_sources_<model>.json``.
 
-``qk_neurons/sources/L<layer>.parquet`` (``--parts qk``), a row per QK neuron pole (``neuron_lens.qk_neurons``),
-each column twice, ``k_*`` and ``q_*``, at each side's first ``N_CONTEXTS`` top firings (``qk_neurons/acts``): what drives
-it through its own input (``neuron_lens.sources.QKSources``: its channel of the convolution, through the window's
-positions), the shares and lists an OV neuron's channels have, and ``with_mlp_*``. At every top firing of the query
-side, what it read: the writer with the largest exact share (``q_src_pos``, ``q_src_share``, ``q_src_tokens``,
-``q_src_contexts``, as an OV neuron's looked-at position), and over its first ``N_CONTEXTS`` the OV neurons
-the read goes to (``q_feeds_ov_layer``, ``q_feeds_ov_neuron``, ``q_feeds_ov_pole``, ``q_feeds_ov_share``: each one's
-share of the part's squared norm, in the pole the part pushes it toward). Each side's write over those firings (``k_write_*``,
-``q_write_*``, as the firings table's ``write_*``), which a card may show. Per layer in ``data/summary/qk_sources_<model>.json``,
-with ``looked``: the share of reads whose top writer is the read's own position or 1-3 back, and the top writer's mean
-share.
+``qk_neurons/firings/L<layer>.parquet`` + ``graph/context_qk_L<layer>.parquet`` (``--parts qk``), long format (``4W``
+rows via ``qk_sided_keys``: ``side="k"`` ``+``/``−``, then ``side="q"`` ``+``/``−``): firing lens reads (``before_*``,
+``src_*``, ``attn_*``, ``write_*``, ``pred``, ``card_write_R_*``, ``n_firings``) folded with aggregate source shares
+(``n_contexts``, ``emb_share``, ``mlp_share``, ``heads_share``, ``const_share``) and query top-writer metadata
+(``src_pos``, ``src_share``, ``src_tokens``, ``src_contexts``). Per-source ``context_driven``, ``context_with``, and
+``context_feed`` (to OV neurons) edges live in ``graph/context_qk_L<layer>.parquet``. Per layer in
+``data/summary/qk_sources_<model>.json``.
 
-``qk_neurons/firings/L<layer>.parquet`` (``--parts qk``), per side, the means at its top firings: ``before_*``,
-``attn_*`` and ``pred`` as an OV neuron's, and ``write_*``, what the side writes through the output projection,
-exactly (a read's part; a key's term in every later read of its slot in the document), through the lens at the point the
-heads write;
-``q_src_*``, the residual entering the layer at each read's top writer (through the previous layer's ``out``), what
-the slot was written from. ``k_n_firings``, ``q_n_firings``.
-
-``k_neurons/firings/L<layer>.parquet`` and ``q_neurons/firings/L<layer>.parquet`` (``--parts kq``: a softmax
-attention's K and Q neurons, ``neuron_lens.kq_neurons``), the means at each pole's top firings: ``before_*``, the
-residual entering the layer's mixer there (what the key or query reads; through the previous layer's ``out``, from L1),
-and ``pred``; ``n_firings``. ``k_neurons/sources`` and ``q_neurons/sources``: at every top firing, the other side of its
-strongest pairing in the attention there, by its work (``kq_neurons``: a Q neuron's ``p_ts Q_i(t) (κ_i(s) − κ̄_i(t))``,
-a K neuron's ``p_ts λ_j(t) (K_j(s) − K̄_j(t))``, a term per key): a Q neuron's matched key, the earlier position past
-the first with the largest term, and a K neuron's matching query, the query head (``match_head``) and later position
-where its key's term is largest (``match_pos``, ``[TOP]`` as the acts table's ``top_doc``, −1 where none); that term's
-share of the positive terms in the query's work (``match_share``); the unit on the other side carrying most of the
-term through ``M`` (``match_partner``, a K neuron of the key-value head or a Q neuron of the matching query head, and
-its share of the term, ``match_partner_share``); the most common tokens there (``match_tokens``) and the first
-``N_CONTEXTS`` contexts with the matched token in ``⟪ ⟫`` (``match_contexts``, after the firing for a K neuron). A match is never the firing's
-own position: a token's query commonly finds its own key (like matches like), and the match would mostly name the
-firing again. The own position's term is ``self_share`` instead, its share of the positive terms in the work of the
-query at the firing (the pole's mean over its top firings). Per layer in ``data/summary/kq_sources_<model>.json``: the
-share of matches 1-3 away, the mean share and the mean ``self_share``. At each pole's first ``N_CONTEXTS`` top firings
-the same tables add what drives it (``neuron_lens.sources.KQSources``: its row of the residual at its own position, the
-norms' scales held, its parts signed by its sign there and weighed by its size), as an OV neuron's gate (``emb_share``,
-``mlp_share``, ``heads_share``, ``const_share``, ``driven_head_*``, ``driven_mlp_*``, ``driven_ov_*``, ``with_mlp_*``,
-``n_contexts``), and the OV neurons it moves (``feeds_ov_*``: its first-order parts of them, ``kq_neurons.q_feeds`` and
-``k_feeds``, each OV neuron's share of their squared norm in the pole it is pushed toward).
-
-In a model with OV neurons, every ``driven`` list of heads (the MLP neurons', heads' and OV neurons' sources)
-has an OV neuron twin, ``driven_ov_layer``, ``driven_ov_neuron``, ``driven_ov_pole``, ``driven_ov_share``
-(per channel in the head tables): the same parts kept by OV neuron, each in the pole its activation's sign gives.
-A DeltaNet layer's OV neurons' sources add ``driven_qk_layer``, ``driven_qk_neuron``, ``driven_qk_pole``,
-``driven_qk_share``: each firing split exactly over the QK neurons it read through (``OVSources``); a softmax layer's,
-in a model with K and Q neurons, ``driven_k_*`` and ``driven_q_*``, each firing's first-order parts by them, and
-``driven_q_mean_share``, the mean query's, which no Q neuron carries. ``--parts ov_through`` computes those columns
-alone into the sources tables already here, the rest of each table as it is (a released catalog gaining QK neurons,
-``catalog_queue.sh``'s ``APPEND=qk``, or K and Q neurons).
+``k_neurons/firings/L<layer>.parquet``, ``q_neurons/firings/L<layer>.parquet``, and ``graph/context_kq_L<layer>.parquet``
+(``--parts kq``: a softmax attention's K and Q neurons, ``neuron_lens.units.kq``): firing lens reads (``before_*``,
+``write_*``, ``pred``, ``n_firings``) folded with aggregate source shares (``n_contexts``, ``emb_share``, ``mlp_share``,
+``heads_share``, ``const_share``) and per-firing attention match metadata (``match_pos``, ``match_head`` for K,
+``match_share``, ``self_share``, ``match_tokens``, ``match_contexts``). Per-source ``context_driven``, ``context_with``,
+``context_feed`` (to OV neurons), and ``context_match`` (K↔Q partner matches) edges live in
+``graph/context_kq_L<layer>.parquet``. Per layer in ``data/summary/kq_sources_<model>.json``.
 
 The MLP neurons' pass saves every ``--save-minutes`` and resumes there; the checkpoints go with the tables.
 
-A sparse MLP's neurons (``neuron_lens.experts``): their activations are gathered at the positions some firing sits at,
-their writes read a layer at a time from the experts' own weights (``sources.Stream``), and a firing's map carries its
-routing weight (``firings``); a routed pole's shares don't (it multiplies the activation and each source's part alike).
-The state grows with the MLP neurons: per layer, ``P·f · d · 4`` bytes a site for the firings' sums (2.2 GB for each of
-Qwen3.5-35B-A3B's three sites a layer, 260 GB for its 40 layers) and about ``P·f · N_CONTEXTS · RANK · 8`` for the sources'
-candidates (2.7 GB a layer), on the CPU: run such a model a few layers at a time (``--layers``). On CUDA, when the fp32
-weights exceed 55% of VRAM (or with ``--cast`` / ``--offload N``), decoder layers stay in their checkpoint half dtype
-(or pinned host memory) and upcast one layer at a time to fp32 (``sources.load_fp32_stack``), fitting 27B–35B models on
-an 80 GB GPU with bit-identical weights.
+A sparse MLP's neurons (``neuron_lens.models.experts``): their activations are gathered at the positions some firing
+sits at, their writes read a layer at a time from the experts' own weights (``sources.Stream``), and a firing's map
+carries its routing weight (``firings``); a routed pole's shares don't (it multiplies the activation and each source's
+part alike). The state grows with the MLP neurons: per layer, ``P·f · d · 4`` bytes a site for the firings' sums (2.2 GB
+for each of Qwen3.5-35B-A3B's three sites a layer, 260 GB for its 40 layers) and about ``P·f · N_CONTEXTS · RANK · 8`` for
+the sources' candidates (2.7 GB a layer), on the CPU: run such a model a few layers at a time (``--layers``). On CUDA,
+when the fp32 weights exceed 55% of VRAM (or with ``--cast`` / ``--offload N``), decoder layers stay in their checkpoint
+half dtype (or pinned host memory) and upcast one layer at a time to fp32 (``sources.load_fp32_stack``), fitting 27B–35B
+models on an 80 GB GPU with bit-identical weights.
 
-    python scripts/pipeline/firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts mlp,heads,ov,qk,experts]
+    python scripts/pipeline/firings.py [--detach] [--layers a-b] [--docs N] [--batch-docs 32] [--parts mlp,heads,ov,qk,kq,experts]
 
 ``--docs N`` is a smoke test: only the first N documents, printing what it collected, writing no table.
 """
@@ -380,11 +327,9 @@ def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what:
 
 
 def ov_through(args, layers: list[int], docs: list[torch.Tensor]) -> None:
-    """``ov_neurons/sources``' read-through columns alone, into the tables here: the OV neuron firings that ``--parts
-    ov`` splits into sources, split over the units they read through (``OVSources.read_through``: a DeltaNet layer's QK
-    neurons, ``driven_qk_*``; a softmax layer's K and Q neurons, ``driven_k_*``, ``driven_q_*``,
-    ``driven_q_mean_share``), without the sources or the firings; every other column as it is. Other layers get the
-    columns empty, as ``--parts ov`` leaves them."""
+    """Compute OV read-through edges (``graph/context_ov_through_L<layer>.parquet``) and ``driven_q_mean_share`` in
+    ``ov_neurons/firings/L<layer>.parquet`` alone (``OVSources.read_through``: DeltaNet QK neurons or softmax K/Q
+    neurons), leaving the rest of each firing table unchanged."""
     if not layers:
         return
     dev_util.enable_tf32(args.device)
@@ -830,8 +775,8 @@ class KQMatcher:
 
 
 def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
-    """``k_neurons/`` and ``q_neurons/``' ``firings`` (the residual at each pole's top firings, read) and ``sources``
-    (what drives them, ``feeds_ov_*``, and each firing's match, ``KQMatcher``), in one pass for ``--parts kq``."""
+    """``k_neurons/firings`` and ``q_neurons/firings`` (firing lens reads, aggregate source shares, and attention match
+    metadata via ``KQMatcher``) plus ``graph/context_kq_L<layer>.parquet``, in one pass for ``--parts kq``."""
     if not layers:
         return
     dev_util.enable_tf32(args.device)
@@ -1067,9 +1012,9 @@ def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccu
     return acc
 
 
-def head_firings_table(acc: HeadAccumulator, dev, *, src_cols: dict | None = None, shared=None) -> None:
+def head_firings_table(acc: HeadAccumulator, dev, src_cols: dict, *, shared=None) -> None:
     """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses, folded with
-    ``HeadSources`` scalar columns when provided."""
+    ``HeadSources`` scalar columns."""
     geo = arch.layout(MODEL)
     if shared is not None:
         rd, J_in, K_out, J_w, K_w = shared
@@ -1095,31 +1040,8 @@ def head_firings_table(acc: HeadAccumulator, dev, *, src_cols: dict | None = Non
     merged = {name: hk_tab.column(name) for name in hk_tab.column_names}
     for name in ftab.column_names:
         merged[name] = ftab.column(name)
-    src_names = ["n_contexts"] + [
-        f"{c}_{k}_share" for c in ("v", "q", "k") for k in ("emb", "mlp", "const", "head")
-    ]
-    out_path = head_table("firings")
-    if src_cols is None:
-        n_rows = hk_tab.num_rows
-        existing = None
-        if out_path.exists():
-            prev = pq.read_table(out_path)
-            if prev.num_rows == n_rows and all(k in prev.column_names for k in src_names):
-                existing = prev
-        if existing is not None:
-            src_cols = {k: existing.column(k).combine_chunks() for k in src_names}
-            if not pa.types.is_int16(src_cols["n_contexts"].type):
-                src_cols["n_contexts"] = src_cols["n_contexts"].cast(pa.int16())
-            for k in src_names[1:]:
-                if not pa.types.is_float32(src_cols[k].type):
-                    src_cols[k] = src_cols[k].cast(pa.float32())
-        else:
-            nan_col = pa.array(np.full(n_rows, np.nan, dtype=np.float32), pa.float32())
-            src_cols = {"n_contexts": pa.array(np.zeros(n_rows, dtype=np.int16), pa.int16())} | {
-                k: nan_col for k in src_names[1:]
-            }
     merged |= src_cols
-    write_table(pa.table(merged), out_path)
+    write_table(pa.table(merged), head_table("firings"))
     print(f"{time.strftime('%H:%M:%S')} heads/firings written in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
@@ -1490,7 +1412,7 @@ def main() -> None:
     ap.add_argument("--save-minutes", type=float, default=30,
                     help="0: never, the state kept in memory only (a crash reruns the pass); a save holds the sources' lists in flight, tens of GB at a large model's size, twice that while it replaces the last")
     ap.add_argument("--detach", action="store_true")
-    ap.add_argument("--parts", default="mlp,heads", help="mlp (MLP neurons' firings and sources), heads (heads/firings and heads/sources), head_firings (heads/firings alone), ov (OV neurons' firings and sources), ov_through (their sources' read-through columns alone, into the tables here), qk (QK neurons' firings and sources), kq (K and Q neurons' firings, matches, sources and feeds), experts (a sparse model's experts' firings and sources)")
+    ap.add_argument("--parts", default="mlp,heads", help="mlp (MLP neurons' firings and context graph), heads (heads/firings and context graph), ov (OV neurons' firings and context graph), ov_through (OV read-through context graph edges and driven_q_mean_share), qk (QK neurons' firings and context graph), kq (K and Q neurons' firings, matches and context graph), experts (a sparse model's experts' firings and context graph)")
     ap.add_argument("--offload", type=int, default=None,
                     help="keep the first N decoder layers on the GPU (in half dtype) and stream the rest from pinned host memory")
     ap.add_argument("--cast", action="store_true",
@@ -1536,13 +1458,6 @@ def main() -> None:
         if "kq" in parts:
             kq_firings(args, [l for l in kq_neurons.layers(MODEL) if lo <= l <= hi], docs)
             _PK_CACHE.clear()
-    if "head_firings" in parts and "heads" not in parts:
-        acc = head_firings_collect(args, docs)
-        if args.docs is None:
-            head_firings_table(acc, args.device)
-        else:
-            print(f"head_firings smoke: {sum(int(c.sum()) for c in acc.count.values())} firings across {len(acc.layers)} layers", flush=True)
-        _PK_CACHE.clear()
     if "experts" in parts:
         expert_firings(args, docs)
         _PK_CACHE.clear()

@@ -128,14 +128,12 @@ def deck(args) -> None:
             for ids in t.column(b + "_ids").to_pylist():
                 c.update(set(ids))
             hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= lb.HUB}
-        cols_sel = (["act_top", "contexts"] + (["neg_lobe"] if "neg_lobe" in t.column_names else [])
-                    + [b + "_ids" for b in INS + OUTS])
-        rows = t.select(cols_sel).to_pylist()
+        rows = t.select(["act_top", "contexts", "neg_lobe"] + [b + "_ids" for b in INS + OUTS]).to_pylist()
         quiet = silent_floor(t.column("act_top").to_pylist(), layer, site=args.site)
         ok = []
         for i, r in enumerate(rows):
             other = rows[i + f if i < f else i - f]
-            nl = r.get("neg_lobe")
+            nl = r["neg_lobe"]
             nl = 0.0 if (nl is None or math.isnan(nl)) else nl
             shadow = nl > 0.5 and other["act_top"] >= quiet and r["act_top"] < lb.SHADOW * other["act_top"]
             if r["act_top"] >= quiet and not shadow and r["contexts"]:

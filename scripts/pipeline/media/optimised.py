@@ -38,7 +38,7 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 
 from neuron_lens import device as dev_util
 from neuron_lens.models import arch
-from neuron_lens.data.catalog import MODEL, catalog_dir, write_table
+from neuron_lens.data.catalog import MODEL, catalog_dir, with_hf_image_metadata, write_table
 from neuron_lens.data.media import images, processed, slot_token, sounds
 from neuron_lens.paths import SUMMARY
 from neuron_lens.estimator.transport import decoder_stack
@@ -198,7 +198,7 @@ def main() -> None:
         cols["opt_wave"] = pa.FixedSizeListArray.from_arrays(pa.array(o.half().flatten().numpy()), o.shape[1])
     tab = pa.table(cols)
     if modality == "image":
-        tab = mt.with_hf_image_metadata(tab, ("opt_png",))
+        tab = with_hf_image_metadata(tab, ("opt_png",))
     write_table(tab, Path(args.out) if args.out else catalog_dir() / "mlp_neurons" / f"{modality}_optimised.parquet")
     if args.out is None and args.layers is None:
         summarize(modality)

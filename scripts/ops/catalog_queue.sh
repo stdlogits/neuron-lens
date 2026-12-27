@@ -25,7 +25,7 @@
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on (exiting non-zero
 # if any model failed). Rerun to resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also
 # reruns Gemma 4's media stages (media/activations, media/tables), which need about 220 GB of RAM.
-# UPLOAD=1 sends each model's files to its 3.0 home (publish.py's homes: its family's repos) in the background, serialized
+# UPLOAD=1 sends each model's files to its 4.0 home (publish.py's homes: its family's repos) in the background, serialized
 # per family repo: its lenses after its fit, its bases after fit_bases, each table after its stage (under FRESH=1, skipped in
 # favor of one combined --tables all upload at the end), and at the end its whole catalog. DROP=1 deletes the model's weights,
 # catalog, states, fits, and causal sample here ONLY after all uploads for that model finish.
@@ -108,11 +108,6 @@ if os.environ.get("APPEND"):  # preserve every existing site and table for APPEN
              "qk_neurons/", "k_neurons/", "q_neurons/", "tokens/reads.")
 def want(f):
     rel = f[len(s) + 1:]
-    parts = Path(rel).parts
-    if (len(parts) >= 3 and parts[1] in ("edges", "sources")) or (
-        len(parts) == 2 and parts[1] in ("edges.parquet", "sources.parquet")
-    ):
-        return False
     if rel.startswith("graph/"):  # coalesced graph/L*.parquet only (never stale context_* / weights_* shards)
         st = Path(rel).stem
         return rel.endswith(".parquet") and st.startswith("L") and st[1:].isdigit()

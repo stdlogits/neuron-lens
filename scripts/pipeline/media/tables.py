@@ -60,6 +60,7 @@ from neuron_lens.data.catalog import (
     put,
     round_tf32,
     vocab,
+    with_hf_image_metadata,
     write,
     write_table,
 )
@@ -122,20 +123,6 @@ def link(ref: dict | None) -> str | None:
     return f"https://huggingface.co/datasets/{ref['repo']}"
 
 
-def with_hf_image_metadata(table: pa.Table, image_cols: tuple[str, ...] | list[str]) -> pa.Table:
-    """Attach Hugging Face ``Image()`` feature metadata on ``image_cols`` so HF Hub renders thumbnails."""
-    from neuron_lens.data import catalog
-    fn = getattr(catalog, "with_hf_image_metadata", None)
-    if fn is not None:
-        return fn(table, image_cols)
-    import datasets
-    feats = datasets.Features.from_arrow_schema(table.schema)
-    for col in image_cols:
-        if col in feats:
-            feats[col] = datasets.Image()
-    return table.replace_schema_metadata({**(table.schema.metadata or {}), **(feats.arrow_schema.metadata or {})})
-
-
 def docs_table(ex: dict, modality: str) -> None:
     refs = ex.get("doc_ref") or [None] * len(ex["doc_source"])
     write({"doc": pa.array(range(len(refs)), pa.int32()),
@@ -158,7 +145,7 @@ def summarize(base=None) -> None:
     out = {}
     for m in ("image", "audio"):
         labels = pd.read_parquet(f"{base}/media/{m}_docs.parquet", columns=["labels"])["labels"]
-        per = (labels.str.split(" | ", regex=False) if len(labels) and isinstance(labels.iloc[0], str) else labels).explode().dropna().value_counts()
+        per = labels.explode().dropna().value_counts()
         out[m] = {"documents": len(labels), "labels": len(per), "labels_scored": int((per >= 8).sum()), "bands": {}}
         for lo, hi in arch.bands(MODEL):
             t = pd.concat([pd.read_parquet(f"{base}/mlp_neurons/{m}/L{layer:02d}.parquet", columns=["sig", "stable", "auroc_heldout", *ranks])

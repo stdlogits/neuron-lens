@@ -71,7 +71,7 @@ def load_lens(spec: str, model_id: str) -> dict | None:
     ``data/fits/<stem>.pt`` itself, both halves or with ``#even`` / ``#odd`` one half of its documents, for a
     split-half comparison: its ``out`` target, from each layer's output, or with ``@mid`` from each layer's MLP
     input, keyed by that layer) or ``home[@mid]`` (the R-lens of record
-    in the model's 3.0 home, ``arch.homes``: to the penultimate layer's output) or ``record[@mid][#even|#odd]`` (the
+    in the model's 4.0 home, ``arch.homes``: to the penultimate layer's output) or ``record[@mid][#even|#odd]`` (the
     R-lens of record, ``arch.fits``: the local fit when it is here, else ``home``, which holds no halves). ``logit``,
     ``J``, ``fit:``, ``home`` and ``record`` need no Drowse."""
     if spec == "logit":

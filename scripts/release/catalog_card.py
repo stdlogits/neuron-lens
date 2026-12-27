@@ -1,19 +1,12 @@
 """Hub dataset-card (neuron-lens-<family>) and stub-card rendering."""
-import sys
-
 from scripts.release.facts import *  # noqa: F401,F403
 from scripts.release.lens_card import other_families  # noqa: F401
 
 
 def _qk_poles(m: str, x: dict) -> int | None:
-    """Slot pole count for QK neurons (handles both v4.0 long-format 4f acts rows and legacy 2f rows)."""
+    """Slot pole count for QK neurons (v4.0 long-format 4f acts rows)."""
     rows = config_rows(x, "qk-neurons-acts")
-    if not rows:
-        return None
-    if is_v4(x):
-        return rows // 2
-    expected = 2 * sum(qk_neurons.width(m, l) for l in qk_neurons.layers(m))
-    return rows // 2 if expected and rows == 2 * expected else rows
+    return rows // 2 if rows else None
 
 
 def _config_order() -> list[str]:
@@ -33,84 +26,35 @@ def _config_order() -> list[str]:
     return order
 
 
-def _is_legacy_removed(cfg: str) -> bool:
-    """Legacy v3 per-site edges/sources configs superseded by the unified v4 ``graph`` table."""
-    return cfg.endswith("-edges") or cfg.endswith("-sources")
-
-
-def _model_table_paths(x: dict, *, drop_legacy: bool = False) -> list[tuple[str, str]]:
+def _model_table_paths(x: dict) -> list[tuple[str, str]]:
     """Return deduplicated ``(canonical_config, glob)`` entries for one model release record."""
-    stem = x["dir"]
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
     for c, glob, *_ in x.get("configs", []):
-        cfg = table_config_name(c, stem)
-        if drop_legacy and _is_legacy_removed(cfg):
-            continue
+        cfg = table_config_name(c)
         if cfg not in seen:
             seen.add(cfg)
             out.append((cfg, glob))
-    if "docs" not in seen and x.get("docs"):
-        seen.add("docs")
-        out.append(("docs", f"{stem}/docs.parquet"))
-    for mod in MEDIA:
-        m_cfg = f"media-{mod}-docs"
-        if m_cfg not in seen and f"mlp-neurons-{mod}" in seen:
-            seen.add(m_cfg)
-            out.append((m_cfg, f"{stem}/media/{mod}_docs.parquet"))
     return out
 
 
 def b5_configs_yaml(fam: str, cat: dict) -> str:
     """Render B5 HF YAML frontmatter ``configs:`` with ``config = table`` and ``split = model``,
-    LEAD model first, ``default: true`` on ``units`` (falling back to ``mlp-neurons-acts``).
-
-    Guards against mixing incompatible v3 and v4 Arrow schemas in the same ``config_name``:
-    - All v4: shared B5 configs across all models (dropping any legacy ``*-edges`` / ``*-sources`` configs).
-    - All pre-v4: shared B5 configs across all models as before.
-    - Mixed v4 + pre-v4: keep v4 models in the shared v4 B5 configs and isolate each legacy pre-v4 model
-      under separate ``v3-<stem>-<table>`` config names (with a warning to stderr) so the HF Dataset Viewer
-      never fails on schema mismatches during incremental migration."""
+    LEAD model first, ``default: true`` on ``units``."""
     ordered_models = [m for m in dict.fromkeys((*LEAD[fam], *cat)) if m in cat]
-    v4_models = [m for m in ordered_models if is_v4(cat[m])]
-    v3_models = [m for m in ordered_models if not is_v4(cat[m])]
-    mixed = bool(v4_models and v3_models)
-    shared_models = v4_models if v4_models else v3_models
-    drop_legacy = bool(v4_models)
-
     grouped: dict[str, list[tuple[str, str]]] = {}
-    for m in shared_models:
+    for m in ordered_models:
         x = cat[m]
         sp = split_name(x["dir"])
-        for cfg, glob in _model_table_paths(x, drop_legacy=drop_legacy):
+        for cfg, glob in _model_table_paths(x):
             grouped.setdefault(cfg, []).append((sp, glob))
 
     canonical = _config_order()
     ordered_cfgs = [c for c in canonical if c in grouped] + [c for c in grouped if c not in canonical]
-
-    legacy_entries: list[tuple[str, str, str]] = []
-    if mixed:
-        print(
-            f"warning: {fam} mixes v4 ({len(v4_models)}) and legacy pre-v4 ({len(v3_models)}) catalog records; "
-            "keeping v4 models in shared B5 configs and isolating legacy models under v3-<stem>-<table> configs",
-            file=sys.stderr,
-        )
-        rank_of = {c: i for i, c in enumerate(canonical)}
-        for m in v3_models:
-            x = cat[m]
-            stem = x["dir"]
-            sp = split_name(stem)
-            items = _model_table_paths(x, drop_legacy=False)
-            items.sort(key=lambda pair: rank_of.get(pair[0], len(canonical)))
-            for cfg, glob in items:
-                legacy_entries.append((f"v3-{stem}-{cfg}", sp, glob))
-
-    if not ordered_cfgs and not legacy_entries:
+    if not ordered_cfgs:
         return ""
 
-    default_cfg = ("units" if "units" in grouped else
-                   "mlp-neurons-acts" if "mlp-neurons-acts" in grouped else
-                   (ordered_cfgs[0] if ordered_cfgs else legacy_entries[0][0]))
+    default_cfg = "units" if "units" in grouped else ordered_cfgs[0]
     lines = []
     for cfg in ordered_cfgs:
         lines.append(f"- config_name: {cfg}")
@@ -118,15 +62,6 @@ def b5_configs_yaml(fam: str, cat: dict) -> str:
             lines.append("  default: true")
         lines.append("  data_files:")
         for sp, path in grouped[cfg]:
-            lines.append(f"  - split: {sp}")
-            lines.append(f'    path: "{path}"')
-    if legacy_entries:
-        lines.append("# Legacy pre-v4 models (isolated from v4 schemas during incremental migration)")
-        for cfg, sp, path in legacy_entries:
-            lines.append(f"- config_name: {cfg}")
-            if cfg == default_cfg:
-                lines.append("  default: true")
-            lines.append("  data_files:")
             lines.append(f"  - split: {sp}")
             lines.append(f'    path: "{path}"')
     return "\n".join(lines)
@@ -858,8 +793,7 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     lrepo, dset = public(fam)
     cat = {m: x for m, x in f.items() if "configs" in x}
     yaml = b5_configs_yaml(fam, cat)
-    v4_cat = [m for m in cat if is_v4(f[m])]
-    lead_pool = v4_cat if v4_cat else list(cat)
+    lead_pool = list(cat)
     lead = next((m for m in LEAD[fam] if m in lead_pool), lead_pool[0] if lead_pool else next(iter(f)))
     x = f[lead]
     lead_split = split_name(x["dir"])

@@ -258,35 +258,22 @@ def split_name(stem: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", stem).strip("_")
 
 
-def table_config_name(config: str, stem: str) -> str:
-    """Canonical kebab-case table config name (stripping any legacy ``<stem>-`` prefix)."""
-    prefix = f"{stem}-"
-    if config.startswith(prefix):
-        config = config[len(prefix):]
+def table_config_name(config: str) -> str:
+    """Canonical kebab-case table config name."""
     return config.replace("_", "-")
-
-
-def is_v4(rec: dict) -> bool:
-    """Whether a release record describes a format v4.0 catalog (vs legacy pre-v4)."""
-    if str(rec.get("format_version", "")).startswith("4."):
-        return True
-    stem = rec.get("dir", "")
-    cfgs = {table_config_name(c[0] if isinstance(c, (list, tuple)) else c, stem) for c in rec.get("configs", [])}
-    return "units" in cfgs or "graph" in cfgs
 
 
 def labelled(x: dict) -> list[str]:
     """The folders (MLP neurons, OV neurons, QK neurons, heads, experts) the model's catalog has labels for, from its
     record's configs."""
-    stem = x["dir"]
-    names = {table_config_name(c, stem) for c, *_ in x.get("configs", [])}
+    names = {table_config_name(c) for c, *_ in x.get("configs", [])}
     return [s for s in ("mlp_neurons", "ov_neurons", "qk_neurons", "k_neurons", "q_neurons", "heads", "experts")
             if f"{s.replace('_', '-')}-labels" in names]
 
 
 def media_tables(f: dict) -> bool:
     """Whether a catalog among ``f``'s holds Gemma 4's image and sound tables (``scripts/pipeline/media/tables.py``)."""
-    return any(table_config_name(c, x["dir"]) == "mlp-neurons-image"
+    return any(table_config_name(c) == "mlp-neurons-image"
                for x in f.values() for c, *_ in x.get("configs", []))
 
 
@@ -294,7 +281,7 @@ def media_split(f: dict, part: str) -> tuple[list[str], list[str]]:
     """Gemma 4's models whose home holds media ``part`` (``lenses``: image lens facts in the record; ``catalog``: image
     tables among its configs), and those whose home doesn't."""
     has = ((lambda x: bool(x.get("lenses", {}).get("image"))) if part == "lenses" else
-           (lambda x: any(table_config_name(c, x["dir"]) == "mlp-neurons-image" for c, *_ in x.get("configs", []))))
+           (lambda x: any(table_config_name(c) == "mlp-neurons-image" for c, *_ in x.get("configs", []))))
     return [m for m, x in f.items() if has(x)], [m for m, x in f.items() if not has(x)]
 
 
@@ -320,9 +307,8 @@ def media_r(f: dict) -> bool:
 
 
 def config_rows(x: dict, config: str) -> int | None:
-    want = config.replace("_", "-")
-    stem = x["dir"]
-    return next((rows for c, _, _, rows in x.get("configs", []) if table_config_name(c, stem) == want), None)
+    want = table_config_name(config)
+    return next((rows for c, _, _, rows in x.get("configs", []) if table_config_name(c) == want), None)
 
 
 def whole_r(t: dict, layers: int, model: str | None = None) -> bool:

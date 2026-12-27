@@ -55,13 +55,8 @@ def firing_poles(flipped: bool, site: str) -> dict[int, list[dict]]:
         path = neuron_table("acts", l, site=site)
         if not path.exists():  # a layer without this site's units
             continue
-        schema_names = set(pq.read_schema(path).names)
-        want = ["layer", "unit", "pole", "act_top", "top_doc", "top_pos", "top_val"]
-        if "neg_lobe" in schema_names:
-            want.append("neg_lobe")
-        t = pq.read_table(path, columns=want)
-        lobe = ([0.0 if (x is None or math.isnan(x)) else x for x in t.column("neg_lobe").to_pylist()]
-                if "neg_lobe" in schema_names else [0.0] * t.num_rows)
+        t = pq.read_table(path, columns=["layer", "unit", "pole", "act_top", "top_doc", "top_pos", "top_val", "neg_lobe"])
+        lobe = [0.0 if (x is None or math.isnan(x)) else x for x in t.column("neg_lobe").to_pylist()]
         top = t.column("act_top").to_pylist()
         rows = [t.slice(i, 1).to_pylist()[0] for i, (a, b) in enumerate(zip(lobe, top)) if (a > 0.5 or not flipped) and b >= labels.SILENT]
         rows = [r for r in rows if r["top_val"][HELD_OUT - 1] > 0]
@@ -77,7 +72,7 @@ def label_table(layer: int, path) -> dict:
 def earlier_table(layer: int, folder: Path) -> dict:
     """An earlier labelling's parsed labels of a layer, by (unit, pole)."""
     path = folder / f"L{layer:02d}.jsonl"
-    return {(r.get("unit", r.get("neuron")), r["pole"]): r for r in map(json.loads, path.read_text().splitlines())} if path.exists() else {}
+    return {(r["unit"], r["pole"]): r for r in map(json.loads, path.read_text().splitlines())} if path.exists() else {}
 
 
 def described(unit: str, desc: dict) -> str:

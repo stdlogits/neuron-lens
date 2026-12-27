@@ -326,9 +326,8 @@ class Collector:
         self.top["val"][li, p][:, cols] = v
         new = {"doc": doc[:, None].expand(-1, len(cols)), "pos": pos[:, cols].to(torch.int16)}
         if self.has_gate:
-            gdtype = self.top["gate"].dtype
-            new["gate"] = (torch.full((ext.shape[0], len(cols)), float("nan"), dtype=gdtype, device=ext.device)
-                           if gate_at is None else gate_at[:, cols].to(gdtype))
+            new["gate"] = (torch.full((ext.shape[0], len(cols)), float("nan"), dtype=torch.float32, device=ext.device)
+                           if gate_at is None else gate_at[:, cols].float())
         for k, x in new.items():
             self.top[k][li, p][:, cols] = torch.cat([self.top[k][li, p][:, cols], x]).gather(0, i)
 

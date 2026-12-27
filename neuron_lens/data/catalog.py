@@ -228,11 +228,11 @@ def ov_signs(layer: int, model: str = MODEL) -> tuple[torch.Tensor, torch.Tensor
         gate_sign = 1 - 2 * (nl > 0.5).float()
     val_sign = pole_sign * gate_sign
     fir = neuron_table("firings", layer, model, site="ov")
-    if fir.exists() and "v_pos_share" in pq.read_schema(fir).names:
+    if fir.exists():
         vp = torch.from_numpy(pq.read_table(fir, columns=["v_pos_share"]).column(0).to_numpy().copy())
         val_sign = torch.where(vp.isnan(), val_sign, torch.where(vp >= 0.5, 1.0, -1.0))
     else:
-        print(f"WARNING: ov_signs({model} L{layer}) missing {fir.name} v_pos_share; falling back to pole_sign * gate_sign",
+        print(f"WARNING: ov_signs({model} L{layer}) missing {fir.name}; falling back to pole_sign * gate_sign",
               flush=True)
     return val_sign, gate_sign
 
@@ -569,8 +569,7 @@ def show(e: dict, *, site: str | None = None, model: str = MODEL) -> None:
         if k == "contexts" and ("src_contexts" in e or "match_contexts" in e):
             continue
         if k in ("contexts", "src_contexts", "match_contexts"):
-            items = v if isinstance(v, list) else str(v).split(" ‖ ")
-            for c in items:
+            for c in (v or ()):
                 if c:
                     print(f"  {'context':14s} {c}")
         else:

@@ -356,7 +356,7 @@ def ov(dev) -> tuple[list[str], dict]:
             sg = unit(u["gate"] @ K_in) if K_in is not None else unit(u["gate"])
             stats["gate_S"] = mean_z(signed(sg, gate_sign), emb, fr["cur"], fr["ok_cur"], perm)
         fir = neuron_table("firings", layer, site="ov")
-        looked = fir.exists() and "src_pos" in pq.read_schema(fir).names
+        looked = fir.exists()
         if looked:  # the token each top firing looked at
             sp = column(pq.read_table(fir, columns=["src_pos"]), "src_pos").long()
             t = torch.where(sp >= 0, firing_tokens(flat, start, fr["doc"], sp.clamp_min(0)), -1).long()

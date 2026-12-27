@@ -381,7 +381,7 @@ def record(model: str, lenses: dict | None = None, scale: dict | None = None, ca
            held: dict | None = None) -> dict:
     """Merge into the model's release record (``data/summary/release_<model>.json``) over its geometry, write it and
     return it: ``lenses``, ``write_lenses``' facts by modality (a side fitted here replaces the record's; a carried
-    side keeps the facts the record had); ``scale``, ``write_scale``'s (the same); ``catalog``, ``catalog_facts``';
+    side keeps the facts the record had); ``scale``, ``write_cov``'s (the same); ``catalog``, ``catalog_facts``';
     ``held``, whether its home holds its lenses and its catalog (``hub_facts``), which the cards list."""
     path = SUMMARY / f"release_{arch.stem(model)}.json"
     facts = (json.loads(path.read_text()) if path.exists() else {}) | geometry(model)
@@ -514,21 +514,11 @@ def copy_branch(repo: str, repo_type: str, stem: str, src: str, dst: str | None,
 
     have, want = files(dst), files(src)
     if repo_type == "dataset":
-        is_v4_src = f"{stem}/units.parquet" in want or f"{stem}/manifest.json" in want
-
-        def _keep_rel(p: str) -> bool:
-            if (fnmatch.fnmatch(p, f"{stem}/graph/context_*.parquet")
-                    or fnmatch.fnmatch(p, f"{stem}/graph/weights_*.parquet")):
-                return False
-            if is_v4_src:
-                parts = Path(p[len(stem) + 1:]).parts
-                if len(parts) >= 3 and parts[1] in ("edges", "sources"):
-                    return False
-                if len(parts) == 2 and parts[1] in ("edges.parquet", "sources.parquet"):
-                    return False
-            return True
-
-        want = {p: sz for p, sz in want.items() if _keep_rel(p)}
+        want = {
+            p: sz for p, sz in want.items()
+            if not (fnmatch.fnmatch(p, f"{stem}/graph/context_*.parquet")
+                    or fnmatch.fnmatch(p, f"{stem}/graph/weights_*.parquet"))
+        }
     if not want:
         raise SystemExit(f"{repo}@{src} holds no {stem}/")
     new = [p for p in want if p not in have]
@@ -555,13 +545,12 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
     shards, ``heads/<t>.parquet``, ``experts/<t>.parquet``, and ``mlp_neurons/<t>_optimised.parquet``, whichever exist
     (``reads`` includes ``experts/shared.parquet``); ``index`` is ``units.parquet``, ``tokens/units.parquet``,
     ``layers.parquet``, ``manifest.json``, and coalesced ``graph/L*.parquet`` (deleting any stale uncoalesced
-    ``graph/context_*.parquet`` / ``graph/weights_*.parquet`` shards and, on a v4 catalog, legacy v3
-    ``*/edges/**`` / ``*/sources/**`` trees on the Hub); ``edges`` is ``layers.parquet`` and
+    ``graph/context_*.parquet`` / ``graph/weights_*.parquet`` shards on the Hub); ``edges`` is ``layers.parquet`` and
     ``manifest.json`` (graph shards are uploaded only after coalescing via ``index`` or ``all``); ``docs`` is
     ``docs.parquet``, ``layers.parquet``, and ``manifest.json``; ``media`` the media documents; ``tokens`` the token
     tables; ``files`` the plain files (documents, metadata, ``token_counts.pt``, the causal sample, media documents);
-    ``all`` every table and file the model has here without committing in-tree files twice (and on a v4 catalog,
-    deleting stale uncoalesced graph shards and legacy v3 ``*/edges/**`` / ``*/sources/**`` trees on the Hub)."""
+    ``all`` every table and file the model has here without committing in-tree files twice (deleting stale uncoalesced
+    graph shards on the Hub)."""
     stem, api = arch.stem(model), HfApi()
     _, dataset, home = homes(model)
     branch = branch or home
@@ -604,13 +593,8 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
         has_coalesced_graph = (base_dir / "graph").is_dir() and any(
             p.stem[1:].isdigit() for p in (base_dir / "graph").glob("L[0-9]*.parquet")
         )
-        is_v4_local = (base_dir / "units.parquet").exists() or (base_dir / "manifest.json").exists()
         if "index" in rest or ("all" in rest and has_coalesced_graph):
             delete_pats += ["graph/context_*.parquet", "graph/weights_*.parquet"]
-        if ("all" in rest or "index" in rest) and is_v4_local:
-            legacy_v3 = ["*/edges/**", "*/sources/**", "*/edges.parquet", "*/sources.parquet"]
-            ignore_pats += legacy_v3
-            delete_pats += legacy_v3
         api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=base_dir, path_in_repo=stem,
                           allow_patterns=pats, ignore_patterns=ignore_pats, delete_patterns=delete_pats or None,
                           commit_message=f"{stem}: {', '.join(rest)}")
@@ -618,7 +602,7 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
 
 
 def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
-    """The model's 3.0 lens files to its lens repo (``homes``): the R-lens of record from its penultimate fit here,
+    """The model's 4.0 lens files to its lens repo (``homes``): the R-lens of record from its penultimate fit here,
     the S-lens and the covariance from their fits here or as released (``write_lenses``, ``write_cov``); what the card says
     about them goes into the model's release record."""
     valid = {"r", "s", "cov", "kq", "ov"}
@@ -647,7 +631,7 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     if branch:
         api.create_branch(repo, branch=branch, exist_ok=True)
     api.upload_folder(repo_id=repo, folder_path=out, path_in_repo=stem, revision=branch, allow_patterns=pats,
-                      commit_message=f"{stem}: {', '.join(sides)} (3.0)")
+                      commit_message=f"{stem}: {', '.join(sides)} (4.0)")
     shutil.rmtree(out, ignore_errors=True)
     record(model, lenses=facts or None, scale=scale or None)
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(sides)} on {repo}@{branch or 'main'}: {json.dumps(facts)}", flush=True)

@@ -372,16 +372,12 @@ def _inventory(base: Path, model: str | None = None) -> dict:
                     "rows": sum(int(pq.ParquetFile(p).metadata.num_rows) for p in gp),
                     "bytes": sum(int(p.stat().st_size) for p in gp),
                 }
-        _legacy_dirs = {"edges", "sources"}
-        _legacy_files = {"edges.parquet", "sources.parquet"}
         for folder in (*SITES.values(), "heads", "experts"):
             d = base / folder
             if not d.is_dir():
                 continue
             for sub in sorted(d.iterdir()):
                 if sub.is_dir():
-                    if sub.name in _legacy_dirs:
-                        continue
                     ps = sorted(sub.glob("L*.parquet"))
                     if ps:
                         out[f"{folder}/{sub.name}/*.parquet"] = {
@@ -390,8 +386,6 @@ def _inventory(base: Path, model: str | None = None) -> dict:
                             "bytes": sum(int(p.stat().st_size) for p in ps),
                         }
                 elif sub.suffix == ".parquet":
-                    if sub.name in _legacy_files:
-                        continue
                     out[f"{folder}/{sub.name}"] = {
                         "rows": int(pq.ParquetFile(sub).metadata.num_rows),
                         "bytes": int(sub.stat().st_size),
