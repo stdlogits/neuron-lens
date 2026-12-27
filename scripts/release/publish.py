@@ -1,7 +1,7 @@
 """Release the lenses and the catalog on the Hugging Face Hub (pipeline stage 12), one pair of repos per model family
-(``arch.FAMILIES``): the lenses to ``stdlogits/rs-lenses-<family>``, the catalog
+(``registry.FAMILIES``): the lenses to ``stdlogits/rs-lenses-<family>``, the catalog
 to the dataset ``stdlogits/neuron-lens-<family>``, each with one card covering the family's models, rebuilt on every run.
-``arch.homes`` says where a model's files go: its family's repos (a new family's created private). The 2.x release's
+``registry.homes`` says where a model's files go: its family's repos (a new family's created private). The 2.x release's
 names, ``stdlogits/rs-lenses`` and ``stdlogits/neuron-lens``, carry stub cards pointing to each family's repos
 (``--stubs``); Qwen3's repos were renamed from them. Each repo keeps one commit, its current release.
 
@@ -9,7 +9,9 @@ names, ``stdlogits/rs-lenses`` and ``stdlogits/neuron-lens``, carry stub cards p
 ``camilablank/workspace-lenses`` (``J``, ``n_prompts``, ``source_layers``, ``d_model``, ``provenance``): the R-lens of
 record, which ends at the penultimate layer's output (findings §30), its rows from that layer on the identity.
 ``<model>/r-lens/mid.pt`` is the R-lens from each layer's MLP input in that layout, and ``<model>/s-lens/{mid,out}.pt``
-hold the S-lens to each layer's MLP input and output (``K``, ``layers``). ``<model>/cov.pt`` is the residual's
+hold the S-lens to each layer's MLP input and output (``K``, ``layers``). Beside them on text fits,
+``<model>/r-lens/hess.pt`` and ``<model>/s-lens/hess.pt`` hold the streaming within-document U-statistic Hessians
+``(Σ_out, Σ_in)`` powering the zero-tuning canonical readout law. ``<model>/cov.pt`` is the residual's
 full covariance (``neuron_lens.estimator.metric``, ``fit_lenses.py --lens cov``), which with the R-lens turns a covector into a
 vector. Gemma 4 adds the same under ``image/`` and ``audio/``, fitted on image and audio documents; their S-lenses are
 seeded in the subspace the embedder reaches, so ``K[L]`` is ``[d, k]`` with ``basis`` ``[k, d]`` (``K_full = K @
@@ -81,14 +83,13 @@ from huggingface_hub.errors import EntryNotFoundError, RemoteEntryNotFoundError,
 from huggingface_hub.utils import filter_repo_objects
 
 from relp.rules import HALF_RULE_BETA
-from rslens.transport import SKIP_FIRST, Accumulator
+from rslens.transport import SKIP_FIRST
 
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry as model_geo, registry
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data import graph, metadata
 from neuron_lens.data.catalog import MODEL, TOP, TYPICAL, catalog_dir, kept
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS, ROOT, SUMMARY
-from neuron_lens.estimator.lenses import means
 
 
 import sys
@@ -114,7 +115,6 @@ from scripts.release.cards import (  # noqa: E402
     link,
     media_tables,
     model_link,
-    name,
     on_card,
     provenance,
     REPO,
@@ -153,6 +153,53 @@ def header(fs, path: str) -> dict | None:
         return None
 
 
+def _hess_split_facts(split_half: dict[str, list[float]], side: str = "r") -> dict[str, str]:
+    prefix = "HR" if side == "r" else "HS"
+    targets = ("out", "mid", "in", "attn") if side == "r" else ("mid", "out")
+    out: dict[str, str] = {}
+    for ht in targets:
+        vals = [x for sd in ("out", "in") for x in split_half.get(f"{ht}_{sd}", ()) if math.isfinite(x)]
+        if vals:
+            out[f"{prefix}_{ht}"] = spread(vals)
+    return out
+
+
+def _stream_mean_and_split(
+    a: torch.Tensor, b: torch.Tensor, weights: list[float], *, symmetrize: bool = False
+) -> tuple[dict[int, torch.Tensor], list[float]]:
+    """Stream per-layer weighted means and split-half ratios directly from mmap'd half sums ``a``, ``b``
+    without allocating a full-stack ``[L, d, d]`` copy."""
+    w0, w1 = float(weights[0]), float(weights[1])
+    w = w0 + w1
+    n_l = int(a.shape[0])
+    have_both = w0 > 0.0 and w1 > 0.0
+    out: dict[int, torch.Tensor] = {}
+    splits: list[float] = []
+    for layer in range(n_l):
+        al = a[layer]
+        bl = b[layer]
+        if w <= 0.0:
+            mean = torch.full_like(al, float("nan"))
+            denom = 0.0
+        else:
+            mean = (al + bl).div_(w)
+            denom = float(mean.norm().item())
+            if symmetrize:
+                sym = (mean + mean.T).mul_(0.5)
+                del mean
+                mean = sym
+        out[layer] = mean
+        if have_both:
+            diff = al.div(w0)
+            diff.add_(bl, alpha=-1.0 / w1)
+            splits.append(float(diff.norm().item()) / max(denom, 1e-12))
+            del diff
+        else:
+            splits.append(float("nan"))
+        del al, bl, mean
+    return out, splits
+
+
 def side_facts(fs, root: str, side: str) -> dict:
     """What ``write_lenses`` records of one side's lens files, from the provenance in a folder of them (local or on the
     Hub); empty where the files or their provenance are missing (the media lenses have none)."""
@@ -161,13 +208,20 @@ def side_facts(fs, root: str, side: str) -> dict:
         return {}
     p, q = a["provenance"], b["provenance"]
     if side == "s":
-        return {"S_docs": p["n_prompts"], "S_mid": spread(p["split_half"]), "S_out": spread(q["split_half"])}
+        extra = {}
+        hh = header(fs, f"{root}/s-lens/hess.pt")
+        if hh and hh.get("split_half"):
+            extra |= _hess_split_facts(hh["split_half"], "s")
+        return {"S_docs": p["n_prompts"], "S_mid": spread(p["split_half"]), "S_out": spread(q["split_half"])} | extra
     repo, rev = p["dataset_id"].split("@")
     extra = {}
     for k, f in (("R_in", "r-lens/in.pt"), ("R_attn", "r-lens/attn.pt")):
         h = header(fs, f"{root}/{f}")
         if h and h.get("provenance"):
             extra[k] = spread(h["provenance"]["split_half"])
+    hh = header(fs, f"{root}/r-lens/hess.pt")
+    if hh and hh.get("split_half"):
+        extra |= _hess_split_facts(hh["split_half"], "r")
     return ({"R_docs": p["n_prompts"], "R": spread(p["split_half"]), "R_mid": spread(q["split_half"]), "corpus": repo,
              "revision": rev, "rows_sha": p["rows_sha256"][:16], "t_max": p["t_max"]}
             | extra
@@ -181,16 +235,80 @@ def cov_facts(fs, path: str) -> dict:
     return {"docs": h["n_prompts"], "split": spread(h["split_half"]["in"] + h["split_half"]["mid"])} if h else {}
 
 
+def _write_hess_file(
+    side: str,
+    hess_fit: Path,
+    lens_fit: Path,
+    expected_n_docs: list[int],
+    h_targets: tuple[str, ...],
+    out_path: Path,
+    d: int,
+    extra_meta: dict | None = None,
+) -> dict[str, str]:
+    """Stream symmetrized ``(Sigma_out, Sigma_in)`` and split-half stats from a canonical ``hess-{r,s}-*.pt`` fit."""
+    if not hess_fit.exists():
+        raise FileNotFoundError(f"missing canonical Hessian fit {hess_fit} for {lens_fit}")
+    expected_lens = f"hess_{side}"
+    h_saved = torch.load(hess_fit, weights_only=False, map_location="cpu", mmap=True)
+    h_meta = h_saved["meta"]
+    if h_meta.get("lens") != expected_lens:
+        raise ValueError(
+            f"invalid Hessian fit {hess_fit}: meta['lens']={h_meta.get('lens')!r} (expected {expected_lens!r})"
+        )
+    h_state = h_saved["state"]
+    h_n_docs = [int(x) for x in h_state["n_docs"]]
+    h_weights = [float(w) for w in h_state["weights"]]
+    if sum(h_weights) <= 0.0 or h_n_docs != expected_n_docs:
+        raise ValueError(
+            f"invalid Hessian fit {hess_fit}: n_docs={h_n_docs}, weights={h_weights} "
+            f"(expected n_docs={expected_n_docs}, weights > 0)"
+        )
+    h_sums = h_state["sums"]
+    h_source = int(h_meta.get("source", 0))
+    hess_payload: dict = {
+        "lens": expected_lens,
+        "n_prompts": sum(h_n_docs),
+        "d_model": d,
+        **(extra_meta or {}),
+        "source_layers": {},
+        "split_half": {},
+    }
+    for ht in h_targets:
+        if (ht, "out", 0) not in h_sums or (ht, "in", 0) not in h_sums:
+            raise KeyError(f"Hessian fit {hess_fit} missing target {ht!r} (expected {h_targets})")
+        a_o = h_sums.pop((ht, "out", 0))
+        b_o = h_sums.pop((ht, "out", 1))
+        ho, split_o = _stream_mean_and_split(a_o, b_o, h_weights, symmetrize=True)
+        del a_o, b_o
+        a_i = h_sums.pop((ht, "in", 0))
+        b_i = h_sums.pop((ht, "in", 1))
+        hi, split_i = _stream_mean_and_split(a_i, b_i, h_weights, symmetrize=True)
+        del a_i, b_i
+        for layer in range(min(h_source, len(ho))):
+            ho[layer].zero_()
+            hi[layer].zero_()
+        hess_payload["split_half"][f"{ht}_out"] = split_o
+        hess_payload["split_half"][f"{ht}_in"] = split_i
+        hess_payload[ht] = {"out": ho, "in": hi}
+        hess_payload["source_layers"][ht] = list(range(len(ho)))
+        del ho, hi
+    split_facts = _hess_split_facts(hess_payload["split_half"], side)
+    del h_saved, h_meta, h_state, h_sums
+    torch.save(hess_payload, out_path)
+    del hess_payload
+    return split_facts
+
+
 def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, carry_media: bool = True) -> dict:
     """Write the model's lens files under ``out`` (text, and for Gemma 4 image and audio) from its fits
     in ``data/fits/``; ``sides`` selects ``r``, ``s`` or both. With ``carry_media=False``, media modalities without
     local fits are skipped rather than downloaded from the Hub. Return what the card says about them."""
-    stem, n_layers = arch.stem(model), arch.text_config(model).num_hidden_layers
-    is_bar = arch.is_bar(model)
+    stem, n_layers = registry.stem(model), registry.text_config(model).num_hidden_layers
+    is_bar = registry.is_bar(model)
     last = n_layers - 1
     facts = {}
-    for sub, corpus in [("", arch.lens_corpus(model))] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
-        r_layers = n_layers if (arch.is_daughter(model) or is_bar) and (FITS / f"r-{stem}-L{n_layers}-{corpus}.pt").exists() else n_layers - 1
+    for sub, corpus in [("", registry.lens_corpus(model))] + ([(f"{m}/", c) for m, c in MEDIA.items()] if registry.is_gemma4(model) else []):
+        r_layers = n_layers if (registry.is_daughter(model) or is_bar) and (FITS / f"r-{stem}-L{n_layers}-{corpus}.pt").exists() else n_layers - 1
         fit = {"r": FITS / f"r-{stem}-L{r_layers}-{corpus}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}.pt"}
         if sub and not carry_media and not any(fit[side].exists() for side in sides):
             continue
@@ -200,47 +318,68 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
         for side in sides:  # a lens not fitted here goes out as its home holds it (``carry``)
             want_files = LENS_FILES[side] + (BAR_R_FILES if side == "r" and is_bar else ())
             if not fit[side].exists() and carry(model, [sub + f for f in want_files], out):
+                if sub == "" and not carry(model, [f"{side}-lens/hess.pt"], out):
+                    raise FileNotFoundError(
+                        f"missing canonical Hessian {side}-lens/hess.pt on Hub while carrying {model} {side}-lens"
+                    )
                 info |= side_facts(LocalFileSystem(), str(out / sub), side) or {f"{side.upper()}_carried": True}
         if "r" in sides and fit["r"].exists():
             r = torch.load(fit["r"], weights_only=False, map_location="cpu", mmap=True)
-            r_acc = Accumulator.from_state(r["state"])
-            target = r["meta"]["layers"] - 1  # the penultimate layer's output (or final readout on Daughter/BAR)
+            r_meta, r_state = r["meta"], r["state"]
+            r_sums, r_n_docs, r_weights = r_state["sums"], [int(x) for x in r_state["n_docs"]], r_state["weights"]
+            r_prompts = sum(r_n_docs)
+            target = r_meta["layers"] - 1  # the penultimate layer's output (or final readout on Daughter/BAR)
+            r_source = int(r_meta.get("source", 0))
             (out / sub / "r-lens").mkdir(parents=True, exist_ok=True)
-            J = means(r_acc, r["meta"], "out")  # [layers - 1, d, d] (or [layers, d, d] on BAR)
-            d = J.shape[-1]
-            jac = {layer: J[layer].clone() for layer in range(J.shape[0])}
-            if last not in jac:
-                jac[last] = torch.eye(d)
-            prov = provenance(r["meta"], r_acc, "out", target_layer=target)
-            torch.save({"J": jac, "n_prompts": sum(r_acc.n_docs), "source_layers": sorted(jac), "d_model": d}
-                       | ({"provenance": prov} if prov else {}), out / sub / "r-lens" / "lens.pt")
-            del J, jac
-            J = means(r_acc, r["meta"], "mid")  # [layers, d, d]: each layer's MLP input
-            prov = provenance(r["meta"], r_acc, "mid", target_layer=target)
-            torch.save({"J": {layer: J[layer].clone() for layer in range(J.shape[0])}, "n_prompts": sum(r_acc.n_docs),
-                        "source_layers": list(range(J.shape[0])), "d_model": d} | ({"provenance": prov} if prov else {}),
-                       out / sub / "r-lens" / "mid.pt")
-            del J
-            info |= {"R_docs": sum(r_acc.n_docs), "R": spread(r_acc.split_half("out")), "R_mid": spread(r_acc.split_half("mid")),
-                     "R_target": target}
+
+            def _write_r_target(t_name: str, filename: str, *, include_last: bool = False) -> list[float]:
+                nonlocal d
+                jac, split = _stream_mean_and_split(r_sums[(t_name, 0)], r_sums[(t_name, 1)], r_weights)
+                d = int(next(iter(jac.values())).shape[-1])
+                want = r_meta["model_layers"] - (t_name == "out" and not r_meta.get("bar", False))
+                for layer in range(len(jac), want):
+                    jac[layer] = torch.eye(d)
+                for layer in range(min(r_source, len(jac))):
+                    jac[layer] = torch.eye(d)
+                if include_last and last not in jac:
+                    jac[last] = torch.eye(d)
+                prov = provenance(r_meta, r_state, t_name, split_half=split, target_layer=target)
+                torch.save(
+                    {"J": jac, "n_prompts": r_prompts, "source_layers": sorted(jac), "d_model": d}
+                    | ({"provenance": prov} if prov else {}),
+                    out / sub / "r-lens" / filename,
+                )
+                del jac
+                return split
+
+            split_out = _write_r_target("out", "lens.pt", include_last=True)
+            split_mid = _write_r_target("mid", "mid.pt")
+            info |= {"R_docs": r_prompts, "R": spread(split_out), "R_mid": spread(split_mid), "R_target": target}
             for extra_t in ("in", "attn"):
-                if (extra_t, 0) in r_acc.sums:
-                    Je = means(r_acc, r["meta"], extra_t)
-                    pe = provenance(r["meta"], r_acc, extra_t, target_layer=target)
-                    torch.save({"J": {layer: Je[layer].clone() for layer in range(Je.shape[0])},
-                                "n_prompts": sum(r_acc.n_docs), "source_layers": list(range(Je.shape[0])), "d_model": d}
-                               | ({"provenance": pe} if pe else {}), out / sub / "r-lens" / f"{extra_t}.pt")
-                    del Je
-                    info[f"R_{extra_t}"] = spread(r_acc.split_half(extra_t))
+                if (extra_t, 0) in r_sums:
+                    info[f"R_{extra_t}"] = spread(_write_r_target(extra_t, f"{extra_t}.pt"))
             if sub == "":
-                corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
+                corpus_rec = json.loads((CORPUS_DIR / r_meta["corpus"].replace(".jsonl", ".provenance.json")).read_text())
                 info |= {"corpus": corpus_rec.get("repo", f"{model} (generated poems)"),
                          "revision": corpus_rec.get("revision", "generated"),
-                         "rows_sha": r["meta"]["rows_sha256"][:16], "t_max": r["meta"]["seq_len"],
-                         **({"seq_lens": r["meta"]["seq_lens"]} if r["meta"].get("seq_lens") else {})}
+                         "rows_sha": r_meta["rows_sha256"][:16], "t_max": r_meta["seq_len"],
+                         **({"seq_lens": r_meta["seq_lens"]} if r_meta.get("seq_lens") else {})}
+            del r, r_meta, r_state, r_sums
+            if sub == "":
+                h_targets = ("out", "mid", "in", "attn") if is_bar else ("out", "mid")
+                info |= _write_hess_file(
+                    "r",
+                    FITS / f"hess-r-{stem}-L{r_layers}-{corpus}.pt",
+                    fit["r"],
+                    r_n_docs,
+                    h_targets,
+                    out / sub / "r-lens" / "hess.pt",
+                    d,
+                    extra_meta={"target_layer": target},
+                )
         copy_fit = FITS / f"copy-{stem}-L{n_layers}-{corpus}.pt"
         if sub == "" and copy_fit.exists():
-            from neuron_lens.models.daughter_reads import CopyAccumulator
+            from neuron_lens.models.custom.daughter.reads import CopyAccumulator
             cf = torch.load(copy_fit, weights_only=False, map_location="cpu")
             cacc = CopyAccumulator.from_state(cf["state"])
             (out / "copy-lens").mkdir(parents=True, exist_ok=True)
@@ -253,21 +392,41 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
             }, out / "copy-lens" / "lens.pt")
         if "s" in sides and fit["s"].exists():
             s = torch.load(fit["s"], weights_only=False, map_location="cpu", mmap=True)
-            s_acc = Accumulator.from_state(s["state"])
+            s_meta, s_state = s["meta"], s["state"]
+            s_sums, s_n_docs, s_weights = s_state["sums"], [int(x) for x in s_state["n_docs"]], s_state["weights"]
+            s_prompts = sum(s_n_docs)
+            s_source = int(s_meta.get("source", 0))
             (out / sub / "s-lens").mkdir(parents=True, exist_ok=True)
-            basis = s["state"].get("basis")
-            for target in ("mid", "out"):
-                K = s_acc.mean(target)
-                d = d or K.shape[1]
-                prov = provenance(s["meta"], s_acc, target)
-                torch.save({"K": {layer: K[layer].clone() for layer in range(K.shape[0])}, "n_prompts": sum(s_acc.n_docs),
-                            "layers": list(range(K.shape[0])), "d_model": d}
-                           | ({"basis": basis.clone()} if basis is not None else {}) | ({"provenance": prov} if prov else {}),
-                           out / sub / "s-lens" / f"{target}.pt")
-                del K
-            info |= {"S_docs": sum(s_acc.n_docs), "S_mid": spread(s_acc.split_half("mid")), "S_out": spread(s_acc.split_half("out"))}
+            basis = s_state.get("basis")
+            splits_s = {}
+            for target_s in ("mid", "out"):
+                k_dict, split_s = _stream_mean_and_split(s_sums[(target_s, 0)], s_sums[(target_s, 1)], s_weights)
+                d = d or int(next(iter(k_dict.values())).shape[0])
+                for layer in range(min(s_source, len(k_dict))):
+                    k_dict[layer] = torch.eye(d, int(k_dict[layer].shape[-1]))
+                prov = provenance(s_meta, s_state, target_s, split_half=split_s)
+                torch.save(
+                    {"K": k_dict, "n_prompts": s_prompts, "layers": sorted(k_dict), "d_model": d}
+                    | ({"basis": basis.clone()} if basis is not None else {})
+                    | ({"provenance": prov} if prov else {}),
+                    out / sub / "s-lens" / f"{target_s}.pt",
+                )
+                splits_s[target_s] = split_s
+                del k_dict
+            info |= {"S_docs": s_prompts, "S_mid": spread(splits_s["mid"]), "S_out": spread(splits_s["out"])}
             if basis is not None:
                 info["basis"] = int(basis.shape[0])
+            del s, s_meta, s_state, s_sums
+            if sub == "":
+                info |= _write_hess_file(
+                    "s",
+                    FITS / f"hess-s-{stem}-L{n_layers}-{corpus}.pt",
+                    fit["s"],
+                    s_n_docs,
+                    ("mid", "out"),
+                    out / sub / "s-lens" / "hess.pt",
+                    d,
+                )
         if info:
             facts[key] = info
             print(f"{time.strftime('%H:%M:%S')} {stem} {key} {'+'.join(sides)} lenses written", flush=True)
@@ -278,7 +437,7 @@ def carry(model: str, files: list[str], out: Path) -> bool:
     """Stage ``files`` (paths in the model's lens folder) under ``out``, for a lens not fitted here, as the model's home
     holds them (a lens fitted and sent from another machine); False where it lacks any."""
     from huggingface_hub import hf_hub_download
-    stem = arch.stem(model)
+    stem = registry.stem(model)
     lens_repo, _, branch = homes(model)
     try:
         srcs = [Path(hf_hub_download(lens_repo, f"{stem}/{f}", revision=branch)) for f in files]
@@ -304,15 +463,61 @@ def write_cov(model: str, out: Path) -> dict:
         if not carry(model, ["cov.pt"], out):
             return {}
         return cov_facts(LocalFileSystem(), str(out / "cov.pt")) or {"carried": True}
-    saved = torch.load(cov_fit, weights_only=False, map_location="cpu")
-    acc = metric.Sums.from_state(saved["state"])
-    cov = acc.cov()
+    saved = torch.load(cov_fit, weights_only=False, map_location="cpu", mmap=True)
+    state = saved["state"]
+    sums = state["sums"]
+    docs = sum(int(x) for x in state["n_docs"])
+    n0 = float(sums["n"][0].item())
+    n1 = float(sums["n"][1].item())
+    n_tot = n0 + n1
+    positions = int(sums["n"].sum())
+    work = torch.device("cpu")
+    have_both = n0 > 0.0 and n1 > 0.0
+    cov: dict[str, torch.Tensor] = {}
+    sh: dict[str, list[float]] = {}
+    for p in ("in", "mid"):
+        src_m = sums.pop(p)
+        src_xx = sums.pop(f"{p}_xx")
+        L_p, d = int(src_m.shape[1]), int(src_m.shape[2])
+        out_dt = torch.float64 if src_m.dtype == torch.float64 else torch.float32
+        res = torch.empty(L_p, d, d, dtype=out_dt, device="cpu")
+        sh_p: list[float] = []
+        if n_tot <= 0.0:
+            res.fill_(float("nan"))
+            sh_p = [float("nan")] * L_p
+        else:
+            for l in range(L_p):
+                s_m0 = src_m[0, l].to(work, dtype=torch.float64)
+                s_m1 = src_m[1, l].to(work, dtype=torch.float64)
+                s_xx0 = src_xx[0, l].to(work, dtype=torch.float64)
+                s_xx1 = src_xx[1, l].to(work, dtype=torch.float64)
+                mm = (s_m0 + s_m1) / n_tot
+                cm = (s_xx0 + s_xx1) / n_tot - torch.outer(mm, mm)
+                cm = 0.5 * (cm + cm.T)
+                res[l] = cm.to(device="cpu", dtype=out_dt)
+                if have_both:
+                    m0 = s_m0 / n0
+                    m1 = s_m1 / n1
+                    c0 = s_xx0 / n0 - torch.outer(m0, m0)
+                    c1 = s_xx1 / n1 - torch.outer(m1, m1)
+                    c0 = 0.5 * (c0 + c0.T)
+                    c1 = 0.5 * (c1 + c1.T)
+                    sh_p.append(float(((c0 - c1).norm() / cm.norm().clamp_min(metric.TINY)).item()))
+                    del m0, m1, c0, c1
+                else:
+                    sh_p.append(float("nan"))
+                del s_m0, s_m1, s_xx0, s_xx1, mm, cm
+        del src_m, src_xx
+        cov[p] = res
+        sh[p] = sh_p
+    del sums, state, saved
     out.mkdir(parents=True, exist_ok=True)
-    torch.save({"in": cov["in"], "mid": cov["mid"], "n_prompts": sum(acc.n_docs),
-                "positions": int(acc.sums["n"].sum()),
-                "split_half": {p: acc.split_half(p) for p in ("in", "mid")}}, out / "cov.pt")
-    print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} cov written", flush=True)
-    return {"docs": sum(acc.n_docs), "split": spread(acc.split_half("in") + acc.split_half("mid"))}
+    torch.save({"in": cov["in"], "mid": cov["mid"], "n_prompts": docs,
+                "positions": positions,
+                "split_half": sh}, out / "cov.pt")
+    del cov
+    print(f"{time.strftime('%H:%M:%S')} {registry.stem(model)} cov written", flush=True)
+    return {"docs": docs, "split": spread(sh["in"] + sh["mid"])}
 
 
 def write_kq_basis(model: str, out: Path) -> bool:
@@ -323,7 +528,7 @@ def write_kq_basis(model: str, out: Path) -> bool:
         return carry(model, ["kq-basis.pt"], out)
     out.mkdir(parents=True, exist_ok=True)
     link(src, out / "kq-basis.pt")
-    print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} kq-basis staged", flush=True)
+    print(f"{time.strftime('%H:%M:%S')} {registry.stem(model)} kq-basis staged", flush=True)
     return True
 
 
@@ -335,7 +540,7 @@ def write_ov_basis(model: str, out: Path) -> bool:
         return carry(model, ["ov-basis.pt"], out)
     out.mkdir(parents=True, exist_ok=True)
     link(src, out / "ov-basis.pt")
-    print(f"{time.strftime('%H:%M:%S')} {arch.stem(model)} ov-basis staged", flush=True)
+    print(f"{time.strftime('%H:%M:%S')} {registry.stem(model)} ov-basis staged", flush=True)
     return True
 
 
@@ -344,7 +549,7 @@ def catalog_files(model: str) -> list[tuple[Path, str]]:
     (``TABLES``, coalesced ``graph/L*.parquet``, Gemma 4's optimised media reads and media documents) and top-level /
     plain files (``units.parquet``, ``layers.parquet``, ``docs.parquet``, ``manifest.json``, ``token_counts.pt``,
     ``causal/causal.pt``)."""
-    base, stem = catalog_dir(model), arch.stem(model)
+    base, stem = catalog_dir(model), registry.stem(model)
     files = []
     for side, tables in TABLES.items():
         for t in tables:
@@ -358,17 +563,17 @@ def catalog_files(model: str) -> list[tuple[Path, str]]:
                   if p.stem[1:].isdigit()]
     plain = [(base / "units.parquet", "units.parquet"), (base / "docs.parquet", "docs.parquet"),
              (base / "layers.parquet", "layers.parquet"), (base / "manifest.json", "manifest.json"),
-             (arch.counts_path(model), "token_counts.pt"), (DATA / "causal" / f"{stem}-causal.pt", "causal/causal.pt")]
+             (registry.counts_path(model), "token_counts.pt"), (DATA / "causal" / f"{stem}-causal.pt", "causal/causal.pt")]
     return files + [(p, rel) for p, rel in plain if p.exists()] + [(p, f"media/{p.name}") for p in sorted((base / "media").glob("*_docs.parquet"))]
 
 
 def geometry(model: str) -> dict:
     """What a card says about the model's shape: layers, width, MLP neurons a layer (every expert's, a sparse model's), the
     head grid's width (``total_heads`` where layers differ), the experts."""
-    cfg, geo = arch.text_config(model), arch.layout(model)
-    max_h, total_h = arch.max_heads(model), sum(l.q_heads for l in geo)
+    cfg, geo = registry.text_config(model), model_geo.layout(model)
+    max_h, total_h = model_geo.max_heads(model), sum(l.q_heads for l in geo)
     _, stack = anatomy.skeleton(model)
-    g = {"model": model, "dir": arch.stem(model), "layers": cfg.num_hidden_layers, "d_model": cfg.hidden_size,
+    g = {"model": model, "dir": registry.stem(model), "layers": cfg.num_hidden_layers, "d_model": cfg.hidden_size,
          "mlp_neurons": experts.stack_width(stack), "heads": max_h}
     if total_h != cfg.num_hidden_layers * max_h:
         g["total_heads"] = total_h
@@ -384,12 +589,19 @@ def record(model: str, lenses: dict | None = None, scale: dict | None = None, ca
     return it: ``lenses``, ``write_lenses``' facts by modality (a side fitted here replaces the record's; a carried
     side keeps the facts the record had); ``scale``, ``write_cov``'s (the same); ``catalog``, ``catalog_facts``';
     ``held``, whether its home holds its lenses and its catalog (``hub_facts``), which the cards list."""
-    path = SUMMARY / f"release_{arch.stem(model)}.json"
+    path = SUMMARY / f"release_{registry.stem(model)}.json"
     facts = (json.loads(path.read_text()) if path.exists() else {}) | geometry(model)
     if lenses:
         prev = facts.get("lenses", {})
         for k, v in lenses.items():
-            prev[k] = {x: y for x, y in prev.get(k, {}).items() if not (x.split("_")[0] in ("R", "S") and f"{x[0]}_docs" in v)} | v
+            prev[k] = {
+                x: y for x, y in prev.get(k, {}).items()
+                if not (
+                    (x.split("_")[0] in ("R", "S") and f"{x[0]}_docs" in v)
+                    or (x.split("_")[0] in ("H", "HR") and "R_docs" in v)
+                    or (x.split("_")[0] == "HS" and "S_docs" in v)
+                )
+            } | v
         facts["lenses"] = prev
     if scale:
         facts["scale"] = facts.get("scale", {}) | scale if scale.get("carried") else scale
@@ -406,7 +618,7 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
     on the Hub through ``HfFileSystem``, read through the parquet files' footers): its viewer configs with row counts,
     its documents and positions, its kept tokens (the token table's rows, else this machine's counts) and, with
     ``causal``, the size of its causal sample."""
-    stem = arch.stem(model)
+    stem = registry.stem(model)
     have = {p[len(root) + 1:]: p for p in fs.find(root)}
 
     def rows(path: str) -> int:
@@ -423,7 +635,7 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
         found.append(["layers", f"{stem}/layers.parquet", TOP_TABLES["layers"], [have["layers.parquet"]]])
     if "docs.parquet" in have:
         found.append(["docs", f"{stem}/docs.parquet", TOP_TABLES["docs"], [have["docs.parquet"]]])
-    who = labeller(arch.family(model))
+    who = labeller(registry.family(model))
     for side, tables in TABLES.items():
         for t, what in tables.items():
             pat = f"{side}/{t}/L*.parquet" if side in SHARDED else f"{side}/{t}.parquet"
@@ -456,7 +668,7 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
             pass
     if "tokens/reads.parquet" in have:
         facts["kept"] = rows(have["tokens/reads.parquet"])
-    elif arch.counts_path(model).exists():
+    elif registry.counts_path(model).exists():
         facts["kept"] = len(kept(model))
     if causal is not None and causal.exists():
         facts["causal_picks"] = len(torch.load(causal, weights_only=False, map_location="cpu", mmap=True)["picks"])
@@ -467,7 +679,7 @@ def hub_facts(model: str) -> dict:
     """The model's record with its text lenses', scale's and catalog's facts read from its home on the Hub, where the
     boxes send them: the lenses' from their provenance, without their matrices."""
     lens_repo, dataset, branch = homes(model)
-    at, stem = f"@{branch}" if branch else "", arch.stem(model)
+    at, stem = f"@{branch}" if branch else "", registry.stem(model)
     lroot, root = f"{lens_repo}{at}/{stem}", f"datasets/{dataset}{at}/{stem}"
     fs = HfFileSystem()
     with ThreadPoolExecutor(3) as pool:
@@ -552,7 +764,7 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
     tables; ``files`` the plain files (documents, metadata, ``token_counts.pt``, the causal sample, media documents);
     ``all`` every table and file the model has here without committing in-tree files twice (deleting stale uncoalesced
     graph shards on the Hub)."""
-    stem, api = arch.stem(model), HfApi()
+    stem, api = registry.stem(model), HfApi()
     _, dataset, home = homes(model)
     branch = branch or home
     api.create_repo(dataset, repo_type="dataset", private=True, exist_ok=True)
@@ -610,7 +822,7 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     unknown = set(sides) - valid
     if unknown:
         raise ValueError(f"unknown --lenses entries: {sorted(unknown)} (expected subset of {sorted(valid)})")
-    stem, api = arch.stem(model), HfApi()
+    stem, api = registry.stem(model), HfApi()
     repo, _, branch = homes(model)
     out = DATA / "release" / "upload" / stem
     shutil.rmtree(out, ignore_errors=True)
@@ -620,6 +832,7 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     has_kq = write_kq_basis(model, out) if "kq" in sides else False
     has_ov = write_ov_basis(model, out) if "kq" in sides or "ov" in sides else False
     pats = (["r-lens/**", "*/r-lens/**"] if "r" in sides and any(out.glob("**/r-lens/*")) else []) + \
+           (["copy-lens/**"] if (out / "copy-lens").exists() else []) + \
            (["s-lens/**", "*/s-lens/**"] if "s" in sides and any(out.glob("**/s-lens/*")) else []) + \
            (["cov.pt"] if "cov" in sides and (out / "cov.pt").exists() else []) + \
            (["kq-basis.pt"] if has_kq else []) + \
@@ -671,7 +884,7 @@ def squash(model: str, dry_run: bool) -> None:
     since an upload pushes its files before its commit. The catalog card names the lens repo's revision, which moves:
     rebuild the cards after (``--parts ""``)."""
     api, cutoff = HfApi(), time.time() - 86400
-    for repo, kind in zip(arch.homes(model)[:2], ("model", "dataset")):
+    for repo, kind in zip(registry.homes(model)[:2], ("model", "dataset")):
         commits = len(api.list_repo_commits(repo, repo_type=kind))
         if commits > 1 and not dry_run:
             api.super_squash_history(repo, repo_type=kind, commit_message="Current release (history squashed)")
@@ -717,7 +930,7 @@ def main() -> None:
         raise ValueError(f"unknown parts: {parts - set(PARTS)}")
     if args.from_branch and parts & {"r", "s", "cov", "kq", "ov"}:
         raise ValueError("--from-branch copies whole folders: --parts lenses, catalog or both")
-    fam, stem = arch.family(MODEL), arch.stem(MODEL)
+    fam, stem = registry.family(MODEL), registry.stem(MODEL)
     if MODEL not in FAMILY_MODELS[fam]:
         raise ValueError(f"{MODEL} is not among {fam}'s models (FAMILY_MODELS)")
     lens_repo, dataset, home = homes(MODEL)
@@ -725,7 +938,7 @@ def main() -> None:
     api = HfApi()
 
     for m in FAMILY_MODELS[fam] if args.hub_facts else ():  # one model at a time: the Hub rate-limits file reads
-        if m == MODEL or (SUMMARY / f"release_{arch.stem(m)}.json").exists():
+        if m == MODEL or (SUMMARY / f"release_{registry.stem(m)}.json").exists():
             hub_facts(m)
 
     # The model's lens files, then the catalog's, staged as the repos lay them out.

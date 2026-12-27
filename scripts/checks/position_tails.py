@@ -37,15 +37,15 @@ from relp import layers
 from relp.adapters import decoder_stack
 from rslens.transport import SKIP_FIRST
 
-from neuron_lens.estimator import metric
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, tokenizer, write_table
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, ROOT
 
 OUT = ROOT / "data" / "exploration" / "robust-mean"
-STEM = arch.stem(MODEL)
-N_LAYERS = arch.text_config(MODEL).num_hidden_layers
+STEM = registry.stem(MODEL)
+N_LAYERS = registry.text_config(MODEL).num_hidden_layers
 TARGET = N_LAYERS - 1  # the lens of record's target: the residual entering the last block
 SOURCES = TARGET - 1  # the outputs of layers 0 .. TARGET − 2 (the R-lens's ``out``)
 
@@ -105,7 +105,7 @@ def run(args):
     lm = lm.eval().requires_grad_(False).to(dev)
     stack = decoder_stack(lm)
     R = readout_root(dev)
-    J = arch.lens(MODEL, "R_out", arch.fits(MODEL)[0])
+    J = lenses.raw_lens(MODEL, "R_out", lenses.fits(MODEL)[0])
     s2s = [metric.s2(MODEL, "out", l, dev) for l in range(SOURCES)]
     B = torch.stack([metric.whiten_cov(R @ J[l].float().to(dev), s2s[l]) for l in range(SOURCES)])  # [L, d, d]
     jbar2 = B.pow(2).sum((1, 2)).cpu()

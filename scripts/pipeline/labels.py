@@ -110,7 +110,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, plans, registry
 from neuron_lens.units import ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (  # noqa: F401  (SILENT: the checks read it through this module)
     HELD_OUT,
@@ -138,8 +138,8 @@ from neuron_lens.data.catalog import (  # noqa: F401  (SILENT: the checks read i
 )
 from neuron_lens.paths import DATA, ROOT, SUMMARY
 
-NAME = arch.stem(MODEL)
-LAYERS = arch.text_config(MODEL).num_hidden_layers
+NAME = registry.stem(MODEL)
+LAYERS = registry.text_config(MODEL).num_hidden_layers
 FOLDER = {"mlp": "mlp_neurons", "heads": "heads", "ov": "ov_neurons", "qk": "qk_neurons", "experts": "experts"}  # a side's folder in labels/ and prompts/
 OUT = {side: DATA / "labels" / NAME / d for side, d in FOLDER.items()}
 TEMPLATE = {side: ROOT / "scripts" / "prompts" / f"{d}.md" for side, d in FOLDER.items()}  # shared by every model
@@ -198,18 +198,18 @@ LEAD = re.compile(r"^(?:(?:fires|writes|attends|routed|key|query):\s*)?(?:(?:fir
 def reading_plan(model_id: str) -> dict | None:
     """The model's reading plan as the cards use it: by depth, (last layer, the read a card shows) for the input side,
     the write side and the heads (their OV read). None for a model without a plan."""
-    p = arch.plan(model_id)
+    p = plans.plan(model_id)
     if p is None:
         return None
     last = p.layers - 1
-    heads = ([(last, "ov_R")] if any(lay.gated for lay in arch.layout(model_id))
+    heads = ([(last, "ov_R")] if any(lay.gated for lay in geometry.layout(model_id))
              else [(p.heads_early, p.heads_early_read), (last, "ov_R")])
     return {"in": ([(p.s_last, p.s_read)] if p.s_last >= 0 else []) + [(last, "read_R")], "out": [(last, "write_R")],
             "heads": heads, "plan": p}
 
 
 PLAN = reading_plan(MODEL)  # None for a model without a reading plan: its cards are refused
-BANDS = tuple(arch.bands(MODEL)) if PLAN else ()  # the head check's bands (arch.depth_bands)
+BANDS = tuple(plans.bands(MODEL)) if PLAN else ()  # the head check's bands (plans.depth_bands)
 CHECK_PER_BAND = 20
 CHECK_SHOWN = 4  # held-out firings per head in a firing check
 
@@ -292,7 +292,7 @@ KIND = {"sliding_attention": "sliding-window attention", "full_attention": "glob
 
 
 def kinds() -> list[str]:
-    lay = arch.layout(MODEL)
+    lay = geometry.layout(MODEL)
     return [f" ({KIND.get(x.kind, x.kind)})" if len({y.kind for y in lay}) > 1 else "" for x in lay]
 
 
@@ -310,7 +310,7 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
 
     reads = [at_depth("in", layer), at_depth("out", layer)]
     t = load_layer(layer)
-    P = arch.n_poles(MODEL)
+    P = geometry.n_poles(MODEL)
     f = t.num_rows // P  # rows: the + poles of MLP neurons 0..f-1, then the − poles (if P == 2)
     hub = hubs(t, reads)
     rows = t.select(["act_top", "contexts"] + [b + "_ids" for b in reads]).to_pylist()
@@ -355,10 +355,10 @@ def cards_ov_layer(layer: int) -> int:
         return cache[i]
 
     out = at_depth("out", layer)
-    reads = arch.ov_reads(PLAN["plan"], layer)
+    reads = plans.ov_reads(PLAN["plan"], layer)
     values, gate = reads["value"], reads["gate"][0]
     t = load_layer(layer, site="ov")
-    has_gate = arch.layout(MODEL)[layer].gated and (gate + "_ids") in t.column_names
+    has_gate = geometry.layout(MODEL)[layer].gated and (gate + "_ids") in t.column_names
     used = [*values, *([gate] if has_gate else []), out]
     f = t.num_rows // 2
     hub = hubs(t, used)
@@ -440,7 +440,7 @@ def cards_qk_layer(layer: int) -> int:
             cache[i] = t if t.strip() else repr(t)
         return cache[i]
 
-    reads = arch.qk_reads(PLAN["plan"], layer)
+    reads = plans.qk_reads(PLAN["plan"], layer)
     ts = {s: load_layer(layer, site="qk", side=s) for s in "kq"}
     f = ts["k"].num_rows // 2
     hub = {s: hubs(ts[s], [*reads[s], "card_write_R"]) for s in "kq"}
@@ -611,14 +611,14 @@ def part_of(allc: dict, cid: str) -> list:
 
 def _side_signs(side: str) -> tuple:
     if side == "mlp":
-        return arch.signs(MODEL)
+        return geometry.signs(MODEL)
     return (1, -1) if side in SITE else (None,)
 
 
 def request(side: str, cid: str, part: list, system: str, thinking: str) -> dict:
     extra = {} if thinking == "on" else {"thinking": {"type": "disabled"}}  # allowed at effort high or below
     n = len(part)
-    P_mlp = arch.n_poles(MODEL)
+    P_mlp = geometry.n_poles(MODEL)
     what = {"mlp": f"{n} MLP neuron{'s' * (n > 1)}, {P_mlp * n} pole{'s' * (P_mlp * n > 1)}", "heads": f"{n} head{'s' * (n > 1)}",
             "ov": f"{n} OV neuron{'s' * (n > 1)}, {2 * n} poles",
             "qk": f"{n} QK neuron{'s' * (n > 1)}, {2 * n} poles", "experts": f"{n} expert{'s' * (n > 1)}"}[side]
@@ -711,7 +711,7 @@ def latest_pilot(side: str, thinking: str) -> tuple[str, dict] | None:
 
     def family(name: str) -> str | None:
         try:
-            return arch.family(name)
+            return registry.family(name)
         except ValueError:
             return None
 
@@ -898,7 +898,7 @@ def shards(args) -> None:
             write(neuron_keys(layer, f, site=SITE[side]) | columns(rows), path)
     elif side == "heads":
         hk = head_keys()
-        grid = arch.head_grid(MODEL).flatten().tolist()
+        grid = geometry.head_grid(MODEL).flatten().tolist()
         rows = [got[(l, u)] if ok else blank((l, u))
                 for l, u, ok in zip(hk["layer"].to_pylist(), hk["unit"].to_pylist(), grid)]
         write_heads(hk | columns(rows), head_table("labels"))
@@ -916,7 +916,7 @@ def units(path: Path, keys) -> pa.Table:
     """A table's key columns: from this machine's catalog, else from the model's home on the Hub."""
     if path.exists():
         return pq.read_table(path, columns=list(keys))
-    _, dataset, rev = arch.homes(MODEL)
+    _, dataset, rev = registry.homes(MODEL)
     rel = path.relative_to(catalog_dir(MODEL)).as_posix()
     return pq.read_table(f"datasets/{dataset}{'@' + rev if rev else ''}/{NAME}/{rel}", columns=list(keys),
                          filesystem=HfFileSystem())
@@ -931,7 +931,7 @@ def inherit(args) -> None:
     ``labelled_on`` names the sibling.
     The sibling's tables must be in its local catalog (its ``shards``); this model's unit lists are read from its local
     catalog, else from its home on the Hub (the key columns alone)."""
-    sib = arch.sibling(MODEL)
+    sib = plans.sibling(MODEL)
     if sib is None:
         raise SystemExit(f"{MODEL} has no post-trained sibling to inherit labels from")
     side = args.side
@@ -949,7 +949,7 @@ def inherit(args) -> None:
             mine = mine.filter(pc.equal(mine.column("side"), "k"))
         if any(mine.column(k).to_pylist() != t.column(k).to_pylist() for k in keys):
             raise SystemExit(f"{src} and {MODEL}'s catalog list different units")
-        if t.column("labelled_on")[0].as_py() != arch.stem(sib):
+        if t.column("labelled_on")[0].as_py() != registry.stem(sib):
             raise SystemExit(f"{src} is not {sib}'s own labels")
         write({c: t.column(c) for c in t.column_names}, dst)
     print(f"{time.strftime('%H:%M:%S')} {side}/labels from {sib}: {len(pairs)} tables")
@@ -983,9 +983,9 @@ Reply with one JSON line and nothing else: {"pick": "A"} (or B, C, D)."""}
 # the in-context output read the judge sees (``heads/firings``' ``attn_R_z``; ``experts/firings``' ``write_R_z``, its own
 # output's), neither on the card.
 CHECKED = {
-    "heads": {"unit": "head", "id": lambda r: arch.head_id(MODEL, r["layer"], r["unit"]), "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
+    "heads": {"unit": "head", "id": lambda r: geometry.head_id(MODEL, r["layer"], r["unit"]), "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
               "written": "attn_R_z"},
-    "experts": {"unit": "expert", "id": lambda r: arch.expert_id(r["layer"], r["unit"]), "load": load_experts, "table": expert_table,
+    "experts": {"unit": "expert", "id": lambda r: geometry.expert_id(r["layer"], r["unit"]), "load": load_experts, "table": expert_table,
                 "second": ("routed", "The router chooses it for"), "written": "write_R_z"},
 }
 
@@ -1107,7 +1107,7 @@ def summarize(side: str, per: dict, result: dict) -> list[str]:
     1/3 when it picks another (the own label loses to that one and ties the other two): chance is 0.5."""
     c_ = CHECKED[side]
     unit, second, written = c_["unit"], c_["second"][0], c_["written"]
-    roles = arch.depth_bands(MODEL)
+    roles = plans.depth_bands(MODEL)
     layer_of = lambda uid: int(re.match(r"L(\d+)", uid)[1])
     band_of = lambda uid: next(f"{r} L{lo}-L{hi}" for r, (lo, hi) in roles.items() if lo <= layer_of(uid) <= hi)
     for uid, v in per.items():

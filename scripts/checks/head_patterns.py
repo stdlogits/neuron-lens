@@ -41,7 +41,7 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, registry
 from neuron_lens.data.catalog import MODEL, head_table, kept, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
@@ -49,7 +49,7 @@ REP_SEQS, REP_LEN, BATCH = 64, 64, 16  # 06_activations.py's repeated-token pass
 N_ABLATE = 32
 CLASSES = {"induction": 0.3, "duplicate": 0.3, "prev": 0.5, "sink": 0.9}
 HELPS, SUPPRESSES = 0.01, -0.005  # nats
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 OUT = DATA / "heads" / f"{STEM}-ablate-copy.pt"
 
 
@@ -76,10 +76,10 @@ def main() -> None:
     args = ap.parse_args()
     dev = args.device
     tok = tokenizer()
-    lm, stack = arch.load_model(MODEL, dev)
-    geo = arch.layout(MODEL)
+    lm, stack = registry.load_model(MODEL, dev)
+    geo = geometry.layout(MODEL)
     L, H = len(geo), geo[0].q_heads
-    pre = arch.bos(tok)
+    pre = registry.bos(tok)
     rep = sequences(tok)
     ids = torch.cat([torch.tensor(pre, dtype=rep.dtype).expand(len(rep), -1), rep], 1)
     o = len(pre)
@@ -88,7 +88,7 @@ def main() -> None:
 
     def nll(hidden: torch.Tensor, pos: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """``[B, len(pos)]``: the loss at ``pos`` from the stack's last (normed) hidden state."""
-        lp = torch.log_softmax(arch.logits(lm, hidden[:, pos]), -1)
+        lp = torch.log_softmax(registry.logits(lm, hidden[:, pos]), -1)
         return -lp.gather(2, b[:, pos + 1, None]).squeeze(-1)
 
     # Copying, and the induction and duplicate scores of the same forward.
@@ -152,10 +152,10 @@ def main() -> None:
                 t1 = time.perf_counter()
                 effect[l, h] = replay(l) - base
                 if args.heads:
-                    print(f"  {arch.head_id(MODEL, l, h)} {effect[l, h]:+.4f} nats ({time.perf_counter() - t1:.1f}s)", flush=True)
+                    print(f"  {geometry.head_id(MODEL, l, h)} {effect[l, h]:+.4f} nats ({time.perf_counter() - t1:.1f}s)", flush=True)
         hook.remove()
         e = effect[l].nan_to_num(-1)
-        print(f"{time.strftime('%H:%M:%S')} L{l}: top {arch.head_id(MODEL, l, int(e.argmax()))} {e.max():+.3f} nats, {time.perf_counter() - t0:.0f}s",
+        print(f"{time.strftime('%H:%M:%S')} L{l}: top {geometry.head_id(MODEL, l, int(e.argmax()))} {e.max():+.3f} nats, {time.perf_counter() - t0:.0f}s",
               flush=True)
     if not args.heads:
         OUT.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +165,7 @@ def main() -> None:
 
     done = ~effect.flatten().isnan()  # every head, but for a smoke test
     flat = effect.flatten().nan_to_num(-torch.inf)
-    hl = lambda i: arch.head_id(MODEL, i // H, i % H)  # noqa: E731
+    hl = lambda i: geometry.head_id(MODEL, i // H, i % H)  # noqa: E731
     cls = {k: (pat[k] > v) for k, v in CLASSES.items()}
     cls["other"] = ~torch.stack(list(cls.values())).any(0)
     cls["all"] = torch.ones_like(done)

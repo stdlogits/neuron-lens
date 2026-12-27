@@ -20,16 +20,15 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
 from neuron_lens.data.catalog import kept
 from neuron_lens.data.corpus import lens_docs
-from neuron_lens.estimator.lenses import load_fits
-from neuron_lens.paths import CORPUS_DIR, FITS, SUMMARY
+from neuron_lens.paths import CORPUS_DIR, SUMMARY
 from relp.layers import jvp, linearize
 from rslens.transport import SKIP_FIRST
 
 MODEL = "Qwen/Qwen3-8B"
-S_FIT = arch.fits(MODEL)[1]  # the S-lens of record (a local fit file)
+S_FIT = lenses.fits(MODEL)[1]  # the S-lens of record
 N_TOKENS, N_DOCS, SEQ = 96, 4, 128
 LAYERS = (0, 1, 2, 5, 10, 15, 25)
 EPS = 0.01
@@ -90,9 +89,7 @@ def main() -> None:
                         res["J relp"][l][j] += v / N_DOCS
                 if l == max(LAYERS):
                     break
-    _, acc = load_fits([FITS / f"{S_FIT}.pt"], "S")
-    K = acc.mean("mid")
-    del acc
+    K = lenses.raw_lens(MODEL, "S_mid", S_FIT)
     e = E[ids] - E[ids].mean(0)
     lines = [f"S-lens linearity, {MODEL}: {N_TOKENS} tokens at position {s0} of {N_DOCS} DCLM documents; footprint on "
              f"the MLP input at offset 0 and summed over positions {s0}-{end - 1}; R² (one fitted scale) / median cosine "

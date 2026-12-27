@@ -43,7 +43,10 @@ A training checkpoint is a ``--revision`` of the model's repo (Pythia's ``step0`
     python scripts/pipeline/fit_lenses.py --lens S --model EleutherAI/pythia-1.4b --revision step1000 --docs 1000 --device cuda --detach
 """
 import argparse
+from collections.abc import Callable
+import gc
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -53,7 +56,8 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from relp.adapters import decoder_stack, from_module
-from relp.layers import offload
+from relp.layers import offload, prefetch, resident
+from rslens.hessian import DEFAULT_MAX_POSITIONS, HessianAccumulator
 from rslens.transport import (
     BAR_TARGETS,
     DIM_BATCH,
@@ -68,7 +72,7 @@ from rslens.transport import (
 
 from neuron_lens import device as dev_util
 from neuron_lens.estimator import metric
-from neuron_lens.models.arch import half_dtype
+from neuron_lens.models.registry import half_dtype, lens_corpus
 from neuron_lens.data.corpus import LENS_SEQ_LENS, lens_docs, rows_sha256
 from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
 
@@ -89,11 +93,71 @@ def parse_seq_lens(spec: str | None, default: tuple[int, ...]) -> tuple[int, ...
     return vals
 
 
+def _cpu_state(a):
+    sample = next(iter(a.sums.values()))
+    return a.state() if sample.device.type == "cpu" else a.state(device="cpu")
+
+
+def _scale_docs_offload(model, docs: list, halves: list[int], acc, first: int, batch_docs: int, on_batch=None) -> None:
+    """Run batched ``metric.scale_docs`` on either a resident or ``relp.layers.offload``-ed stack,
+    streaming offloaded layers one at a time and evicting any streamed layer back to host before returning."""
+    o = getattr(model, "_offload", None)
+    if o is None:
+        metric.scale_docs(model, docs, halves, acc, first, batch_docs=batch_docs, on_batch=on_batch)
+        return
+    n_layers = len(model.layers)
+    hooks = []
+    for i in range(o.keep, n_layers):
+        def _pre(m, a, i=i):
+            resident(model, i)
+            if i + 1 < n_layers and i + 1 >= o.keep:
+                prefetch(model, i + 1)
+        hooks.append(model.layers[i].register_forward_pre_hook(_pre))
+    try:
+        metric.scale_docs(model, docs, halves, acc, first, batch_docs=batch_docs, on_batch=on_batch)
+    finally:
+        for h in hooks:
+            h.remove()
+        dev_util.synchronize(o.device)
+        if o.on is not None:
+            for sub in model.layers[o.on].modules():
+                if hasattr(sub, "_qkv_cat_cache"):
+                    delattr(sub, "_qkv_cat_cache")
+            for t, h_t in o.host[o.on]:
+                t.data = h_t
+            for wt, _, h_t in o.conv1d_t.get(o.on, ()):
+                wt.data = h_t
+            o.on = None
+        o.prefetched = o.prefetched_ts = o.ready = None
+
+
+def _paired_atomic_save(items: list[tuple[object | Callable[[], dict], Path]]) -> None:
+    """Write all checkpoints to sibling ``.tmp`` files (flushed and fsynced), then replace them back-to-back
+    so paired files (e.g. ``r-*.pt`` and ``hess-*.pt``) shrink their crash/preemption mismatch window to <1 ms.
+    Each payload may be a zero-arg callable so snapshots are materialized one at a time and freed immediately."""
+    staged: list[tuple[Path, Path]] = []
+    for obj_or_fn, path in items:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        obj = obj_or_fn() if callable(obj_or_fn) else obj_or_fn
+        try:
+            with open(tmp, "wb") as f:
+                torch.save(obj, f)
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            del obj
+        staged.append((tmp, path))
+    for tmp, path in staged:
+        os.replace(tmp, path)
+
+
 def out_path(args, lens: str | None = None, n_layers: int | None = None):
     lens = lens or args.lens
     n_layers = args.n_layers if n_layers is None else n_layers
     model = args.model.split("/")[-1].lower() + ("" if args.revision == "main" else f"-{args.revision}")
-    stem = "-".join([lens.lower(), model, f"L{n_layers}", *([f"from{args.source}"] if (lens == "S" and args.source) else []),
+    stem = "-".join([lens.lower(), model, f"L{n_layers}", *([f"from{args.source}"] if (lens in ("S", "hess-s") and args.source) else []),
                      args.corpus.removesuffix(".jsonl")])
     if args.seq_lens != args.default_seq_lens:
         stem += f"-T{'-'.join(map(str, args.seq_lens))}"
@@ -182,6 +246,7 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
     path = out_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     d, n = model.config.hidden_size, len(model.layers)
+    want_hess = args.lens in ("R", "S") and args.modality == "text"
     if args.acc_device == "auto":
         mem = dev_util.total_memory(device) or 0
         used = torch.cuda.memory_allocated(device) if torch.device(device).type == "cuda" else 0
@@ -196,7 +261,8 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
             else:
                 par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
             t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
-            work_bytes = par_mult * d * n_max * d * t_bytes + (8 << 30)
+            hess_scratch = (2 * min(n_max, DEFAULT_MAX_POSITIONS) * d * d * t_bytes) if want_hess else 0
+            work_bytes = par_mult * d * n_max * d * t_bytes + hess_scratch + (8 << 30)
             acc_bytes = 2 * len(args.targets) * n * d * d * 4
             acc_device = "cpu" if (mem and (used + acc_bytes + work_bytes) > int(mem * 0.85)) else device
     else:
@@ -224,64 +290,119 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
             "targets": list(args.targets), "source": args.source, "shard": [args.shard, args.n_shards],
             "dtype": str(eff_dtype).removeprefix("torch."), **({"bar": True} if args.is_bar else {})}
     if path.exists():
-        saved = torch.load(path, weights_only=False, map_location="cpu")
+        saved = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
         loose = ("docs", "rows_sha256", "dim_batch")  # dim_batch changes speed, not the estimate
         if any(saved["meta"].get(k) != v for k, v in meta.items() if k not in loose):
             raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
         kind = metric.Sums if args.lens == "cov" else Accumulator
-        acc, next_doc = kind.from_state(saved["state"], acc_device), saved["next_doc"]
+        acc = kind.from_state(saved["state"], acc_device, clone=(torch.device(acc_device).type == "cpu"))
+        next_doc = saved["next_doc"]
         if basis is not None and saved["state"].get("basis") is not None:
-            basis = saved["state"]["basis"]
+            basis = saved["state"]["basis"].clone()
+        del saved
     elif args.lens == "cov":
         acc, next_doc = metric.Sums(n, d, device=acc_device), 0
     else:
         layers = {t: target_layers(args.lens, t, n, bar=args.is_bar) for t in args.targets}
         acc, next_doc = Accumulator(layers, d, device=acc_device, d_in=None if basis is None else len(basis)), 0
 
+    acc_hess: HessianAccumulator | None = None
+    hess_path = None
+    hess_meta = None
+    hess_lens_name = f"hess_{args.lens.lower()}"
+    if want_hess:
+        hess_path = out_path(args, lens=f"hess-{args.lens.lower()}", n_layers=n)
+        hess_meta = {**meta, "lens": hess_lens_name}
+        if args.acc_device == "auto":
+            mem = dev_util.total_memory(device) or 0
+            # `used` already includes `acc` (allocated above) when acc_device == device.
+            used = torch.cuda.memory_allocated(device) if torch.device(device).type == "cuda" else 0
+            n_max = max(args.seq_lens) - 1 - SKIP_FIRST
+            if args.is_bar:
+                rbs = int(getattr(model.config, "routing_block_size", 4))
+                par_mult = (n + rbs - 1) // rbs + 3
+            else:
+                par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
+            t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
+            hess_scratch = 2 * min(n_max, DEFAULT_MAX_POSITIONS) * d * d * t_bytes
+            work_bytes = par_mult * d * n_max * d * t_bytes + hess_scratch + (8 << 30)
+            hess_bytes = 4 * len(args.targets) * n * d * d * 4
+            hess_dev = "cpu" if (acc_device == "cpu" or (mem and (used + hess_bytes + work_bytes) > int(mem * 0.85))) else device
+        else:
+            hess_dev = args.acc_device
+        if hess_path.exists():
+            h_saved = torch.load(hess_path, weights_only=False, map_location="cpu", mmap=True)
+            loose = ("docs", "rows_sha256", "dim_batch")
+            if any(h_saved["meta"].get(k) != v for k, v in hess_meta.items() if k not in loose):
+                raise SystemExit(f"{hess_path} was fitted with {h_saved['meta']}, not {hess_meta}")
+            h_next = int(h_saved["next_doc"])
+            if h_next != next_doc:
+                raise SystemExit(
+                    f"Resume mismatch: {path.name} is at next_doc={next_doc} while {hess_path.name} is at "
+                    f"next_doc={h_next}. Remove the mismatched fit before resuming."
+                )
+            acc_hess = HessianAccumulator.from_state(
+                h_saved["state"], hess_dev, clone=(torch.device(hess_dev).type == "cpu")
+            )
+            del h_saved
+        else:
+            if next_doc > 0:
+                raise SystemExit(
+                    f"Missing canonical Hessian fit {hess_path.name} for partially completed {path.name} "
+                    f"(next_doc={next_doc}). Refit from doc 0."
+                )
+            h_layers = {t: target_layers(args.lens, t, n, bar=args.is_bar) for t in args.targets}
+            acc_hess = HessianAccumulator(h_layers, d, device=hess_dev)
+
     def save():
-        state = acc.state(device="cpu")
-        if basis is not None:
-            state = {**state, "basis": basis}
-        atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, path)
+        def _r_payload():
+            state = _cpu_state(acc)
+            if basis is not None:
+                state = {**state, "basis": basis}
+            return {"meta": meta, "state": state, "next_doc": next_doc}
+
+        if acc_hess is not None and hess_path is not None and hess_meta is not None:
+            _paired_atomic_save([
+                (lambda: {"meta": hess_meta, "state": _cpu_state(acc_hess), "next_doc": next_doc}, hess_path),
+                (_r_payload, path),
+            ])
+        else:
+            atomic_save(_r_payload(), path)
 
     mine = [i for i in range(next_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
     if args.lens == "cov":
         t0 = time.perf_counter()
-        if args.offload is not None:
-            for count, i in enumerate(mine, 1):
-                joint_doc(model, torch.tensor(rows[i]), i % 2, acc_cov=acc)
-                dev_util.synchronize(device)
-                next_doc = i + 1
-                if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-                    save()
-                    saved_at = time.monotonic()
-                print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
-                      f"in {time.perf_counter() - t0:.1f}s", flush=True)
-        else:
-            scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
+        tok_budget = (4096 if args.offload is not None else 8192) if dev_util.is_accel(device) else 2048
+        scale_batch = max(1, tok_budget // max(args.seq_lens))
 
-            def on_batch(done_count: int, n_toks: int) -> None:
-                nonlocal next_doc, saved_at
-                next_doc = mine[done_count - 1] + 1
-                if done_count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-                    save()
-                    saved_at = time.monotonic()
-                print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
-                      f"in {time.perf_counter() - t0:.1f}s", flush=True)
+        def on_batch(done_count: int, n_toks: int) -> None:
+            nonlocal next_doc, saved_at
+            next_doc = mine[done_count - 1] + 1
+            if done_count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
+                save()
+                saved_at = time.monotonic()
+            print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
+                  f"in {time.perf_counter() - t0:.1f}s", flush=True)
 
-            metric.scale_docs(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
-                              batch_docs=scale_batch, on_batch=on_batch)
+        _scale_docs_offload(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
+                            batch_docs=scale_batch, on_batch=on_batch)
     else:
         use_fp8 = dtype == "fp8"
         sweep_target = from_module(model) if (docs is None and args.offload is None) else model
         for count, i in enumerate(mine, 1):
             t0 = time.perf_counter()
             if docs is None:
-                (r_lens_doc if args.lens == "R" else s_lens_doc)(
-                    sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
-                    fp8=use_fp8, **({"source": args.source} if args.source else {}),
-                )
+                if args.lens == "R":
+                    r_lens_doc(
+                        sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                        fp8=use_fp8, acc_hess=acc_hess,
+                    )
+                else:
+                    s_lens_doc(
+                        sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                        fp8=use_fp8, acc_hess=acc_hess, **({"source": args.source} if args.source else {}),
+                    )
                 length = len(rows[i])
             else:
                 length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
@@ -296,6 +417,17 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
         split = acc.split_half(target)
         print(f"split-half {target} by layer (‖even − odd‖ / ‖mean‖): "
               + " ".join(f"{x:.2f}" for x in split), flush=True)
+    if acc_hess is not None:
+        if sum(acc_hess.weights) <= 0 or acc_hess.n_docs != acc.n_docs:
+            raise RuntimeError(
+                f"Hessian accumulator incomplete for {path.stem}: "
+                f"hess n_docs={acc_hess.n_docs}, weights={acc_hess.weights} vs {args.lens} n_docs={acc.n_docs}"
+            )
+        for target in args.targets:
+            for side in ("out", "in"):
+                split = acc_hess.split_half(target, side)
+                print(f"[{hess_lens_name}] split-half {target} ({side}) by layer (‖even − odd‖ / ‖mean‖): "
+                      + " ".join(f"{x:.2f}" for x in split), flush=True)
 
 
 def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
@@ -317,14 +449,29 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     else:
         par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
     t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
-    work_bytes = par_mult * d * n_max * d * t_bytes + (8 << 30)
+    want_r_hess = "R" in args.lenses
+    want_s_hess = "S" in args.lenses
+    hess_scratch = (2 * min(n_max, DEFAULT_MAX_POSITIONS) * d * d * t_bytes) if (want_r_hess or want_s_hess) else 0
+    work_bytes = par_mult * d * n_max * d * t_bytes + hess_scratch + (8 << 30)
     target_map = BAR_TARGETS if args.is_bar else TARGETS
-    acc_size = lambda ln: (2 * (2 * n + 1) if ln == "cov" else 2 * len(target_map[ln]) * (r_layers if ln == "R" else n)) * d * d * 4
-    total_acc_bytes = sum(acc_size(ln) for ln in args.lenses)
+    acc_size = lambda ln: (
+        2 * (2 * n + 1) if ln == "cov"
+        else 4 * len(target_map["R"]) * r_layers if ln == "hess_r"
+        else 4 * len(target_map["S"]) * n if ln == "hess_s"
+        else 2 * len(target_map[ln]) * (r_layers if ln == "R" else n)
+    ) * d * d * 4
+    total_acc_bytes = (
+        sum(acc_size(ln) for ln in args.lenses)
+        + (acc_size("hess_r") if want_r_hess else 0)
+        + (acc_size("hess_s") if want_s_hess else 0)
+    )
     cov_bytes = acc_size("cov")
     cov_preflight = (
-        "cov" in args.lenses and args.offload is None and args.acc_device == "auto"
-        and mem > 0 and (used + total_acc_bytes + work_bytes) > int(mem * 0.85)
+        "cov" in args.lenses
+        and (
+            args.offload is not None
+            or (args.acc_device == "auto" and mem > 0 and (used + total_acc_bytes + work_bytes) > int(mem * 0.85))
+        )
     )
 
     def make_meta(lens_name: str, nl: int, targets) -> dict:
@@ -335,7 +482,7 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
                 "rows_sha256": rsha, "docs": len(rows), "seq_len": max(args.seq_lens),
                 "seq_lens": list(args.seq_lens) if len(args.seq_lens) > 1 else None,
                 "dim_batch": args.dim_batch, "targets": list(targets),
-                "source": args.source if lens_name == "S" else 0,
+                "source": args.source if lens_name in ("S", "hess_s") else 0,
                 "shard": [args.shard, args.n_shards], "dtype": str(eff_dtype).removeprefix("torch."),
                 **({"bar": True} if args.is_bar else {})}
 
@@ -343,23 +490,31 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
         cpath = out_path(args, lens="cov", n_layers=n)
         cpath.parent.mkdir(parents=True, exist_ok=True)
         cmeta = make_meta("cov", n, ("in", "mid"))
-        cdev = device if (used + cov_bytes) < int(mem * 0.72) else "cpu"
+        if args.acc_device != "auto":
+            cdev = args.acc_device
+        elif mem > 0:
+            cdev = device if (used + cov_bytes) < int(mem * 0.72) else "cpu"
+        else:
+            cdev = "cpu" if args.offload is not None else device
         if cpath.exists():
-            saved = torch.load(cpath, weights_only=False, map_location="cpu")
+            saved = torch.load(cpath, weights_only=False, map_location="cpu", mmap=True)
             loose = ("docs", "rows_sha256", "dim_batch")
             if any(saved["meta"].get(k) != v for k, v in cmeta.items() if k not in loose):
                 raise SystemExit(f"{cpath} was fitted with {saved['meta']}, not {cmeta}")
-            cacc, cnext = metric.Sums.from_state(saved["state"], cdev), saved["next_doc"]
+            cacc = metric.Sums.from_state(saved["state"], cdev, clone=(torch.device(cdev).type == "cpu"))
+            cnext = saved["next_doc"]
+            del saved
         else:
             cacc, cnext = metric.Sums(n, d, device=cdev), 0
         cmine = [i for i in range(cnext, len(rows)) if i % args.n_shards == args.shard]
         if cmine:
             t0 = time.perf_counter()
-            scale_batch = max(1, (8192 if dev_util.is_accel(device) else 2048) // max(args.seq_lens))
-            metric.scale_docs(model, [rows[i] for i in cmine], [i % 2 for i in cmine], cacc, SKIP_FIRST,
-                              batch_docs=scale_batch)
+            tok_budget = (4096 if args.offload is not None else 8192) if dev_util.is_accel(device) else 2048
+            scale_batch = max(1, tok_budget // max(args.seq_lens))
+            _scale_docs_offload(model, [rows[i] for i in cmine], [i % 2 for i in cmine], cacc, SKIP_FIRST,
+                                batch_docs=scale_batch)
             cnext = cmine[-1] + 1
-            atomic_save({"meta": cmeta, "state": cacc.state(device="cpu"), "next_doc": cnext}, cpath)
+            atomic_save({"meta": cmeta, "state": _cpu_state(cacc), "next_doc": cnext}, cpath)
             print(f"{time.strftime('%H:%M:%S')} [cov] {args.model.split('/')[-1].lower()} {len(cmine)} docs "
                   f"in {time.perf_counter() - t0:.1f}s (batched preflight)", flush=True)
         for target in ("in", "mid"):
@@ -367,7 +522,9 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
             print(f"[cov] split-half {target} by layer (‖even − odd‖ / ‖mean‖): "
                   + " ".join(f"{x:.2f}" for x in split), flush=True)
         del cacc
+        gc.collect()
         dev_util.empty_cache(device)
+        used = torch.cuda.memory_allocated(device) if torch.device(device).type == "cuda" else 0
 
     rem_lenses = [ln for ln in args.lenses if not (cov_preflight and ln == "cov")]
     if not rem_lenses:
@@ -398,12 +555,14 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
         meta = make_meta(lens_name, nl, targets)
         adev = pick_acc_dev(lens_name, nl)
         if path.exists():
-            saved = torch.load(path, weights_only=False, map_location="cpu")
+            saved = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
             loose = ("docs", "rows_sha256", "dim_batch")
             if any(saved["meta"].get(k) != v for k, v in meta.items() if k not in loose):
                 raise SystemExit(f"{path} was fitted with {saved['meta']}, not {meta}")
             kind = metric.Sums if lens_name == "cov" else Accumulator
-            acc, next_doc = kind.from_state(saved["state"], adev), saved["next_doc"]
+            acc = kind.from_state(saved["state"], adev, clone=(torch.device(adev).type == "cpu"))
+            next_doc = saved["next_doc"]
+            del saved
         elif lens_name == "cov":
             acc, next_doc = metric.Sums(nl, d, device=adev), 0
         else:
@@ -411,10 +570,57 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
             acc, next_doc = Accumulator(layers_map, d, device=adev), 0
         jobs[lens_name] = {"path": path, "meta": meta, "acc": acc, "next_doc": next_doc, "targets": targets}
 
+    hess_jobs: dict[str, dict] = {}
+    for side in ("R", "S"):
+        if side not in rem_lenses:
+            continue
+        h_key = f"hess_{side.lower()}"
+        h_nl = r_layers if side == "R" else n
+        h_targets = target_map[side]
+        h_path = out_path(args, lens=f"hess-{side.lower()}", n_layers=h_nl)
+        h_path.parent.mkdir(parents=True, exist_ok=True)
+        h_meta = make_meta(h_key, h_nl, h_targets)
+        h_dev = pick_acc_dev(h_key, h_nl)
+        s_next = int(jobs[side]["next_doc"])
+        if h_path.exists():
+            h_saved = torch.load(h_path, weights_only=False, map_location="cpu", mmap=True)
+            loose = ("docs", "rows_sha256", "dim_batch")
+            if any(h_saved["meta"].get(k) != v for k, v in h_meta.items() if k not in loose):
+                raise SystemExit(f"{h_path} was fitted with {h_saved['meta']}, not {h_meta}")
+            h_next = int(h_saved["next_doc"])
+            if h_next != s_next:
+                raise SystemExit(
+                    f"Resume mismatch: {jobs[side]['path'].name} is at next_doc={s_next} while {h_path.name} is at "
+                    f"next_doc={h_next}. Remove the mismatched fit before resuming."
+                )
+            h_acc = HessianAccumulator.from_state(
+                h_saved["state"], h_dev, clone=(torch.device(h_dev).type == "cpu")
+            )
+            del h_saved
+        else:
+            if s_next > 0:
+                raise SystemExit(
+                    f"Missing canonical Hessian fit {h_path.name} for partially completed {jobs[side]['path'].name} "
+                    f"(next_doc={s_next}). Refit from doc 0."
+                )
+            h_layers = {t: target_layers(side, t, h_nl, bar=args.is_bar) for t in h_targets}
+            h_acc, h_next = HessianAccumulator(h_layers, d, device=h_dev), 0
+        hess_jobs[h_key] = {"side": side, "path": h_path, "meta": h_meta, "acc": h_acc, "next_doc": h_next, "targets": h_targets}
+
     def save_all(touched: set[str]):
-        for name in touched:
-            j = jobs[name]
-            atomic_save({"meta": j["meta"], "state": j["acc"].state(device="cpu"), "next_doc": j["next_doc"]}, j["path"])
+        paired_done: set[str] = set()
+        for side in ("R", "S"):
+            h_key = f"hess_{side.lower()}"
+            if side in touched and h_key in touched:
+                j, hj = jobs[side], hess_jobs[h_key]
+                _paired_atomic_save([
+                    (lambda hj=hj: {"meta": hj["meta"], "state": _cpu_state(hj["acc"]), "next_doc": hj["next_doc"]}, hj["path"]),
+                    (lambda j=j: {"meta": j["meta"], "state": _cpu_state(j["acc"]), "next_doc": j["next_doc"]}, j["path"]),
+                ])
+                paired_done.update((side, h_key))
+        for name in touched - paired_done:
+            j = hess_jobs[name] if name in hess_jobs else jobs[name]
+            atomic_save({"meta": j["meta"], "state": _cpu_state(j["acc"]), "next_doc": j["next_doc"]}, j["path"])
 
     use_fp8 = dtype == "fp8"
     sweep_target = model if args.offload is not None else from_module(model)
@@ -422,23 +628,33 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     mine = [i for i in range(start_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
     dirty: set[str] = set()
-    tag = "+".join(rem_lenses)
+    tag = "+".join([*rem_lenses, *hess_jobs.keys()])
     for count, i in enumerate(mine, 1):
         need = {name for name, j in jobs.items() if i >= j["next_doc"]}
         if not need:
             continue
+        need_r_hess = ("R" in need) and ("hess_r" in hess_jobs) and (i >= hess_jobs["hess_r"]["next_doc"])
+        need_s_hess = ("S" in need) and ("hess_s" in hess_jobs) and (i >= hess_jobs["hess_s"]["next_doc"])
         t0 = time.perf_counter()
         joint_doc(
             sweep_target, torch.tensor(rows[i]), i % 2,
             acc_r=jobs["R"]["acc"] if "R" in need else None,
             acc_s=jobs["S"]["acc"] if "S" in need else None,
             acc_cov=jobs["cov"]["acc"] if "cov" in need else None,
+            acc_r_hess=hess_jobs["hess_r"]["acc"] if need_r_hess else None,
+            acc_s_hess=hess_jobs["hess_s"]["acc"] if need_s_hess else None,
             r_layers=r_layers, dim_batch=args.dim_batch, source=args.source, fp8=use_fp8,
         )
         dev_util.synchronize(device)
         for name in need:
             jobs[name]["next_doc"] = i + 1
         dirty |= need
+        if need_r_hess:
+            hess_jobs["hess_r"]["next_doc"] = i + 1
+            dirty.add("hess_r")
+        if need_s_hess:
+            hess_jobs["hess_s"]["next_doc"] = i + 1
+            dirty.add("hess_s")
         if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
             save_all(dirty)
             dirty.clear()
@@ -452,6 +668,19 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
             split = j["acc"].split_half(target)
             print(f"[{name}] split-half {target} by layer (‖even − odd‖ / ‖mean‖): "
                   + " ".join(f"{x:.2f}" for x in split), flush=True)
+    for h_key, hj in hess_jobs.items():
+        h_acc = hj["acc"]
+        s_acc = jobs[hj["side"]]["acc"]
+        if sum(h_acc.weights) <= 0 or h_acc.n_docs != s_acc.n_docs:
+            raise RuntimeError(
+                f"Hessian accumulator incomplete for {hj['path'].stem}: "
+                f"hess n_docs={h_acc.n_docs}, weights={h_acc.weights} vs {hj['side']} n_docs={s_acc.n_docs}"
+            )
+        for target in hj["targets"]:
+            for side in ("out", "in"):
+                split = h_acc.split_half(target, side)
+                print(f"[{h_key}] split-half {target} ({side}) by layer (‖even − odd‖ / ‖mean‖): "
+                      + " ".join(f"{x:.2f}" for x in split), flush=True)
 
 
 def main() -> None:
@@ -485,7 +714,8 @@ def main() -> None:
                          "fp8: unbiased stochastic-rounded FP8 on Hopper+ GPUs (use_fast_accum=False)")
     ap.add_argument("--acc-device", default="auto", help="where the sums live (auto: the model's)")
     ap.add_argument("--offload", type=int, default=None,
-                    help="keep the first N decoder layers on the GPU and stream the rest from host memory")
+                    help="keep the first N decoder layers on the GPU and stream the rest from host memory "
+                         "(0 keeps 0 layers on GPU and streams all layers; omit to keep all layers on GPU)")
     ap.add_argument("--shard", default="0/1", help="i/n: this process fits documents i, i+n, ...")
     ap.add_argument("--save-minutes", type=float, default=10)
     ap.add_argument("--detach", action="store_true")
@@ -499,13 +729,15 @@ def main() -> None:
         raise SystemExit("joint --lens (e.g. cov,R,S) is for text fits")
     if joint and args.targets is not None:
         raise SystemExit("--targets cannot be combined with joint --lens")
-    if args.offload is not None and args.modality != "text":
-        raise SystemExit("--offload is for text fits")
+    if args.offload is not None:
+        if args.offload < 0:
+            raise SystemExit(f"--offload must be >= 0 (got {args.offload})")
+        if args.modality != "text":
+            raise SystemExit("--offload is for text fits")
     if args.source and ("S" not in lenses or args.modality != "text"):
         raise SystemExit("--source moves a text S-lens's seed")
     if "cov" in lenses and args.modality != "text":
         raise SystemExit("the covariance is the text lenses': a pole's read direction is one for every modality")
-    from neuron_lens.models.arch import lens_corpus
     cfg = AutoConfig.from_pretrained(args.model, revision=args.revision)
     args.is_bar = bool(getattr(cfg.get_text_config(), "routing_block_size", 0))
     target_map = BAR_TARGETS if args.is_bar else TARGETS

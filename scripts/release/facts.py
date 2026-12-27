@@ -9,13 +9,13 @@ from pathlib import Path
 from relp.rules import HALF_RULE_BETA
 from rslens.transport import SKIP_FIRST, Accumulator
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, plans, registry
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import TOP, TYPICAL
 from neuron_lens.paths import CORPUS_DIR, FITS, ROOT, SUMMARY
 
-REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x release's names (stubs); each model's home
-FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter", "sprout-1.1")  # arch.FAMILIES in the stub cards' order
+REPO, DATASET, homes = registry.REPO, registry.DATASET, registry.homes  # the 2.x release's names (stubs); each model's home
+FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter", "sprout-1.1")  # registry.FAMILIES in the stub cards' order
 QWEN3 = ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-4B",
          "Qwen/Qwen3-4B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B-Base", "Qwen/Qwen3-14B", "Qwen/Qwen3-14B-Base", "Qwen/Qwen3-32B",
          "Qwen/Qwen3-30B-A3B")
@@ -149,27 +149,32 @@ SECTIONS = {"gemma-4": "§3, §7, §8, §10, §15, §16, §29", "qwen3.5": "§3,
 CREDIT = "By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree)"
 
 
-def provenance(meta: dict, acc: Accumulator, target: str, **extra) -> dict | None:
+def provenance(
+    meta: dict, acc: Accumulator | dict, target: str, *, split_half: list[float] | None = None, **extra
+) -> dict | None:
     """A lens file's record of its fit, or ``None`` for a corpus with no provenance record (the media
     lenses: their documents are COCO's and ESC-50's first rows, ``neuron_lens.data.media``)."""
     path = CORPUS_DIR / meta["corpus"].replace(".jsonl", ".provenance.json")
     if not path.exists():
         return None
     corpus = json.loads(path.read_text())
-    weighted = acc.weights != [float(n) for n in acc.n_docs]
+    n_docs = [int(x) for x in (acc["n_docs"] if isinstance(acc, dict) else acc.n_docs)]
+    weights = [float(w) for w in (acc["weights"] if isinstance(acc, dict) else acc.weights)]
+    sh = split_half if split_half is not None else acc.split_half(target)
+    weighted = weights != [float(n) for n in n_docs]
     config = {"estimator": "relp", "rules": RULES, "lens": meta["lens"], "target": target,
               "positions": f"summed over offsets, seeded at positions [{SKIP_FIRST}, T-1)",
               "documents": "weighted by valid positions (per-position means)" if weighted else "equal weight (per-document means)",
               **({"seq_lens": meta["seq_lens"]} if meta.get("seq_lens") else {}),
               "fit_dtype": meta["dtype"],
-              "code": "neuron-lens (neuron_lens/estimator/transport.py)"}
+              "code": "rslens (rslens/transport.py)"}
     dataset_id = f"{corpus['repo']}@{corpus['revision']}" if "repo" in corpus else f"{corpus.get('model', meta['model'])}@generated"
-    rows = corpus.get("rows", [0, corpus.get("n", sum(acc.n_docs))])
+    rows = corpus.get("rows", [0, corpus.get("n", sum(n_docs))])
     return {"model_id": meta["model"], "dataset_id": dataset_id,
-            "rows": rows, "rows_sha256": meta["rows_sha256"], "n_prompts": sum(acc.n_docs),
+            "rows": rows, "rows_sha256": meta["rows_sha256"], "n_prompts": sum(n_docs),
             "t_max": meta["seq_len"], **({"seq_lens": meta["seq_lens"]} if meta.get("seq_lens") else {}),
             "skip_first": SKIP_FIRST, "config_json": json.dumps(config),
-            "split_half": [round(x, 4) for x in acc.split_half(target)], "date": time.strftime("%Y-%m-%d"),
+            "split_half": [round(x, 4) for x in sh], "date": time.strftime("%Y-%m-%d"),
             **extra}
 
 
@@ -199,8 +204,8 @@ def name(m: str) -> str:
 
 
 def model_link(m: str) -> str:
-    if arch.is_sprout(m):
-        return f"[`{name(m)}`](https://huggingface.co/stdlogits/sprout-1.1/tree/main/{arch.stem(m)})"
+    if registry.is_sprout(m):
+        return f"[`{name(m)}`](https://huggingface.co/stdlogits/sprout-1.1/tree/main/{registry.stem(m)})"
     return f"[`{name(m)}`](https://huggingface.co/{m})"
 
 
@@ -220,7 +225,7 @@ def repo_link(repo: str, dataset: bool = False) -> str:
 
 def family_facts(fam: str) -> dict:
     """``{model: release record}`` for the family's models with a record, in the cards' order."""
-    return {m: json.loads(p.read_text()) for m in FAMILY_MODELS[fam] if (p := SUMMARY / f"release_{arch.stem(m)}.json").exists()}
+    return {m: json.loads(p.read_text()) for m in FAMILY_MODELS[fam] if (p := SUMMARY / f"release_{registry.stem(m)}.json").exists()}
 
 
 def on_card(f: dict, part: str) -> dict:
@@ -248,7 +253,7 @@ def pick(fam: str, kind: str, f: dict) -> tuple[str | None, dict | None]:
     where it has one, else the first of its models that does; for steering, the first that measured this release's
     R-lens, where one did."""
     found = [(m, json.loads(p.read_text())) for m in dict.fromkeys(LEAD[fam] + tuple(f))
-             if m in f and (p := SUMMARY / f"{kind}_{arch.stem(m)}.json").exists()]
+             if m in f and (p := SUMMARY / f"{kind}_{registry.stem(m)}.json").exists()]
     if kind == "causal_lens":
         found.sort(key=lambda mj: steer_whole(*mj))  # stable: the lead first among equals
     return found[0] if found else (None, None)
@@ -316,20 +321,20 @@ def whole_r(t: dict, layers: int, model: str | None = None) -> bool:
     """A record of the R-lens through the whole model (fitted before the penultimate R-lens, §30): its target the last
     layer's output, or not recorded. Returns False for BAR and Daughter models, whose R-lens of record ends at the
     final readout by design."""
-    if model is not None and (arch.is_bar(model) or arch.is_daughter(model)):
+    if model is not None and (registry.is_bar(model) or registry.is_daughter(model)):
         return False
     return "R" in t and t.get("R_target") != layers - 2 and not t.get("R_carried")
 
 
 def band_label(model: str) -> dict:
     """A summary's band keys (``L0-3``) as a card names them: the role the model's reading plan gives it, and its layers."""
-    return {f"L{lo}-{hi}": (f"{r} L{lo}-L{hi}" if r in arch.ROLES else f"L{lo}-L{hi}")
-            for r, (lo, hi) in arch.depth_bands(model).items()}
+    return {f"L{lo}-{hi}": (f"{r} L{lo}-L{hi}" if r in plans.ROLES else f"L{lo}-L{hi}")
+            for r, (lo, hi) in plans.depth_bands(model).items()}
 
 
 def band_table(bands: dict, cols: dict, model: str) -> str:
     """A markdown table of band shares from a summary: ``cols`` maps keys to headers."""
-    n = arch.text_config(model).num_hidden_layers
+    n = registry.text_config(model).num_hidden_layers
     label = band_label(model) | {f"L0-{n - 1}": "all"}
     rows = ["| band | " + " | ".join(cols.values()) + " |", "|---|" + "---|" * len(cols)]
     for band, r in bands.items():
@@ -347,13 +352,13 @@ def steer_whole(model: str, j: dict) -> bool:
     """Whether the steering check measured an R-lens through the whole model rather than the penultimate one (§30): by
     where its lens ends (``ends``, which ``checks/causal_lens.py`` records), else by its key (2.x's ``hub``) and the
     model's lens record."""
-    if arch.is_bar(model) or arch.is_daughter(model):
+    if registry.is_bar(model) or registry.is_daughter(model):
         return False
-    steer, layers = j["targets"]["steer 1x"], arch.text_config(model).num_hidden_layers
+    steer, layers = j["targets"]["steer 1x"], registry.text_config(model).num_hidden_layers
     key = "record" if "record" in steer else next(k for k in steer if k not in ("logit", "J"))
     if key in j.get("ends", {}):
         return j["ends"][key] != layers - 2
-    path = SUMMARY / f"release_{arch.stem(model)}.json"
+    path = SUMMARY / f"release_{registry.stem(model)}.json"
     lens = json.loads(path.read_text()).get("lenses", {}).get("text", {}) if path.exists() else {}
     return key != "record" or whole_r(lens, layers, model)
 
@@ -361,7 +366,7 @@ def steer_whole(model: str, j: dict) -> bool:
 def steer_edge(model: str) -> str:
     """The first layer from which the R-lens read of a write predicts steering at a median r of 0.35 or more (§3's
     protocol), or a dash without a steering check."""
-    path = SUMMARY / f"causal_lens_{arch.stem(model)}.json"
+    path = SUMMARY / f"causal_lens_{registry.stem(model)}.json"
     if not path.exists():
         return "–"
     j = json.loads(path.read_text())
@@ -377,10 +382,10 @@ def steer_text(m: str, j: dict) -> str:
     rec = steer_record(j)
     r = rec["r_med"]
     by = []
-    for role, (lo, hi) in arch.depth_bands(m).items():
+    for role, (lo, hi) in plans.depth_bands(m).items():
         xs = [x for x in r[lo:hi + 1] if x == x]
         if xs:
-            by.append(f"{spread(xs)} at L{lo}-L{hi}" + (f" ({role})" if role in arch.ROLES else ""))
+            by.append(f"{spread(xs)} at L{lo}-L{hi}" + (f" ({role})" if role in plans.ROLES else ""))
     ctrl = [abs(x) for x in rec.get("control_med", []) if x == x]
     out = (f"For {name(m)}, correlated with the measured change in log-probabilities when an MLP neuron's write is added at "
            f"about its typical activation, the R-lens read of the write"
@@ -396,8 +401,8 @@ def steer_text(m: str, j: dict) -> str:
 
 
 def plan_text(m: str) -> str:
-    """The model's reading plan (``arch.PLANS``, §8) in words, or nothing for a model without one."""
-    p = arch.plan(m)
+    """The model's reading plan (``plans.PLANS``, §8) in words, or nothing for a model without one."""
+    p = plans.plan(m)
     if p is None:
         return ""
     inp = (f"the input read is `{p.s_read}` through L{p.s_last}, then `read_R`" if p.s_last >= 0 else
@@ -405,7 +410,7 @@ def plan_text(m: str) -> str:
     inp += f", which often names an associated concept through L{p.assoc_last}"
     write = ("the write read is `write_R` at every depth" + (f", which steering follows less closely before L{p.write_edge}"
                                                              if p.write_edge else "") + f"; from L{p.late} writes often name the next word")
-    gated = any(lay.gated for lay in arch.layout(m))
+    gated = any(lay.gated for lay in geometry.layout(m))
     if gated:
         a = p.s_last if p.ov_s_last is None else p.ov_s_last
         write += ("; an OV neuron's value and gate are read through the S-lens at every depth" if a >= p.layers - 1 else
@@ -423,7 +428,7 @@ def plans_text(f: dict) -> str:
     """Every reading plan the family's models have, a base under its post-trained model's."""
     out, seen = [], {}
     for m in f:
-        p = arch.plan(m)
+        p = plans.plan(m)
         if p is not None:
             seen.setdefault(p, []).append(name(m))
     for p, ms in seen.items():
@@ -434,7 +439,7 @@ def plans_text(f: dict) -> str:
 
 def head_reads_text(m: str, j: dict) -> str:
     """A model's head reads' checks, from ``scripts/pipeline/reads.py``'s summary, at its first and last bands."""
-    n = arch.text_config(m).num_hidden_layers
+    n = registry.text_config(m).num_hidden_layers
     b = {k: v for k, v in j["bands"].items() if k != f"L0-{n - 1}"}
     first, last = list(b)[0], list(b)[-1]
     lab = band_label(m)
@@ -448,7 +453,7 @@ def head_reads_text(m: str, j: dict) -> str:
 
 def seek_text(m: str, q: dict) -> str:
     """``qk_self_R`` against attention in context, from ``checks/head_seek.py``'s summary, at the model's last band."""
-    n = arch.text_config(m).num_hidden_layers
+    n = registry.text_config(m).num_hidden_layers
     qb = {k: v for k, v in q["bands"].items() if k != f"L1-{n - 1}"}
     qm = list(qb)[-1]
     qs = q["late"]["seek and suppress"]
@@ -464,7 +469,7 @@ def label_check_text(models: list[str], side: str = "mlp") -> str:
     OV neurons), for the models it ran on."""
     rows, n = [], set()
     for m in dict.fromkeys(models):
-        path = SUMMARY / f"label_check_{'ov_' * (side == 'ov')}{arch.stem(m)}.json"
+        path = SUMMARY / f"label_check_{'ov_' * (side == 'ov')}{registry.stem(m)}.json"
         if not path.exists():
             continue
         r = json.loads(path.read_text())
@@ -475,7 +480,7 @@ def label_check_text(models: list[str], side: str = "mlp") -> str:
     old = any("old" in x for _, x in rows)
     lines = []
     for m, x in rows:
-        bands = " / ".join(f"{x['new_by_band'][r][0]:.2f}" if r in x["new_by_band"] else "–" for r in arch.ROLES)
+        bands = " / ".join(f"{x['new_by_band'][r][0]:.2f}" if r in x["new_by_band"] else "–" for r in plans.ROLES)
         cells = [name(m), f"{x['new'][0]:.2f} [{x['new'][1]:.2f}, {x['new'][2]:.2f}]", f"{x['control'][0]:.2f}"]
         cells += [f"{x['old'][0]:.2f}" if "old" in x else "–"] * old + [bands]
         lines.append("| " + " | ".join(cells) + " |")

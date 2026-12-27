@@ -51,7 +51,7 @@ so they are units too, numbered after. Channels in the null space (constant keys
 and never fire.
 
 The fitted bases for all softmax layers live in one file, ``data/fits/kq_basis_<model>.pt``, released to the model's
-lens repo (``arch.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt`` beside ``cov.pt``), written by
+lens repo (``registry.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt`` beside ``cov.pt``), written by
 ``scripts/pipeline/fit_bases.py``: per side (``k``, ``q``) and layer, the filters ``W`` and patterns ``A`` (``[heads, hd, hd]``),
 head means ``mu`` (``[heads, hd]``), and per-unit ``live``, ``stability``, ``kurtosis`` and ``skew`` over the fit.
 """
@@ -65,7 +65,7 @@ from typing import NamedTuple
 import torch
 
 from neuron_lens import device as _dev
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry, projections, registry
 from neuron_lens.units import basis as _basis
 
 SIDES = ("k", "q")
@@ -74,12 +74,12 @@ SIDES = ("k", "q")
 def layers(model_id: str) -> list[int]:
     """The layers with K and Q neurons: every softmax attention layer plus bilinear GDN layers (whose ``B_h``
     decouples keys and queries into separate natural bases)."""
-    return [l for l, g in enumerate(arch.layout(model_id)) if (not g.deltanet) or g.bilinear]
+    return [l for l, g in enumerate(geometry.layout(model_id)) if (not g.deltanet) or g.bilinear]
 
 
 def natural(model_id: str, layer: int) -> bool:
     """Whether layer ``layer`` has natural K and Q channel bases (no ICA fit needed: Sprout TGA/bTGA/bGDN)."""
-    g = arch.layout(model_id)[layer]
+    g = geometry.layout(model_id)[layer]
     return bool(g.qk_silu or g.bilinear)
 
 
@@ -105,7 +105,7 @@ def rotary_mask_from_inv_freq(inv_freq: torch.Tensor | None, hd: int) -> torch.T
 def rotary_mask(model_id: str, layer: int) -> torch.Tensor:
     """Boolean mask ``[hd]`` of the head coordinates rotated by RoPE in softmax layer ``layer`` (all False for NoPE,
     all True for full RoPE, partial/non-contiguous True for partial or proportional RoPE)."""
-    g = arch.layout(model_id)[layer]
+    g = geometry.layout(model_id)[layer]
     hd = g.head_dim
     mask = torch.zeros(hd, dtype=torch.bool)
     if g.deltanet:
@@ -113,7 +113,7 @@ def rotary_mask(model_id: str, layer: int) -> torch.Tensor:
     rot = getattr(anatomy.skeleton(model_id)[1], "rotary_emb", None)
     if rot is None:
         return mask
-    tc = arch.text_config(model_id)
+    tc = registry.text_config(model_id)
     rp = getattr(tc, "rope_parameters", None)
     if isinstance(rp, dict) and g.kind in rp and isinstance(rp[g.kind], dict):
         rp = rp[g.kind]
@@ -182,7 +182,7 @@ def width(model_id: str, side: str, layer: int | None = None) -> int:
     """The K neurons (``side`` ``k``: key-value heads · ``kd``) or Q neurons (``q``: query heads · ``kd``) layer
     ``layer`` has, 0 for a layer without; with no layer, the grid's width ``W``, the widest layer's. A list of poles
     numbers pole ``n`` of a layer ``layer · 2W + n``, ``+ W`` for its ``−`` pole, as ``ov_neurons.width``'s grid."""
-    geo = arch.layout(model_id)
+    geo = geometry.layout(model_id)
     heads = (lambda g: g.kv_heads) if side == "k" else (lambda g: g.kv_heads if g.deltanet else g.q_heads)
     if layer is not None:
         g = geo[layer]
@@ -192,12 +192,12 @@ def width(model_id: str, side: str, layer: int | None = None) -> int:
 
 def shift_dims(model_id: str, layer: int = 0) -> int:
     """Number of leading key dimensions shifted by 1 position (Daughter's shifted half-keys: 64; 0 elsewhere)."""
-    return int(getattr(arch.text_config(model_id), "key_shift_dims", 0))
+    return int(getattr(registry.text_config(model_id), "key_shift_dims", 0))
 
 
 def head_channel(model_id: str, layer: int, side: str) -> tuple[torch.Tensor, torch.Tensor]:
     """``(head, channel)`` ``[n]`` of each K neuron (its key-value head) or Q neuron (its query head) of ``layer``."""
-    kd = arch.layout(model_id)[layer].kd
+    kd = geometry.layout(model_id)[layer].kd
     n = torch.arange(width(model_id, side, layer))
     return n // kd, n % kd
 
@@ -249,7 +249,7 @@ def write_basis(model_id: str, layer: int, heads: list[dict], side: str = "k",
 @functools.cache
 def _load_bases(model_id: str) -> dict:
     """Load the model's K/Q basis dict from ``data/fits/kq_basis_<model>.pt`` if present, else from its lens repo
-    (``arch.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt``)."""
+    (``registry.homes``: ``stdlogits/rs-lenses-<family>/<model>/kq-basis.pt``)."""
     return _basis.load_file(model_id, "kq")
 
 
@@ -285,7 +285,7 @@ def basis(model_id: str, layer: int, dev="cpu") -> dict:
     else the fitted ICA bases ``W``, ``A`` ``[heads, kd, kd]``, ``mu`` ``[heads, kd]``, ``live``, ``stability``,
     ``kurtosis`` and ``skew`` ``[heads · kd]``."""
     if natural(model_id, layer):
-        g = arch.layout(model_id)[layer]
+        g = geometry.layout(model_id)[layer]
         qh = g.kv_heads if g.deltanet else g.q_heads
         return {"k": _identity_basis(g.kv_heads, g.kd, dev), "q": _identity_basis(qh, g.kd, dev)}
     data = _load_bases(model_id)
@@ -297,7 +297,7 @@ def pairs(model_id: str, layer: int, dev="cpu", Rbar: torch.Tensor | None = None
     head's patterns (``scale · B_h`` for natural bilinear layers; ``R̄ = I`` for NoPE or on free NoPE coordinates),
     and ``β`` ``[H, kd_k]``, the head's average query's pull on each K neuron (0 for natural layers)."""
     from relp.rules import attention
-    geo = arch.layout(model_id)[layer]
+    geo = geometry.layout(model_id)[layer]
     b = basis(model_id, layer, dev)
     scale = geo.kd ** -0.5 if geo.deltanet else float(
         getattr(attention(anatomy.skeleton(model_id)[1].layers[layer]), "scaling", geo.head_dim ** -0.5)
@@ -305,7 +305,7 @@ def pairs(model_id: str, layer: int, dev="cpu", Rbar: torch.Tensor | None = None
     qh = geo.kv_heads if geo.deltanet else geo.q_heads
     A = b["k"]["A"].repeat_interleave(qh // geo.kv_heads, 0)  # [H, d, j]
     RA = A if Rbar is None else Rbar.to(dev).float() @ A
-    B_bilin = arch.qk_bilinear(model_id, geo, dev)
+    B_bilin = projections.qk_bilinear(model_id, geo, dev)
     if B_bilin is not None:
         if B_bilin.shape[0] != qh:
             B_bilin = B_bilin.repeat_interleave(qh // B_bilin.shape[0], 0)
@@ -349,10 +349,10 @@ def cross(b: dict, k: torch.Tensor, q: torch.Tensor, scale: float,
 
 def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
     """Each K and Q neuron's row of the mixer's input, fp32: ``k`` ``[n_k, d]`` and ``q`` ``[n_q, d]``, its filter
-    through its norm's gain and ``W_k`` or ``W_q``, each times the input norm's scale (``arch.qk``), covectors at the
+    through its norm's gain and ``W_k`` or ``W_q``, each times the input norm's scale (``projections.qk``), covectors at the
     mixer's input. For bilinear GDN layers, returns the conv-summed ``Wk`` and ``Wq`` rows directly."""
-    geo = arch.layout(model_id)[layer]
-    r = arch.qk(model_id, geo, dev)
+    geo = geometry.layout(model_id)[layer]
+    r = projections.qk(model_id, geo, dev)
     if geo.deltanet:
         rep = geo.q_heads // geo.kv_heads
         wq = r["Wq"].view(geo.kv_heads, rep, geo.kd, -1)[:, 0].flatten(0, 1) if rep > 1 else r["Wq"]

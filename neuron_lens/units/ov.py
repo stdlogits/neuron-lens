@@ -12,13 +12,13 @@ coordinate (the gate applied, DeltaNet's output norm included); its poles are th
 sets (``σ`` is positive; ``silu(z)``'s negative lobe is shallow). Each has three directions:
 
 - ``value``: the value row it reads at the positions its head attends to (gated attention: its key-value head's row
-  ``W_V[kv(h) · d_head + c]``; DeltaNet: its own, the convolution's taps summed, ``arch._delta_rows``), a covector at
+  ``W_V[kv(h) · d_head + c]``; DeltaNet: its own, the convolution's taps summed, ``projections._delta_rows``), a covector at
   the attention's input, times the input norm's scale (a channel whose taps sum to zero reads nothing from a held
   token: its row is zero, and its value reads are empty);
 - ``gate``: the row its gate reads at its own position (gated attention: ``q_proj``'s gate half, Olmicro's
   ``attn_gate``; DeltaNet: ``z``'s row), a covector there;
 - ``write``: its column of the output projection, a vector at the MLP's input (times a post-attention norm's scale
-  where there is one, as ``arch.ov``).
+  where there is one, as ``projections.ov``).
 
 The gates of a head share much of one direction (findings: the gate's shared part says that the head writes, its own
 part when the channel does), so ``gate`` reads the gate row with the head's shared direction (the mean of its unit gate
@@ -33,7 +33,7 @@ from pathlib import Path
 import torch
 
 from neuron_lens.estimator import metric
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry, projections
 from neuron_lens.units import basis as _basis
 
 
@@ -59,7 +59,7 @@ def _load_bases(model_id: str) -> dict | None:
 
 def fitted(model_id: str, layer: int) -> bool:
     """Whether ungated layer ``layer`` has a fitted synthetic OV basis (``ov-basis.pt``)."""
-    geo = arch.layout(model_id)
+    geo = geometry.layout(model_id)
     if geo[layer].gated or geo[layer].deltanet:
         return False
     data = _load_bases(model_id)
@@ -68,7 +68,7 @@ def fitted(model_id: str, layer: int) -> bool:
 
 def has_ov(model_id: str, layer: int) -> bool:
     """Whether layer ``layer`` has OV neurons (either gated native channels or a fitted synthetic OV basis)."""
-    return arch.layout(model_id)[layer].gated or fitted(model_id, layer)
+    return geometry.layout(model_id)[layer].gated or fitted(model_id, layer)
 
 
 def basis(model_id: str, layer: int, dev="cpu") -> dict:
@@ -91,17 +91,17 @@ def project(b: dict, x: torch.Tensor) -> torch.Tensor:
 
 def layers(model_id: str) -> list[int]:
     """The layers with OV neurons: gated mixers, or ungated attention layers with a fitted synthetic OV basis."""
-    return [l for l in range(len(arch.layout(model_id))) if has_ov(model_id, l)]
+    return [l for l in range(len(geometry.layout(model_id))) if has_ov(model_id, l)]
 
 
 @functools.cache
 def width(model_id: str, layer: int | None = None) -> int:
     """The OV neurons layer ``layer`` has (``q_heads · head_dim``, 0 for a layer without), or with no layer the
     grid's width ``W``, the widest layer's. OV neuron poles sit on the grid, as heads sit on
-    ``arch.max_heads``: pole ``n`` of a layer is id ``layer · 2W + n``, ``+ W`` for its ``−`` pole, whatever the layer's
+    ``geometry.max_heads``: pole ``n`` of a layer is id ``layer · 2W + n``, ``+ W`` for its ``−`` pole, whatever the layer's
     own width (Olmicro's DeltaNet layers have twice its attention layers'), and each layer's tables list the units it
     has, ``+`` poles then ``−`` (``grid_rows``)."""
-    geo = arch.layout(model_id)
+    geo = geometry.layout(model_id)
     if layer is not None:
         return geo[layer].q_heads * geo[layer].head_dim if has_ov(model_id, layer) else 0
     return max((g.q_heads * g.head_dim for l, g in enumerate(geo) if has_ov(model_id, l)), default=0)
@@ -115,12 +115,12 @@ def grid_rows(model_id: str, layer: int) -> torch.Tensor:
 
 def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``(head, channel)`` ``[n]`` of each OV neuron of ``layer``."""
-    hd = arch.layout(model_id)[layer].head_dim
+    hd = geometry.layout(model_id)[layer].head_dim
     n = torch.arange(width(model_id, layer))
     return n // hd, n % hd
 
 
-def gate_module(layer, lay: arch.Layer):
+def gate_module(layer, lay: geometry.Layer):
     """The projection whose output holds the gate's pre-activation: gated attention's ``q_proj`` (per head the query,
     then the gate; Olmicro: ``attn_gate``), DeltaNet's ``in_proj_z`` (Olmo Hybrid, Olmicro: ``g_proj``)."""
     mix = anatomy.module(layer, anatomy.parts(layer).mixer)
@@ -129,22 +129,22 @@ def gate_module(layer, lay: arch.Layer):
     return mix.attn_gate if lay.gate_own else mix.q_proj
 
 
-def gate_of(out: torch.Tensor, lay: arch.Layer) -> torch.Tensor:
+def gate_of(out: torch.Tensor, lay: geometry.Layer) -> torch.Tensor:
     """``[..., n]``: the gate's pre-activation per OV neuron from ``gate_module``'s output."""
     if lay.deltanet or lay.gate_own:
         return out
     return out.view(*out.shape[:-1], lay.q_heads, 2 * lay.head_dim)[..., lay.head_dim:].flatten(-2)
 
 
-def _gate_rows(model_id: str, lay: arch.Layer, dev) -> torch.Tensor:
+def _gate_rows(model_id: str, lay: geometry.Layer, dev) -> torch.Tensor:
     p = anatomy.layer_parts(model_id, lay.index)
     if lay.deltanet:
         la = anatomy.module(anatomy.skeleton(model_id)[1].layers[lay.index], p.mixer)
         path = f"{p.mixer}.{'in_proj_z' if hasattr(la, 'in_proj_z') else 'g_proj'}"
-        return arch._weights(model_id, lay, {"z": (path, "weight")}, dev)["z"]
+        return projections._weights(model_id, lay, {"z": (path, "weight")}, dev)["z"]
     if lay.gate_own:
-        return arch._weights(model_id, lay, {"g": (f"{p.mixer}.attn_gate", "weight")}, dev)["g"]
-    w = arch._weights(model_id, lay, {"q": (f"{p.mixer}.q_proj", "weight")}, dev)["q"]
+        return projections._weights(model_id, lay, {"g": (f"{p.mixer}.attn_gate", "weight")}, dev)["g"]
+    w = projections._weights(model_id, lay, {"q": (f"{p.mixer}.q_proj", "weight")}, dev)["q"]
     return w.view(lay.q_heads, 2 * lay.head_dim, -1)[:, lay.head_dim:].reshape(-1, w.shape[-1])
 
 
@@ -153,15 +153,15 @@ def directions(model_id: str, layer: int, dev="cpu") -> dict:
     ``write`` ``[d, n]``, ``value`` ``[n, d]`` and ``gate`` ``[n, d]`` (or ``None`` for ungated synthetic OV neurons,
     each times the mixer's input norm's scale), plus ``v_lag`` ``[n]`` (int8: lag of the largest conv tap on a
     DeltaNet layer, −1 elsewhere) and ``v_tap`` ``[n]`` (that tap's share of the taps' L1 weight, NaN elsewhere)."""
-    lay = arch.layout(model_id)[layer]
-    Wv, Wo = arch.ov(model_id, lay, dev)
+    lay = geometry.layout(model_id)[layer]
+    Wv, Wo = projections.ov(model_id, lay, dev)
     hd = lay.head_dim
     n_units = lay.q_heads * hd
     h = torch.arange(lay.q_heads)
     v = h if lay.deltanet else h // (lay.q_heads // lay.kv_heads)
     value = Wv[(v[:, None] * hd + torch.arange(hd)).flatten().to(Wv.device)]
     if lay.deltanet:
-        vtaps = arch._delta_rows(model_id, lay, dev)["taps"][-n_units:]  # [Hv·dv, K], lag 0 first
+        vtaps = projections._delta_rows(model_id, lay, dev)["taps"][-n_units:]  # [Hv·dv, K], lag 0 first
         v_lag = vtaps.abs().argmax(-1).to(torch.int8)
         v_tap = vtaps.abs().gather(1, v_lag.long()[:, None])[:, 0] / vtaps.abs().sum(-1).clamp_min(1e-30)
     else:
@@ -176,8 +176,8 @@ def directions(model_id: str, layer: int, dev="cpu") -> dict:
         write = write * live.to(write.dtype)[None, :]
         val = val * live.to(val.dtype)[:, None]
         return {"write": write, "value": val, "gate": None, "v_lag": v_lag, "v_tap": v_tap}
-    g1 = arch.norm_scale(model_id, lay, anatomy.layer_parts(model_id, lay.index).n1, dev)
-    gate = arch.centre(arch._scaled_rows(_gate_rows(model_id, lay, dev), g1), model_id)
+    g1 = projections.norm_scale(model_id, lay, anatomy.layer_parts(model_id, lay.index).n1, dev)
+    gate = geometry.centre(projections._scaled_rows(_gate_rows(model_id, lay, dev), g1), model_id)
     return {"write": Wo, "value": value, "gate": gate, "v_lag": v_lag, "v_tap": v_tap}
 
 
@@ -186,7 +186,7 @@ def units(model_id: str, layer: int, dev="cpu") -> dict:
     attention's input), ``gate`` without its head's shared direction (the mean of the head's unit gate rows, projected
     out in the metric) and ``gate_shared`` ``[n]`` the full row's cosine with that direction; ``write``, ``s2``,
     ``v_lag`` and ``v_tap``. For ungated synthetic OV neurons, ``gate``, ``gate_shared`` and ``shared`` are ``None``."""
-    lay = arch.layout(model_id)[layer]
+    lay = geometry.layout(model_id)[layer]
     d = directions(model_id, layer, dev)
     s2 = metric.s2(model_id, "in", layer, dev)
     unit = lambda x: x / metric.cov_norm(x, s2).clamp_min(1e-30)  # noqa: E731

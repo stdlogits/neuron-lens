@@ -30,7 +30,7 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoTokenizer
 
-from neuron_lens.models import arch
+from neuron_lens.models import plans
 from neuron_lens.data.catalog import neuron_table
 from neuron_lens.estimator.lenses import load_lens
 from neuron_lens.paths import DATA, LIBRARY, SUMMARY
@@ -40,7 +40,7 @@ from neuron_lens.models.weights import down_proj, readout_names, tensors
 MODEL = "Qwen/Qwen3-8B"
 STOP = {"the", "of", "and", "old", "year", "years", "with", "from", "for", "who", "one", "your", "you"}
 GROUPS = [(0, 5), (6, 11), (12, 17), (18, 23), (24, 29), (30, 35)]
-BANDS = arch.bands(MODEL)  # the depth bands (arch.depth_bands)
+BANDS = plans.bands(MODEL)  # the depth bands (plans.depth_bands)
 FDR = 0.05  # reads_at_firings.py's
 UNITS = DATA / "checks" / "reads_at_firings-qwen3-8b.pt"  # its per-pole q-values
 

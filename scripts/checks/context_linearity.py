@@ -34,7 +34,7 @@ log-probs) against its mean first-order effect, its mean removed effect and its 
 controls (``… ctrl``) score each pole's steering against the next random pole of its layer's values.
 
 The lens read is §3's: ``W_U (γ ⊙ norm(J_L w))`` for the pole's write ``±w`` (``mlp_neurons.directions``),
-``J_L`` the R-lens of record's ``out`` target (``arch.fits``: the local fit, else the released lens;
+``J_L`` the R-lens of record's ``out`` target (``lenses.fits``: the local fit, else the released lens;
 the logit lens at the last layer). Layer and band values are medians over the scored poles.
 
 Precision: in bf16 a weak pole's write partly rounds away in the residual, so removed and first-order
@@ -61,7 +61,8 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from causal_lens import CAUSAL, random_neurons
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import plans, projections, registry
 from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_table
 from neuron_lens.units.mlp import directions
 from neuron_lens.paths import SUMMARY
@@ -69,7 +70,7 @@ from neuron_lens.units.readout import rms_norm_columns, transport
 from neuron_lens.data.stats import pearson
 from neuron_lens.models.weights import tensors
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 PER_LAYER = 32  # §3's random picks
 FIRINGS = 24  # §4's window over the stored top firings
 EPS = 0.25
@@ -95,12 +96,12 @@ class Reads:
     """§3's lens read of each pole's write, as logits over the kept tokens."""
 
     def __init__(self, dev):
-        nm = arch.names(MODEL)
-        head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))
+        nm = projections.names(MODEL)
+        head = tensors(MODEL, [nm["unembed"]])
         self.unembed = head[nm["unembed"]][kept()].to(dev, torch.float32)
-        self.gamma = head[nm["norm"]].to(dev, torch.float32)
-        self.fit = arch.fits(MODEL)[0]
-        self.J = arch.lens(MODEL, "R_out", self.fit)  # [L − 1, d, d]: none at the last layer
+        self.gamma = projections.final_scale(MODEL, dev)
+        self.fit = lenses.fits(MODEL)[0]
+        self.J = lenses.conditioned_lens(MODEL, "R_out", self.fit)  # [L − 1, d, d]: none at the last layer
         self.dev = dev
 
     def __call__(self, layer: int, neurons: list[int]) -> torch.Tensor:  # [n, 2, Vk]
@@ -177,7 +178,7 @@ def measure(args) -> None:
                 lin = torch.zeros(m, 2, Vk, device=dev)  # [firing, pos | win, kept token]
                 abl = torch.zeros_like(lin)
                 for r, (q, s) in enumerate(zip(at, seqs)):
-                    lsm = torch.log_softmax(arch.logits(lm, hs[4 * r:4 * r + 4, q:len(s)]), -1)  # [4, w, V]
+                    lsm = torch.log_softmax(registry.logits(lm, hs[4 * r:4 * r + 4, q:len(s)]), -1)  # [4, w, V]
                     a_, d_ = lsm[0] - lsm[1], (lsm[2] - lsm[3]) / (2 * EPS)
                     abl[r, 0], abl[r, 1] = a_[0, keep], a_[:, keep].sum(0)
                     lin[r, 0], lin[r, 1] = d_[0, keep], d_[:, keep].sum(0)
@@ -211,7 +212,7 @@ def score(args) -> None:
     saved = torch.load(out_path(args.dtype), weights_only=False)
     causal = torch.load(CAUSAL / f"{STEM}-causal.pt", weights_only=False, mmap=True)
     picks, done = saved["picks"], set(saved["done"])
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     at = {pk: i for i, pk in enumerate(causal["picks"])}  # §3 also sampled named neurons
     keep = kept()
     steer = causal["steer"][[at[pk] for pk in picks], :, 0][..., keep].float()  # [P, 2, Vk]: 1x
@@ -237,7 +238,7 @@ def score(args) -> None:
     scored = ~saved["lens_mean"][:, :, 1].isnan()  # [P, 2]: fired at MIN_FIRINGS+ top firings
     in_layers = lambda lo, hi: torch.tensor([lo <= l <= hi for l, _ in picks])[:, None] & scored
     row = lambda sel: {k: t[sel].nanmedian().item() for k, t in cols.items()} | {"poles": int(sel.sum())}
-    bands = [(lo, hi) for lo, hi in arch.bands(MODEL) + [(0, L - 1)] if any(lo <= l <= hi for l in done)]
+    bands = [(lo, hi) for lo, hi in plans.bands(MODEL) + [(0, L - 1)] if any(lo <= l <= hi for l in done)]
     table = {f"L{lo}-{hi}": row(in_layers(lo, hi)) for lo, hi in bands}
     layers = {layer: row(in_layers(layer, layer)) for layer in sorted(done)}
     dn = saved["dnext_abl"] - saved["dnext_lin"]

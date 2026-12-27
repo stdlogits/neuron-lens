@@ -72,7 +72,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.stats import spearmanr
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry, projections, registry
 from neuron_lens.data.catalog import MODEL, SITES, catalog_dir, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.models.weights import tensors
@@ -81,11 +81,11 @@ PARENTS = {"Qwen/Qwen3-4B": "Qwen/Qwen3-8B", "Qwen/Qwen3-0.6B": "Qwen/Qwen3-1.7B
            "Qwen/Qwen3.5-4B": "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-0.8B": "Qwen/Qwen3.5-2B"}
 PARENTS |= {k + "-Base": v + "-Base" for k, v in PARENTS.items()}
 PARENT = PARENTS[MODEL]
-STEM = arch.stem(MODEL)
-CFG, PCFG = arch.text_config(MODEL), arch.text_config(PARENT)
-LAY = arch.layout(MODEL)
+STEM = registry.stem(MODEL)
+CFG, PCFG = registry.text_config(MODEL), registry.text_config(PARENT)
+LAY = geometry.layout(MODEL)
 L = len(LAY)
-GEOMETRY = lambda m: [(x.kind, x.deltanet, x.q_heads, x.kv_heads, x.head_dim, x.kd) for x in arch.layout(m)]
+GEOMETRY = lambda m: [(x.kind, x.deltanet, x.q_heads, x.kv_heads, x.head_dim, x.kd) for x in geometry.layout(m)]
 assert GEOMETRY(MODEL) == GEOMETRY(PARENT), "the model and its parent need the same layers and heads"
 SILENT, TOP, SEED, SEQ, MIN_READS = 0.05, 16, 0, 256, 4
 VOCAB = max(CFG.vocab_size, PCFG.vocab_size)
@@ -102,7 +102,7 @@ def get(repo: str, layer: int, path: str, what: str = "weight") -> torch.Tensor:
 def gain(repo: str, layer: int, norm: str) -> torch.Tensor:
     """A layer's norm's scale as it multiplies (``1 + w`` for Qwen3.5's zero-centred norms): ``norm`` ``"n1"``, the
     mixer's input norm, or ``"n2"``, the MLP's."""
-    return arch.norm_scale(repo, LAY[layer], getattr(anatomy.layer_parts(repo, layer), norm))
+    return projections.norm_scale(repo, LAY[layer], getattr(anatomy.layer_parts(repo, layer), norm))
 
 
 def unit(x: torch.Tensor) -> torch.Tensor:
@@ -255,7 +255,7 @@ def coordinates(Ea: torch.Tensor, Eb: torch.Tensor) -> dict:
 
 def coords() -> tuple[list[str], dict]:
     """The model's tied embedding against the parent's input embedding and its unembedding (one tensor where tied)."""
-    names, parent = arch.names(MODEL), arch.names(PARENT)
+    names, parent = projections.names(MODEL), projections.names(PARENT)
     Ea = tensors(MODEL, [names["embed"]])[names["embed"]].float()
     out = {side: coordinates(Ea, tensors(PARENT, [parent[side]])[parent[side]].float()) for side in ("embed", "unembed")}
     lines = [f"coordinates: each of {c['of']} {STEM} embedding columns' best |r| among {PARENT}'s {side} columns: "
@@ -434,8 +434,8 @@ def mlp(B: torch.Tensor) -> tuple[list[str], dict, dict]:
 
 def mlp_acts(model: str, layers: list[int], ids: torch.Tensor, dev: str, batch: int = 16) -> dict[int, torch.Tensor]:
     """``{layer: [positions, neurons]}`` (fp16, on the CPU): every neuron's activation, ``down_proj``'s input."""
-    lm, stack = arch.load_model(model, dev, eager=False)
-    n = arch.text_config(model).intermediate_size
+    lm, stack = registry.load_model(model, dev, eager=False)
+    n = registry.text_config(model).intermediate_size
     buf = {layer: torch.empty(len(ids) * (ids.shape[1] - 1), n, dtype=torch.float16) for layer in layers}
     at = [0]
 

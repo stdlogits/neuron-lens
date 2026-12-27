@@ -982,8 +982,8 @@ def top_in_ids(
 def format_unit(site: str, layer: int, unit: int, pole: int, model: str = MODEL) -> str:
     """Format a unit address as ``L12 mlp7934 −``, ``L20Q17``/``L21V19``, or ``L24MLP17``."""
     if site == "head":
-        from neuron_lens.models import arch
-        return arch.head_id(model, layer, unit)
+        from neuron_lens.models import geometry
+        return geometry.head_id(model, layer, unit)
     if site == "expert":
         return f"L{layer}MLP{unit}"
     mark = UNIT.get(site, site)

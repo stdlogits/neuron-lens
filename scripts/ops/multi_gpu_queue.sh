@@ -2,7 +2,7 @@
 # Dynamic LPT (longest-processing-time-first) multi-GPU work-stealing queue across all GPUs on a box.
 # Sorts models largest-first (MoEs -> 27B/32B -> 12B/14B -> 7B/9B -> medium -> small) so big models start immediately
 # and small models backfill the tail, keeping every GPU busy right to the end.
-# Note: Sauers/daughter-eim1 is excluded from --all (it uses its own daughter_reads.py flow and runs in ~1 min on CPU).
+# Note: Sauers/daughter-eim1 is excluded from --all (it uses its own custom/daughter/reads.py flow and runs in ~1 min on CPU).
 #
 # Usage:
 #   FIT="cov R S" FRESH=1 UPLOAD=1 DROP=1 bash scripts/ops/multi_gpu_queue.sh --all
@@ -17,6 +17,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source .venv/bin/activate
+_USER_OMP="${OMP_NUM_THREADS-}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 mkdir -p logs logs/upload_active
 
@@ -24,36 +25,80 @@ QUEUE="logs/work_queue.txt"
 LOCK="logs/work_queue.lock"
 SKIP=(--exclude '*.bin' --exclude '*.pt' --exclude '*.pth' --exclude '*.h5' --exclude '*.msgpack' --exclude '*.onnx' --exclude '*.gguf' --exclude 'original/*')
 stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
+_nv_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || true)"
+VRAM_GB="${VRAM_GB:-$(( ${_nv_mib:-81920} / 1024 ))}"
 
 if [ "${1:-}" = "--all" ]; then
     shift
     specs=()
     while IFS= read -r _line; do
         [ -n "$_line" ] && specs+=("$_line")
-    done < <(python - <<'EOF'
-import glob, json
+    done < <(VRAM_GB="$VRAM_GB" python - <<'EOF'
+import json, os
+from pathlib import Path
+from neuron_lens.models import registry
+from scripts.release.facts import FAMILY_MODELS
+
+vram_gb = int(os.environ.get("VRAM_GB", "80"))
+
+def compute_offload(vram_gb: int, L: int, dm: int, mlp: int, vocab: int, tied: bool, work_gb: float, bpe: int = 2) -> int | None:
+    if vram_gb <= 0 or L <= 1:
+        return None
+    layer_gb = L * (3 * dm * mlp + 4 * dm * dm) * bpe / (1 << 30)
+    non_layer_gb = vocab * dm * (1 if tied else 2) * bpe / (1 << 30)
+    total_gb = layer_gb + non_layer_gb
+    if layer_gb <= 0 or (total_gb + work_gb) <= vram_gb:
+        return None
+    avail = max(0.0, vram_gb - work_gb - non_layer_gb)
+    per_layer_gb = layer_gb / L
+    return max(0, min(L - 1, int(avail / per_layer_gb)))
+
 rows = []
-for p in sorted(glob.glob("data/summary/release_*.json")):
-    d = json.load(open(p))
-    m = d["model"]
-    if "daughter" in m.lower():
+for fam, models in FAMILY_MODELS.items():
+    if fam == "daughter":
         continue
-    L = int(d.get("layers") or 12)
-    dm = int(d.get("d_model") or 2048)
-    mlp = int(d.get("mlp_neurons") or 0)
-    is_moe = "a3b" in m.lower() or "experts" in d
-    is_sprout = "sprout" in m.lower()
-    is_hybrid = any(x in m.lower() for x in ("qwen3.5", "hybrid", "olmicro"))
-    cost = L * (dm * dm + (3 * dm * mlp) // 4) * (2.6 if is_sprout else 1.8 if is_hybrid else 1.0)
-    score = (1 if is_moe else 0, cost)
-    ml = m.lower()
-    if "35b-a3b" in ml or "30b-a3b" in ml:
-        spec = f"{m}:--offload 24 --dim-batch 128"
-    elif "32b" in ml or "27b" in ml:
-        spec = f"{m}:--offload 24"
-    else:
-        spec = m
-    rows.append((score, spec))
+    for m in models:
+        if "daughter" in m.lower():
+            continue
+        p = Path(f"data/summary/release_{registry.stem(m)}.json")
+        d = json.loads(p.read_text()) if p.exists() else {}
+        vocab = 151936
+        tied = False
+        bpe = 2
+        if "layers" in d and "d_model" in d:
+            L = int(d["layers"])
+            dm = int(d["d_model"])
+            mlp = int(d.get("mlp_neurons") or 0)
+            is_moe = "a3b" in m.lower() or "experts" in d
+            if "gemma-4" in m.lower():
+                vocab, tied = 262144, True
+            elif "qwen3.5" in m.lower():
+                vocab = 248320
+        else:
+            cfg = registry.text_config(m)
+            L = int(cfg.num_hidden_layers)
+            dm = int(cfg.hidden_size)
+            n_exp = int(getattr(cfg, "num_experts", 0) or 0)
+            exp_w = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
+            sh_w = int(getattr(cfg, "shared_expert_intermediate_size", 0) or 0)
+            mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(cfg, "intermediate_size", 0) or 0)
+            vocab = int(getattr(cfg, "vocab_size", 151936) or 151936)
+            tied = bool(getattr(cfg, "tie_word_embeddings", False))
+            is_moe = "a3b" in m.lower() or n_exp > 0
+        ml = m.lower()
+        is_sprout = "sprout" in ml
+        is_hybrid = any(x in ml for x in ("qwen3.5", "hybrid", "olmicro"))
+        cost = L * (dm * dm + (3 * dm * mlp) // 4) * (2.6 if is_sprout else 1.8 if is_hybrid else 1.0)
+        score = (1 if is_moe else 0, cost)
+        extra = []
+        fit_work_gb = 26.0 if dm >= 5120 else 13.0
+        keep = compute_offload(vram_gb, L, dm, mlp, vocab, tied, fit_work_gb, bpe)
+        if keep is not None:
+            extra.append(f"--offload {keep}")
+        if "35b-a3b" in ml or "30b-a3b" in ml:
+            extra.append("--dim-batch 128")
+        spec = f"{m}:{' '.join(extra)}" if extra else m
+        rows.append((score, spec))
 for _, spec in sorted(rows, key=lambda x: x[0], reverse=True):
     print(spec)
 EOF
@@ -136,8 +181,71 @@ else
     for ((g = 0; g < ngpu; g++)); do gpu_list+=("$g"); done
 fi
 
+if [ -n "$_USER_OMP" ]; then
+    export OMP_NUM_THREADS="$_USER_OMP"
+else
+    _nproc="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
+    _ngpu="${#gpu_list[@]}"
+    _omp=$(( _nproc / (_ngpu > 0 ? _ngpu : 1) ))
+    [ "$_omp" -lt 1 ] && _omp=1
+    export OMP_NUM_THREADS="$_omp"
+fi
+if [ -z "${HOST_RAM_PER_GPU_GB:-}" ]; then
+    _total_ram_gb="$(awk '/MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )))"
+    _ngpu_ram="${#gpu_list[@]}"
+    [ "$_ngpu_ram" -gt 0 ] || _ngpu_ram=1
+    HOST_RAM_PER_GPU_GB=$(( _total_ram_gb / _ngpu_ram ))
+fi
+export HOST_RAM_PER_GPU_GB
+MAX_STAGING_GB="${MAX_STAGING_GB:-500}"
+
+staging_gb() {
+    local dirs=() kb=0
+    [ -d data/fits ] && dirs+=(data/fits)
+    [ -d data/release/upload ] && dirs+=(data/release/upload)
+    if [ "${#dirs[@]}" -gt 0 ]; then
+        kb="$({ du -sk "${dirs[@]}" 2>/dev/null || true; } | awk '{s+=$1} END {printf "%d", s+0}')"
+    fi
+    echo $(( kb / 1048576 ))
+}
+
+has_active_uploads() {
+    local f pid
+    for f in logs/upload_active/*; do
+        [ -e "$f" ] || continue
+        pid="$(cat "$f" 2>/dev/null || true)"
+        if [ -z "$pid" ] || [ "$pid" = "pending" ] || kill -0 "$pid" 2>/dev/null; then
+            return 0
+        else
+            rm -f "$f"
+        fi
+    done
+    return 1
+}
+
+wait_disk_backpressure() {
+    local gpu="$1"
+    [ "${DROP:-0}" = 1 ] && [ "$MAX_STAGING_GB" -gt 0 ] || return 0
+    local logged=0 cur_gb
+    while true; do
+        cur_gb="$(staging_gb)"
+        [ "$cur_gb" -lt "$MAX_STAGING_GB" ] && break
+        if ! has_active_uploads; then
+            break
+        fi
+        if [ "$logged" = 0 ]; then
+            echo "$(date '+%F %T') [GPU $gpu] disk backpressure: staging=${cur_gb}GB >= ${MAX_STAGING_GB}GB, waiting for in-flight uploads to drain..."
+            logged=1
+        fi
+        sleep 15
+    done
+    if [ "$logged" = 1 ]; then
+        echo "$(date '+%F %T') [GPU $gpu] disk backpressure cleared (staging=$(staging_gb)GB)"
+    fi
+}
+
 printf '%s\n' "${specs[@]}" > "$QUEUE"
-echo "$(date '+%F %T') queued ${#specs[@]} models across ${#gpu_list[@]} GPUs (${gpu_list[*]}): head=${specs[0]}"
+echo "$(date '+%F %T') queued ${#specs[@]} models across ${#gpu_list[@]} GPUs (${gpu_list[*]}, OMP_NUM_THREADS=$OMP_NUM_THREADS, HOST_RAM_PER_GPU_GB=$HOST_RAM_PER_GPU_GB): head=${specs[0]}"
 
 # Background weight prefetcher: keeps the next queued model's weights warm while GPUs are busy.
 prefetch_loop() {
@@ -171,6 +279,7 @@ prefetch_pid=$!
 worker() {
     local gpu="$1" w_fail=0
     while true; do
+        wait_disk_backpressure "$gpu"
         local spec=""
         exec 8> "$LOCK"
         flock 8

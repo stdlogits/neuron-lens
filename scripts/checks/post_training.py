@@ -1,7 +1,7 @@
 """What post-training changed in a Qwen3 model, read through the lenses (findings §19).
 
 The post-trained model (``NEURON_LENS_MODEL``, a Qwen3) against its base (``<model>-Base``), weights only; post-training
-keeps the neurons' indices. Both models' lenses of record (``arch.fits``: local fits, else the release), and for both the
+keeps the neurons' indices. Both models' lenses of record (``lenses.fits``: local fits, else the release), and for both the
 post-trained model's catalog: lobe signs, near-silent poles (``act_top`` under 0.05) and drivers; with ``--base-drivers``
 the base's drivers too (its catalog if local, else the Hub dataset).
 
@@ -40,7 +40,8 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import geometry, projections, registry
 from neuron_lens.data.catalog import (
     MODEL,
     SITES,
@@ -65,8 +66,8 @@ from neuron_lens.data.stats import bh, null_p
 from neuron_lens.models.weights import tensors
 
 POST, BASE = MODEL, MODEL + "-Base"
-STEM = arch.stem(POST)
-CFG = arch.text_config(POST)
+STEM = registry.stem(POST)
+CFG = registry.text_config(POST)
 L, F = CFG.num_hidden_layers, CFG.intermediate_size
 QUARTERS = [(i * (L // 4), (i + 1) * (L // 4) - 1 if i < 3 else L - 1) for i in range(4)]
 MATS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
@@ -83,9 +84,9 @@ ID = {"post": POST, "base": BASE}
 
 
 def readout(model: str, dev) -> tuple[torch.Tensor, torch.Tensor]:
-    nm = arch.names(model)
-    w = tensors(model, sorted({nm["unembed"], nm["norm"]}))
-    return w[nm["unembed"]][KEEP].to(dev, torch.float16), w[nm["norm"]].to(dev, torch.float32)
+    nm = projections.names(model)
+    w = tensors(model, [nm["unembed"]])
+    return w[nm["unembed"]][KEEP].to(dev, torch.float16), projections.final_scale(model, dev)
 
 
 def words(ids) -> list[str]:
@@ -102,15 +103,15 @@ def quantiles(t: torch.Tensor) -> list[float]:
 
 def weights(dev) -> tuple[list[str], dict]:
     ro = {m: readout(ID[m], dev) for m in ID}
-    J = {m: arch.lens(ID[m], "R_out", arch.fits(ID[m])[0]) for m in ID}
-    names = arch.names(POST)
+    J = {m: lenses.conditioned_lens(ID[m], "R_out", lenses.fits(ID[m])[0]) for m in ID}
+    names = projections.names(POST)
     emb = {m: tensors(ID[m], [names["embed"]])[names["embed"]] for m in ID}
     out = {"global": {"embed": rel(emb["post"], emb["base"]), "unembed": rel(ro["post"][0], ro["base"][0]),
                       "final norm": rel(ro["post"][1], ro["base"][1])}, "layers": []}
     del emb
     for layer in range(L):
         t0 = time.perf_counter()
-        prefix = arch.layout(POST)[layer].prefix
+        prefix = geometry.layout(POST)[layer].prefix
         wt = {m: tensors(ID[m], [prefix + x + ".weight" for x in MATS]) for m in ID}
         row = {"layer": layer, "rel": {x.split(".")[-1]: rel(wt["post"][prefix + x + ".weight"], wt["base"][prefix + x + ".weight"])
                                        for x in MATS}}
@@ -158,7 +159,7 @@ def drivers_table(model: str, layer: int):
     if local.exists():
         return local
     from huggingface_hub import hf_hub_download
-    return hf_hub_download(arch.homes(model)[1], f"{arch.stem(model)}/{SITES['mlp']}/drivers/L{layer:02d}.parquet", repo_type="dataset")
+    return hf_hub_download(registry.homes(model)[1], f"{registry.stem(model)}/{SITES['mlp']}/drivers/L{layer:02d}.parquet", repo_type="dataset")
 
 
 def score(rr: torch.Tensor, un: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor, partners: torch.Tensor):
@@ -191,14 +192,16 @@ def score(rr: torch.Tensor, un: torch.Tensor, tok: torch.Tensor, ok: torch.Tenso
 
 def reads(dev, base_drivers: bool) -> tuple[list[str], dict]:
     ro = {m: readout(ID[m], dev) for m in ID}
-    J = {m: arch.lens(ID[m], "R_mid", arch.fits(ID[m])[0]) for m in ID}
+    r_fits = {m: lenses.fits(ID[m])[0] for m in ID}
+    J = {m: lenses.raw_lens(ID[m], "R_mid", r_fits[m]) for m in ID}
+    R_si = {m: lenses.hess_pair(ID[m], "R_mid", r_fits[m])[1] for m in ID}
     targets = {"post": POST} | ({"base": BASE} if base_drivers else {})
     out = {"layers": []}
     for layer in range(L):
         t0 = time.perf_counter()
         g = torch.Generator().manual_seed(layer)
         silent = torch.tensor(pq.read_table(neuron_table("acts", layer), columns=["act_top"]).column(0).to_numpy()) < SILENT
-        vec = {m: poles(ID[m], layer, lobe_signs(layer), dev, J=J[m][layer])["vec"].T for m in ID}
+        vec = {m: poles(ID[m], layer, lobe_signs(layer), dev, J=J[m][layer], sigma_in=R_si[m][layer])["vec"].T for m in ID}
         row = {"layer": layer}
         for tn, tm in targets.items():
             drv = column(pq.read_table(drivers_table(tm, layer), columns=["drivers_ids"]), "drivers_ids").long()
@@ -265,19 +268,19 @@ HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
 def token_maps(model: str, dev, end: int) -> dict:
-    nm = arch.names(model)
+    nm = projections.names(model)
     w = tensors(model, sorted(set(nm.values())))
-    E = arch.embed_rows(model, w[nm["embed"]][KEEP])
-    T = arch.lens(model, "S_out", arch.fits(model)[1])[L - end].float()  # 2: the penultimate output, as 18_tokens.py
+    E = projections.embed_rows(model, w[nm["embed"]][KEEP])
+    T = lenses.conditioned_lens(model, "S_out", lenses.fits(model)[1])[L - end].float()  # 2: the penultimate output, as 18_tokens.py
     return {"X": (E - E.mean(0)).to(dev), "U": w[nm["unembed"]][KEEP].float().to(dev),
-            "g": arch.final_scale(model, dev).float(), "T": T.to(dev)}
+            "g": projections.final_scale(model, dev).float(), "T": T.to(dev)}
 
 
 def tokens(dev, whole: bool = False) -> tuple[list[str], dict]:
     M = {m: token_maps(ID[m], dev, 1 if whole else 2) for m in ID}
     sel = [(s, KIDX[ids[0]].item()) for s in WORDS
            if len(ids := TOK.encode(s, add_special_tokens=False)) == 1 and KIDX[ids[0]] >= 0]
-    frequent = torch.load(arch.counts_path(POST), weights_only=False)["counts"][KEEP] >= FREQUENT
+    frequent = torch.load(registry.counts_path(POST), weights_only=False)["counts"][KEEP] >= FREQUENT
     Uc = {m: M[m]["U"] - M[m]["U"].mean(0) for m in ID}
     han = torch.tensor([bool(HAN.search(w)) for w in words(range(len(KEEP)))])
     pool = (frequent & ~han).nonzero().flatten()

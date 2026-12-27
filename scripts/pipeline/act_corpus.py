@@ -8,7 +8,7 @@
 - ``chat``: UltraChat-200k ``test_sft``, rendered with the model's chat template, so the chat
   model is seen in the speaker frame it was trained for (a base model without one, as Gemma 4
   12B, sees plain ``User:`` / ``Assistant:`` turns; a Qwen3 base, its post-trained sibling's
-  transcripts, ``arch.chat_model``). Every model's chat slice draws the same rows.
+  transcripts, ``registry.chat_model``). Every model's chat slice draws the same rows.
 
 Each slice goes to ``data/corpus/act-<slice>.jsonl`` (``text`` and ``id``; the chat slice, rendered for
 its model, to ``act-chat-<model>.jsonl``, ``corpus.act_file``) with a provenance record
@@ -27,7 +27,7 @@ from datasets import load_dataset
 from huggingface_hub import HfApi
 from transformers import AutoTokenizer
 
-from neuron_lens.models.arch import chat_model
+from neuron_lens.models.registry import chat_model
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import act_file
 from neuron_lens.paths import CORPUS_DIR

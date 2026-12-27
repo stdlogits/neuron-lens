@@ -62,7 +62,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import arch
+from neuron_lens.models import plans
 from neuron_lens.data.catalog import (
     MODEL,
     HELD_OUT,
@@ -85,7 +85,7 @@ def pole_id(l: int, n: int, s: int) -> str:
 from neuron_lens.data.stats import auroc
 
 
-BANDS = arch.bands(MODEL)  # the depth bands (arch.depth_bands)
+BANDS = plans.bands(MODEL)  # the depth bands (plans.depth_bands)
 PER_BAND = 40  # 160 poles over the four bands
 SILENT = 0.05  # act_top under this: no firing test (§8, §13)
 N_SHOW = 12  # tokens per read on a lens card

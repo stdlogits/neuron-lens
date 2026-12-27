@@ -27,7 +27,7 @@ hub share. Writes ``data/summary/polar_metrics_{read,write}_<model>.{log,json}``
     NEURON_LENS_MODEL=Qwen/Qwen3-1.7B python scripts/checks/polar_metrics.py read --layers 2,5,8,11,14,17,20,23,26 \
         --r-fits pen=r-qwen3-1.7b-L27-dclm
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/polar_metrics.py read --layers 6,12,18,24,30,36,42,46 \
-        --r-fits record=hub
+        --r-fits record=home
     NEURON_LENS_MODEL=Qwen/Qwen3-4B python scripts/checks/polar_metrics.py read --layers 5,8,29,31 \
         --r-fits pen=home --floors 0.3,1,3,10,ramp
 """
@@ -45,8 +45,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import read_metric as rm  # noqa: E402
 
-from neuron_lens.estimator import metric
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import projections, registry
 from neuron_lens.data.catalog import (MODEL, TOP, column, firing_tokens, flat_tokens, kept, kept_index,  # noqa: E402
                                  lobe_signs, neuron_table)
 from neuron_lens.units.mlp import directions, read_rows  # noqa: E402
@@ -54,9 +54,9 @@ from neuron_lens.paths import SUMMARY  # noqa: E402
 from neuron_lens.units.readout import layer_reads, rms_norm_columns, transport  # noqa: E402
 from neuron_lens.models.weights import tensors  # noqa: E402
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 DEV, F = rm.DEV, rm.F
-FLOOR = metric.FLOOR
+FLOOR = 0.1  # historical §29 floor share for experimental floor-sweep arms below
 N_SHOW = 48  # poles per layer kept for reading by eye
 
 
@@ -99,17 +99,17 @@ def unit_diag(M: torch.Tensor) -> torch.Tensor:
 @functools.cache
 def vocab_gram() -> torch.Tensor:
     """``W̄ᵀ W̄`` (fp64, CPU): the centred kept unembedding times the final norm's weight."""
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))
+    nm = projections.names(MODEL)
+    head = tensors(MODEL, [nm["unembed"]])
     U = head[nm["unembed"]][kept()].float().to(DEV)
-    U = (U - U.mean(0)) * head[nm["norm"]].float().to(DEV)
+    U = (U - U.mean(0)) * projections.final_scale(MODEL, DEV)
     return (U.T @ U).cpu().double()
 
 
 @functools.cache
 def embeddings() -> torch.Tensor:
-    nm = arch.names(MODEL)
-    emb = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][kept()])
+    nm = projections.names(MODEL)
+    emb = projections.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][kept()])
     return emb - emb.mean(0)
 
 
@@ -146,8 +146,10 @@ def write(layers: list[int], r_fits: dict) -> None:
     log(out, f"write_S at layer L's output, {MODEL}: net on the peak tokens (as read_metric.write_arms); R-lenses {r_fits}")
     keep, kidx = kept(), kept_index()
     emb = embeddings().to(DEV, torch.float16)
-    K_out = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])
-    J_outs = {tag: arch.lens(MODEL, "R_out", fit) for tag, fit in r_fits.items()}
+    s_fit = lenses.fits(MODEL)[1]
+    K_out = lenses.raw_lens(MODEL, "S_out", s_fit)
+    S_out_so, _ = lenses.hess_pair(MODEL, "S_out", s_fit)
+    J_outs = {tag: lenses.raw_lens(MODEL, "R_out", fit) for tag, fit in r_fits.items()}
     flat, start = flat_tokens()
     res, show = {}, {}
     for layer in layers:
@@ -159,9 +161,11 @@ def write(layers: list[int], r_fits: dict) -> None:
         s2_out = metric.s2(MODEL, "out", layer)
         _, L_inv = metric._unpack(s2_out)
         Li = L_inv.double()
-        Ms = {"polar (catalog)": metric.polar(K).cpu(),
+        so_l = S_out_so[layer].float()
+        so_s = (Li @ so_l.double() @ Li.T).float()
+        Ms = {"polar (catalog)": metric.polar(MODEL, K, so_l).cpu(),
               "S⁻¹": (Li.T @ Li).float(),
-              "polar in S (S⁻¹ # P⁻¹)": unit_diag(Li.T @ metric.polar((Li @ K.double()).float()).cpu().double() @ Li)}
+              "polar in S (S⁻¹ # P⁻¹)": unit_diag(Li.T @ metric.polar(MODEL, (Li @ K.double()).float(), so_s).cpu().double() @ Li)}
         for tag, J_out in J_outs.items():
             Q = readout_gram(J_out[layer])
             kq, Uq = eig(Q)
@@ -205,12 +209,13 @@ def read(layers: list[int], r_fits: dict, floors: tuple[str, ...] = ()) -> None:
     out.write_text("")
     log(out, f"read_R at layer L's MLP input, {MODEL}: net (exact drivers) / hub; R-lenses {r_fits}")
     keep, kidx = kept(), kept_index()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))
-    unembed, gamma = head[nm["unembed"]][keep].to(DEV, torch.float16), head[nm["norm"]].to(DEV, torch.float32)
-    K_mid = arch.lens(MODEL, "S_mid", arch.fits(MODEL)[1])
-    J_mids = {tag: arch.lens(MODEL, "R_mid", fit) for tag, fit in r_fits.items()}
-    n_layers = arch.text_config(MODEL).num_hidden_layers
+    nm = projections.names(MODEL)
+    head = tensors(MODEL, [nm["unembed"]])
+    unembed, gamma = head[nm["unembed"]][keep].to(DEV, torch.float16), projections.final_scale(MODEL, DEV)
+    K_mid = lenses.raw_lens(MODEL, "S_mid", lenses.fits(MODEL)[1])
+    J_mids = {tag: lenses.raw_lens(MODEL, "R_mid", fit) for tag, fit in r_fits.items()}
+    R_mids_si = {tag: lenses.hess_pair(MODEL, "R_mid", fit)[1] for tag, fit in r_fits.items()}
+    n_layers = registry.text_config(MODEL).num_hidden_layers
     g = torch.Generator().manual_seed(0)
     res, show = {}, {}
     for layer in layers:
@@ -238,6 +243,8 @@ def read(layers: list[int], r_fits: dict, floors: tuple[str, ...] = ()) -> None:
             maps[f"Q⁻½ (R polar) · {tag}"] = (unit_diag(fn(*eQ_f, -0.5)).to(DEV), J)
             Qs = to_qs(Q)  # Q in the residual's metric
             kqs, Uqs = eig(Qs)
+            maps[f"read_metric (catalog) · {tag}"] = (
+                metric.read_metric(MODEL, J, s2, R_mids_si[tag][layer].to(DEV)), J)
             maps[f"R polar in s² (S # Q⁻¹) · {tag}"] = (
                 unit_diag(from_qs(fn(kqs + floor_of(kqs, skip_top=1), Uqs, -0.5))).to(DEV), J)
             for f in floors:
@@ -284,7 +291,7 @@ if __name__ == "__main__":
     ap.add_argument("--floors", default="", help="read: S # Q⁻¹ arms at these floors (shares of the mean eigenvalue, "
                                                  "or 'ramp'), beside the catalog's")
     a = ap.parse_args()
-    r_fits = dict(x.split("=") for x in a.r_fits.split(",")) if a.r_fits else {"record": arch.fits(MODEL)[0]}
+    r_fits = dict(x.split("=") for x in a.r_fits.split(",")) if a.r_fits else {"record": lenses.fits(MODEL)[0]}
     layers = [int(x) for x in a.layers.split(",")]
     if a.stage == "write":
         write(layers, r_fits)

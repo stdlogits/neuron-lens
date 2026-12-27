@@ -1,4 +1,4 @@
-"""The layer maps (``neuron_lens.layers``) and model wrapper (``neuron_lens.daughter``) on Daughter (EIM1):
+"""The layer maps (``relp.layers``) and model wrapper (``neuron_lens.models.custom.daughter``) on Daughter (EIM1):
 1. ``layers`` against brute-force autograd under ``rules.relp_rules`` on tiny random ``DaughterModel``s (ungated ReLU
    MLP, shifted half-keys, fixed causal positional score biases, no RoPE, no q/k norms, input-norm radial correction);
 2. KV-cached prefix+suffix continuation matches uncached full-sequence forward (needed by ``07_drivers.py`` with shifted
@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from relp.rules import relp_rules
 from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
 
-from neuron_lens.models.daughter import DaughterConfig, DaughterForCausalLM, DaughterModel
+from neuron_lens.models.custom.daughter import DaughterConfig, DaughterForCausalLM, DaughterModel
 
 D, N_LAYERS = 16, 2
 
@@ -148,9 +148,9 @@ def test_head_sources_shift_exact():
 
 
 def test_copy_r_lens_matches_brute_force():
-    """``daughter_reads.copy_r_lens_doc`` matches brute-force autograd under RelP for all four copy-head targets
+    """``custom.daughter.reads.copy_r_lens_doc`` matches brute-force autograd under RelP for all four copy-head targets
     (``copy_gate``, ``copy_lag``, ``vocab_pre``, ``logp``) at both ``mid`` and ``out`` of every layer."""
-    from neuron_lens.models.daughter_reads import CopyAccumulator, copy_r_lens_doc
+    from neuron_lens.models.custom.daughter.reads import CopyAccumulator, copy_r_lens_doc
     torch.manual_seed(3)
     V = 12
     cfg = DaughterConfig(

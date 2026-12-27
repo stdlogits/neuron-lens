@@ -6,8 +6,8 @@ token's embedding and a final-layer state after the final norm, each normed, con
 (``fc``), through one full-attention decoder layer and a norm, read by the model's unembedding as the token after next.
 Fed its own token and the same state again, it rolls a read forward into phrases.
 
-- ``attach``: where the head attaches. The MTP is trained on the last layer's output; the 3.0 R-lens ends at the
-  penultimate layer (findings §30), the 2.x whole-model R-lens (``hub``) at the last. On held-out DCLM and chat
+- ``attach``: where the head attaches. The MTP is trained on the last layer's output; the R-lens of record ends at the
+  penultimate layer (findings §30), a whole-model R-lens (``--whole``, default ``R``) at the last. On held-out DCLM and chat
   documents, the head's accuracy on the token after next fed each state: the real final state, the real penultimate
   state, and each layer's state transported by either lens (and by none, the logit lens); beside it, the main
   unembedding's next-token accuracy from the same state. Then chains read from prompts' states, by eye.
@@ -38,16 +38,16 @@ import pyarrow.parquet as pq
 import torch
 from torch import nn
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, documents, kept, neuron_table, tokenizer, vocab
 from neuron_lens.data.corpus import act_file, lens_docs
 from neuron_lens.estimator.lenses import load_lens
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.models.weights import _weight_map, tensors
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 OUT = DATA / "exploration" / "loom"
-LENSES = {"pen": "home", "whole": "hub"}  # the 3.0 penultimate R-lens of record; the 2.x whole-model R-lens
+LENSES = {"pen": "home", "whole": "R"}  # the penultimate R-lens of record; a whole-model R-lens (Drowse or fit:<stem>)
 FIRST = 16  # the lenses' first valid position (transport.SKIP_FIRST)
 
 
@@ -103,7 +103,7 @@ class Reader:
 
     def __init__(self, dev: str):
         self.dev = dev
-        self.lm, self.stack = arch.load_model(MODEL, dev, eager=False)
+        self.lm, self.stack = registry.load_model(MODEL, dev, eager=False)
         self.mtp = MTP(self.lm, MODEL).to(dev).eval().requires_grad_(False)
         self.norm = copy.deepcopy(self.stack.norm).float().to(dev)
         self.W_U = self.lm.get_output_embeddings().weight.float().to(dev)  # [V, d]
@@ -135,9 +135,10 @@ class Reader:
         return "".join(self.vocab[i] for i in ids)
 
 
-def lens_maps(names=("pen", "whole")) -> dict:
+def lens_maps(names=("pen", "whole"), whole: str | None = None) -> dict:
     """``{name: {layer: J}}``: each R-lens from a layer's output to its target, fp32 on the CPU."""
-    return {k: {l: J.float() for l, J in load_lens(LENSES[k], MODEL).items()} for k in names}
+    specs = {**LENSES, **({"whole": whole} if whole else {})}
+    return {k: {l: J.float() for l, J in load_lens(specs[k], MODEL).items()} for k in names}
 
 
 def held_out_docs(tok, n: int, seq_len: int = 128) -> dict:
@@ -156,7 +157,7 @@ def held_out_docs(tok, n: int, seq_len: int = 128) -> dict:
 def attach(args) -> None:
     dev = device()
     r = Reader(dev)
-    maps = lens_maps()
+    maps = lens_maps(whole=args.whole)
     L = r.L
     layers = sorted(set(args.layers) | {L - 2})
     docs = held_out_docs(r.tok, args.docs)
@@ -339,7 +340,7 @@ def states(args) -> None:
     against the mean state there or against real states."""
     dev = device()
     r = Reader(dev)
-    maps = lens_maps()
+    maps = lens_maps(whole=args.whole)
     cs = corpus_states(r, args.docs, args.real)
     L = r.L
     out, lines = [], []
@@ -390,7 +391,7 @@ def read(args) -> None:
     from neuron_lens.units.mlp import directions
     dev = device()
     r = Reader(dev)
-    maps = lens_maps()
+    maps = lens_maps(whole=args.whole)
     L = r.L
     cs = corpus_states(r, args.docs, args.real)
     poles = sample_poles(args.layers, args.per_layer)
@@ -441,7 +442,7 @@ def steer(args) -> None:
     pole's own chains in every arm, and the chains of ``--others`` other sampled poles of its layer."""
     from neuron_lens.units.mlp import directions
     dev = device()
-    lm, stack = arch.load_model(MODEL, dev, eager=False)
+    lm, stack = registry.load_model(MODEL, dev, eager=False)
     tok = tokenizer(MODEL)
     res = json.loads((OUT / f"reads_{STEM}.json").read_text())
     poles = [tuple(p) for p in res["poles"]]
@@ -554,7 +555,7 @@ def score(args) -> None:
         return h1, h23
 
     lines = [f"Chain-lens arms on {MODEL}: {len(poles)} poles ({len(by_layer)} layers), {res['settings']['k']} chains of "
-             f"{res['settings']['steps']} steps after the seed. Arms: lens (pen: 3.0 penultimate; whole: 2.x whole-model) "
+             f"{res['settings']['steps']} steps after the seed. Arms: lens (pen: penultimate; whole: whole-model) "
              f"× base (mean: one mean state; real: {res['settings']['real']} real states) × scale (push: act_top·w "
              f"through the lens; norm: scaled to the mean state's norm, Vogel's).",
              "rep: chain tokens past the seed repeating an earlier one; distinct: distinct tokens / all; novel: tokens past "
@@ -629,6 +630,7 @@ def main() -> None:
     a.add_argument("--docs", type=int, default=48)
     a.add_argument("--batch", type=int, default=8)
     a.add_argument("--layers", type=int, nargs="+", default=[2, 5, 8, 11, 14, 17, 20])
+    a.add_argument("--whole", default=LENSES["whole"], help="whole-model R-lens spec (e.g. R, R:<fit>, fit:<stem>)")
     s = sub.add_parser("states")
     s.add_argument("--docs", type=int, default=64)
     s.add_argument("--real", type=int, default=32)
@@ -636,6 +638,7 @@ def main() -> None:
     s.add_argument("--bases", nargs="+", default=["mean", "real"])
     s.add_argument("--k", type=int, default=6)
     s.add_argument("--steps", type=int, default=5)
+    s.add_argument("--whole", default=LENSES["whole"], help="whole-model R-lens spec (e.g. R, R:<fit>, fit:<stem>)")
     rd = sub.add_parser("read")
     rd.add_argument("--docs", type=int, default=128)
     rd.add_argument("--real", type=int, default=32)
@@ -644,6 +647,7 @@ def main() -> None:
     rd.add_argument("--page-per-layer", type=int, default=6)
     rd.add_argument("--k", type=int, default=8)
     rd.add_argument("--steps", type=int, default=5)
+    rd.add_argument("--whole", default=LENSES["whole"], help="whole-model R-lens spec (e.g. R, R:<fit>, fit:<stem>)")
     sr = sub.add_parser("steer")
     sr.add_argument("--contexts", type=int, default=2)
     sr.add_argument("--others", type=int, default=3)

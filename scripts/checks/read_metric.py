@@ -34,16 +34,16 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.estimator import metric
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import plans, projections, registry
 from neuron_lens.data.catalog import MODEL, TOP, column, firing_tokens, flat_tokens, kept, kept_index, lobe_signs, neuron_table
 from neuron_lens.units.mlp import directions, read_rows, softcap
 from neuron_lens.paths import SUMMARY
 from neuron_lens.units.readout import layer_reads, rms_norm_columns, transport
 from neuron_lens.models.weights import tensors
 
-STEM = arch.stem(MODEL)
-CFG = arch.text_config(MODEL)
+STEM = registry.stem(MODEL)
+CFG = registry.text_config(MODEL)
 L, F = CFG.num_hidden_layers, CFG.intermediate_size
 DEV = torch.device("mps" if torch.backends.mps.is_available() else "cuda")
 CAP = softcap(MODEL)
@@ -107,7 +107,7 @@ def bands() -> tuple[list[str], dict]:
         before, ok = column(fr, "before_R_z_ids").long(), torch.from_numpy(fr["n_firings"].to_numpy().copy()) > 0
         per[layer] = (shared(read, before)[ok].mean().item(), shared(read, before[pair(g)])[ok].mean().item())
     table, lines = {}, [f"the catalog's read_R_z top 64 in before_R_z's [another pole], {MODEL}, mean over layers"]
-    for lo, hi in tuple(arch.bands(MODEL)) + ((0, L - 1),):
+    for lo, hi in tuple(plans.bands(MODEL)) + ((0, L - 1),):
         rows = [per[l] for l in range(lo, hi + 1)]
         table[f"L{lo}-{hi}"] = {"agree": sum(r[0] for r in rows) / len(rows), "control": sum(r[1] for r in rows) / len(rows)}
         lines.append(f"L{lo}-{hi}".ljust(9) + f"{table[f'L{lo}-{hi}']['agree']:.3f} [{table[f'L{lo}-{hi}']['control']:.3f}]")
@@ -116,10 +116,10 @@ def bands() -> tuple[list[str], dict]:
 
 def arms(layers: list[int]) -> tuple[list[str], dict]:
     keep, kidx = kept(), kept_index()
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))
-    unembed, gamma = head[nm["unembed"]][keep].to(DEV, torch.float16), head[nm["norm"]].to(DEV, torch.float32)
-    J_mid = arch.lens(MODEL, "R_mid", arch.fits(MODEL)[0])
+    nm = projections.names(MODEL)
+    head = tensors(MODEL, [nm["unembed"]])
+    unembed, gamma = head[nm["unembed"]][keep].to(DEV, torch.float16), projections.final_scale(MODEL, DEV)
+    J_mid = lenses.raw_lens(MODEL, "R_mid", lenses.fits(MODEL)[0])
     g = torch.Generator().manual_seed(0)
     lines = [f"\nread_R by covector-to-vector map, {MODEL}: net (exact drivers) / firing (top 64 in before_R_z's) / hub"]
     table = {}
@@ -142,7 +142,7 @@ def arms(layers: list[int]) -> tuple[list[str], dict]:
                "σ⊙w": sigma / gam, "σ²γ⊙w": sigma.pow(2), "1/‖J‖": 1 / J.norm(dim=0).pow(2)}
         table[layer] = {}
         for name in ARMS:
-            s2 = s2s[name]
+            s2 = torch.diag(s2s[name])
             a, b = (x / metric.cov_norm(x, s2) for x in (ca, cb))
             v = metric.vector(read_rows(a, b, lobe), s2)
             v = v / v.norm(dim=1, keepdim=True)  # the lens is scale-free, up to rms_norm_columns' eps
@@ -168,10 +168,12 @@ def write_arms(layers: list[int]) -> tuple[list[str], dict]:
     the S-lens's footprints at layer ``L``'s output, against another pole's: ``euclidean``, ``w · K ē``; ``polar``,
     ``w · (K Kᵀ)^-½ K ē``, the footprints' rotation (the catalog's)."""
     keep, kidx = kept(), kept_index()
-    nm = arch.names(MODEL)
-    emb = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
+    nm = projections.names(MODEL)
+    emb = projections.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
     emb = (emb - emb.mean(0)).to(DEV, torch.float16)
-    K_out = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])
+    s_fit = lenses.fits(MODEL)[1]
+    K_out = lenses.raw_lens(MODEL, "S_out", s_fit)
+    S_out_so, _ = lenses.hess_pair(MODEL, "S_out", s_fit)
     flat, start = flat_tokens()
     g = torch.Generator().manual_seed(1)
     lines = [f"\nwrite_S, Euclidean against the footprints or through the S-lens's polar factor, {MODEL}: net (peak tokens)"]
@@ -185,7 +187,7 @@ def write_arms(layers: list[int]) -> tuple[list[str], dict]:
         k_cur = torch.where((cur >= 0) & (column(t, "top_val") > 0), kidx[cur.clamp_min(0)], -1)
         live = torch.from_numpy(t["act_top"].to_numpy().copy()) >= SILENT
         perm = pair(g)
-        cov = {"euclidean": wd.T, "polar": wd.T @ metric.polar(K)}
+        cov = {"euclidean": wd.T, "polar": wd.T @ metric.polar(MODEL, K, S_out_so[layer].to(DEV))}
         table[layer] = {}
         for name in WRITE_ARMS:
             sw = cov[name] @ K

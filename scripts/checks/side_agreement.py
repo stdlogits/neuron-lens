@@ -43,11 +43,11 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, column, firing_tokens, flat_tokens, neuron_table
 from neuron_lens.paths import SUMMARY
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 PAST = 1 / 3
 K = 10  # each list's top 10, as findings §5 and §7 define the shares
 DRIVERS = 20  # the top 20 exact drivers
@@ -107,7 +107,7 @@ def gurnee(per: list[dict], layers: range) -> tuple[list[str], dict]:
 
 
 def main() -> None:
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     flat, start = flat_tokens()
     g, g_shared = torch.Generator().manual_seed(0), torch.Generator().manual_seed(1)
     late = range(2 * L // 3, L)

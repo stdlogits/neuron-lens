@@ -183,11 +183,11 @@ def firing_tokens(flat: torch.Tensor, start: torch.Tensor, doc: torch.Tensor, po
 
 def corpus_doc_tokens(model: str = MODEL, seq_len: int | None = None) -> list[list[int]]:
     """Each document's tokens rebuilt from the activation slices, as ``activations.py`` cut them."""
-    from neuron_lens.models import arch
+    from neuron_lens.models import registry
     from neuron_lens.data.corpus import _rows, act_file, act_slices
 
     if seq_len is None:
-        seq_len = min(256, getattr(arch.text_config(model), "max_position_embeddings", 256))
+        seq_len = min(256, getattr(registry.text_config(model), "max_position_embeddings", 256))
     tok = tokenizer(model)
     rows = {name: list(_rows(act_file(name, model), tok, seq_len)) for name in act_slices(model)}
     out = []
@@ -215,12 +215,12 @@ def lobe_signs(layer: int, model: str = MODEL) -> torch.Tensor:
 def ov_signs(layer: int, model: str = MODEL) -> tuple[torch.Tensor, torch.Tensor]:
     """``(value_sign, gate_sign)``, each ``[2f]`` (+1 or −1) for layer ``layer``'s OV neuron poles.
     Reads ``v_pos_share`` from ``ov_neurons/firings`` (folded from ``sources`` in v4.0)."""
-    from neuron_lens.models import arch
+    from neuron_lens.models import geometry
     from neuron_lens.units import ov as ov_neurons
     f = ov_neurons.width(model, layer)
     pole_sign = torch.cat([torch.ones(f), -torch.ones(f)])
     gate_sign = torch.ones(2 * f)
-    if not arch.layout(model)[layer].deltanet:
+    if not geometry.layout(model)[layer].deltanet:
         return pole_sign, gate_sign
     acts = neuron_table("acts", layer, model, site="ov")
     if acts.exists():
@@ -282,7 +282,7 @@ def vocab(model: str = MODEL) -> list[str]:
 @functools.cache
 def kept(model: str = MODEL) -> torch.Tensor:
     """The token ids every token read covers: seen ``MIN_COUNT``+ times, without byte-fallback pieces."""
-    from neuron_lens.models.arch import counts_path
+    from neuron_lens.models.registry import counts_path
     counts = torch.load(counts_path(model), weights_only=False)["counts"]
     v = vocab(model)
     ids = (counts >= MIN_COUNT).nonzero().squeeze(1)
@@ -367,14 +367,14 @@ def qk_sided_keys(layer: int, f: int, model: str = MODEL) -> dict:
 
 
 def site_signs(model: str = MODEL, site: str = "mlp") -> tuple[int, ...]:
-    """A site's poles: the MLP's (``arch.signs``), or both signs for OV, QK, K and Q neurons."""
-    from neuron_lens.models.arch import signs
+    """A site's poles: the MLP's (``geometry.signs``), or both signs for OV, QK, K and Q neurons."""
+    from neuron_lens.models.geometry import signs
     return signs(model) if site == "mlp" else (1, -1)
 
 
 def head_keys(model: str = MODEL) -> dict:
     """Canonical 4-column primary keys ``(site, layer, unit, pole)`` + ``kv_head`` over the grid of heads."""
-    from neuron_lens.models.arch import layout, max_heads
+    from neuron_lens.models.geometry import layout, max_heads
     lay, H = layout(model), max_heads(model)
     n = len(lay) * H
     head = torch.arange(H).repeat(len(lay))
@@ -394,20 +394,20 @@ def write(cols: dict, path, *, row_group_size: int = ROW_GROUP_SIZE) -> None:
 
 def write_heads(cols: dict, path, model: str = MODEL, *, row_group_size: int = ROW_GROUP_SIZE) -> None:
     """A head table from columns over the grid of heads (``head_keys``), filtered to heads that exist."""
-    from neuron_lens.models.arch import head_grid
+    from neuron_lens.models.geometry import head_grid
     tab = pa.table(cols).filter(pa.array(head_grid(model).flatten().numpy()))
     write_table(tab, path, row_group_size=row_group_size)
 
 
 def head_rows(model: str = MODEL) -> torch.Tensor:
-    """Each head table row's place in the grid, ``layer · arch.max_heads + head``."""
-    from neuron_lens.models.arch import head_grid
+    """Each head table row's place in the grid, ``layer · geometry.max_heads + head``."""
+    from neuron_lens.models.geometry import head_grid
     return head_grid(model).flatten().nonzero().squeeze(1)
 
 
 def gridded(x, model: str = MODEL, fill=float("nan")) -> torch.Tensor:
     """A head table column on the grid, ``[layers, max_heads, ...]``, ``fill`` where no head is."""
-    from neuron_lens.models.arch import head_grid
+    from neuron_lens.models.geometry import head_grid
     x = torch.as_tensor(x)
     grid = head_grid(model)
     dtype = x.dtype if x.is_floating_point() or not isinstance(fill, float) else torch.float32
@@ -622,7 +622,7 @@ def main() -> None:
     ap.add_argument("--site", default="mlp", choices=tuple(SITES), help="mlp, ov, qk, k, q")
     args = ap.parse_args()
     unit_mark = UNIT[args.site]
-    from neuron_lens.models import arch
+    from neuron_lens.models import geometry
 
     if args.what == "show":
         layer, u = int(args.args[0]), int(args.args[1])
@@ -636,11 +636,11 @@ def main() -> None:
                 show(entry(layer, u, pole, site=args.site), site=args.site)
     elif args.what == "head":
         layer, head = int(args.args[0]), int(args.args[1])
-        print(f"\n{arch.head_id(MODEL, layer, head)}")
+        print(f"\n{geometry.head_id(MODEL, layer, head)}")
         show(head_entry(layer, head), site="head")
     elif args.what == "expert":
         layer, expert = int(args.args[0]), int(args.args[1])
-        print(f"\n{arch.expert_id(layer, expert)}")
+        print(f"\n{geometry.expert_id(layer, expert)}")
         show(expert_entry(layer, expert), site="expert")
     else:
         pattern = re.compile(args.args[0])

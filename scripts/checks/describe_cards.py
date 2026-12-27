@@ -51,12 +51,12 @@ import torch
 from causal_lens import CAUSAL
 from lens_blind import pole_id
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, N_CONTEXTS, kept, load_layer, vocab
 from neuron_lens.data.known import EXTERNAL, KNOWN
 from neuron_lens.paths import DATA, LIBRARY, SUMMARY
 
-NAME = arch.stem(MODEL)
+NAME = registry.stem(MODEL)
 OUT = DATA / "checks" / "describe" / NAME
 TESTS = ("write_R", "write_S", "read_R", "read_S")  # reads_at_firings.py's tests (findings §8)
 N_STEER = 8  # tokens per steering line
@@ -117,9 +117,9 @@ def cards(poles: list[tuple[int, int, int]], causal: dict) -> list[str]:
     show = lambda ids: " | ".join(v[i] for i in ids)
     picks = {pick: i for i, pick in enumerate(causal["picks"])}
     labels = outside_labels()
-    n_layers = arch.text_config(MODEL).num_hidden_layers
+    n_layers = registry.text_config(MODEL).num_hidden_layers
     tables, shares, out = {}, {}, []
-    layer_shares = json.loads((SUMMARY / f"reads_at_firings_{arch.stem(MODEL)}.json").read_text())["mlp"]["layers"]
+    layer_shares = json.loads((SUMMARY / f"reads_at_firings_{registry.stem(MODEL)}.json").read_text())["mlp"]["layers"]
     for l, n, s in poles:
         if l not in tables:
             tables[l] = load_layer(l)
@@ -161,7 +161,7 @@ def main() -> None:
     ap.add_argument("--per-layer", type=int, default=2)
     ap.add_argument("--batch", type=int, default=24)
     args = ap.parse_args()
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         raise SystemExit(f"the description pilot is Qwen3-8B's (its named poles and causal sample); not {MODEL}")
     causal = torch.load(CAUSAL / f"{NAME}-causal.pt", weights_only=False, mmap=True, map_location="cpu")
     poles = sample(causal["picks"], args.per_layer)

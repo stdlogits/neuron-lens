@@ -41,7 +41,7 @@ from neuron_lens.data.catalog import (
     round_tf32,
     silent_floor,
 )
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, plans, registry
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 
 SITE_ORDER = ("expert", "head", "k", "mlp", "ov", "q", "qk")
@@ -672,13 +672,13 @@ def _assemble_units_batch(
 def build_units_index(model: str = MODEL) -> Path:
     """Stream-build ``<model>/units.parquet`` across all present sites in canonical ``(site, layer, unit, pole)`` order."""
     t0 = time.perf_counter()
-    geo = arch.layout(model)
+    geo = geometry.layout(model)
     L = len(geo)
     band_of = [""] * L
-    for role, (lo, hi) in arch.depth_bands(model).items():
+    for role, (lo, hi) in plans.depth_bands(model).items():
         for l in range(max(0, lo), min(L, hi + 1)):
             band_of[l] = role
-    plan = arch.plan(model)
+    plan = plans.plan(model)
     deg = _graph_degrees(model)
 
     out_path = catalog_dir(model) / "units.parquet"
@@ -722,7 +722,7 @@ def build_units_index(model: str = MODEL) -> Path:
                     neg1_16 = np.full(n, -1, dtype=np.int16)
                     neg1_32 = np.full(n, -1, dtype=np.int32)
                     writer.write(_assemble_units_batch(
-                        unit_id=pa.array([arch.expert_id(l, int(u)) for u in units], pa.string()),
+                        unit_id=pa.array([geometry.expert_id(l, int(u)) for u in units], pa.string()),
                         site="expert", layer=l, units=units, poles=poles, depth_band=band_of[l],
                         plan_in_str=pin, plan_out_str=ov_r,
                         label_in=_str_col(lb_l, "fires", n), label_out=_str_col(lb_l, "writes", n),
@@ -777,7 +777,7 @@ def build_units_index(model: str = MODEL) -> Path:
                     neg1_16 = np.full(n, -1, dtype=np.int16)
                     neg1_32 = np.full(n, -1, dtype=np.int32)
                     writer.write(_assemble_units_batch(
-                        unit_id=pa.array([arch.head_id(model, l, int(u)) for u in units], pa.string()),
+                        unit_id=pa.array([geometry.head_id(model, l, int(u)) for u in units], pa.string()),
                         site="head", layer=l, units=units, poles=poles, depth_band=band_of[l],
                         plan_in_str=qk_s, plan_out_str=pout,
                         label_in=_str_col(lb_l, "fires", n), label_out=_str_col(lb_l, "writes", n),
@@ -854,7 +854,7 @@ def build_units_index(model: str = MODEL) -> Path:
                     gs = _str_col(reads, "gate_S_str", n)
                     gr = _str_col(reads, "gate_R_str", n)
                     if plan:
-                        ovr = arch.ov_reads(plan, l)
+                        ovr = plans.ov_reads(plan, l)
                         pin = in_s if ovr["value"][0] == "value_S" else in_r
                         aux_s = gs if ovr["gate"][0] == "gate_S" else gr
                     else:
@@ -1180,8 +1180,8 @@ def build_token_units_index(model: str = MODEL, top_k: int = TOKEN_TOP_K) -> Pat
     Processes one ``(role, site)`` at a time in bounded ``[vocab_size, top_k]`` arrays and streams the final merged
     table in canonical ``(token, role, site, rank)`` order so peak RAM stays under 1 GB even on 35B MoE models."""
     t0 = time.perf_counter()
-    L = len(arch.layout(model))
-    vocab_size = int(arch.text_config(model).vocab_size)
+    L = len(geometry.layout(model))
+    vocab_size = int(registry.text_config(model).vocab_size)
     raw_vocab = catalog.vocab(model)
     if len(raw_vocab) < vocab_size:
         raw_vocab = list(raw_vocab) + [""] * (vocab_size - len(raw_vocab))

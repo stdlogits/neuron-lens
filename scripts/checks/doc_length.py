@@ -41,7 +41,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, registry
 from neuron_lens.data.catalog import MODEL, vocab
 from neuron_lens.data.corpus import DOC_CHARS, lens_docs, rows_sha256
 from neuron_lens.estimator.lenses import load_fits, means
@@ -50,7 +50,7 @@ from neuron_lens.paths import CORPUS_DIR, FITS, SUMMARY
 from neuron_lens.units.readout import layer_reads, load as load_readout, s_tops
 from rslens.transport import SKIP_FIRST
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 HOME = {"R_out": "r-lens/lens.pt", "R_mid": "r-lens/mid.pt", "S_out": "s-lens/out.pt", "S_mid": "s-lens/mid.pt"}
 
 
@@ -68,7 +68,7 @@ def corpus(args) -> None:
                     out.append(s)
                     if len(out) == args.docs:
                         break
-        path = CORPUS_DIR / f"dclm-long-{arch.stem(model)}.jsonl"
+        path = CORPUS_DIR / f"dclm-long-{registry.stem(model)}.jsonl"
         path.write_text("\n".join(out) + "\n", encoding="utf-8")
         h = [rows_sha256(lens_docs(p, tok, args.docs, args.len, SKIP_FIRST + 2, True))
              for p in (path, CORPUS_DIR / "dclm.jsonl")]
@@ -84,7 +84,7 @@ class Fit:
         for target in ("out", "mid"):
             kind = f"{lens}_{target}"
             if name == "home":
-                repo, _, rev = arch.homes(MODEL)
+                repo, _, rev = registry.homes(MODEL)
                 x = torch.load(hf_hub_download(repo, f"{STEM}/{HOME[kind]}", revision=rev), map_location="cpu",
                                weights_only=True)
                 m = x["J" if lens == "R" else "K"]
@@ -122,7 +122,7 @@ def agree(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
 
 def reads(R: list[Fit], S: list[Fit], layers: list[int], show: int | None, dev) -> tuple[dict, list[str]]:
     keep, unembed, gamma, emb = load_readout(MODEL, dev)
-    cap, centre = softcap(MODEL), arch.centred(MODEL)
+    cap, centre = softcap(MODEL), geometry.centred(MODEL)
     voc = vocab(MODEL)
     out, lines = {}, []
 
@@ -187,7 +187,7 @@ def compare(args) -> None:
             for name, r in v["fits"].items():
                 for key in ("rel", "sine", "half"):
                     lines.append(f"  {name:40s} {key:5s} " + " ".join(f"{x:.3f}" for x in r[key]))
-    n = arch.text_config(MODEL).num_hidden_layers
+    n = registry.text_config(MODEL).num_hidden_layers
     layers = [int(x) for x in args.layers.split(",")] if args.layers else list(range(0, n, 3))
     result["reads"], more = reads(R, S, layers, args.show, dev)
     lines += more

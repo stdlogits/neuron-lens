@@ -22,7 +22,7 @@ from relp.rules import attention
 
 from neuron_lens import device as dev_util
 from neuron_lens.data import corpus, metadata
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry, registry
 from neuron_lens.units import basis as basis_io, kq as kq_neurons, ov as ov_neurons
 from neuron_lens.data.catalog import MODEL, acts_path, catalog_dir, documents, tokenizer
 from neuron_lens.paths import ROOT
@@ -36,7 +36,7 @@ def _strided_docs(stride: int) -> list[torch.Tensor]:
     ``activations.py`` on fresh runs)."""
     if acts_path(MODEL).exists() or (catalog_dir(MODEL) / "docs.parquet").exists():
         return documents()[::stride]
-    max_pos = getattr(arch.text_config(MODEL), "max_position_embeddings", None)
+    max_pos = getattr(registry.text_config(MODEL), "max_position_embeddings", None)
     seq = min(256, max_pos) if max_pos else 256
     tok = tokenizer()
     # Exact same document list and min_len (= NEURON_FROM + 8 = 9) that activations.py writes to docs.parquet.
@@ -44,32 +44,85 @@ def _strided_docs(stride: int) -> list[torch.Tensor]:
     return docs[::stride]
 
 
-def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
-            docs: list[torch.Tensor] | None = None, only_layers: set[int] | None = None) -> tuple[dict, torch.Tensor]:
-    """Every softmax layer's keys/queries (after their norms when present, else projections; pre-RoPE) and/or ungated
-    attention outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at
-    positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
+class _SkipLayer(torch.nn.Module):
+    """No-op stand-in for prefix layers already computed by an earlier capture group."""
+
+    def __init__(self, orig):
+        super().__init__()
+        object.__setattr__(self, "_orig", orig)
+
+    def forward(self, hidden_states, *args, **kwargs):
+        return hidden_states
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(object.__getattribute__(self, "_orig"), name)
+
+
+class _InjectLayer(_SkipLayer):
+    """Injects the cached boundary residual leaving the previous capture group's last layer."""
+
+    def __init__(self, orig, cur: dict):
+        super().__init__(orig)
+        object.__setattr__(self, "_cur", cur)
+
+    def forward(self, hidden_states, *args, **kwargs):
+        return object.__getattribute__(self, "_cur")["inject"]
+
+
+def _can_resume_boundary(stack, model_id: str) -> bool:
+    """Whether ``stack`` passes a single flat residual tensor sequentially through ``stack.layers`` with no
+    cross-layer state (excludes BAR cell-bank models and KV-sharing models such as Gemma 4 E2B/E4B)."""
+    if registry.is_bar(model_id) or hasattr(stack, "readout_router"):
+        return False
+    if getattr(stack.config, "num_kv_shared_layers", 0) > 0:
+        return False
+    return isinstance(getattr(stack, "layers", None), torch.nn.ModuleList)
+
+
+def _is_oom(exc: BaseException) -> bool:
+    return isinstance(exc, torch.OutOfMemoryError) or (
+        isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+    )
+
+
+def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], *,
+                   docs: list[torch.Tensor] | None = None, only_layers: set[int] | None = None,
+                   model: tuple | None = None,
+                   boundary: tuple[int, list[torch.Tensor | None]] | None = None,
+                   save_boundary: bool = False) -> tuple[dict, torch.Tensor, tuple[int, list[torch.Tensor]] | None]:
+    """Capture a layer group's keys/queries/OV inputs, optionally reusing an already-loaded ``(lm, stack)`` and
+    resuming from the previous group's boundary residual states ``(prev_last, [h_batch, ...])``."""
     layers = kq_neurons.fitted_layers(MODEL) if any(s in ("k", "q") for s in sides) else []
-    ov_layers = [l for l, g in enumerate(arch.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
+    ov_layers = [l for l, g in enumerate(geometry.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
     if only_layers is not None:
         layers = [l for l in layers if l in only_layers]
         ov_layers = [l for l in ov_layers if l in only_layers]
     all_layers = sorted(set(layers) | set(ov_layers))
     if not all_layers:
-        return {}, torch.empty(0, dtype=torch.long)
+        return {}, torch.empty(0, dtype=torch.long), None
     if docs is None:
         docs = _strided_docs(stride)
     dev_util.enable_tf32(device)
-    lm, stack = arch.load_model(MODEL, device, eager=False)
-    freqs = arch.inv_freq(stack, MODEL)
-    geo = arch.layout(MODEL)
+    owns_model = model is None
+    lm, stack = registry.load_model(MODEL, device, eager=False) if owns_model else model
+    freqs = geometry.inv_freq(stack, MODEL)
+    geo = geometry.layout(MODEL)
     for l in layers:
-        inv = arch.layer_inv_freq(freqs, MODEL, l)
+        inv = geometry.layer_inv_freq(freqs, MODEL, l)
         want = kq_neurons.rotary_mask_from_inv_freq(inv, geo[l].head_dim)
         got = kq_neurons.rotary_mask(MODEL, l)
         assert torch.equal(want, got), f"L{l} rotary_mask mismatch: config {int(got.sum())} vs inv_freq {int(want.sum())}"
     out = {(side, l): [] for side in sides for l in (ov_layers if side == "ov" else layers)}
     parity, hooks, cur = [], [], {}
+    can_resume = _can_resume_boundary(stack, MODEL)
+    n_batches = (len(docs) + batch_docs - 1) // batch_docs
+    resume = (can_resume and boundary is not None and boundary[0] < all_layers[0] and len(boundary[1]) == n_batches)
+    want_boundary = save_boundary and can_resume and all_layers[-1] < len(stack.layers) - 1
+    next_states: list[torch.Tensor] = []
+    boundary_ok = [want_boundary]
 
     def grab(z):
         z = z[:, 1:]
@@ -93,38 +146,75 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
     class Stop(Exception):
         pass
 
-    def halt(*_):
+    def halt(m, x, y):
+        if boundary_ok[0]:
+            if isinstance(y, torch.Tensor):
+                next_states.append(y.detach().cpu())
+            else:
+                boundary_ok[0] = False
+                next_states.clear()
         raise Stop
     hooks.append(stop.register_forward_hook(halt))
+
+    saved_layers = []
+    prev_states = boundary[1] if resume else None
     t0 = time.perf_counter()
-    for a in range(0, len(docs), batch_docs):
-        batch = docs[a:a + batch_docs]
-        ids, mask = corpus.batch(batch)
-        T = ids.shape[1]
-        real = mask[:, 1:].bool()
-        cur["idx"] = real.reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device)
-        with torch.inference_mode():
-            try:
-                stack(input_ids=ids.to(device), attention_mask=mask.to(device), use_cache=False)
-            except Stop:
-                pass
-        parity.append((torch.arange(a, a + len(batch)) % 2)[:, None].expand(-1, T - 1)[real])
-    for h in hooks:
-        h.remove()
-    del lm, stack
-    dev_util.empty_cache(device)
+    try:
+        if resume:
+            prev_last = boundary[0]
+            saved_layers = [(i, stack.layers[i]) for i in range(prev_last + 1)]
+            for i in range(prev_last):
+                stack.layers[i] = _SkipLayer(saved_layers[i][1])
+            stack.layers[prev_last] = _InjectLayer(saved_layers[prev_last][1], cur)
+        for bi, a in enumerate(range(0, len(docs), batch_docs)):
+            batch = docs[a:a + batch_docs]
+            ids, mask = corpus.batch(batch)
+            T = ids.shape[1]
+            real = mask[:, 1:].bool()
+            cur["idx"] = real.reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device)
+            if resume:
+                cur["inject"] = prev_states[bi].to(device)
+            with torch.inference_mode():
+                try:
+                    stack(input_ids=ids.to(device), attention_mask=mask.to(device), use_cache=False)
+                except Stop:
+                    pass
+            if resume:
+                cur.pop("inject", None)
+                prev_states[bi] = None  # release CPU boundary tensor as soon as this batch finishes
+            parity.append((torch.arange(a, a + len(batch)) % 2)[:, None].expand(-1, T - 1)[real])
+    finally:
+        for i, orig in saved_layers:
+            stack.layers[i] = orig
+        for h in hooks:
+            h.remove()
+        cur.clear()
+        if owns_model:
+            del lm, stack
+            dev_util.empty_cache(device)
+    resumed_msg = f" (resumed from L{boundary[0]})" if resume else ""
     print(f"{time.strftime('%H:%M:%S')} {' and '.join(sides)} of {len(docs)} documents, {sum(len(p) for p in parity)} "
-          f"positions, in {time.perf_counter() - t0:.0f}s", flush=True)
+          f"positions, in {time.perf_counter() - t0:.0f}s{resumed_msg}", flush=True)
     # Pop while concatenating to halve peak host RAM (~276 GB -> ~138 GB on Gemma 4 12B).
     res = {}
     for key in list(out):
         res[key] = torch.cat(out.pop(key))
-    return res, torch.cat(parity)
+    next_boundary = (all_layers[-1], next_states) if (boundary_ok[0] and len(next_states) == n_batches) else None
+    return res, torch.cat(parity), next_boundary
+
+
+def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
+            docs: list[torch.Tensor] | None = None, only_layers: set[int] | None = None) -> tuple[dict, torch.Tensor]:
+    """Every softmax layer's keys/queries (after their norms when present, else projections; pre-RoPE) and/or ungated
+    attention outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at
+    positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
+    res, parity, _ = _capture_group(stride, device, batch_docs, sides, docs=docs, only_layers=only_layers)
+    return res, parity
 
 
 def _layer_groups(sides: list[str], n_pos: int, ram_gb: float) -> list[set[int]]:
     """Partition target layers into groups whose captured half-dtype CPU buffers stay within ``ram_gb`` GiB."""
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     kq_l = set(kq_neurons.fitted_layers(MODEL)) if any(s in ("k", "q") for s in sides) else set()
     ov_l = {l for l, g in enumerate(geo) if not g.gated and not g.deltanet} if "ov" in sides else set()
     all_layers = sorted(kq_l | ov_l)
@@ -182,63 +272,92 @@ def main() -> None:
     ov_data = basis_io.open_file(MODEL, "ov", ("ov",)) if "ov" in sides else None
     kq_dirty = ov_dirty = 0
     total_pos = 0
-    for grp in groups:
-        X_all, parity = capture(args.stride, args.device, args.batch_docs, sides, docs=docs, only_layers=grp)
-        total_pos = len(parity)
-        for key in list(X_all):
-            side, l = key
-            X = X_all.pop(key)
-            t0 = time.perf_counter()
-            if side in ("k", "q"):
-                shift = kq_neurons.shift_dims(MODEL, l)
-                if shift > 0:
-                    split_mask, split_name = torch.arange(X.shape[2]) < shift, "shifted"
+    lm = stack = None
+    prev_boundary = None
+    try:
+        for gi, grp in enumerate(groups):
+            if lm is None:
+                dev_util.enable_tf32(args.device)
+                lm, stack = registry.load_model(MODEL, args.device, eager=False)
+            save_next = gi + 1 < len(groups)
+            X_all, parity, prev_boundary = _capture_group(
+                args.stride, args.device, args.batch_docs, sides,
+                docs=docs, only_layers=grp, model=(lm, stack),
+                boundary=prev_boundary, save_boundary=save_next,
+            )
+            if not save_next:
+                del lm, stack
+                lm = stack = None
+                dev_util.empty_cache(args.device)
+            total_pos = len(parity)
+            for key in list(X_all):
+                side, l = key
+                X = X_all.pop(key)
+                t0 = time.perf_counter()
+                if side in ("k", "q"):
+                    shift = kq_neurons.shift_dims(MODEL, l)
+                    if shift > 0:
+                        split_mask, split_name = torch.arange(X.shape[2]) < shift, "shifted"
+                    else:
+                        split_mask, split_name = kq_neurons.rotary_mask(MODEL, l), "rotary"
+                    fit_kw = {"split_mask": split_mask, "split_name": split_name}
                 else:
-                    split_mask, split_name = kq_neurons.rotary_mask(MODEL, l), "rotary"
-                heads = kq_neurons.fit_heads(X, parity, dev=args.device, split_mask=split_mask, split_name=split_name)
-            else:
-                heads = kq_neurons.fit_heads(X, parity, dev=args.device)
-            rows = []
-            for g, b in enumerate(heads):
-                live = b["live"]
-                if live.any():
-                    st, ku, sk = b["stability"][live], b["kurtosis"][live], b["skew"][live]
-                    row = {"head": g, "rank": b["rank"], "iters": b["iters"],
-                           "kurtosis": ku.median().item(), "skew": sk.median().item(),
-                           "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
-                           "kurtosis_past_1": (ku > 1).double().mean().item()}
+                    fit_kw = {}
+                try:
+                    heads = kq_neurons.fit_heads(X, parity, dev=args.device, **fit_kw)
+                except Exception as exc:
+                    if lm is not None and _is_oom(exc):
+                        del lm, stack
+                        lm = stack = None
+                        dev_util.empty_cache(args.device)
+                        heads = kq_neurons.fit_heads(X, parity, dev=args.device, **fit_kw)
+                    else:
+                        raise
+                rows = []
+                for g, b in enumerate(heads):
+                    live = b["live"]
+                    if live.any():
+                        st, ku, sk = b["stability"][live], b["kurtosis"][live], b["skew"][live]
+                        row = {"head": g, "rank": b["rank"], "iters": b["iters"],
+                               "kurtosis": ku.median().item(), "skew": sk.median().item(),
+                               "stability": st.median().item(), "stable": (st > 0.7).double().mean().item(),
+                               "kurtosis_past_1": (ku > 1).double().mean().item()}
+                    else:
+                        row = {"head": g, "rank": 0, "iters": b["iters"], "kurtosis": float("nan"), "skew": float("nan"),
+                               "stability": float("nan"), "stable": 0.0, "kurtosis_past_1": 0.0}
+                    extra_msg = ""
+                    if "rotary" in b and b["rotary"].any() and (~b["rotary"]).any():
+                        lr, lf = live & b["rotary"], live & (~b["rotary"])
+                        row["kurtosis_rot"] = b["kurtosis"][lr].median().item() if lr.any() else float("nan")
+                        row["kurtosis_free"] = b["kurtosis"][lf].median().item() if lf.any() else float("nan")
+                        row["stability_rot"] = b["stability"][lr].median().item() if lr.any() else float("nan")
+                        row["stability_free"] = b["stability"][lf].median().item() if lf.any() else float("nan")
+                        extra_msg = (f" [rot kurt {row['kurtosis_rot']:.2f} stab {row['stability_rot']:.2f} | "
+                                     f"free kurt {row['kurtosis_free']:.2f} stab {row['stability_free']:.2f}]")
+                    rows.append(row)
+                    tag = "KV" if side == "k" else "Q" if side == "q" else "OV"
+                    print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {row['rank']}, iterations {row['iters']}, median kurtosis "
+                          f"{row['kurtosis']:.2f}, skew {row['skew']:.2f}, stability {row['stability']:.2f} "
+                          f"({row['stable']:.0%} past 0.7){extra_msg}", flush=True)
+                print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
+                if side == "ov":
+                    ov_data.setdefault("ov", {})[int(l)] = basis_io.pack_heads(heads)
+                    ov_dirty += 1
+                    if ov_dirty % 8 == 0:
+                        basis_io.flush_file(MODEL, "ov", ("ov",), ov_data, stride=args.stride, positions=total_pos)
+                    summary_ov[str(l)] = rows
                 else:
-                    row = {"head": g, "rank": 0, "iters": b["iters"], "kurtosis": float("nan"), "skew": float("nan"),
-                           "stability": float("nan"), "stable": 0.0, "kurtosis_past_1": 0.0}
-                extra_msg = ""
-                if "rotary" in b and b["rotary"].any() and (~b["rotary"]).any():
-                    lr, lf = live & b["rotary"], live & (~b["rotary"])
-                    row["kurtosis_rot"] = b["kurtosis"][lr].median().item() if lr.any() else float("nan")
-                    row["kurtosis_free"] = b["kurtosis"][lf].median().item() if lf.any() else float("nan")
-                    row["stability_rot"] = b["stability"][lr].median().item() if lr.any() else float("nan")
-                    row["stability_free"] = b["stability"][lf].median().item() if lf.any() else float("nan")
-                    extra_msg = (f" [rot kurt {row['kurtosis_rot']:.2f} stab {row['stability_rot']:.2f} | "
-                                 f"free kurt {row['kurtosis_free']:.2f} stab {row['stability_free']:.2f}]")
-                rows.append(row)
-                tag = "KV" if side == "k" else "Q" if side == "q" else "OV"
-                print(f"{time.strftime('%H:%M:%S')} L{l} {tag}{g}: rank {row['rank']}, iterations {row['iters']}, median kurtosis "
-                      f"{row['kurtosis']:.2f}, skew {row['skew']:.2f}, stability {row['stability']:.2f} "
-                      f"({row['stable']:.0%} past 0.7){extra_msg}", flush=True)
-            print(f"{time.strftime('%H:%M:%S')} L{l} {side.upper()} ({len(heads)} heads) fitted in {time.perf_counter() - t0:.1f}s", flush=True)
-            if side == "ov":
-                ov_data.setdefault("ov", {})[int(l)] = basis_io.pack_heads(heads)
-                ov_dirty += 1
-                if ov_dirty % 8 == 0:
-                    basis_io.flush_file(MODEL, "ov", ("ov",), ov_data, stride=args.stride, positions=total_pos)
-                summary_ov[str(l)] = rows
-            else:
-                kq_data.setdefault(side, {})[int(l)] = basis_io.pack_heads(heads)
-                kq_dirty += 1
-                if kq_dirty % 8 == 0:
-                    basis_io.flush_file(MODEL, "kq", kq_neurons.SIDES, kq_data, stride=args.stride, positions=total_pos)
-                summary_kq[side][str(l)] = rows
-            del X, heads
-        del X_all, parity
+                    kq_data.setdefault(side, {})[int(l)] = basis_io.pack_heads(heads)
+                    kq_dirty += 1
+                    if kq_dirty % 8 == 0:
+                        basis_io.flush_file(MODEL, "kq", kq_neurons.SIDES, kq_data, stride=args.stride, positions=total_pos)
+                    summary_kq[side][str(l)] = rows
+                del X, heads
+            del X_all, parity
+    finally:
+        if lm is not None:
+            del lm, stack
+            dev_util.empty_cache(args.device)
     if kq_data is not None and kq_dirty:
         if kq_dirty % 8:
             basis_io.flush_file(MODEL, "kq", kq_neurons.SIDES, kq_data, stride=args.stride, positions=total_pos)

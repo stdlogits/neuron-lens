@@ -52,12 +52,12 @@ from relp.kernels import cuda as cuda_kernels, mps as mps_kernels
 from relp.layers.deltanet import _l2
 from relp.rules import delta_parts
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, projections
 
 
 def layers(model_id: str) -> list[int]:
     """The layers with QK neurons: unsplit Gated DeltaNet layers (bilinear GDN layers use separate K and Q neurons)."""
-    return [l for l, g in enumerate(arch.layout(model_id)) if g.deltanet and not g.bilinear]
+    return [l for l, g in enumerate(geometry.layout(model_id)) if g.deltanet and not g.bilinear]
 
 
 @functools.cache
@@ -65,7 +65,7 @@ def width(model_id: str, layer: int | None = None) -> int:
     """The QK neurons layer ``layer`` has (``key heads · d_k``, 0 for a layer without), or with no layer the grid's
     width ``W``, the widest layer's. In a list of poles, pole ``n`` of a layer is id ``layer · 2W + n``, ``+ W`` for its
     ``−`` pole, as ``ov_neurons.width``'s grid; rows with sides (``rows``) are ``layer · 4W + pole · 2W + side · W + n``."""
-    geo = arch.layout(model_id)
+    geo = geometry.layout(model_id)
     if layer is not None:
         g = geo[layer]
         return g.kv_heads * g.kd if (g.deltanet and not g.bilinear) else 0
@@ -74,7 +74,7 @@ def width(model_id: str, layer: int | None = None) -> int:
 
 def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``(key head, channel)`` ``[n]`` of each QK neuron of ``layer``."""
-    kd = arch.layout(model_id)[layer].kd
+    kd = geometry.layout(model_id)[layer].kd
     n = torch.arange(width(model_id, layer))
     return n // kd, n % kd
 
@@ -89,13 +89,13 @@ def rows(model_id: str, layer: int) -> torch.Tensor:
 def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
     """Layer ``layer``'s QK neurons' rows, covectors at the mixer's input, fp32: ``k`` and ``q`` ``[n, d]``, each side's
     projection row times its convolution's taps summed (a token held over the window, as the heads' QK reads take them,
-    ``arch.qk``) and the input norm's scale; ``k_lag``, ``q_lag`` ``[n]``, the lag of each side's largest tap (0 the
+    ``projections.qk``) and the input norm's scale; ``k_lag``, ``q_lag`` ``[n]``, the lag of each side's largest tap (0 the
     position itself), and ``k_tap``, ``q_tap``, that tap's share of the taps' summed size."""
-    geo = arch.layout(model_id)[layer]
-    r = arch.qk(model_id, geo, dev)
+    geo = geometry.layout(model_id)[layer]
+    r = projections.qk(model_id, geo, dev)
     rep = geo.q_heads // geo.kv_heads
     out = {"k": r["Wk"], "q": r["Wq"].view(geo.kv_heads, rep, geo.kd, -1)[:, 0].flatten(0, 1)}
-    taps = arch._delta_rows(model_id, geo, dev)["taps"]
+    taps = projections._delta_rows(model_id, geo, dev)["taps"]
     n = width(model_id, layer)
     for side, rows in (("q", taps[:n]), ("k", taps[n:2 * n])):
         lag = rows.abs().argmax(-1)

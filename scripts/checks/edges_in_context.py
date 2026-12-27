@@ -59,7 +59,7 @@ from scripts.checks.causal_lens import CAUSAL, random_neurons
 from neuron_lens import device as dev_util
 from neuron_lens.data import graph
 from neuron_lens.estimator import metric
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry, plans, registry
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -73,10 +73,11 @@ from neuron_lens.data.catalog import (
 )
 from neuron_lens.paths import SUMMARY
 from neuron_lens.sources import Stream, load_fp32_stack, restore_fp32
+from neuron_lens.sources.stream import times
 from neuron_lens.data.stats import average_ranks
 
-STEM = arch.stem(MODEL)
-SIGNS = arch.signs(MODEL)
+STEM = registry.stem(MODEL)
+SIGNS = geometry.signs(MODEL)
 P = len(SIGNS)  # a neuron's poles
 PER_LAYER = 32  # §3's random picks
 BATCH = 16
@@ -151,9 +152,8 @@ class Model:
             restore_fp32(stack)
             for h in hooks:
                 h.remove()
-        got = self.flow.sources(cap, M, neuron, torch.arange(B, device=dev))
-        emb, heads, mlp, g, a = got["emb"], got["heads"], got["mlp"], got["g"], got["a"]
-        acts = torch.cat([cap["a", l][torch.arange(B, device=dev)] for l in range(M)], 1)  # [B, M·f]
+        u = torch.arange(B, device=dev)
+        acts = torch.cat([cap["a", l][u] for l in range(M)], 1)  # [B, M·f]
         sign = acts.sign() if P == 2 else torch.ones_like(acts)  # the pole each upstream neuron is in
         pid = (torch.arange(M, device=dev)[:, None] * P * f + torch.arange(f, device=dev)).flatten() + f * (sign < 0)
         parts = anatomy.parts(lay)
@@ -161,7 +161,7 @@ class Model:
         gamma = anatomy.norm_scale(lay, parts.n2, g_rows.shape[1]).to(dev)  # ones where the MLP reads the residual itself (OLMo)
         s2 = metric.s2(MODEL, "mid", M, dev)
         def unit(r):  # a read row times the norm's scale, centred where it centres, at unit length in the metric
-            c = arch.centre(r * gamma, MODEL)
+            c = geometry.centre(r * gamma, MODEL)
             return c / metric.cov_norm(c, s2)
         if P == 1:  # ungated: the input row
             c_b = unit(g_rows)
@@ -171,29 +171,44 @@ class Model:
             c_b = torch.where(lobe < 0, -pole[:, None] * b_hat, a_hat + pole[:, None] * b_hat)  # as mlp_neurons.read_rows
             c_b = c_b / metric.cov_norm(c_b, s2)
         norms = self._norms if self._norms_M == M else None
-        if self.flow.sparse:  # each write's length at M from the experts' own weights, a block of neurons at a time
-            if norms is None:
-                norms = [torch.cat([metric.vec_norm(w.to(dev), s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
-                         for l in range(M)]
+        if not self.flow.sparse and self.flow.neurons is None and self.flow.all_neurons is None:
+            # half-stored or offloaded dense stack: piggyback cos (and norms on the first batch) onto Stream.sources'
+            # single layer_write pass so each layer's down_proj is transferred/upcast once per batch.
+            coss: list[torch.Tensor | None] = [None] * M
+            need_norms = norms is None
+            if need_norms:
+                norms = [None] * M
+            orig_layer_write = self.flow.layer_write
+
+            def _layer_write_with_cos(l: int, device):
+                w = orig_layer_write(l, device)
+                if need_norms:
+                    norms[l] = metric.vec_norm(w.T, s2).squeeze(1)
+                coss[l] = (c_b @ w) / norms[l]
+                return w
+
+            self.flow.layer_write = _layer_write_with_cos
+            try:
+                got = self.flow.sources(cap, M, neuron, u, acts_raw=acts)
+            finally:
+                self.flow.layer_write = orig_layer_write
+            if need_norms:
                 self._norms_M, self._norms = M, norms
-            cos = torch.cat([self.flow.layer_reads(c_b, l) / norms[l] for l in range(M)], 1) * sign
-        elif self.flow.neurons is not None:
-            if norms is None:
-                norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
-                self._norms_M, self._norms = M, norms
-            cos = torch.cat([c_b @ (w / n) for w, n in zip(self.flow.neurons[:M], norms)], 1) * sign
-        else:  # half-stored or offloaded dense stack: one layer's down_proj in fp32 at a time
-            if norms is None:
-                norms, coss = [], []
-                for l in range(M):
-                    w = self.flow.layer_write(l, dev)
-                    n = metric.vec_norm(w.T, s2).squeeze(1)
-                    norms.append(n)
-                    coss.append(c_b @ (w / n))
-                self._norms_M, self._norms = M, norms
-            else:
-                coss = [c_b @ (self.flow.layer_write(l, dev) / norms[l]) for l in range(M)]
             cos = torch.cat(coss, 1) * sign
+        else:
+            got = self.flow.sources(cap, M, neuron, u, acts_raw=acts)
+            if self.flow.sparse:  # each write's length at M from the experts' own weights, a block of neurons at a time
+                if norms is None:
+                    norms = [torch.cat([metric.vec_norm(w.to(dev), s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
+                             for l in range(M)]
+                    self._norms_M, self._norms = M, norms
+                cos = torch.cat([self.flow.layer_reads(c_b, l) / norms[l] for l in range(M)], 1) * sign
+            else:
+                if norms is None:
+                    norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
+                    self._norms_M, self._norms = M, norms
+                cos = torch.cat([times(c_b, w) / n for w, n in zip(self.flow.neurons[:M], norms)], 1) * sign
+        emb, heads, mlp, g, a = got["emb"], got["heads"], got["mlp"], got["g"], got["a"]
         size = self.act_top[:M] * torch.stack(norms).repeat(1, P)  # [M, P·f]
         if self.flow.bar:
             w_m = cap["rw_m", M]  # [B, n_src]
@@ -207,6 +222,17 @@ class Model:
         return {"emb": emb, "heads": heads, "mlp": mlp, "const": got["const"], "acts": acts, "pid": pid, "cos": cos,
                 "push": push, "g": g, "a": a}
 
+    def fires_batch(self, src: dict, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Batched ``fires`` for ``q`` ``[B, K]`` (``-1`` where absent): ``(is_pole, fires, n)`` each ``[B, K]``."""
+        f = self.f
+        valid = q >= 0
+        qs = q.clamp_min(0)
+        n = (qs // (P * f)) * f + qs % f
+        is_pole = valid & (src["pid"].gather(1, n) == qs)
+        a_n = src["acts"].gather(1, n)
+        size = a_n.abs() if P == 2 else a_n
+        return is_pole, is_pole & (size >= FIRE * self.act_top.flatten()[qs]), n
+
     def fires(self, src: dict, r: int, q: torch.Tensor) -> torch.Tensor:
         """Whether each global pole id ``q`` is the pole its neuron is in at row ``r``'s firing, and
         whether it fires there; ``q`` as an index into the row's neurons."""
@@ -215,6 +241,18 @@ class Model:
         is_pole = src["pid"][r, n] == q
         size = src["acts"][r, n].abs() if P == 2 else src["acts"][r, n]  # (an ungated neuron's dip doesn't fire)
         return is_pole, is_pole & (size >= FIRE * self.act_top.flatten()[q]), n
+
+
+def _batch_size(dev, sparse: bool, width: int, vram_gb: float | None = None) -> int:
+    """Cap batch size on CUDA so ``[B, M·f]`` intermediates stay within VRAM."""
+    if torch.device(dev).type != "cuda":
+        return BATCH
+    if vram_gb is None:
+        total = dev_util.total_memory(dev)
+        vram_gb = 0.0 if total is None else total / 1024**3
+    if sparse or width >= 20000 or vram_gb <= 28:
+        return 16
+    return 32
 
 
 def batches(rows: list, doc, pos, docs, batch_size: int = BATCH):
@@ -250,32 +288,66 @@ def measure(args) -> None:
         doc, pos, val = firings(M, neurons)
         listed = in_edges(M, neurons, f, K).to(dev)
         rows = [(j, p, k) for j in range(len(idx)) for p in range(P) for k in range(N_CONTEXTS) if val[j, p, k] > 0]
-        batch_size = 64 if str(dev).startswith("cuda") else BATCH
+        batch_size = _batch_size(dev, model.flow.sparse, f)
         for batch, seqs in batches(rows, doc, pos, docs, batch_size):
-            pole = torch.tensor([float(SIGNS[p]) for _, p, _ in batch], device=dev)
-            src = model.sources(M, torch.tensor([neurons[j] for j, _, _ in batch], device=dev), pole, seqs)
-            rand = torch.randint(0, M * P * f, (len(batch), K), generator=gen).to(dev)
-            for r, (j, p, k) in enumerate(batch):
-                lst = listed[j, p][listed[j, p] >= 0]
-                ctrl = listed[(j + 1) % len(idx), p]
-                c = src["mlp"][r]
-                in_l, fire_l, n_l = model.fires(src, r, lst)
-                in_r, fire_r, n_r = model.fires(src, r, rand[r])
-                big = c.abs().topk(K).indices
-                _, fire_big, _ = model.fires(src, r, src["pid"][r, big])
-                rc = average_ranks(c)
-                rho = torch.corrcoef(torch.stack([average_ranks(src["push"][r]), rc]))[0, 1].item()
-                rho_cos = torch.corrcoef(torch.stack([average_ranks(src["cos"][r]), rc]))[0, 1].item()
-                v = {"emb": src["emb"][r], "heads": src["heads"][r].sum(), "mlp": c.sum(), "top": c.topk(K).values.sum(),
-                     "fire_top": fire_big.float().mean(), "listed": (c[n_l] * in_l).sum(), "random": (c[n_r] * in_r).sum(),
-                     "fire": fire_l.float().mean(), "fire_random": fire_r.float().mean(),
-                     "recall": torch.isin(src["pid"][r, big], lst).float().sum() / K,
-                     "recall_ctrl": torch.isin(src["pid"][r, big], ctrl[ctrl >= 0]).float().sum() / K,
-                     "rho": rho, "rho_cos": rho_cos, "gate_neg": src["g"][r] < 0,
-                     "err": (src["emb"][r] + src["const"][r] + src["heads"][r].sum() + c.sum() - 1).abs(),
-                     "a_cat": pole[r] * src["a"][r] / val[j, p, k]}
-                for name, value in v.items():
-                    out[name][idx[j], p, k] = float(value)
+            B = len(batch)
+            j_idx = [j for j, _, _ in batch]
+            p_idx = [p for _, p, _ in batch]
+            k_idx = [k for _, _, k in batch]
+            pole = torch.tensor([float(SIGNS[p]) for p in p_idx], device=dev)
+            src = model.sources(M, torch.tensor([neurons[j] for j in j_idx], device=dev), pole, seqs)
+            rand = torch.randint(0, M * P * f, (B, K), generator=gen).to(dev)
+            j_t = torch.tensor(j_idx, device=dev)
+            p_t = torch.tensor(p_idx, device=dev)
+            val_t = val[j_idx, p_idx, k_idx].to(dev, torch.float32)
+
+            c = src["mlp"]  # [B, M·f]
+            heads_sum = src["heads"].sum(1)
+            mlp_sum = c.sum(1)
+            lst = listed[j_t, p_t]  # [B, K]
+            ctrl = listed[(j_t + 1) % len(idx), p_t]  # [B, K]
+            in_l, fire_l, n_l = model.fires_batch(src, lst)
+            in_r, fire_r, n_r = model.fires_batch(src, rand)
+            big = c.abs().topk(K, dim=1).indices  # [B, K]
+            big_pid = src["pid"].gather(1, big)  # [B, K]
+            _, fire_big, _ = model.fires_batch(src, big_pid)
+
+            c_r = c if c.is_cuda else c.cpu()
+            push_r = src["push"] if c.is_cuda else src["push"].cpu()
+            cos_r = src["cos"] if c.is_cuda else src["cos"].cpu()
+            rho = torch.empty(B, dtype=torch.float32, device=c_r.device)
+            rho_cos = torch.empty(B, dtype=torch.float32, device=c_r.device)
+            for r in range(B):
+                rc = average_ranks(c_r[r])
+                rho[r] = torch.corrcoef(torch.stack([average_ranks(push_r[r]), rc]))[0, 1]
+                rho_cos[r] = torch.corrcoef(torch.stack([average_ranks(cos_r[r]), rc]))[0, 1]
+
+            v = {
+                "emb": src["emb"],
+                "heads": heads_sum,
+                "mlp": mlp_sum,
+                "top": c.topk(K, dim=1).values.sum(1),
+                "fire_top": fire_big.float().mean(1),
+                "listed": torch.where(in_l, c.gather(1, n_l), 0.0).sum(1),
+                "random": torch.where(in_r, c.gather(1, n_r), 0.0).sum(1),
+                "fire": fire_l.float().sum(1) / (lst >= 0).float().sum(1),
+                "fire_random": fire_r.float().mean(1),
+                "recall": (big_pid[:, :, None] == lst[:, None, :]).any(2).float().sum(1) / K,
+                "recall_ctrl": (big_pid[:, :, None] == ctrl[:, None, :]).any(2).float().sum(1) / K,
+                "rho": rho,
+                "rho_cos": rho_cos,
+                "gate_neg": (src["g"] < 0).float(),
+                "err": (src["emb"] + src["const"] + heads_sum + mlp_sum - 1).abs(),
+                "a_cat": pole * src["a"] / val_t,
+            }
+            if c.is_cuda:
+                batch_cpu = {name: t for name, t in zip(PER_FIRING, torch.stack([v[name] for name in PER_FIRING]).cpu())}
+            else:
+                gpu_names = [name for name in PER_FIRING if name not in ("rho", "rho_cos")]
+                batch_cpu = dict(zip(gpu_names, torch.stack([v[name] for name in gpu_names]).cpu())) | {"rho": rho, "rho_cos": rho_cos}
+            out_j = [idx[j] for j in j_idx]
+            for name in PER_FIRING:
+                out[name][out_j, p_idx, k_idx] = batch_cpu[name]
         out["done"].append(M)
         PATH.parent.mkdir(parents=True, exist_ok=True)
         torch.save(out, PATH)
@@ -286,7 +358,7 @@ def measure(args) -> None:
 def score(args) -> None:
     saved = torch.load(PATH, weights_only=False)
     picks, done = saved["picks"], sorted(saved["done"])
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     pole = {k: saved[k].nanmean(-1) for k in PER_FIRING}  # [P, 2]
     pole["err"] = saved["err"].nan_to_num(0).amax(-1)
     pole["a_cat"] = saved["a_cat"].nanmedian(-1).values
@@ -298,7 +370,7 @@ def score(args) -> None:
         r = {k: pole[k][sel].nanmedian().item() for k in cols} | {"poles": int(sel.sum())}
         r["gate_neg"] = saved["gate_neg"][sel].nanmean().item()
         return r | {"err": pole["err"][sel].max().item() if sel.any() else float("nan")}
-    bands = [(max(lo, 1), hi) for lo, hi in arch.bands(MODEL) + [(0, L - 1)] if any(lo <= l <= hi for l in done)]
+    bands = [(max(lo, 1), hi) for lo, hi in plans.bands(MODEL) + [(0, L - 1)] if any(lo <= l <= hi for l in done)]
     table = {f"L{lo}-{hi}": row(in_layers(lo, hi)) for lo, hi in bands}
     layers = {layer: row(in_layers(layer, layer)) for layer in done}
     lines = [f"direct edges in context, {MODEL}: {saved['meta']}, layers {done}",
@@ -349,7 +421,7 @@ def explain(args) -> None:
     for q in head_share.abs().topk(args.k // 2).indices.tolist():
         l, h = divmod(q, H)
         he = head_entry(l, h)
-        print(f"  {head_share[q]:+.3f}  {arch.head_id(MODEL, l, h)}  attends: {he['attends']} | writes: {he['writes']}")
+        print(f"  {head_share[q]:+.3f}  {geometry.head_id(MODEL, l, h)}  attends: {he['attends']} | writes: {he['writes']}")
 
 
 def main() -> None:

@@ -20,9 +20,9 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.models.arch import half_dtype
+from neuron_lens.models.registry import half_dtype
 
-from relp.adapters import decoder_stack
+from relp.adapters import decoder_stack, parts
 from relp.layers import CHUNK, offload
 from relp.rules import attention
 from rslens.transport import (
@@ -56,15 +56,24 @@ def active(layer, T: int) -> int:
     if hasattr(mlp, "experts"):
         ex = mlp.experts
         k = mlp.gate.top_k
-        mlp_n = k * (ex.gate_up_proj[0].numel() + ex.down_proj[0].numel()) + mlp.gate.weight.numel() \
-            + sum(m.weight.numel() for m in (mlp.shared_expert.gate_proj, mlp.shared_expert.up_proj,
-                                              mlp.shared_expert.down_proj, mlp.shared_expert_gate))
+        mlp_n = k * (ex.gate_up_proj[0].numel() + ex.down_proj[0].numel()) + mlp.gate.weight.numel()
+        if hasattr(mlp, "shared_expert"):
+            mlp_n += sum(m.weight.numel() for m in (mlp.shared_expert.gate_proj, mlp.shared_expert.up_proj,
+                                                    mlp.shared_expert.down_proj, mlp.shared_expert_gate))
     else:  # gated, or GPT-NeoX's two projections
         mlp_n = sum(getattr(mlp, n).weight.numel() for n in ("gate_proj", "up_proj", "down_proj", "dense_h_to_4h",
                                                               "dense_4h_to_h") if hasattr(mlp, n))
-    if hasattr(layer, "linear_attn"):
-        la = layer.linear_attn
-        mix = sum(m.weight.numel() for m in (la.in_proj_qkv, la.in_proj_z, la.in_proj_b, la.in_proj_a, la.out_proj))
+    p = parts(layer)
+    if p.deltanet:
+        la = getattr(layer, p.mixer)
+        mix = sum(
+            m.weight.numel()
+            for n in (
+                "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj",
+                "q_proj", "k_proj", "v_proj", "g_proj", "a_proj", "b_proj", "o_proj",
+            )
+            if (m := getattr(la, n, None)) is not None and hasattr(m, "weight")
+        )
         dk, dv = la.head_k_dim, la.head_v_dim
         return mlp_n + mix + la.num_v_heads * (4 * CHUNK * (dk + dv) + 6 * dk * dv)
     at = attention(layer)

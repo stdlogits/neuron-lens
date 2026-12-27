@@ -1,4 +1,5 @@
 """Hub model-card (rs-lenses-<family>) rendering."""
+from neuron_lens.models import geometry, plans, registry
 from scripts.release.facts import *  # noqa: F401,F403
 
 
@@ -30,8 +31,16 @@ def lens_files_table(fam: str, f: dict) -> str:
             "entering the last block), `[d, d]`; `J[n − 2]` and `J[n − 1]` are the identity |",
             "| `<folder>/r-lens/mid.pt` | R, `J[L]` | layer `L`'s MLP input → the penultimate layer's output; `J[n − 1]` is the "
             "identity (the last block's MLP input, which the logit lens reads) |",
+            "| `<folder>/r-lens/hess.pt` | R-lens streaming U-statistic Hessians (`out`, `in`) | per-target, per-layer "
+            "within-document U-statistic Hessians `(Σ_out, Σ_in)` (`[d, d]`, symmetrized) fitted alongside the R-lens for "
+            "the zero-tuning canonical readout law (two-sided `trace_floor` conditioning on natural-handed `R-out` / "
+            "`R-residual` reads, and `Σ_in` trace noise floor inside `read_metric` on cross-handed `R-in` reads) |",
             "| `<folder>/s-lens/mid.pt` | S, `K[L]` | token embeddings → layer `L`'s MLP input |",
             "| `<folder>/s-lens/out.pt` | S, `K[L]` | token embeddings → layer `L`'s output |",
+            "| `<folder>/s-lens/hess.pt` | S-lens streaming U-statistic Hessians (`out`, `in`) | per-target, per-layer "
+            "within-document U-statistic Hessians `(Σ_out, Σ_in)` (`[d, d]`, symmetrized) fitted alongside the S-lens for "
+            "the zero-tuning canonical readout law (two-sided `trace_floor` conditioning on natural-handed `S-in` reads, "
+            "and `Σ_out` trace noise floor inside embedding-Gram `polar` on cross-handed `S-out` / `S-residual` reads) |",
             "| `<folder>/cov.pt` | the residual's full covariance, `in`, `mid` | `Cov(x / rms)` at every norm's "
             "input: `in[L]` layer `L`'s input (`in[n]` the final norm's), `mid[L]` its MLP input, `[d, d]` each |"]
     if fam == "sprout-1.1":
@@ -41,14 +50,14 @@ def lens_files_table(fam: str, f: dict) -> str:
         rows.insert(4, "| `<folder>/r-lens/in.pt` | R, `J[L]` | layer `L`'s mixer input (post-`attn_router`) → the readout router's output |")
         rows.insert(5, "| `<folder>/r-lens/attn.pt` | R, `J[L]` | layer `L`'s cell accumulator after the mixer → the readout router's output |")
     from neuron_lens.units import kq as kq_neurons
-    if any(kq_neurons.fitted_layers(m) and ((FITS / f"kq_basis_{arch.stem(m)}.pt").exists() or config_rows(x, "k-neurons-reads"))
+    if any(kq_neurons.fitted_layers(m) and ((FITS / f"kq_basis_{registry.stem(m)}.pt").exists() or config_rows(x, "k-neurons-reads"))
            for m, x in f.items()):
         rows.append("| `<folder>/kq-basis.pt` | synthetic K and Q ICA bases | per-head whitening and `logcosh` FastICA "
                     "bases (`k`, `q`) fitted on key and query activations (block-diagonal across shifted/unshifted "
                     "halves where keys are shifted), with split-half stability, kurtosis and skew |")
-    if any((FITS / f"ov_basis_{arch.stem(m)}.pt").exists()
+    if any((FITS / f"ov_basis_{registry.stem(m)}.pt").exists()
            or (config_rows(x, "ov-neurons-reads") or 0) > sum(
-               2 * g.q_heads * g.head_dim for g in arch.layout(m) if g.gated or g.deltanet)
+               2 * g.q_heads * g.head_dim for g in geometry.layout(m) if g.gated or g.deltanet)
            for m, x in f.items()):
         rows.append("| `<folder>/ov-basis.pt` | synthetic OV ICA basis | per-head `logcosh` FastICA basis fitted on "
                     "pre-`o_proj` attention outputs `o` for ungated heads, with split-half stability, kurtosis and skew |")
@@ -163,7 +172,7 @@ def read_s_text(fam: str) -> str:
 def particulars_lens(fam: str, f: dict) -> str:
     """The lens card's section on what is particular to the family."""
     if fam == "qwen3":
-        tied = [name(m) for m in f if arch.text_config(m).tie_word_embeddings]
+        tied = [name(m) for m in f if registry.text_config(m).tie_word_embeddings]
         sparse = [m for m in f if "experts" in f[m]]
         out = ["## Sizes and lineages", "",
                "Qwen3-4B and Qwen3-0.6B are width-pruned from Qwen3-8B and Qwen3-1.7B (§20): three lineages rather than "
@@ -280,7 +289,7 @@ def which_lens_text(fam: str, f: dict) -> str:
     out = []
     m, j = pick(fam, "causal_lens", f)
     if j is not None:
-        early = "Before the motor band" if arch.plan(m) is not None else "Early in the model"
+        early = "Before the motor band" if plans.plan(m) is not None else "Early in the model"
         out.append(f"- **The R-lens predicts what steering an MLP neuron does** (§3). {steer_text(m, j)} {early} it reads a "
                    "neuron's average push, which is what steering shows, not what one firing does in context (§4).")
     if fam == "qwen3":
@@ -291,7 +300,7 @@ def which_lens_text(fam: str, f: dict) -> str:
                "z-scored across the layer they name concepts. **From the middle, read input directions with "
                "`r-lens/mid.pt`,** as vectors in the residual's metric (above). Which read names a unit's drivers at which "
                "depth is measured on the catalog (its card, \"Which read to use where\"; §7, §8).")
-    planned = [m for m in dict.fromkeys(LEAD[fam] + tuple(f)) if m in f and arch.plan(m) is not None]
+    planned = [m for m in dict.fromkeys(LEAD[fam] + tuple(f)) if m in f and plans.plan(m) is not None]
     if planned:
         out.append(f"  {name(planned[0])}'s reading plan: {plan_text(planned[0])}.")
     if fam == "qwen3":
@@ -369,7 +378,7 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     media_lic = (", and the media lenses on [COCO 2014](https://cocodataset.org) images (CC BY 4.0, Flickr terms for the "
                  "images) and [ESC-50](https://github.com/karolpiczak/ESC-50) (CC BY-NC 3.0)") if gemma else ""
     corpus = t0.get("corpus", "mlfoundations/dclm-baseline-1.0")
-    base_models = "\n".join(f"- {m}" for m in dict.fromkeys("stdlogits/sprout-1.1" if arch.is_sprout(m) else m for m in f))
+    base_models = "\n".join(f"- {m}" for m in dict.fromkeys("stdlogits/sprout-1.1" if registry.is_sprout(m) else m for m in f))
     return f"""---
 license: mit
 base_model:
@@ -418,14 +427,20 @@ inputs and attention outputs.
 
 {reads_table(fam)}
 
-**Vectors and covectors.** The R-lens transports a vector (a write), the S-lens pulls back a covector (a read row,
-what a unit applies to the residual). The raw basis carries a unit per coordinate (Gemma 4's coordinate scales span
-80-1,600×, Qwen3-8B's 3-6×), so a covector fed to the R-lens as it is lands on the few coordinates where the residual
-barely moves (§29). The catalog reads a read row `c` through the R-lens as `v = (S # Q⁻¹) c`: the lens's polar factor in
-the residual's metric, with `S = D_|γ|⁻¹ (D_|γ| Σ D_|γ|)^½ D_|γ|⁻¹` from `cov.pt` (Σ the residual's full covariance where the norm with weight `γ` reads it), `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄` the kept tokens' centred unembedding rows times the final
-norm's weight) and `#` the matrix geometric mean. Cosines between a write and a read row, and the catalog's edges, use
-`S` alone (`v = S c`). A vector set against the S-lens's token footprints meets them through the lens's polar factor:
-with `K = (K Kᵀ)^½ U`, the read is `w · U ē`, which asks which input token would put the vector there (§29).
+**Vectors, covectors, and canonical Hessian readout.** The R-lens transports a vector (a write), the S-lens pulls back
+a covector (a read row, what a unit applies to the residual). Raw Jacobians and streaming within-document U-statistic
+Hessians `(Σ_out, Σ_in)` (`r-lens/hess.pt`, `s-lens/hess.pt`) power a zero-tuning canonical readout law:
+- **Natural-handed reads** (`R-out`, `R-residual`, `S-in`): two-sided `trace_floor` conditioning (`sides="both"`,
+  `power=0.5`) using `(Σ_out, Σ_in)`.
+- **Cross-handed reads** (`R-in`, `S-out`, `S-residual`): the raw basis carries a unit per coordinate (Gemma 4's
+  coordinate scales span 80-1,600×, Qwen3-8B's 3-6×), so a covector fed to the R-lens as it is lands on the few
+  coordinates where the residual barely moves (§29). A read row `c` through the raw R-lens `J` uses `read_metric`
+  `v = L (Lᵀ Q L + ν̄_R I)^−½ Lᵀ c`, with `S = L Lᵀ = D_|γ|⁻¹ (D_|γ| Σ D_|γ|)^½ D_|γ|⁻¹` from `cov.pt` (`Σ` the
+  residual's full covariance where the norm with weight `γ` reads it), `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄`
+  the kept tokens' centred unembedding rows times the final norm's weight), and Hessian trace noise floor `ν̄_R` from
+  `Σ_in` in `r-lens/hess.pt`. A vector set against the raw S-lens's token footprints uses the embedding-Gram polar
+  whitener `(K Γ_E Kᵀ + ν̄_S I)^−½` with `Γ_E = Ēᵀ Ē` and Hessian trace noise floor `ν̄_S` from `Σ_out` in
+  `s-lens/hess.pt` (§29). Cosines between a write and a read row, and the catalog's edges, use `S` alone (`v = S c`).
 
 ## Definition
 

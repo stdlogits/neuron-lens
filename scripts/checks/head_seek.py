@@ -34,8 +34,8 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.estimator import metric
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import geometry, plans, projections, registry
 from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, head_table, kept
 from neuron_lens.units.heads import norm_derivative, own_token_z, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
@@ -43,50 +43,54 @@ from neuron_lens.data.stats import auroc, centered_ranks, spearman
 from rslens.transport import SKIP_FIRST
 from neuron_lens.models.weights import tensors
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"
 CACHE = DATA / "heads" / f"{STEM}-seek-context.pt"
 EVERY = 32
 BATCH = 16
 TARGETS = ("lens", "final", "ctrl")
 READS = ("RS", "SS", "RR")
-EXAMPLES = {arch.QWEN: ((32, 9), (33, 21), (27, 7), (31, 30), (28, 23), (29, 11), (23, 4), (22, 23), (1, 28))}
+EXAMPLES = {registry.QWEN: ((32, 9), (33, 21), (27, 7), (31, 30), (28, 23), (29, 11), (23, 4), (22, 23), (1, 28))}
 
 
 def unembed(dev, rows=None) -> torch.Tensor:
     """``W_U diag(γ_f)``, over ``rows`` (all tokens if None)."""
-    nm = arch.names(MODEL)
+    nm = projections.names(MODEL)
     head = tensors(MODEL, [nm["unembed"], nm["norm"]])
     W = head[nm["unembed"]] if rows is None else head[nm["unembed"]][rows]
-    return W.float() * arch.final_scale(MODEL)
+    return W.float() * projections.final_scale(MODEL)
 
 
 def diagonals(dev, tot: dict, extra: dict) -> dict:
     """``[L, H, V]`` per-token z of the three diagonals (NaN at L0, where there is no R-lens input)."""
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     L, H = len(geo), geo[0].q_heads
     keep = kept()
     V = len(keep)
-    nm = arch.names(MODEL)
-    E = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
+    nm = projections.names(MODEL)
+    E = projections.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
     E = (E - E.mean(0)).to(dev)
     Wu = unembed(dev, keep).to(dev)
-    R_FIT, S_FIT = arch.fits(MODEL)
-    K_out, J_out = arch.lens(MODEL, "S_out", S_FIT), arch.lens(MODEL, "R_out", R_FIT)
+    R_FIT, S_FIT = lenses.fits(MODEL)
+    K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT)
+    J_out_raw = lenses.raw_lens(MODEL, "R_out", R_FIT)
+    _, R_out_si = lenses.hess_pair(MODEL, "R_out", R_FIT)
     z = {k: torch.full((L, H, V), float("nan"), dtype=torch.float16) for k in READS}
     for layer in range(1, L):
         lay = geo[layer]
         kvh, hd = lay.kv_heads, lay.head_dim
-        qk = arch.qk(MODEL, lay, dev)
+        qk = projections.qk(MODEL, lay, dev)
         Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer].float().to(dev), tot["q_m"][layer, :, :hd, :hd].float().to(dev),
                              float(tot["n_q"]), qk["q_width"])
         Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
                              tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]), qk["k_width"])
         off = tot["offset"][layer].float().to(dev)
-        Rbar = rope_mean(off / off.sum(-1, keepdim=True), arch.layer_inv_freq(extra["inv_freq"], MODEL, layer).to(dev))
-        s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector
+        Rbar = rope_mean(off / off.sum(-1, keepdim=True), geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer).to(dev))
+        s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector through read_metric
+        Jl = J_out_raw[layer - 1].to(dev)
+        G = metric.read_metric(MODEL, Jl, s2, R_out_si[layer - 1].to(dev))
         unit = lambda X: X / X.norm(dim=1, keepdim=True)
-        side = {"S": unit(E @ K_out[layer - 1].to(dev).T), "R": unit(metric.vector(Wu @ J_out[layer - 1].to(dev), s2))}
+        side = {"S": unit(E @ K_out[layer - 1].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
 
         def keys(U):
             Kv = torch.einsum("gij,vgj->vgi", Ak, (U @ qk["Wk"].T).view(V, kvh, hd)).repeat_interleave(H // kvh, dim=1)
@@ -111,13 +115,13 @@ def context(dev) -> dict:
     saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
     seqs = doc_tokens(saved)
     docs = list(range(0, len(seqs), EVERY))
-    lm, stack = arch.load_model(MODEL, dev)
-    L, H = len(arch.layout(MODEL)), arch.layout(MODEL)[0].q_heads
+    lm, stack = registry.load_model(MODEL, dev)
+    L, H = len(geometry.layout(MODEL)), geometry.layout(MODEL)[0].q_heads
     keep = kept().to(dev)
     Wu_full = unembed(dev).to(dev, torch.bfloat16)
     Wu_keep = Wu_full[keep]
-    R_FIT, _ = arch.fits(MODEL)
-    J_out = arch.lens(MODEL, "R_out", R_FIT)
+    R_FIT, _ = lenses.fits(MODEL)
+    J_out = lenses.conditioned_lens(MODEL, "R_out", R_FIT)
     J = [None] + [J_out[l - 1].to(dev, torch.bfloat16) for l in range(1, L)]
     acc = {t: torch.zeros(L, H, dtype=torch.float64) for t in TARGETS}
     dla = {t: torch.zeros(L, H, dtype=torch.float64) for t in TARGETS}
@@ -163,7 +167,7 @@ def context(dev) -> dict:
                 return
             z = args[0]  # [B, T, H·hd]
             hd = z.shape[-1] // H
-            scale = arch.attn_scale(layer, out)  # [B, T]: the post-attention norm's scale (Gemma 4), else None
+            scale = projections.attn_scale(layer, out)  # [B, T]: the post-attention norm's scale (Gemma 4), else None
             for t in TARGETS:
                 _, _, hit, y = ctx[l][t]
                 e = ((Wu_full[y[hit]] @ W_O).view(-1, H, hd) * z[hit].view(-1, H, hd)).sum(-1).float()  # [queries, H]
@@ -176,7 +180,7 @@ def context(dev) -> dict:
     for l, layer in enumerate(stack.layers):
         hooks.append(layer.register_forward_pre_hook(pre_layer(l), with_kwargs=True))
         hooks.append(layer.self_attn.register_forward_hook(attn(l)))
-        W_O = arch.head_write(layer).to(dev, torch.bfloat16)  # × γ_post for Gemma 4
+        W_O = projections.head_write(layer).to(dev, torch.bfloat16)  # × γ_post for Gemma 4
         hooks.append(layer.self_attn.o_proj.register_forward_hook(o_proj(l, layer, W_O)))
     t0 = time.perf_counter()
     for s in range(0, len(docs), BATCH):
@@ -192,7 +196,7 @@ def context(dev) -> dict:
         ctx["on"] = False
         with torch.inference_mode():
             hid = stack(input_ids=ids, attention_mask=mask).last_hidden_state
-            final = torch.stack([arch.logits(lm, hid[b]).argmax(-1) for b in range(len(part))])
+            final = torch.stack([registry.logits(lm, hid[b]).argmax(-1) for b in range(len(part))])
         q_ok = real & (ar >= SKIP_FIRST)
         causal = (ar[None, :] <= ar[:, None] - 2) & (ar[None, :] >= 1)  # keys two or more back, past the sink
         prev = torch.cat([torch.full_like(ids[:, :1], -1), ids[:, :-1]], 1)  # each key's previous token
@@ -241,7 +245,7 @@ def main() -> None:
     other = (torch.arange(H)[None, :] + torch.randint(1, H, (L, H), generator=torch.Generator().manual_seed(0))) % H
     sp = lambda a, b: spearman(a.flatten(), b.flatten())
 
-    bands = [(max(lo, 1), hi) for lo, hi in arch.bands(MODEL)]
+    bands = [(max(lo, 1), hi) for lo, hi in plans.bands(MODEL)]
     lines = [(f"QK's cross-lens diagonal, {MODEL}: {L - 1} layers × {H} heads from L1; RS (R-lens query, S-lens key), "
               f"SS (08_reads.py's qk_self_S, recomputed: max |Δz| {diff:.3f}), RR; in context over every {EVERY}th activation "
               f"document ({len(docs):,}), queries with an earlier copy of the target per layer (mean): "
@@ -281,12 +285,12 @@ def main() -> None:
                      f"{'' if 'boost' in name else '−'}ov_R_copy {sc['ov_R_copy']:.2f}")
         if "suppress" in name:
             heads = [(lo_late + i // H, i % H) for i in m.flatten().nonzero().flatten().tolist()]
-            table["late"][name]["list"] = [arch.head_id(MODEL, l, h) for l, h in heads]
-            lines.append("    " + ", ".join(arch.head_id(MODEL, l, h) for l, h in heads))
+            table["late"][name]["list"] = [geometry.head_id(MODEL, l, h) for l, h in heads]
+            lines.append("    " + ", ".join(geometry.head_id(MODEL, l, h) for l, h in heads))
     for name, m in (("copiers (ov_R_copy > 0.5)", copy[late] > 0.5), ("suppressors (ov_R_copy < −0.5)", copy[late] < -0.5)):
         lines.append(f"  {name}: {int(m.sum())} heads, median seek final {seek['final'][late][m].median():+.2f}, "
                      f"lens {seek['lens'][late][m].median():+.2f}; median effect (lens) {effect['lens'][late][m].median():+.3f}")
-    f = lambda l, h: (f"{arch.head_id(MODEL, l, h)}: RS {med['RS'][l, h]:+.2f} SS {med['SS'][l, h]:+.2f} RR {med['RR'][l, h]:+.2f} rho_ov "
+    f = lambda l, h: (f"{geometry.head_id(MODEL, l, h)}: RS {med['RS'][l, h]:+.2f} SS {med['SS'][l, h]:+.2f} RR {med['RR'][l, h]:+.2f} rho_ov "
                       f"{rho_ov[l, h]:+.2f} ov_R_copy {copy[l, h]:+.2f}; seek lens {seek['lens'][l, h]:+.2f} final "
                       f"{seek['final'][l, h]:+.2f}, effect {effect['lens'][l, h]:+.3f}")
     lines += ["", f"the top 12 heads by RS from L{lo_late}:"]
@@ -297,7 +301,7 @@ def main() -> None:
         lines += ["", "named:"] + [f"  {f(l, h)}" for l, h in EXAMPLES[MODEL]]
     for l in range(1, L):
         for h in range(H):
-            table["heads"][arch.head_id(MODEL, l, h)] = {**{k: med[k][l, h].item() for k in READS}, "rho_ov": rho_ov[l, h].item(),
+            table["heads"][geometry.head_id(MODEL, l, h)] = {**{k: med[k][l, h].item() for k in READS}, "rho_ov": rho_ov[l, h].item(),
                                            "seek_lens": seek["lens"][l, h].item(), "seek_final": seek["final"][l, h].item(),
                                            "effect_lens": effect["lens"][l, h].item()}
     text = "\n".join(lines)

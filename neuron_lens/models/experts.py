@@ -22,6 +22,7 @@ pairs, and the shared expert's dense block), recomputing the experts' gate and u
 for (the experts' forward keeps them to itself); the routing is the model's own, read from the experts' inputs.
 ``Rows`` gathers per-neuron rows of a layer's expert weights (gate, up, write) by neuron id, without building them.
 """
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -37,7 +38,7 @@ class Routed(NamedTuple):
     rows: torch.Tensor  # [M]: each pair's row
     expert: torch.Tensor  # [M]
     weight: torch.Tensor  # [M]: the routing weight ρ
-    gate: torch.Tensor  # [M, I]: the gate's pre-activation g
+    gate: torch.Tensor | None  # [M, I]: the gate's pre-activation g (None when compact=True)
     act: torch.Tensor  # [M, I]: ρ · act(g) · u
     shared: torch.Tensor | None  # [n, Is]: σ(s) · act(g) · u
     shared_gate: torch.Tensor | None  # [n, Is]: the shared expert's g
@@ -76,47 +77,80 @@ class Routed(NamedTuple):
         return self.dense(keep)[inv]
 
 
+class _PickedMeta:
+    """Lightweight metadata view exposed as ``Picked.r`` without retaining raw ``Routed`` buffers."""
+    __slots__ = ("E", "I", "n", "width", "act", "shared", "gate", "shared_gate")
+
+    def __init__(self, E: int, I: int, n: int, width: int, act: torch.Tensor, shared: torch.Tensor | None):
+        self.E, self.I, self.n, self.width = E, I, n, width
+        self.act, self.shared = act, shared
+        self.gate = self.shared_gate = None
+
+
 class Picked:
     """A sparse layer's activations at the positions a stage keeps (``sources.Stream``): ``picked[u]`` ``[len(u), f]``
     (or ``[f]`` for one index) at the kept positions ``u``, as a dense layer's ``[positions, f]`` tensor is indexed;
-    ``rows`` the kept positions' rows of the pass."""
+    ``rows`` the kept positions' rows of the pass.
 
-    def __init__(self, r: Routed, rows: torch.Tensor):
-        self.r, self.rows = r, rows
-        self._active: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
+    Pre-sorts into compact active-expert layout ``(exp [U, k], act [U, k, I], shared [U, Is] | None)`` on capture
+    (dropping raw ``Routed`` buffers and unused ``gate``/``shared_gate``) and upcasts transiently in ``active()``
+    without caching a permanent fp32 copy."""
+
+    def __init__(self, r: Routed, rows: torch.Tensor, *, dtype: torch.dtype | None = None):
+        self.rows = rows
+        self.E, self.I, self.n = r.E, r.I, r.n
+        U, dev = len(rows), r.act.device
+        store_dt = r.act.dtype if dtype is None else dtype
+        exp_dt = torch.int16 if r.E <= 32767 else torch.int32
+        sh = None if r.shared is None else r.shared[rows].to(store_dt)
+        if U == 0:
+            exp_u = torch.empty(0, 0, dtype=exp_dt, device=dev)
+            act_u = torch.empty(0, 0, r.I, dtype=store_dt, device=dev)
+        else:
+            pos = torch.full((r.n,), -1, dtype=torch.long, device=dev)
+            pos[rows] = torch.arange(U, device=dev)
+            p = pos[r.rows]
+            sel = p >= 0
+            p, exp_f, act_f = p[sel], r.expert[sel], r.act[sel]
+            order = p.argsort(stable=True)
+            k = len(order) // U
+            exp_u = exp_f[order].view(U, k).to(exp_dt)
+            act_u = act_f[order].view(U, k, r.I).to(store_dt)
+        self._exp, self._act, self._shared = exp_u, act_u, sh
+        self.exp, self.act, self.shared = exp_u, act_u, sh
+        self.width = self.E * self.I + (0 if sh is None else sh.shape[1])
+        self.device = act_u.device
+        self.r = _PickedMeta(self.E, self.I, self.n, self.width, act_u, sh)
 
     def active(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Compact active-expert view at the kept positions: ``(exp [U, k], act [U, k, I], shared [U, Is] | None)``."""
-        if self._active is None:
-            r, rows = self.r, self.rows
-            U, dev = len(rows), r.act.device
-            sh = None if r.shared is None else r.shared[rows]
-            if U == 0:
-                self._active = (torch.empty(0, 0, dtype=torch.long, device=dev),
-                                torch.empty(0, 0, r.I, dtype=r.act.dtype, device=dev), sh)
-            else:
-                pos = torch.full((r.n,), -1, dtype=torch.long, device=dev)
-                pos[rows] = torch.arange(U, device=dev)
-                p = pos[r.rows]
-                sel = p >= 0
-                p, exp_f, act_f = p[sel], r.expert[sel], r.act[sel]
-                order = p.argsort(stable=True)
-                k = len(order) // U
-                self._active = (exp_f[order].view(U, k), act_f[order].view(U, k, r.I), sh)
-        return self._active
+        exp = self._exp.long()
+        act = self._act.float() if self._act.dtype != torch.float32 else self._act
+        sh = None if self._shared is None else (self._shared.float() if self._shared.dtype != torch.float32 else self._shared)
+        return exp, act, sh
 
     def __getitem__(self, u):
-        if isinstance(u, int):
-            return self.r.at(self.rows[u:u + 1])[0]
-        return self.r.at(self.rows[u])
+        single = isinstance(u, int)
+        idx = torch.tensor([u], dtype=torch.long, device=self._act.device) if single else u
+        exp = self._exp[idx].long()
+        act = self._act[idx].float()
+        N, k = exp.shape
+        out = torch.zeros((N, self.width), dtype=torch.float32, device=act.device)
+        if N and k:
+            cols = (exp[:, :, None] * self.I + torch.arange(self.I, device=act.device)).reshape(N, k * self.I)
+            out.scatter_(1, cols, act.reshape(N, k * self.I))
+        if self._shared is not None:
+            out[:, self.E * self.I:] = self._shared[idx].float()
+        return out[0] if single else out
 
 
 def routed(mlp, x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, rows: torch.Tensor | None = None,
-           shared: tuple | None = None) -> Routed:
+           shared: tuple | None = None, *, compact: bool = False) -> Routed:
     """The activations of a sparse MLP's neurons from its experts' inputs: ``x`` ``[n, d]``, the chosen experts ``idx``
     and their weights ``w`` ``[n, k]``, the gate and up projections recomputed expert by expert in ``x``'s dtype (as the
     model computes them); with ``rows`` (a mask over the ``n`` rows), the pairs at those rows alone. ``shared``: the
-    shared expert's ``(g, act(g)·u, s)`` at every row (``s`` its gate's logit, ``None`` without one)."""
+    shared expert's ``(g, act(g)·u, s)`` at every row (``s`` its gate's logit, ``None`` without one). With
+    ``compact=True``, ``gate``, ``shared_gate``, and ``shared_weight`` are omitted (``None``) to save VRAM."""
     ex = mlp.experts
     E, I, n, k = ex.num_experts, ex.intermediate_dim, len(x), idx.shape[1]
     flat = idx.flatten()
@@ -128,48 +162,55 @@ def routed(mlp, x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, rows: torch
     flat, pair = flat[order], pair[order]
     r = pair // k
     if len(r) == 0:
-        gate = torch.zeros(0, I, device=x.device)
+        gate = None if compact else torch.zeros(0, I, device=x.device)
         act = torch.zeros(0, I, device=x.device)
     elif x.is_cuda:  # one grouped product, as the model's experts make it (in fp32 too, where Fp32Cast has upcast the
         # layer): a product per expert rounds differently (sources' shares move by under 1e-6) and costs a few thousand
         # small kernels a layer
         offs = torch.bincount(flat, minlength=E).cumsum(0).to(torch.int32)
         gu = F.grouped_mm(x[r].to(ex.gate_up_proj.dtype), ex.gate_up_proj.transpose(1, 2), offs=offs).float()
-        gate, up = gu[:, :I], gu[:, I:]
-        act = ex.act_fn(gate) * up
+        act = ex.act_fn(gu[:, :I]) * gu[:, I:]
+        gate = None if compact else gu[:, :I]
     else:
         counts = torch.bincount(flat, minlength=E).tolist()
-        gate_l, act_l = [], []
+        gate_l, act_l = ([] if not compact else None), []
         start = 0
         for e, c in enumerate(counts):
             if c:
                 g, u = F.linear(x[r[start:start + c]], ex.gate_up_proj[e]).chunk(2, dim=-1)
-                gate_l.append(g.float())
-                act_l.append(ex.act_fn(g.float()) * u.float())
+                gf = g.float()
+                if not compact:
+                    gate_l.append(gf)
+                act_l.append(ex.act_fn(gf) * u.float())
             start += c
-        gate, act = torch.cat(gate_l), torch.cat(act_l)
+        gate = None if compact else torch.cat(gate_l)
+        act = torch.cat(act_l)
     rho = w.flatten()[pair].float()
     sh = sg = sw = None
     if shared is not None:
         g_s, a_s, s = shared
-        sw = torch.ones(n, device=x.device) if s is None else torch.sigmoid(s.float()).reshape(n)
-        sh, sg = a_s.float() * sw[:, None], g_s.float()
+        if compact:
+            sh = a_s.float() if s is None else a_s.float() * torch.sigmoid(s.float()).reshape(n, 1)
+        else:
+            sw = torch.ones(n, device=x.device) if s is None else torch.sigmoid(s.float()).reshape(n)
+            sh, sg = a_s.float() * sw[:, None], g_s.float()
     return Routed(r, flat, rho, gate, act * rho[:, None], sh, sg, sw, n, E, I)
 
 
 class Tap:
     """Hooks on a decoder layer's sparse MLP that call ``sink(Routed)`` after each of its forward passes. ``rows``
     (optional): a callable taking the MLP input's leading shape (``[B, T]``) and giving the mask of the rows whose pairs
-    to compute (17 keeps the positions some firing sits at)."""
+    to compute (17 keeps the positions some firing sits at). ``compact=True`` omits unused ``gate``/``shared_gate``."""
 
-    def __init__(self, mlp, sink, rows=None):
-        self.mlp, self.sink, self.rows, self.cap = mlp, sink, rows, {}
+    def __init__(self, mlp, sink, rows=None, *, compact: bool = False):
+        self.mlp, self.sink, self.rows, self.compact, self.cap = mlp, sink, rows, compact, {}
         self.hooks = [mlp.experts.register_forward_pre_hook(self._experts, with_kwargs=True),
                       mlp.register_forward_hook(self._done)]
         sh = getattr(mlp, "shared_expert", None)
         if sh is not None:
-            self.hooks += [sh.gate_proj.register_forward_hook(lambda m, a, o: self.cap.__setitem__("g_s", o)),
-                           sh.down_proj.register_forward_pre_hook(lambda m, a: self.cap.__setitem__("a_s", a[0]))]
+            if not compact:
+                self.hooks.append(sh.gate_proj.register_forward_hook(lambda m, a, o: self.cap.__setitem__("g_s", o)))
+            self.hooks.append(sh.down_proj.register_forward_pre_hook(lambda m, a: self.cap.__setitem__("a_s", a[0])))
             gate = getattr(mlp, "shared_expert_gate", None)
             if gate is not None:
                 self.hooks.append(gate.register_forward_hook(lambda m, a, o: self.cap.__setitem__("s", o)))
@@ -180,11 +221,16 @@ class Tap:
 
     def _done(self, m, args, out):
         c, self.cap = self.cap, {}
-        shared = None if "a_s" not in c else (c["g_s"].reshape(-1, c["g_s"].shape[-1]),
-                                              c["a_s"].reshape(-1, c["a_s"].shape[-1]), c.get("s"))
+        g_s = c.get("g_s")
+        shared = None if "a_s" not in c else (
+            None if g_s is None else g_s.reshape(-1, g_s.shape[-1]),
+            c["a_s"].reshape(-1, c["a_s"].shape[-1]),
+            c.get("s"),
+        )
         x = c["x"].reshape(-1, c["x"].shape[-1])
         self.sink(routed(self.mlp, x, c["idx"].reshape(len(x), -1), c["w"].reshape(len(x), -1),
-                         None if self.rows is None else self.rows(args[0].shape[:-1]), shared))
+                         None if self.rows is None else self.rows(args[0].shape[:-1]), shared,
+                         compact=self.compact))
 
     def remove(self) -> None:
         for h in self.hooks:
@@ -198,7 +244,7 @@ def sparse(layer) -> bool:
 def width(model_id: str) -> int:
     """The MLP neurons a layer has, the same at every layer (``mlp_neurons.n_neurons``); the catalog's pole ids
     (``layer · P·f + row``) need that, and a model whose layers differ (dense layers between sparse ones) is refused."""
-    from neuron_lens.models.arch import text_config
+    from neuron_lens.models.registry import text_config
     from neuron_lens.units.mlp import n_neurons
     f = {n_neurons(model_id, l) for l in range(text_config(model_id).num_hidden_layers)}
     if len(f) != 1:
@@ -223,60 +269,91 @@ def stack_width(stack) -> int:
 
 class Rows:
     """A sparse layer's per-neuron rows, ``rows[n]`` ``[len(n), d]`` for neuron ids ``n``, gathered from ``experts``
-    ``[E, I, d]`` (views of the model's weights) and ``shared`` ``[Is, d]`` (``None`` without a shared expert), times
-    ``scale`` ``[d]`` (``None``: 1)."""
+    ``[E, I, d]`` (a tensor or zero-arg getter returning the live view so ``Fp32Cast`` swaps are seen immediately) and
+    ``shared`` ``[Is, d]`` (``None`` without a shared expert), times ``scale`` ``[d]`` (``None``: 1)."""
 
-    def __init__(self, experts: torch.Tensor, shared: torch.Tensor | None, scale: torch.Tensor | None = None):
-        self.experts, self.shared, self.scale = experts, shared, scale
-        self.E, self.I, self.d = experts.shape
-        self.n = self.E * self.I + (0 if shared is None else len(shared))
+    def __init__(self, experts: torch.Tensor | Callable[[], torch.Tensor],
+                 shared: torch.Tensor | Callable[[], torch.Tensor] | None,
+                 scale: torch.Tensor | None = None):
+        self._experts, self._shared, self.scale = experts, shared, scale
+        ex, sh = self.experts, self.shared
+        self.E, self.I, self.d = ex.shape
+        self.n = self.E * self.I + (0 if sh is None else len(sh))
+
+    @property
+    def experts(self) -> torch.Tensor:
+        return self._experts() if callable(self._experts) else self._experts
+
+    @property
+    def shared(self) -> torch.Tensor | None:
+        return self._shared() if callable(self._shared) else self._shared
 
     def __len__(self) -> int:
         return self.n
 
     def __getitem__(self, n: torch.Tensor) -> torch.Tensor:
+        ex_w, sh_w = self.experts, self.shared
         dev = n.device
-        n_src = n.to(self.experts.device, torch.long)
+        n_src = n.to(ex_w.device, torch.long)
         out = torch.empty(len(n), self.d, device=dev, dtype=torch.float32)
         ex = n_src < self.E * self.I
         if ex.any():
-            out[ex.to(dev)] = self.experts[n_src[ex] // self.I, n_src[ex] % self.I].to(dev, torch.float32, non_blocking=True)
-        if self.shared is not None and (~ex).any():
-            out[(~ex).to(dev)] = self.shared[n_src[~ex] - self.E * self.I].to(dev, torch.float32, non_blocking=True)
+            rows = ex_w[n_src[ex] // self.I, n_src[ex] % self.I]
+            out[ex.to(dev)] = rows if (rows.device == dev and rows.dtype == torch.float32) else rows.to(dev, torch.float32, non_blocking=True)
+        if sh_w is not None and (~ex).any():
+            sh_idx = (n_src[~ex] - self.E * self.I).to(sh_w.device)
+            rows = sh_w[sh_idx]
+            out[(~ex).to(dev)] = rows if (rows.device == dev and rows.dtype == torch.float32) else rows.to(dev, torch.float32, non_blocking=True)
         return out if self.scale is None else out * self.scale.to(dev)
 
-    def blocks(self, size: int = 2**14):
+    def blocks(self, size: int = 2**14, device=None):
         """``(ids, rows)`` over every neuron, ``size`` at a time."""
+        dev = self.experts.device if device is None else torch.device(device)
         for s in range(0, self.n, size):
-            ids = torch.arange(s, min(s + size, self.n), device=self.experts.device)
+            ids = torch.arange(s, min(s + size, self.n), device=dev)
             yield ids, self[ids]
 
 
 def layer_rows(lay, scale: torch.Tensor | None = None) -> dict:
     """A loaded sparse layer's ``gate``, ``up`` (times ``scale``, the MLP input norm's) and ``write`` (each neuron's
-    write as the residual sees it: times the norm after the MLP's weight where one follows) as ``Rows``."""
-    from neuron_lens.models.arch import mlp_norm
+    write as the residual sees it: times the norm after the MLP's weight where one follows) as ``Rows``. Each view is
+    resolved dynamically from the layer's parameters so ``Fp32Cast`` swaps to GPU fp32 are read directly."""
+    from neuron_lens.models.projections import mlp_norm
     mlp = lay.mlp
     ex, I = mlp.experts, mlp.experts.intermediate_dim
     sh = getattr(mlp, "shared_expert", None)
     post = mlp_norm(lay)
-    gu = ex.gate_up_proj  # [E, 2I, d]
-    out = {"gate": Rows(gu[:, :I], None if sh is None else sh.gate_proj.weight, scale),
-           "up": Rows(gu[:, I:], None if sh is None else sh.up_proj.weight, scale),
-           "write": Rows(ex.down_proj.transpose(1, 2), None if sh is None else sh.down_proj.weight.T,
+    out = {"gate": Rows(lambda ex=ex, I=I: ex.gate_up_proj[:, :I],
+                        None if sh is None else (lambda sh=sh: sh.gate_proj.weight), scale),
+           "up": Rows(lambda ex=ex, I=I: ex.gate_up_proj[:, I:],
+                      None if sh is None else (lambda sh=sh: sh.up_proj.weight), scale),
+           "write": Rows(lambda ex=ex: ex.down_proj.transpose(1, 2),
+                         None if sh is None else (lambda sh=sh: sh.down_proj.weight.T),
                          None if post is None else post.weight.float())}
     return out
 
 
-def layer_write_reads(lay, r: torch.Tensor) -> torch.Tensor:
+def down_fp32(lay, dev) -> torch.Tensor:
+    """``[E, d, I]`` fp32 expert down-projection weights on ``dev`` (zero-copy when already resident in fp32)."""
+    W = lay.mlp.experts.down_proj
+    d = torch.device(dev)
+    same_dev = W.device == d or (
+        W.device.type == d.type and d.index is None
+        and (d.type != "cuda" or W.device.index == torch.cuda.current_device())
+    )
+    return W if (same_dev and W.dtype == torch.float32) else W.to(d, torch.float32, non_blocking=True)
+
+
+def layer_write_reads(lay, r: torch.Tensor, w_down: torch.Tensor | None = None) -> torch.Tensor:
     """``[n, f]``: each read row ``r`` ``[n, d]`` against every neuron's write of a loaded sparse layer, ``r · w_m``,
-    without the ``[d, f]`` write matrix (one product per expert block of the model's own weights)."""
-    from neuron_lens.models.arch import mlp_norm
+    without the ``[d, f]`` write matrix (one product per expert block of the model's own weights). Pass pre-upcast
+    ``w_down`` ``[E, d, I]`` fp32 on ``r.device`` to hoist the transfer/cast across chunks."""
+    from neuron_lens.models.projections import mlp_norm
     mlp = lay.mlp
     post = mlp_norm(lay)
     dev = r.device
     r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
-    W = mlp.experts.down_proj  # [E, d, I]
+    W = mlp.experts.down_proj if w_down is None else w_down  # [E, d, I]
     # non_blocking: a host tensor crosses in its half dtype and upcasts on the GPU; a blocking copy converts on the CPU
     # first, 0.32 s against 0.011 s for an offloaded layer of Qwen3.5-35B-A3B's experts (the weights bit for bit the same)
     W = W if (W.device == dev and W.dtype == torch.float32) else W.to(dev, torch.float32, non_blocking=True)
@@ -285,16 +362,18 @@ def layer_write_reads(lay, r: torch.Tensor) -> torch.Tensor:
     return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)], 1)
 
 
-def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor,
+                       w_down: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``(routed [N, k, I], shared [N, Is] | None)``: read rows ``r`` ``[N, d]`` against only the ``k`` active
     experts ``exp`` ``[N, k]`` (and the shared expert, if any) of a loaded sparse layer, avoiding dense ``[N, E·I]``
-    products and full-layer weight upcasts."""
-    from neuron_lens.models.arch import mlp_norm
+    products and full-layer weight upcasts. Pass pre-upcast ``w_down`` ``[E, d, I]`` fp32 on ``r.device`` to use the
+    single-kernel ``F.grouped_mm`` path on CUDA without per-chunk transfers or host syncs."""
+    from neuron_lens.models.projections import mlp_norm
     mlp = lay.mlp
     post = mlp_norm(lay)
     dev = r.device
     r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
-    W = mlp.experts.down_proj  # [E, d, I]
+    W = mlp.experts.down_proj if w_down is None else w_down  # [E, d, I]
     E, _, I = W.shape
     N, k = exp.shape
     if N == 0 or k == 0:
@@ -355,7 +434,7 @@ def outputs(mlp, e: torch.Tensor, act: torch.Tensor, norms: bool = False) -> tor
 def check_outputs(layer) -> None:
     """``outputs`` is what a sparse layer adds to the residual only where no norm follows its MLP (Qwen3-MoE, Qwen3.5,
     OLMoE); a layer with one is refused."""
-    from neuron_lens.models.arch import mlp_norm
+    from neuron_lens.models.projections import mlp_norm
     if mlp_norm(layer) is not None:
         raise NotImplementedError("a norm after a sparse MLP: its experts' outputs aren't what reaches the residual")
 

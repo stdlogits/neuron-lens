@@ -40,7 +40,8 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import geometry, plans, projections, registry
 from neuron_lens.data.catalog import MODEL, acts_path, head_table, kept, kept_index
 from neuron_lens.units.heads import own_token_z
 from neuron_lens.paths import DATA, SUMMARY
@@ -48,7 +49,7 @@ from neuron_lens.units.readout import rms_norm_columns, transport
 from neuron_lens.data.stats import bh, null_p, spearman
 from neuron_lens.models.weights import tensors
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"
 FDR = 0.05
 MIN_FIRINGS = 3
@@ -57,7 +58,7 @@ AGREE = (("raw", "logit"), ("S", "logit"), ("S→R", "logit"), ("S→R", "mid"))
 
 
 def main() -> None:
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         raise SystemExit(f"head_census.py reads Qwen3-8B's heads only, not {MODEL}")
     dev = "mps" if torch.backends.mps.is_available() else "cuda"
     saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
@@ -74,17 +75,18 @@ def main() -> None:
     assert torch.equal(tz["keep"], keep), f"{TOKEN_Z} covers other tokens than catalog.kept(): rerun 08_reads.py"
     V = len(keep)
 
-    nm = arch.names(MODEL)
+    nm = projections.names(MODEL)
     head = tensors(MODEL, sorted(set(nm.values())))
     unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    gamma = arch.final_scale(MODEL, dev)
+    gamma = projections.final_scale(MODEL, dev)
     E = head[nm["embed"]][keep].float()
     E = (E - E.mean(0)).to(dev)
-    Wu = (head[nm["unembed"]][keep].float() * arch.final_scale(MODEL)).to(dev)  # W_U diag(γ_f)
+    Wu = (head[nm["unembed"]][keep].float() * projections.final_scale(MODEL)).to(dev)  # W_U diag(γ_f)
     del head
-    R_FIT, S_FIT = arch.fits(MODEL)
-    J_mid, K_out = arch.lens(MODEL, "R_mid", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
-    geo = arch.layout(MODEL)
+    R_FIT, S_FIT = lenses.fits(MODEL)
+    J_mid = lenses.conditioned_lens(MODEL, "R_mid", R_FIT)
+    K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT)
+    geo = geometry.layout(MODEL)
     other = (torch.arange(H)[None, :] + torch.randint(1, H, (L, H), generator=torch.Generator().manual_seed(0))) % H
 
     eye = torch.eye(H, dtype=torch.bool)
@@ -97,7 +99,7 @@ def main() -> None:
         a = k_att[l].clamp_min(0)  # [H, K]
         O = top["h_out"][l].reshape(H * K, -1).to(dev, torch.float32).T  # [d, H·K]
         for lens, J in (("mid", J_mid[l]), ("logit", None)):
-            lg = arch.cap(MODEL, unembed @ rms_norm_columns(transport(O, J), gamma).half()).float()  # [V, H·K]
+            lg = registry.cap(MODEL, unembed @ rms_norm_columns(transport(O, J), gamma).half()).float()  # [V, H·K]
             zv = (lg - lg.mean(0)) / lg.std(0).clamp_min(1e-6)
             ctx[lens][l] = zv.gather(0, a.flatten().to(dev)[None]).view(H, K).cpu()
             z = (lg - lg.mean(1, keepdim=True)) / lg.std(1, keepdim=True).clamp_min(1e-6)  # across the layer's firings
@@ -113,7 +115,7 @@ def main() -> None:
             del z
         # The weight-only z at the attended tokens: raw and S (W_U diag(γ_f) out) here, S→R from 08_reads.py.
         kvh, hd = geo[l].kv_heads, geo[l].head_dim
-        Wv, Wo = arch.ov(MODEL, geo[l], dev)  # W_V diag(γ₁) [kvh·hd, d], W_O [d, H·hd]
+        Wv, Wo = projections.ov(MODEL, geo[l], dev)  # W_V diag(γ₁) [kvh·hd, d], W_O [d, H·hd]
         A = (Wu @ Wo).view(V, H, hd)
         for v, X in (("raw", E), ("S", E @ K_out[l - 1].to(dev).T if l else E)):
             B = (X @ Wv.T).view(V, kvh, hd).repeat_interleave(H // kvh, dim=1)
@@ -129,7 +131,7 @@ def main() -> None:
         print(f"L{l}: next_mid {stat['next_mid'][l].nanmean():+.2f}  copy_mid {stat['copy_mid'][l].nanmean():+.2f}", flush=True)
 
     q = {t: bh(pval[t].flatten()).view(L, H) for t in TESTS}
-    bands = arch.bands(MODEL) + [(0, L - 1)]
+    bands = plans.bands(MODEL) + [(0, L - 1)]
     lay = torch.arange(L)[:, None, None].expand(L, H, K)
     ok_att = fired & (k_att >= 0)
     lines = [(f"attention heads read from their outputs at their top firings, {MODEL}: {L} × {H} heads, {K} firings each "
@@ -172,12 +174,12 @@ def main() -> None:
 
     reads = pq.read_table(head_table("firings"), columns=["attn_R_z_str"]).column("attn_R_z_str").to_pylist()
     lines += ["", "strongest heads per band (next and copy through the R-lens mid read), with heads/firings' attn_R_z:"]
-    for lo, hi in arch.bands(MODEL):
+    for lo, hi in plans.bands(MODEL):
         for t in ("next_mid", "copy_mid"):
             s = stat[t][lo:hi + 1].nan_to_num(-1e9).flatten()
             for i in s.topk(3).indices.tolist():
                 l, h = lo + i // H, i % H
-                lines.append(f"  {arch.head_id(MODEL, l, h)} {t} z {stat[t][l, h]:.2f}: {reads[l * H + h]}")
+                lines.append(f"  {geometry.head_id(MODEL, l, h)} {t} z {stat[t][l, h]:.2f}: {reads[l * H + h]}")
     text = "\n".join(lines)
     print(text)
     (SUMMARY / f"head_census_{STEM}.log").write_text(text + "\n")

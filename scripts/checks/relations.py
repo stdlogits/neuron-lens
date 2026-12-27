@@ -14,11 +14,11 @@ import pyarrow.parquet as pq
 import torch
 
 from neuron_lens.data import graph
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, plans, registry
 from neuron_lens.data.catalog import MODEL, neuron_table
 from neuron_lens.paths import SUMMARY
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 
 
 def share(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -31,10 +31,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--k", type=int, default=16)
     args = ap.parse_args()
-    L = arch.text_config(MODEL).num_hidden_layers
-    P = arch.n_poles(MODEL)
+    L = registry.text_config(MODEL).num_hidden_layers
+    P = geometry.n_poles(MODEL)
     rows, table = [f"relations, {MODEL}: of each pole's top {args.k} driven-by sources, the share also in its top {args.k} wired-to / fires-with / either (control: the next pole's lists); medians over poles with a firing", ""], {}
-    for lo, hi in arch.bands(MODEL) + [(0, L - 1)]:
+    for lo, hi in plans.bands(MODEL) + [(0, L - 1)]:
         lo = max(lo, 1)
         acc = {k: [] for k in ("w", "f", "either", "w_c", "f_c")}
         for l in range(lo, hi + 1):

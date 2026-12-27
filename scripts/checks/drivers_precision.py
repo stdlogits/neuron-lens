@@ -37,7 +37,7 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, TOP, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 from relp.adapters import decoder_stack
@@ -131,7 +131,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cuda")
     args = ap.parse_args()
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         raise SystemExit(f"drivers_precision.py checks Qwen3-8B's drivers only, not {MODEL}")
     order = drivers.token_order()
     t0 = time.time()
@@ -165,7 +165,7 @@ def main() -> None:
             (f"verdict: the bf16 drivers {'stand' if deep >= 0.95 else 'do NOT stand'} "
              f"(lowest mean top-{HITS} overlap at L7-L9 {deep:.3f}; the bar is 0.95)")]
     print("\n".join(tail), flush=True)
-    stem = arch.stem(MODEL)
+    stem = registry.stem(MODEL)
     (SUMMARY / f"drivers_precision_{stem}.log").write_text("\n".join(head + lines + tail) + "\n")
     (SUMMARY / f"drivers_precision_{stem}.json").write_text(json.dumps(rows))
 

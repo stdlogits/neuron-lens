@@ -14,7 +14,7 @@ from its weights through two lenses (the R-lens, forward to the output; the S-le
 from its activations over a large corpus (rate, strength, top firings), and from its exact token drivers. Where
 attention is gated (Qwen3.5), its output channels are units too, OV neurons, catalogued as MLP neurons are, and a Gated
 DeltaNet's key and query channels are QK neurons; each kept token's embedding and unembedding rows are read end to end.
-Units with a reading plan (`arch.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are
+Units with a reading plan (`plans.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are
 read in the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmo Hybrid, Olmicro and Pythia run through
 the same stages. `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/release/publish.py`
 publishes the lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
@@ -27,14 +27,17 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   linearized layer maps, and CUDA/MPS kernels come from `relp`; R/S Jacobian transport, pure-tensor residual metrics,
   and batched FastICA come from `rslens`; Sprout 1.1's HF modeling comes from `sprout-lm[hf]` (registered with
   `transformers` Auto classes on `import neuron_lens`):
-  - `estimator/`: `metric.py` (Hub/disk covariance loading, residual-covariance collection, and model-bound
-    `readout_gram` / `read_metric` wrappers layered over `rslens.metric`) and `lenses.py` (fits, released lenses, lens
-    specs for the checks, and Drowse export layered over `rslens.transport`);
-  - `models/`: `anatomy.py` (re-exports module-tree anatomy from `relp.adapters` and adds checkpoint-only weight-name
-    resolution via meta skeletons), `arch.py` (geometry, weight names, fits of record), `plans.py` (reading plans and
-    depth bands, re-exported in `arch.py`), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the
-    model), `olmicro.py` (Olmicro's modelling, rebuilt for current transformers and registered on import), `daughter.py`
-    and `daughter_reads.py` (the daughter architecture);
+  - `estimator/`: `metric.py` (Hub/disk covariance loading, residual-covariance collection, and zero-tuning model-bound
+    `embed_gram` / `readout_gram` / `polar` / `read_metric` wrappers layered over `rslens.metric`) and `lenses.py`
+    (fits of record, raw/conditioned lens & R/S Hessian loaders, lens specs for the checks, and Drowse export layered
+    over `rslens.transport` and `rslens.hessian`);
+  - `models/`: `registry.py` (family routing, Hub homes, config predicates, model loading and logits), `anatomy.py`
+    (re-exports module-tree anatomy from `relp.adapters` and adds checkpoint-only weight-name resolution via meta
+    skeletons), `geometry.py` (`Layer`, `layout`, pole/centring properties, head/expert IDs and grids, RoPE
+    frequencies), `projections.py` (checkpoint OV/QK/DeltaNet/embedding/norm extractors and live-module hooks),
+    `weights.py` (named tensors without loading the model), `experts.py` (sparse MLPs), `plans.py` (reading plans and
+    depth bands), and `custom/` (local HF custom models: `custom/olmicro.py` and `custom/daughter/{modeling,reads}.py`,
+    registered on import);
   - `units/`: `mlp.py` (MLP poles' read and write directions), `ov.py` (a gated or ICA-basis mixer's output channels as
     units), `qk.py` (a Gated DeltaNet's key and query channels as units, the delta rule run exactly and its reads split
     over writers), `kq.py` (softmax K and Q channels as units with block-split RoPE/NoPE ICA bases backed by
@@ -75,28 +78,31 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   the identity). Through the whole model it is this lens followed by the last block's averaged map, which leans reads
   toward Chinese tokens and noise (findings §30).
 - **Two targets per lens.** `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs
-  (a parallel block's heads write at `out`: `arch.head_write_lens`). A lens read at a point it wasn't fitted for, or a
+  (a parallel block's heads write at `out`: `lenses.head_write_lens`). A lens read at a point it wasn't fitted for, or a
   borrowed lens (the J-lens, the logit lens) in the catalog, gives a wrong-looking answer that isn't the lens's fault;
   comparisons with borrowed lenses live in the checks.
-- **Vectors and covectors.** Writes are vectors, read rows covectors. Turning one into the other, or comparing two of
-  a kind, goes through the residual's metric (`metric`): the raw basis gives each coordinate its own unit, and in Gemma
-  4 those units span orders of magnitude, so a raw comparison lands on a few coordinates. A vector set against the
-  S-lens's footprints goes through the lens's polar factor (`metric.polar`), and a read row sent through the R-lens
-  through the R-lens's polar factor in the residual's metric (`metric.read_metric`, `S # Q⁻¹`). Pairing a covector with
-  a vector needs no metric, and a length the model takes itself (an RMSNorm's rms) stays Euclidean.
+- **Canonical zero-tuning readout law (vectors, covectors, and Hessians).** Every fit stores raw lenses (`R`, `S`),
+  raw streaming within-document U-statistic Hessians (`r-lens/hess.pt`, `s-lens/hess.pt`), and residual covariances
+  (`cov.pt`) with zero `floor_frac` constants. Natural-handed reads (`R-out`, `R-residual`, `S-in`) apply two-sided
+  `trace_floor` Hessian conditioning (`lenses.conditioned_lens`). Cross-handed reads (`R-in`, `S-out`, `S-residual`)
+  use the raw lens paired with its vocab-Gram polar converter floored by the Hessian's trace noise energy:
+  `metric.read_metric(model_id, J_raw, s2, sigma_in)` for `R-in` (covector → vector in the residual metric) and
+  `metric.polar(model_id, K_raw, sigma_out)` for `S-out` (Euclidean embedding-Gram polar whitener). Pairing a covector
+  with a vector needs no metric, and a length the model takes itself (an RMSNorm's rms) stays Euclidean.
 - **Reads are scale-free.** A lens read describes a direction, not an effect; effect sizes come from activations
   (`act_top`). Lens probabilities aren't comparable across layers.
 - **Which read works where depends on depth.** The S-lens's reads are legible early and fade in the middle, where the
   exact drivers describe the input side better; write reads say what a pole does on average before the motor band and
-  what one firing does late. `arch.PLANS` holds each model's reading plan (which input, write and head reads a label
+  what one firing does late. `plans.PLANS` holds each model's reading plan (which input, write and head reads a label
   card shows at each depth), and its edges cut the depth bands every summary uses (`python -m neuron_lens.models.plans`
   rewrites `data/summary/depth.json` after a change). A model that carries another's labels takes its plan too
-  (`arch.sibling`: a base its post-trained model's, OLMo 3's and Olmo Hybrid's other checkpoints their labelled one's),
+  (`plans.sibling`: a base its post-trained model's, OLMo 3's and Olmo Hybrid's other checkpoints their labelled one's),
   and a summary cut before that is cut again (`checks/reads_at_firings.py --summary-only`). The plan is a prior: a
   description weighs a unit's reads, contexts and drivers together.
 - **The lenses of record** are fitted on DCLM-shuffled by `scripts/pipeline/fit_lenses.py` (the R-lens with `--layers <n − 1>`) with a
-  covariance fit beside them (`--lens cov,R,S` fits all three in one pass); split-half agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the
-  released ones (`arch.fits`). Replacing a lens means refitting, exporting to a new home under `data/lenses/`,
+  covariance fit and canonical R/S Hessians beside them (`--lens cov,R,S` fits all of them in one pass); split-half
+  agreement is their stability measure. The pipeline reads local fits from `data/fits/` when present, else the
+  released ones (`lenses.fits`). Replacing a lens means refitting, exporting to a new home under `data/lenses/`,
   rerunning the stages that read lenses (`firings.py --parts mlp`, `reads.py` and after), recording the comparison in findings,
   and releasing. Drowse holds whole-model R-lenses only (`export_rlens.py` refuses the penultimate fit); it loads
   exports and always writes to `local/r` under `$DROWSE_HOME`, so each export gets its own home.
@@ -135,7 +141,7 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   mean row (the mean routes nothing and is most of each row), and its mean map is read and factored as a head's OV is.
 - **Tokens** (`pipeline/tokens.py`, `tokens/reads.parquet`): each kept token's embedding row forward and unembedding row back
   through the S-lens's map from the embeddings to the penultimate layer, the R-lens's target (findings §28).
-- **Heads** sit in a grid of `arch.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's
+- **Heads** sit in a grid of `geometry.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's
   heads are its value heads (V heads; attention's are Q heads). A head's keys and values are read with the S-lens; its query with the S-lens, or late in
   the model with the R-lens at the previous layer's output (what the position is about to say).
 - **Firings are a sample.** A top firing is one context; a pole's firings need not predict each other, and a write read
@@ -156,8 +162,8 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
 
 ## Another model
 
-Stages do not branch on the model: what differs comes from `models/anatomy.py` (`relp.adapters`), `models/arch.py`, and
-`units/mlp.py`. Only `relp.adapters.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in
+Stages do not branch on the model: what differs comes from `models/anatomy.py` (`relp.adapters`),
+`models/{registry,geometry,projections}.py`, and `units/mlp.py`. Only `relp.adapters.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in
 Qwen3 and the attention output's norm in OLMo). Supporting an architecture involves composing its layers from
 `relp.layers`'s components (extending `relp` when a component is missing) and adding a test file of tiny random models;
 `relp.rules.check_layer` refuses what the components do not cover. Every family's lenses take the same 128-token
@@ -171,7 +177,7 @@ documents (findings §33). `docs/design.md` has a section per family.
   name carrying the kind (`driven_mlp`, `driven_ov`, `driven_qk`); short lists pad with −1, NaN and an empty preview.
   Parallel sources get parallel names (R and S reads differ only by `_R` / `_S`), each modality gets a table, and every
   model has the same columns and file names. `catalog.TOP` is the length of every stored ranked list. A unit's ID is
-  lower case (`L8 mlp344 +`, `ov<n>`, `qk<n>`), a block's in capitals, named by the weights it owns (`arch.head_id`):
+  lower case (`L8 mlp344 +`, `ov<n>`, `qk<n>`), a block's in capitals, named by the weights it owns (`geometry.head_id`):
   an attention layer's heads are Q heads (`L20Q17`), a DeltaNet's V heads (`L21V19`) reading QK heads (`L21QK9`), an
   expert is an MLP (`L24MLP17`); `KV` is kept for an attention layer's shared heads, which aren't catalogued.
 - **Test coverage.** The test suite in `tests/` verifies estimator parity, MPS/CUDA kernels, and catalog invariants; CI
@@ -199,7 +205,7 @@ documents (findings §33). `docs/design.md` has a section per family.
 - `scripts/ops/catalog_box.sh` and `catalog_queue.sh` run the catalog's GPU stages on a box, sending each table to a Hub
   branch as it finishes (`multi_gpu_queue.sh` schedules across multiple GPUs with LPT work-stealing); `fit_queue.sh`
   fits a list of models. The box scripts' headers say how to copy results back.
-- **`scripts/release/publish.py` releases a model into its family's repos** (`arch.homes`, `stdlogits/rs-lenses-<family>` and
+- **`scripts/release/publish.py` releases a model into its family's repos** (`registry.homes`, `stdlogits/rs-lenses-<family>` and
   `stdlogits/neuron-lens-<family>`; Qwen3's were renamed at 3.0 from the 2.x release's `stdlogits/rs-lenses` and
   `stdlogits/neuron-lens`, whose names now hold stub cards; the 2.x release is no longer hosted)
   and rebuilds both family cards from every model with a

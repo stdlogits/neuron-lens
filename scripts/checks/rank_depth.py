@@ -27,17 +27,17 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, TOP, column, firing_tokens, flat_tokens, neuron_table
 from neuron_lens.paths import SUMMARY
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 BINS = [(1, 8), (9, 16), (17, 24), (25, 32), (33, 48), (49, 64)]
 READS = {"write_R": "next", "write_R_z": "next", "read_S": "peak", "read_R": "peak", "read_R_z": "peak"}
 
 
 def main() -> None:
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     assert BINS[-1][1] == TOP, f"the bands end at rank {BINS[-1][1]}, the catalog keeps {TOP}"
     layers = (2, 4, *range(8, L - 3, 4))
     flat, start = flat_tokens()

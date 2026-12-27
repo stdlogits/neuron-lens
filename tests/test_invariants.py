@@ -358,9 +358,9 @@ def test_metric_build_factors_forwards_default_device(monkeypatch):
         seen_devices.append(device)
         return real_from_cov(cov, gam, floor_frac=floor_frac, device=device)
 
-    metric._build_factors.cache_clear()
+    metric.clear_cache()
     try:
-        monkeypatch.setattr(metric, "covs", lambda _mid: {"in": cov_mat.unsqueeze(0), "mid": cov_mat.unsqueeze(0)})
+        monkeypatch.setattr(metric, "cov_layer", lambda _mid, _pt, _lay: cov_mat)
         monkeypatch.setattr(metric, "norm_weight", lambda _mid, _pt, _lay: gamma)
         monkeypatch.setattr(metric, "from_cov", _spy_from_cov)
         monkeypatch.setattr(metric._dev, "default", lambda: "cpu")
@@ -738,7 +738,7 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     from types import SimpleNamespace
     from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
     from neuron_lens import sources
-    from neuron_lens.models import arch
+    from neuron_lens.models import geometry, projections, registry
     from neuron_lens.sources import fused as fused_mod, heads as heads_mod, ov as ov_mod, qk as qk_mod, stream as stream_mod
 
     torch.manual_seed(23)
@@ -752,24 +752,24 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     stack = Qwen3_5TextModel(cfg).eval().requires_grad_(False)
     docs = [torch.randint(0, 64, (14,)) for _ in range(6)]
     geo = [
-        arch.Layer(2, 2, 12, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=12, gated=True),
-        arch.Layer(2, 2, 12, False, "full_attention", "layers.1.", 1, deltanet=False, gated=True),
+        geometry.Layer(2, 2, 12, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=12, gated=True),
+        geometry.Layer(2, 2, 12, False, "full_attention", "layers.1.", 1, deltanet=False, gated=True),
     ]
     W_k = torch.stack([torch.eye(12) for _ in range(2)])
     kq_b = {"k": {"W": W_k, "A": W_k, "mu": torch.zeros(2, 12)},
             "q": {"W": W_k, "A": W_k, "mu": torch.zeros(2, 12)}}
     fake_id = "test/tiny-qwen35"
 
-    # Patch catalog/arch helpers to point at our tiny synthetic 2-layer hybrid stack
+    # Patch catalog/model helpers to point at our tiny synthetic 2-layer hybrid stack
     for mod in (fused_mod, heads_mod, ov_mod, qk_mod, stream_mod):
         if hasattr(mod, "MODEL"):
             monkeypatch.setattr(mod, "MODEL", fake_id)
-    monkeypatch.setattr(arch, "layout", lambda m: geo)
-    monkeypatch.setattr(arch, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, vocab_size=10))
-    monkeypatch.setattr(arch, "n_poles", lambda m: 2)
-    monkeypatch.setattr(arch, "centred", lambda m: False)
-    monkeypatch.setattr(arch, "max_heads", lambda m: 2)
-    monkeypatch.setattr(arch, "qk", lambda m, g, dev="cpu": {
+    monkeypatch.setattr(geometry, "layout", lambda m: geo)
+    monkeypatch.setattr(registry, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, vocab_size=10))
+    monkeypatch.setattr(geometry, "n_poles", lambda m: 2)
+    monkeypatch.setattr(geometry, "centred", lambda m: False)
+    monkeypatch.setattr(geometry, "max_heads", lambda m: 2)
+    monkeypatch.setattr(projections, "qk", lambda m, g, dev="cpu": {
         "Wq": stack.layers[1].self_attn.q_proj.weight.view(2, 24, -1)[:, :12].reshape(24, -1).float(),
         "Wk": stack.layers[1].self_attn.k_proj.weight.float(),
         "q_norm": (1 + stack.layers[1].self_attn.q_norm.weight.float()).expand(2, 12),
@@ -955,9 +955,9 @@ def test_dead_head_ica_and_rope_mean_and_sums_merge():
 
 
 def test_stream_layer_write_matches_mlp_write_without_double_layer_scale(monkeypatch):
-    """Stream.layer_write must match arch.mlp_write (not multiply Gemma 4's layer_scale, which callers apply)."""
+    """Stream.layer_write must match projections.mlp_write (not multiply Gemma 4's layer_scale, which callers apply)."""
     import torch.nn as nn
-    from neuron_lens.models import anatomy, arch
+    from neuron_lens.models import anatomy, geometry, projections
     from neuron_lens.sources import Stream
 
     class FakeNorm(nn.Module):
@@ -979,12 +979,12 @@ def test_stream_layer_write_matches_mlp_write_without_double_layer_scale(monkeyp
     lay = FakeLayer(8, 12)
     parts = SimpleNamespace(post2="post_feedforward_layernorm", down="mlp.down_proj", norms=())
     monkeypatch.setattr(anatomy, "parts", lambda _: parts)
-    monkeypatch.setattr(arch, "centred", lambda _: False)
+    monkeypatch.setattr(geometry, "centred", lambda _: False)
     s = Stream.__new__(Stream)
     s.neurons = None
     s.layers = [lay]
     got = s.layer_write(0, "cpu")
-    want = arch.mlp_write(lay)
+    want = projections.mlp_write(lay)
     assert torch.allclose(got, want, atol=1e-6)
     assert not torch.allclose(got, want * 0.3, atol=1e-4)
 
@@ -1120,7 +1120,7 @@ def test_index_stage_units_and_token_units(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from neuron_lens.data import catalog, graph
-    from neuron_lens.models import arch
+    from neuron_lens.models import geometry, plans, registry
     from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 
     spec = importlib.util.spec_from_file_location("index_mod", Path("scripts/pipeline/index.py"))
@@ -1131,14 +1131,14 @@ def test_index_stage_units_and_token_units(tmp_path, monkeypatch):
     for mod in (catalog, graph, imod):
         monkeypatch.setattr(mod, "catalog_dir", lambda m=fake: tmp_path)
     geo = [
-        arch.Layer(1, 1, 1, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=1, gated=True),
-        arch.Layer(2, 2, 4, False, "full_attention", "layers.1.", 1, deltanet=False, gated=False),
+        geometry.Layer(1, 1, 1, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=1, gated=True),
+        geometry.Layer(2, 2, 4, False, "full_attention", "layers.1.", 1, deltanet=False, gated=False),
     ]
-    monkeypatch.setattr(arch, "layout", lambda m: geo)
-    monkeypatch.setattr(arch, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, vocab_size=10))
-    monkeypatch.setattr(arch, "n_poles", lambda m: 2)
-    monkeypatch.setattr(arch, "plan", lambda m: None)
-    monkeypatch.setattr(arch, "head_grid", lambda m: [[True, True], [True, True]])
+    monkeypatch.setattr(geometry, "layout", lambda m: geo)
+    monkeypatch.setattr(registry, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, vocab_size=10))
+    monkeypatch.setattr(geometry, "n_poles", lambda m: 2)
+    monkeypatch.setattr(plans, "plan", lambda m: None)
+    monkeypatch.setattr(geometry, "head_grid", lambda m: [[True, True], [True, True]])
     monkeypatch.setattr(ov_neurons, "layers", lambda m: [])
     monkeypatch.setattr(kq_neurons, "layers", lambda m: [])
     monkeypatch.setattr(qk_neurons, "layers", lambda m: [0])
@@ -1224,4 +1224,600 @@ def test_index_stage_units_and_token_units(tmp_path, monkeypatch):
     assert abs(by_tr[(3, "write_R_z", "mlp", 0)]["value"] - 5.0) < 1e-2
     assert by_tr[(1, "read_S", "mlp", 0)]["unit"] == 0 and by_tr[(2, "read_S", "mlp", 0)]["unit"] == 1
     assert by_tr[(1, "write_R", "mlp", 0)]["pole"] == -1
+
+
+def test_modular_models_layout():
+    """Verify the modular ``neuron_lens.models`` split and removal of legacy ``arch`` / top-level custom modules."""
+    import importlib
+
+    from neuron_lens.models import geometry, plans, projections, registry
+    from neuron_lens.models.custom import daughter, olmicro
+    from neuron_lens.models.custom.daughter import modeling as daughter_modeling, reads as daughter_reads
+
+    assert callable(registry.stem) and callable(registry.load_model) and callable(registry.text_config)
+    assert callable(geometry.layout) and callable(geometry.head_id) and hasattr(geometry, "Layer")
+    assert callable(projections.ov) and callable(projections.qk) and callable(projections.mlp_write)
+    assert callable(plans.plan) and callable(plans.bands) and isinstance(plans.PLANS, dict)
+    assert hasattr(olmicro, "OlmicroConfig") and hasattr(olmicro, "OlmicroModel")
+    assert hasattr(daughter, "DaughterConfig") and hasattr(daughter_modeling, "DaughterForCausalLM")
+    assert hasattr(daughter_reads, "CopyAccumulator") and callable(daughter_reads.copy_r_lens_doc)
+
+    for removed in ("arch", "olmicro", "daughter", "daughter_reads"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("neuron_lens.models." + removed)
+
+
+def test_canonical_lenses_and_metric_api(monkeypatch):
+    """Verify canonical 3-rule readout API on ``estimator.lenses`` and ``estimator.metric``."""
+    from rslens.hessian import HessianAccumulator, condition_trace_floor
+
+    from neuron_lens.estimator import lenses, metric
+
+    # 1. metric exports zero-tuning primitives and has NO legacy FLOOR constant
+    assert not hasattr(metric, "FLOOR")
+    for name in ("embed_gram", "readout_gram", "polar", "read_metric", "polar_matrix", "read_metric_matrix"):
+        assert callable(getattr(metric, name)), name
+
+    # 2. hess_fit_stem mapping & error guard
+    assert lenses.hess_fit_stem("r-qwen3-8b-L35-dclm") == "hess-r-qwen3-8b-L35-dclm"
+    assert lenses.hess_fit_stem("s-qwen3-8b-L36-dclm") == "hess-s-qwen3-8b-L36-dclm"
+    assert lenses.hess_fit_stem("hess-r-foo") == "hess-r-foo"
+    with pytest.raises(ValueError):
+        lenses.hess_fit_stem("cov-qwen3-8b-L36-dclm")
+
+    # 3. hess_means_from_acc zero-padding outside span (including R_out penultimate padding and source > 0)
+    d = 6
+    acc = HessianAccumulator({"out": 2}, d)
+    g = torch.Generator().manual_seed(41)
+    for layer in range(2):
+        A = torch.randn((d, d), generator=g)
+        B = torch.randn((d, d), generator=g)
+        acc.sums[("out", "out", 0)][layer] = A @ A.T
+        acc.sums[("out", "in", 0)][layer] = B @ B.T
+    acc.weights[0] = 4.0
+    meta = {"lens": "hess_r", "model_layers": 4, "source": 1}
+    so, si = lenses.hess_means_from_acc(acc, meta, "out")
+    assert so.shape == (3, d, d) and si.shape == (3, d, d)  # want = model_layers - 1 for non-BAR R_out
+    assert torch.equal(so[0], torch.zeros(d, d)) and torch.equal(si[0], torch.zeros(d, d))  # source=1 zeroed
+    assert torch.allclose(so[1], acc.mean("out", "out")[1]) and torch.allclose(si[1], acc.mean("out", "in")[1])
+    assert torch.equal(so[2], torch.zeros(d, d)) and torch.equal(si[2], torch.zeros(d, d))  # padded tail zeroed
+
+    # 4. conditioned_lens applies two-sided trace_floor (sides="both", power=0.5) to raw_lens + hess_pair
+    from types import SimpleNamespace
+    raw = torch.randn((2, d, d), generator=g)
+    A = torch.randn((2, d, d), generator=g)
+    B = torch.randn((2, d, d), generator=g)
+    so_in = A @ A.mT * 0.1
+    si_in = B @ B.mT * 0.1
+    monkeypatch.setattr(lenses.registry, "text_config", lambda m: SimpleNamespace(num_hidden_layers=3, hidden_size=d))
+    monkeypatch.setattr(lenses.registry, "is_bar", lambda m: False)
+    monkeypatch.setattr(lenses.registry, "is_daughter", lambda m: False)
+    monkeypatch.setattr(lenses, "raw_lens", lambda m, k, fit=None, **kw: raw[kw["layers"]] if kw.get("layers") is not None else raw)
+    monkeypatch.setattr(lenses, "hess_pair", lambda m, k, fit=None, **kw: (
+        (so_in[kw["layers"]], si_in[kw["layers"]]) if kw.get("layers") is not None else (so_in, si_in)))
+    got = lenses.conditioned_lens("fake/model", "R_out")
+    want = condition_trace_floor(raw, so_in, si_in, sides="both", power=0.5)
+    assert torch.allclose(got, want, atol=1e-6)
+
+
+def test_lenses_layer_slicing_and_hess_side(tmp_path, monkeypatch):
+    """Verify ``layers=`` slicing (int/list/None), ``hess_side=`` filtering, and ``load_hess('home', sides=...)``."""
+    from types import SimpleNamespace
+    from rslens.hessian import HessianAccumulator, condition_trace_floor
+
+    from neuron_lens.estimator import lenses
+
+    model_id = "test/tiny-lens"
+    n_layers, d = 4, 6
+    g = torch.Generator().manual_seed(53)
+
+    acc = Accumulator({"out": n_layers - 1, "mid": n_layers}, d)
+    hacc = HessianAccumulator({"out": n_layers - 1, "mid": n_layers}, d)
+    for tgt, cnt in (("out", n_layers - 1), ("mid", n_layers)):
+        for h in (0, 1):
+            acc.sums[(tgt, h)] = torch.randn((cnt, d, d), generator=g)
+            A = torch.randn((cnt, d, d), generator=g)
+            B = torch.randn((cnt, d, d), generator=g)
+            hacc.sums[(tgt, "out", h)] = A @ A.mT * 0.2
+            hacc.sums[(tgt, "in", h)] = B @ B.mT * 0.2
+    acc.weights = [2.0, 3.0]
+    acc.n_docs = [2, 3]
+    hacc.weights = [2.0, 3.0]
+    hacc.n_docs = [2, 3]
+
+    r_stem = "r-tiny-L3-dclm"
+    hr_stem = "hess-r-tiny-L3-dclm"
+    meta_r = {"lens": "R", "model": model_id, "layers": n_layers - 1, "model_layers": n_layers, "seq_len": 16}
+    meta_hr = {"lens": "hess_r", "model": model_id, "layers": n_layers - 1, "model_layers": n_layers, "seq_len": 16}
+    torch.save({"meta": meta_r, "state": acc.state()}, tmp_path / f"{r_stem}.pt")
+    torch.save({"meta": meta_hr, "state": hacc.state()}, tmp_path / f"{hr_stem}.pt")
+
+    # Synthetic Hub hess.pt payload for load_hess("home", sides=...)
+    hub_hess = {
+        "out": {
+            "out": {l: hacc.mean("out", "out")[l] for l in range(n_layers - 1)},
+            "in": {l: hacc.mean("out", "in")[l] for l in range(n_layers - 1)},
+        },
+        "mid": {
+            "out": {l: hacc.mean("mid", "out")[l] for l in range(n_layers)},
+            "in": {l: hacc.mean("mid", "in")[l] for l in range(n_layers)},
+        },
+    }
+    hub_hess_path = tmp_path / "hub_hess.pt"
+    torch.save(hub_hess, hub_hess_path)
+
+    lenses.clear_cache()
+    try:
+        monkeypatch.setattr(lenses, "FITS", tmp_path)
+        monkeypatch.setattr(lenses.registry, "text_config", lambda m: SimpleNamespace(num_hidden_layers=n_layers, hidden_size=d))
+        monkeypatch.setattr(lenses.registry, "is_bar", lambda m: False)
+        monkeypatch.setattr(lenses.registry, "is_daughter", lambda m: False)
+        monkeypatch.setattr(lenses.registry, "homes", lambda m: ("org/rs-lenses-test", "org/neuron-lens-test"))
+        monkeypatch.setattr(lenses.registry, "stem", lambda m: "tiny")
+        monkeypatch.setattr(lenses, "hf_hub_download", lambda repo, fname: str(hub_hess_path))
+
+        # 1. raw_lens with layers=None, int, negative int, list, empty list
+        raw_all = lenses.raw_lens(model_id, "R_out", r_stem)
+        assert raw_all.shape == (n_layers - 1, d, d)
+        assert torch.allclose(lenses.raw_lens(model_id, "R_out", r_stem, layers=1), raw_all[1])
+        assert torch.allclose(lenses.raw_lens(model_id, "R_out", r_stem, layers=-1), raw_all[-1])
+        assert torch.allclose(lenses.raw_lens(model_id, "R_out", r_stem, layers=[2, 0]), raw_all[[2, 0]])
+        assert lenses.raw_lens(model_id, "R_out", r_stem, layers=[]).shape == (0, d, d)
+
+        # 2. hess_pair with hess_side="both" / "out" / "in" and layers=
+        so_all, si_all = lenses.hess_pair(model_id, "R_mid", r_stem, hess_side="both")
+        assert so_all.shape == (n_layers, d, d) and si_all.shape == (n_layers, d, d)
+        so_sub, si_none = lenses.hess_pair(model_id, "R_mid", r_stem, layers=[1, 3], hess_side="out")
+        assert si_none is None and torch.allclose(so_sub, so_all[[1, 3]])
+        so_none, si_one = lenses.hess_pair(model_id, "R_mid", r_stem, layers=2, hess_side="in")
+        assert so_none is None and si_one.shape == (d, d) and torch.allclose(si_one, si_all[2])
+        with pytest.raises(ValueError):
+            lenses.hess_pair(model_id, "R_mid", r_stem, hess_side="bad")
+
+        # 3. conditioned_lens with layers=None, int, list
+        cond_all = lenses.conditioned_lens(model_id, "R_out", r_stem, device="cpu")
+        so_o, si_o = lenses.hess_pair(model_id, "R_out", r_stem)
+        assert torch.allclose(cond_all, condition_trace_floor(raw_all, so_o, si_o, sides="both", power=0.5, device="cpu"), atol=1e-6)
+        cond_one = lenses.conditioned_lens(model_id, "R_out", r_stem, device="cpu", layers=1)
+        assert cond_one.shape == (d, d) and torch.allclose(cond_one, cond_all[1], atol=1e-6)
+        cond_sub = lenses.conditioned_lens(model_id, "R_out", r_stem, device="cpu", layers=[2, 0])
+        assert cond_sub.shape == (2, d, d) and torch.allclose(cond_sub, cond_all[[2, 0]], atol=1e-6)
+
+        # 4. load_hess("home", sides=...) filters returned sides
+        h_both = lenses.load_hess("home", model_id, side="R", sides="both")
+        assert set(h_both.keys()) == {"out", "in"} and len(h_both["out"]) == n_layers - 1
+        h_out = lenses.load_hess("home", model_id, side="R", sides="out")
+        assert set(h_out.keys()) == {"out"} and len(h_out["out"]) == n_layers - 1
+        h_in = lenses.load_hess("home@mid", model_id, side="R", sides="in")
+        assert set(h_in.keys()) == {"in"} and len(h_in["in"]) == n_layers
+    finally:
+        lenses.clear_cache()
+
+
+def test_lens_ends_monkeypatch_signatures(monkeypatch):
+    """Verify ``lens_ends.run()``'s monkey-patched ``lenses.*`` honor ``layers=``, ``hess_side=``, and ``device=``
+    on both ``composite`` and non-composite fits, and restore originals on exit."""
+    import importlib.util
+    import runpy
+    from pathlib import Path
+
+    from neuron_lens.estimator import lenses
+
+    spec = importlib.util.spec_from_file_location("lens_ends_mod", Path("scripts/checks/lens_ends.py"))
+    le = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(le)
+
+    n_layers, d = 4, 6
+    model_id = "test/tiny-le"
+    g = torch.Generator().manual_seed(61)
+
+    def _psd(cnt):
+        A = torch.randn((cnt, d, d), generator=g)
+        return A @ A.mT * 0.1
+
+    raw_store = {
+        ("R_out", "whole"): torch.randn((n_layers, d, d), generator=g),
+        ("R_mid", "whole"): torch.randn((n_layers, d, d), generator=g),
+        ("R_out", "pen"): torch.randn((n_layers - 1, d, d), generator=g),
+        ("R_mid", "pen"): torch.randn((n_layers, d, d), generator=g),
+        ("S_out", "sfit"): torch.randn((n_layers, d, d), generator=g),
+    }
+    hess_store = {k: (_psd(v.shape[0]), _psd(v.shape[0])) for k, v in raw_store.items()}
+
+    def stub_raw(m, kind, fit=None, *, layers=None):
+        return le._slice_layers(raw_store[(kind, fit)], layers)
+
+    def stub_hp(m, kind, fit=None, *, layers=None, hess_side="both"):
+        so, si = hess_store[(kind, fit)]
+        return (
+            le._slice_layers(so, layers) if hess_side in ("out", "both") else None,
+            le._slice_layers(si, layers) if hess_side in ("in", "both") else None,
+        )
+
+    def stub_cond(m, kind, fit=None, *, device=None, layers=None):
+        return stub_raw(m, kind, fit, layers=layers) * 0.5
+
+    def stub_lens(m, kind, fit=None, *, conditioned=False, device=None, layers=None):
+        return stub_cond(m, kind, fit, device=device, layers=layers) if conditioned else stub_raw(m, kind, fit, layers=layers)
+
+    def stub_lh(spec_s, m, *, side="R", sides="both"):
+        return {sd: {0: torch.zeros(d, d)} for sd in (("out", "in") if sides == "both" else (sides,))}
+
+    def stub_ll(spec_s, m, **kw):
+        return {0: torch.eye(d)}
+
+    monkeypatch.setattr(le, "MODEL", model_id)
+    monkeypatch.setattr(le, "N", n_layers)
+    monkeypatch.setattr(lenses, "raw_lens", stub_raw)
+    monkeypatch.setattr(lenses, "hess_pair", stub_hp)
+    monkeypatch.setattr(lenses, "conditioned_lens", stub_cond)
+    monkeypatch.setattr(lenses, "lens", stub_lens)
+    monkeypatch.setattr(lenses, "load_hess", stub_lh)
+    monkeypatch.setattr(lenses, "load_lens", stub_ll)
+
+    ran = []
+
+    def fake_run_path(path, run_name=None):
+        ran.append(path)
+        # Composite raw_lens
+        r_all = lenses.raw_lens(model_id, "R_out", "composite")
+        assert r_all.shape == (n_layers - 1, d, d)
+        assert torch.allclose(lenses.raw_lens(model_id, "R_out", "composite", layers=1), r_all[1])
+        assert torch.allclose(lenses.raw_lens(model_id, "R_out", "composite", layers=[0, 2]), r_all[[0, 2]])
+        assert lenses.raw_lens(model_id, "R_mid", "composite", layers=[1, 3]).shape == (2, d, d)
+        # Non-composite raw_lens forwards layers=
+        assert lenses.raw_lens(model_id, "S_out", "sfit", layers=[0, 2]).shape == (2, d, d)
+        assert lenses.raw_lens(model_id, "S_out", "sfit", layers=1).shape == (d, d)
+
+        # Composite hess_pair with hess_side= and layers=
+        so_all, si_all = lenses.hess_pair(model_id, "R_out", "composite", hess_side="both")
+        assert so_all.shape == (n_layers - 1, d, d) and si_all.shape == (n_layers - 1, d, d)
+        so_1, si_none = lenses.hess_pair(model_id, "R_out", "composite", layers=1, hess_side="out")
+        assert si_none is None and so_1.shape == (d, d) and torch.allclose(so_1, so_all[1])
+        so_none, si_sub = lenses.hess_pair(model_id, "R_mid", "composite", layers=[0, 3], hess_side="in")
+        assert so_none is None and si_sub.shape == (2, d, d)
+        # Non-composite hess_pair forwards hess_side= and layers=
+        s_so, s_si = lenses.hess_pair(model_id, "S_out", "sfit", layers=[1], hess_side="out")
+        assert s_si is None and s_so.shape == (1, d, d)
+
+        # Composite conditioned_lens with device= and layers=
+        c_all = lenses.conditioned_lens(model_id, "R_out", "composite", device="cpu")
+        assert c_all.shape == (n_layers - 1, d, d)
+        c_1 = lenses.conditioned_lens(model_id, "R_out", "composite", device="cpu", layers=1)
+        assert c_1.shape == (d, d) and torch.allclose(c_1, c_all[1], atol=1e-6)
+        c_sub = lenses.conditioned_lens(model_id, "R_mid", "composite", device="cpu", layers=[0, 2])
+        assert c_sub.shape == (2, d, d)
+        # Non-composite conditioned_lens forwards device= and layers=
+        assert lenses.conditioned_lens(model_id, "S_out", "sfit", device="cpu", layers=[0, 1]).shape == (2, d, d)
+
+        # Composite and non-composite lens()
+        assert torch.allclose(
+            lenses.lens(model_id, "R_out", "composite", conditioned=False, layers=[0, 2]),
+            r_all[[0, 2]],
+        )
+        assert torch.allclose(
+            lenses.lens(model_id, "R_out", "composite", conditioned=True, device="cpu", layers=2),
+            c_all[2],
+            atol=1e-6,
+        )
+        assert lenses.lens(model_id, "S_out", "sfit", conditioned=True, device="cpu", layers=[1, 2]).shape == (2, d, d)
+
+        # load_hess / load_lens on composite
+        lh_out = lenses.load_hess("composite", model_id, side="R", sides="out")
+        assert set(lh_out.keys()) == {"out"} and len(lh_out["out"]) == n_layers - 1
+        lh_in = lenses.load_hess("composite@mid", model_id, side="R", sides="in")
+        assert set(lh_in.keys()) == {"in"} and len(lh_in["in"]) == n_layers
+        ll = lenses.load_lens("composite", model_id, condition=True, condition_sides="both", condition_device="cpu")
+        assert len(ll) == n_layers - 1 and torch.allclose(ll[1], c_all[1], atol=1e-6)
+
+    monkeypatch.setattr(runpy, "run_path", fake_run_path)
+    le.run("whole", "pen", ["dummy_target.py"])
+    assert ran == ["dummy_target.py"]
+    assert lenses.raw_lens is stub_raw and lenses.hess_pair is stub_hp
+
+
+def test_causal_lens_layer_offload_multimodal_and_causal_lm():
+    """Verify ``causal_lens._LayerOffload`` keeps multimodal towers on CPU, moves text stack non-layer modules
+    and kept layers to ``device``, preserves forward parity across ``restore()``, and restores all tensors on ``remove()``."""
+    import importlib.util
+    from pathlib import Path
+    import torch.nn as nn
+    from transformers import Gemma4Config, Gemma4ForConditionalGeneration, Qwen3Config, Qwen3ForCausalLM
+    from relp.adapters import decoder_stack
+
+    spec = importlib.util.spec_from_file_location("causal_lens_mod", Path("scripts/checks/causal_lens.py"))
+    cl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cl)
+
+    dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+
+    # 1. Mock multimodal wrapper with dummy vision_tower & audio_tower + standard Qwen3 causal LM
+    torch.manual_seed(73)
+    q_cfg = Qwen3Config(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=16,
+    )
+    q_lm = Qwen3ForCausalLM(q_cfg).eval().requires_grad_(False)
+
+    class MockMultimodalLM(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.model = inner.model
+            self.lm_head = inner.lm_head
+            self.vision_tower = nn.Linear(16, 16)
+            self.audio_tower = nn.Linear(12, 12)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    # 2. Real tiny Gemma4 multimodal model (vision_tower + embed_vision + language_model)
+    g_cfg = Gemma4Config(
+        text_config=dict(
+            vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=2, head_dim=16, global_head_dim=16,
+            num_global_key_value_heads=2, layer_types=["sliding_attention", "full_attention"],
+            sliding_window=4,
+        ),
+        vision_config=dict(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+            num_key_value_heads=2, head_dim=8, patch_size=4, pooling_kernel_size=2,
+        ),
+    )
+    g_lm = Gemma4ForConditionalGeneration(g_cfg).eval().requires_grad_(False)
+
+    ids = torch.randint(0, 64, (2, 6))
+    for name, lm, towers in (
+        ("standard_causal_lm", q_lm, ()),
+        ("mock_multimodal", MockMultimodalLM(Qwen3ForCausalLM(q_cfg).eval().requires_grad_(False)),
+         ("vision_tower", "audio_tower")),
+        ("gemma4_multimodal", g_lm, ("model.vision_tower", "model.embed_vision")),
+    ):
+        stack = decoder_stack(lm)
+        lm_head = lm.get_output_embeddings()
+        with torch.inference_mode():
+            ref = lm_head(stack(input_ids=ids, use_cache=False).last_hidden_state)
+
+        tower_mods = []
+        for path in towers:
+            m = lm
+            for part in path.split("."):
+                m = getattr(m, part)
+            tower_mods.append(m)
+        tower_ids = {id(t) for m in tower_mods for t in (*m.parameters(), *m.buffers())}
+
+        mgr = cl._LayerOffload(lm, stack, dev, keep=1)
+        try:
+            moved_ids = {id(t) for t, _ in mgr._moved}
+            assert not (moved_ids & tower_ids), (name, "multimodal tower should not be moved")
+            for m in tower_mods:
+                for t in (*m.parameters(), *m.buffers()):
+                    assert t.device.type == "cpu", (name, "multimodal tower left CPU")
+            assert next(stack.embed_tokens.parameters()).device.type == dev
+            assert next(lm_head.parameters()).device.type == dev
+            assert next(stack.layers[0].parameters()).device.type == dev
+            assert next(stack.layers[1].parameters()).device.type == "cpu"
+
+            # Two consecutive forward passes with restore() in between must match CPU reference
+            for _ in range(2):
+                with torch.inference_mode():
+                    out = lm_head(stack(input_ids=ids.to(dev), use_cache=False).last_hidden_state).cpu()
+                mgr.restore()
+                assert torch.allclose(out, ref, atol=1e-4), name
+                assert next(stack.layers[1].parameters()).device.type == "cpu"
+        finally:
+            mgr.remove()
+        assert not mgr.hooks and not mgr._moved
+        for t in (*lm.parameters(), *lm.buffers()):
+            assert t.device.type == "cpu", (name, "tensor not restored to CPU on remove()")
+
+
+def test_head_sources_raw_pole_sign(monkeypatch):
+    """Verify ``HeadSources.finish_batch`` assigns dense MLP and OV pole signs from raw activations before
+    multiplying by negative ``sc_a`` / ``sc_m`` gains."""
+    from types import SimpleNamespace
+    from neuron_lens.sources import heads as heads_mod
+    from neuron_lens.units import ov as ov_neurons
+
+    d, f, H, W = 4, 4, 1, 4
+    L = 2
+
+    class _FakeFlow:
+        bar = False
+        sparse = False
+        scalars = torch.tensor([-1.5, 1.0])  # sc[1] / sc[0] = -1.5 < 0
+        bias_in = torch.zeros(L, d)
+        head_end = [W, 2 * W]
+        all_heads = torch.cat([torch.eye(d, W), torch.eye(d, W)], dim=1)
+        head_of = torch.tensor([0] * W + [1] * W, dtype=torch.long)
+        ov_mu_post1 = {}
+        _w = torch.eye(d, f)
+
+        def layer_write(self, l, device):
+            return self._w.to(device)
+
+        def layer_reads(self, R, l, write=None):
+            return R @ (self._w if write is None else write)
+
+    monkeypatch.setattr(ov_neurons, "has_ov", lambda m, l: l == 0)
+
+    src = heads_mod.HeadSources.__new__(heads_mod.HeadSources)
+    src.flow = _FakeFlow()
+    src.dev = torch.device("cpu")
+    src.L, src.f, src.H, src.P, src.ov_width = L, f, H, 2, W
+    src.thresh_pos = torch.full((L * f,), 1e6)
+    src.inv_rate_pos = torch.ones(L * f)
+    src.thresh_neg = torch.full((L * f,), 1e6)
+    src.inv_rate_neg = torch.ones(L * f)
+    src.accumulators(H)
+
+    # Raw activations at layer 0, doc 0, pos 0:
+    # unit 0 has POSITIVE raw activation (+2 MLP, +3 OV); unit 1 has NEGATIVE raw activation (-1 MLP, -2 OV).
+    # With sc_m = sc_a = -1.5, signed contributions are (-3, +1.5) for MLP and (-4.5, +3.0) for OV,
+    # while poles MUST remain (+ pole 0, - pole f+1) and (+ pole 0, - pole W+1)!
+    cap = {
+        "emb": torch.zeros(1, 2, d),
+        ("a", 0): torch.tensor([[[2.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]]),
+        ("z", 0): torch.tensor([[[3.0, -2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]]),
+    }
+    state = src.new_batch_state()
+    state["fw_M"].append(1)
+    state["fw_b"].append(0)
+    state["fw_t"].append(0)
+    state["fw_r"].append(1)
+    state["it_R"].append(torch.tensor([[1.0, 1.0, 0.0, 0.0]]))
+    state["it_pos"].append(torch.tensor([0]))
+    state["it_doc"].append(torch.tensor([0]))
+    state["it_M"].append(1)
+    state["it_r"].append(1)
+    state["it_c"].append(0)  # "v" channel
+    state["it_own"].append(torch.tensor(0.0))
+    state["it_len"].append(1)
+
+    src.finish_batch(cap, state, T=2)
+
+    _, ni, nv = src.sparse["v"][1][0]
+    mlp_map = {int(i): float(v) for i, v in zip(ni[0], nv[0]) if v != 0}
+    assert mlp_map == {0: pytest.approx(-3.0), f + 1: pytest.approx(1.5)}, f"got {mlp_map}"
+
+    _, ai, av = src.ov["v"][1][0]
+    ov_map = {int(i): float(v) for i, v in zip(ai[0], av[0]) if v != 0}
+    assert ov_map == {0: pytest.approx(-4.5), W + 1: pytest.approx(3.0)}, f"got {ov_map}"
+
+
+def test_no_invalid_dev_util_clear_cache():
+    """Verify no file under ``neuron_lens/`` or ``scripts/`` calls ``clear_cache`` on the device helper."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    bad: list[str] = []
+    for folder in ("neuron_lens", "scripts"):
+        for path in sorted((root / folder).rglob("*.py")):
+            tree = ast.parse(path.read_text(), filename=str(path))
+            aliases = {"dev_util", "_dev"}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "neuron_lens":
+                    for alias in node.names:
+                        if alias.name == "device":
+                            aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "neuron_lens.device" and alias.asname:
+                            aliases.add(alias.asname)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr == "clear_cache"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in aliases
+                ):
+                    bad.append(f"{path.relative_to(root)}:{node.lineno} ({node.value.id}.clear_cache)")
+    assert not bad, f"Use empty_cache instead of clear_cache on device helper: {bad}"
+
+
+def test_lens_ends_fit_composite_spec(monkeypatch):
+    """Verify ``lens_ends.run()`` handles ``composite``, ``fit:composite``, and ``record`` under
+    ``NEURON_LENS_FITS=composite,home`` for both ``load_lens`` and ``load_hess``."""
+    import importlib.util
+    import runpy
+    from pathlib import Path
+
+    from neuron_lens.estimator import lenses
+
+    spec = importlib.util.spec_from_file_location("lens_ends_fit_mod", Path("scripts/checks/lens_ends.py"))
+    le = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(le)
+
+    n_layers, d = 4, 6
+    model_id = "test/tiny-le-fit"
+    g = torch.Generator().manual_seed(83)
+
+    def _psd(cnt):
+        A = torch.randn((cnt, d, d), generator=g)
+        return A @ A.mT * 0.1
+
+    raw_store = {
+        ("R_out", "whole"): torch.randn((n_layers, d, d), generator=g),
+        ("R_mid", "whole"): torch.randn((n_layers, d, d), generator=g),
+        ("R_out", "pen"): torch.randn((n_layers - 1, d, d), generator=g),
+        ("R_mid", "pen"): torch.randn((n_layers, d, d), generator=g),
+    }
+    hess_store = {k: (_psd(v.shape[0]), _psd(v.shape[0])) for k, v in raw_store.items()}
+
+    monkeypatch.setenv("NEURON_LENS_FITS", "composite,home")
+    monkeypatch.setattr(le, "MODEL", model_id)
+    monkeypatch.setattr(le, "N", n_layers)
+    monkeypatch.setattr(lenses, "raw_lens", lambda m, kind, fit=None, *, layers=None: le._slice_layers(raw_store[(kind, fit)], layers))
+    monkeypatch.setattr(
+        lenses,
+        "hess_pair",
+        lambda m, kind, fit=None, *, layers=None, hess_side="both": (
+            le._slice_layers(hess_store[(kind, fit)][0], layers) if hess_side in ("out", "both") else None,
+            le._slice_layers(hess_store[(kind, fit)][1], layers) if hess_side in ("in", "both") else None,
+        ),
+    )
+
+    def fake_run_path(path, run_name=None):
+        ref_out = lenses.load_lens("composite", model_id, condition=True, condition_device="cpu")
+        ref_mid = lenses.load_lens("composite@mid", model_id, condition=True, condition_device="cpu")
+        ref_raw = lenses.load_lens("composite", model_id, condition=False)
+        assert len(ref_out) == n_layers - 1 and len(ref_mid) == n_layers
+
+        for sp, ref, cond in (
+            ("fit:composite", ref_out, True),
+            ("record", ref_out, True),
+            ("fit:composite@mid", ref_mid, True),
+            ("record@mid", ref_mid, True),
+            ("fit:composite", ref_raw, False),
+            ("record", ref_raw, False),
+        ):
+            got = lenses.load_lens(sp, model_id, condition=cond, condition_device="cpu")
+            assert set(got.keys()) == set(ref.keys()), sp
+            for l in ref:
+                assert torch.allclose(got[l], ref[l], atol=1e-6), (sp, l)
+
+        h_out = lenses.load_hess("composite", model_id, side="R", sides="both")
+        h_mid = lenses.load_hess("composite@mid", model_id, side="R", sides="in")
+        for sp, ref, sides in (
+            ("fit:composite", h_out, "both"),
+            ("record", h_out, "both"),
+            ("fit:composite@mid", h_mid, "in"),
+            ("record@mid", h_mid, "in"),
+        ):
+            got = lenses.load_hess(sp, model_id, side="R", sides=sides)
+            assert set(got.keys()) == set(ref.keys()), sp
+            for sd in ref:
+                assert set(got[sd].keys()) == set(ref[sd].keys()), (sp, sd)
+                for l in ref[sd]:
+                    assert torch.allclose(got[sd][l], ref[sd][l], atol=1e-6), (sp, sd, l)
+
+    monkeypatch.setattr(runpy, "run_path", fake_run_path)
+    le.run("whole", "pen", ["dummy_target.py"])
+
+
+def test_edges_in_context_batch_cap(monkeypatch):
+    """Verify ``edges_in_context._batch_size`` caps CUDA batches on sparse, wide, or <=28 GiB GPUs."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("edges_in_context_mod", Path("scripts/checks/edges_in_context.py"))
+    eic = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eic)
+
+    assert eic._batch_size("cpu", False, 12288) == eic.BATCH
+    assert eic._batch_size("mps", False, 12288) == eic.BATCH
+    assert eic._batch_size("cuda", False, 12288, vram_gb=80.0) == 32
+    assert eic._batch_size("cuda", True, 4096, vram_gb=80.0) == 16
+    assert eic._batch_size("cuda", False, 20000, vram_gb=80.0) == 16
+    assert eic._batch_size("cuda", False, 25600, vram_gb=80.0) == 16
+    assert eic._batch_size("cuda", False, 12288, vram_gb=24.0) == 16
+    assert eic._batch_size("cuda", False, 12288, vram_gb=28.0) == 16
+
+    monkeypatch.setattr(eic.dev_util, "total_memory", lambda dev: 24 * 1024**3)
+    assert eic._batch_size("cuda", False, 12288) == 16
+    monkeypatch.setattr(eic.dev_util, "total_memory", lambda dev: 80 * 1024**3)
+    assert eic._batch_size("cuda", False, 12288) == 32
+
+
+
 

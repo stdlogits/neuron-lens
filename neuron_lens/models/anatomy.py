@@ -69,7 +69,7 @@ def checkpoint_keys(model_id: str) -> frozenset[str]:
     """The checkpoint's tensor names, from its safetensors headers (no weights fetched)."""
     from sprout import hf as sprout_hf
 
-    from neuron_lens.models import daughter
+    from neuron_lens.models.custom import daughter
     if daughter.is_daughter_repo(model_id):
         return frozenset(daughter.state_dict(model_id))
     if sprout_hf.is_sprout_repo(model_id):

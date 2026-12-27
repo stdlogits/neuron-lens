@@ -51,8 +51,8 @@ import torch
 import torch.nn.functional as F
 
 from neuron_lens import device as dev_util
-from neuron_lens.estimator import metric
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import geometry, projections, registry
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
@@ -185,7 +185,7 @@ def cards(args) -> None:
     spec = importlib.util.spec_from_file_location("reads08", Path(__file__).resolve().parents[1] / "pipeline" / "reads.py")
     reads08 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reads08)
-    dev, stem = args.device, arch.stem(MODEL)
+    dev, stem = args.device, registry.stem(MODEL)
     tok = AutoTokenizer.from_pretrained(MODEL)
     docs = lens_docs(CORPUS_DIR / "act-dclm.jsonl", tok, args.docs, SEQ, SEQ, full=True)
     ids = torch.tensor(docs)
@@ -240,10 +240,12 @@ def cards(args) -> None:
     n_layers = len(stack.layers)
     del lm, stack
 
-    R_FIT, S_FIT = arch.fits(MODEL)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
-    J_w = arch.head_write_lens(MODEL, "R", R_FIT)
-    geo = arch.layout(MODEL)
+    R_FIT, S_FIT = lenses.fits(MODEL)
+    J_in = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False)
+    _, R_in_si = lenses.attn_in_hess(MODEL, "R", R_FIT)
+    K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT)
+    J_w = lenses.head_write_lens(MODEL, "R", R_FIT, conditioned=True)
+    geo = geometry.layout(MODEL)
     dec = lambda i: repr(tok.decode([int(i)])) if i >= 0 else "∅"
     tlist = lambda xs: "[" + ", ".join(dec(i) for i in xs) + "]"
 
@@ -260,9 +262,11 @@ def cards(args) -> None:
         a = acc[l]
         rows = qk_neurons.read_rows(MODEL, l, dev)
         s2 = metric.s2(MODEL, "in", l, dev)
-        Wo = arch.ov(MODEL, geo[l], dev)[1]  # [d, Hv·dv]
+        Wo = projections.ov(MODEL, geo[l], dev)[1]  # [d, Hv·dv]
         dv = Wo.shape[1] // (nk * rep)
-        G = metric.read_metric(MODEL, J_out[l - 1].to(dev), s2) if l else None
+        has_r = l > 0 or registry.is_bar(MODEL)
+        Jl = J_in[l].to(dev) if has_r else None
+        G = metric.read_metric(MODEL, Jl, s2, R_in_si[l].to(dev)) if has_r else None
         top = {k: torch.cat(v) for k, v in a.top.items()}  # [2·N, NU, ...]: two firings a document
         for j, u in enumerate(a.units):
             h = u["h"]
@@ -285,8 +289,8 @@ def cards(args) -> None:
                 cs = cv @ K_out[l - 1].to(dev) if l else cv
                 st = s_tops(cs / cs.norm(dim=1, keepdim=True), emb, (1,), NTOK)
                 reads[s] = f"S read {tlist(keep[st['raw', 1][0][0]].tolist())}"
-                if l:
-                    rr = layer_reads(metric.to_vector(cv, G).T, unembed, gamma, J_out[l - 1].to(dev), signs=(1,), k=NTOK,
+                if has_r:
+                    rr = layer_reads(metric.to_vector(cv, G).T, unembed, gamma, Jl, signs=(1,), k=NTOK,
                                      kz=NTOK, softcap=reads08.CAP, centre=reads08.CENTRE)
                     reads[s] += f" · R read {tlist(keep[rr['ids'][1][0]].tolist())}"
             cid = "".join(idr.choice(ALPHABET) for _ in range(5))

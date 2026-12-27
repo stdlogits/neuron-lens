@@ -14,7 +14,8 @@ import re
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import projections
 from neuron_lens.data.catalog import MODEL, TOP, kept, neuron_table, tokenizer
 from neuron_lens.units.mlp import directions
 from neuron_lens.units.readout import s_tops
@@ -31,10 +32,10 @@ def main() -> None:
     args = ap.parse_args()
     dev = args.device
     keep = kept()
-    nm = arch.names(MODEL)
-    emb = arch.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
+    nm = projections.names(MODEL)
+    emb = projections.embed_rows(MODEL, tensors(MODEL, [nm["embed"]])[nm["embed"]][keep])
     emb = (emb - emb.mean(0)).to(dev, torch.float16)
-    K_mid = arch.lens(MODEL, "S_mid", arch.fits(MODEL)[1])
+    K_mid = lenses.conditioned_lens(MODEL, "S_mid", lenses.fits(MODEL)[1])
     tok = tokenizer()
     index = {}
     for i, t in enumerate(keep.tolist()):

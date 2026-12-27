@@ -12,7 +12,7 @@ from relp.adapters import probe_norm_offset
 from relp.rules import attention, delta_parts, norm_weight
 
 from neuron_lens.data import corpus, graph
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     MODEL,
@@ -29,9 +29,9 @@ from neuron_lens.sources.stream import (
     RANK,
     _input_norm,
     _normed,
+    make_cap,
     mean_top,
     mixer_parts,
-    split,
 )
 
 
@@ -290,14 +290,15 @@ class KQSources(OVSources):
             return r, (pos_c, wt_k), torch.zeros(F_, device=self.dev), pre.abs()
         if m not in self.read:
             r, b = kq_neurons.read_rows(MODEL, m, self.dev), self.bases[m]
-            self.read[m] = r
+            self.read[m] = {s: t.detach().cpu() for s, t in r.items()}
+            del r
             self.const[m] = {s: -torch.einsum("gcd,gd->gc", b[s]["W"], b[s]["mu"]).flatten() for s in "kq"}  # −w · mean
             lay = self.flow.layers[m]
             at = attention(lay)
             ln = _input_norm(lay)
             beta = None if ln is None or getattr(ln, "bias", None) is None else ln.bias.float()
             fused = getattr(at, "query_key_value", None)
-            geo = arch.layout(MODEL)[m]
+            geo = geometry.layout(MODEL)[m]
             hd = geo.head_dim
             pre_c = {}
             for s, nh in (("k", geo.kv_heads), ("q", geo.q_heads)):
@@ -332,7 +333,22 @@ class KQSources(OVSources):
         hd = prep.K.shape[-1]
         hk, hq, c = torch.where(q, 0, n // hd), torch.where(q, n // hd, 0), n % hd
         iq, ik = torch.where(q, n, 0), torch.where(q, 0, n)
-        r = torch.where(q[:, None], self.read[m]["q"][iq], self.read[m]["k"][ik])
+        r_m = self.read[m]
+        if q.device.type == "cpu":
+            r = torch.where(q[:, None], r_m["q"][iq], r_m["k"][ik]).float()
+        elif len(j) > r_m["q"].shape[0] + r_m["k"].shape[0]:
+            rq_d = r_m["q"].to(q.device, torch.float32, non_blocking=True)
+            rk_d = r_m["k"].to(q.device, torch.float32, non_blocking=True)
+            r = torch.where(q[:, None], rq_d[iq], rk_d[ik])
+            del rq_d, rk_d
+        else:
+            q_cpu, n_cpu = q.cpu(), n.cpu()
+            r_cpu = torch.empty((len(j), r_m["q"].shape[1]), dtype=torch.float32)
+            if q_cpu.any():
+                r_cpu[q_cpu] = r_m["q"][n_cpu[q_cpu]]
+            if (~q_cpu).any():
+                r_cpu[~q_cpu] = r_m["k"][n_cpu[~q_cpu]]
+            r = r_cpu.to(q.device, torch.float32, non_blocking=True)
         pre = torch.where(q, prep.Q[bi, t, hq, c], prep.K_raw[bi, t, hk, c])
         side_rms = lambda x, h: 1.0 if x is None else (x[bi, t, h, 0] if x.dim() == 4 else x[bi, t, 0])  # noqa: E731
         rms = torch.where(q, side_rms(prep.rq, hq), side_rms(prep.rk, hk))
@@ -444,18 +460,21 @@ class KQSources(OVSources):
         """Single forward pass over the unique documents holding any K/Q top firing: accumulates ``before``/``pred``
         means (``accs``), exact pairings (``matcher``), and source splits + ``feeds_ov`` for the first ``N_CONTEXTS``
         firings, sharing one ``attend`` / ``attend_bgdn`` per layer per batch."""
-        cap, per, dev = {}, self.per_layer, self.dev
+        per, dev = self.per_layer, self.dev
         self.docs = docs
         keep = self.doc < len(docs)
         doc, pos, row, rank = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long(), self.rank[keep]
         uniq = doc.unique_consecutive()
         if not len(uniq):
             return
-        geo = arch.layout(MODEL)
+        geo = geometry.layout(MODEL)
         has_bgdn = any(geo[l].deltanet for l in self.layers)
         pick = (lambda h: h) if has_bgdn else (lambda h: h[self.at].unsqueeze(0))
         if has_bgdn:
             batch_docs = min(batch_docs, 8)
+        max_t = max((len(docs[d]) for d in uniq.tolist()), default=256)
+        upto = max(self.layers) if self.layers else 0
+        cap = make_cap(self.flow, dev, batch_docs, max_t, len(self.layers), upto)
         hooks = self.flow.hooks(cap, pick, upto=max(self.layers) if self.layers else None, need_x=False)
         for l in self.layers:
             lay = self.flow.layers[l]
@@ -557,6 +576,7 @@ class KQSources(OVSources):
                             p_one = ft[idx] if has_bgdn else u_of[idx]
                             Pos_s.append(p_one[:, None]), Wt_s.append(wp[:, None])
                             Db_s.append(fb[idx] if has_bgdn else torch.zeros_like(idx)), Pos_w.append(p_one)
+                cap.pop(("y", m), None)
             self.flush()
             if not R:
                 if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
@@ -581,7 +601,7 @@ class KQSources(OVSources):
             dd["emb"].index_add_(0, rows_c, s["emb"].cpu())
             dd["mlp"].index_add_(0, rows_c, s["mlp"].cpu())
             dd["const"].index_add_(0, rows_c, (s["const"] + own).cpu())
-            dd["heads"].index_add_(0, rows_c, s["heads"].cpu())
+            self.add_heads("x", rows_c, s["heads"].cpu())
             self.err["x"].scatter_reduce_(0, Mc, err_c, "amax")
             ni_c, nv_c = s["ntop"][0].cpu().int(), s["ntop"][1].cpu()
             ai_c, av_c = s["atop"][0].cpu().int(), s["atop"][1].cpu()

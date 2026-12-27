@@ -48,7 +48,7 @@ import torch
 from huggingface_hub import hf_hub_download
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import arch
+from neuron_lens.models import plans, projections, registry
 from neuron_lens.data.catalog import (
     MODEL,
     TOP,
@@ -69,13 +69,13 @@ from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.units.readout import layer_reads
 from neuron_lens.models.weights import tensors
 
-MEDIA = DATA / "catalog" / arch.stem(MODEL) / "media"
+MEDIA = DATA / "catalog" / registry.stem(MODEL) / "media"
 SIDE = 48  # an image patch is 48 × 48 RGB
 SHOW_SD = 3.0  # a read patch's grey scale: ± this many standard deviations
 
 
 def released(sub: str, file: str) -> dict:
-    return torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{arch.stem(MODEL)}/{sub}/{file}"),
+    return torch.load(hf_hub_download(registry.homes(MODEL)[0], f"{registry.stem(MODEL)}/{sub}/{file}"),
                       weights_only=True, map_location="cpu", mmap=True)
 
 
@@ -147,7 +147,7 @@ def summarize(base=None) -> None:
         labels = pd.read_parquet(f"{base}/media/{m}_docs.parquet", columns=["labels"])["labels"]
         per = labels.explode().dropna().value_counts()
         out[m] = {"documents": len(labels), "labels": len(per), "labels_scored": int((per >= 8).sum()), "bands": {}}
-        for lo, hi in arch.bands(MODEL):
+        for lo, hi in plans.bands(MODEL):
             t = pd.concat([pd.read_parquet(f"{base}/mlp_neurons/{m}/L{layer:02d}.parquet", columns=["sig", "stable", "auroc_heldout", *ranks])
                            for layer in range(lo, hi + 1)])
             scored = t[ranks[0]].notna()
@@ -155,7 +155,7 @@ def summarize(base=None) -> None:
                                               "auroc_heldout": float(t["auroc_heldout"].median()),
                                               "text_all_three": float((t[ranks] >= 0.95).all(axis=1)[scored].mean()),
                                               "scored": int(scored.sum())}
-    (SUMMARY / f"media_tables_{arch.stem(MODEL)}.json").write_text(json.dumps(out, indent=1) + "\n")
+    (SUMMARY / f"media_tables_{registry.stem(MODEL)}.json").write_text(json.dumps(out, indent=1) + "\n")
 
 
 def main() -> None:
@@ -166,13 +166,13 @@ def main() -> None:
     args = ap.parse_args()
     dev = args.device
     keep, v = kept(), vocab()
-    nm = arch.names(MODEL)
+    nm = projections.names(MODEL)
     head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))
     unembed = head[nm["unembed"]][keep].to(dev, torch.float16)
-    gamma = arch.final_scale(MODEL, dev)
+    gamma = projections.final_scale(MODEL, dev)
     del head
     cap = softcap(MODEL)
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
     for modality in args.modality.split(","):
         t_mod = time.perf_counter()

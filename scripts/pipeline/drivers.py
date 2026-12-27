@@ -51,6 +51,7 @@ tables are the heads group's (bf16's rounding differs between attention kernels,
 """
 import argparse
 import copy
+import gc
 import time
 
 import torch
@@ -60,7 +61,7 @@ from relp.layers import delta_pattern_prefix, delta_pattern_suffix_key
 from relp.rules import attention
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry, projections, registry
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     MODEL,
@@ -80,9 +81,10 @@ from neuron_lens.data.catalog import (
 )
 from neuron_lens.data.corpus import act_file, act_slices, lens_docs
 
-SLICES = {"free": 4, "prompted": 2, "dialogue": 2} if arch.is_daughter(MODEL) else {"dclm": 4, "code": 2, "chat": 2}
-SEQ = min(128, getattr(arch.text_config(MODEL), "max_position_embeddings", 128))  # the documents' length: full-length ones are typical text
+SLICES = {"free": 4, "prompted": 2, "dialogue": 2} if registry.is_daughter(MODEL) else {"dclm": 4, "code": 2, "chat": 2}
+SEQ = min(128, getattr(registry.text_config(MODEL), "max_position_embeddings", 128))  # the documents' length: full-length ones are typical text
 AT, AFTER = 24, 16
+MERGE_EVERY = 4  # batches buffered before merging MLP top-k (cuts large-table topk work 4×)
 
 
 def put_drivers(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
@@ -241,18 +243,21 @@ def main() -> None:
     dev_util.enable_tf32(dev)
     docs = documents(dev)
     D = len(docs)
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
     only = args.only
     layers, heads = ([], False) if only else (list(range(lo, hi + 1)), lo == 0)
-    _, model = arch.load_model(MODEL, dev, eager=heads or bool(only))  # eager attention when collecting heads (and their QK/KQ neurons)
+    lm, model = registry.load_model(MODEL, dev, eager=heads or bool(only))  # eager attention when collecting heads (and their QK/KQ neurons)
+    del lm
+    gc.collect()
+    dev_util.empty_cache(dev)
     cfg = model.config
-    P, signs = arch.n_poles(MODEL), arch.signs(MODEL)
-    f, H, d = experts.stack_width(model), arch.max_heads(MODEL), cfg.hidden_size
+    P, signs = geometry.n_poles(MODEL), geometry.signs(MODEL)
+    f, H, d = experts.stack_width(model), geometry.max_heads(MODEL), cfg.hidden_size
     nl = {l: i for i, l in enumerate(layers)}
-    geo = arch.layout(MODEL)  # heads: a grid of H a layer, each layer's first
+    geo = geometry.layout(MODEL)  # heads: a grid of H a layer, each layer's first
     if heads:
-        wo = [arch.head_write(m).view(d, g.q_heads, g.head_dim) for m, g in zip(model.layers, geo)]  # as the residual sees it
+        wo = [projections.head_write(m).view(d, g.q_heads, g.head_dim) for m, g in zip(model.layers, geo)]  # as the residual sees it
         gram = [torch.einsum("dhi,dhj->hij", w, w) for w in wo]  # |W_O^h z|² = zᵀ G_h z
         del wo
     else:
@@ -274,32 +279,46 @@ def main() -> None:
             + ((("x_out", (len(xl), E, TOP)), ("x_route", (len(xl), E, TOP))) if xl else ())}
     best_ids = {k: torch.zeros(v.shape, dtype=torch.int32, device=dev) for k, v in best.items()}
     cur, stash = {}, {}
+    pending_mlp: dict[tuple[str, int], list[tuple[torch.Tensor, torch.Tensor]]] = {}
 
     def merge(key: str, l, val: torch.Tensor, ids: torch.Tensor) -> None:  # val [rows, B]; l indexes best[key]
         cur_b = best[key][l]
-        if cur_b.ndim == 2:
-            active = (val.amax(-1) > cur_b[:, -1]).nonzero().squeeze(1)
-            if not len(active):
-                return
-            va = val[active]
-            v, j = torch.cat([cur_b[active], va], -1).topk(TOP, dim=-1)
-            cur_ids = best_ids[key][l]
-            cur_ids[active] = torch.cat([cur_ids[active], ids.expand_as(va)], -1).gather(-1, j)
-            cur_b[active] = v
-            return
         v, j = torch.cat([cur_b, val], -1).topk(TOP, dim=-1)
         best_ids[key][l] = torch.cat([best_ids[key][l], ids.expand_as(val)], -1).gather(-1, j)
         best[key][l] = v
 
+    def flush_mlp(slot: tuple[str, int] | None = None) -> None:
+        slots = [slot] if slot is not None else list(pending_mlp)
+        for k in slots:
+            buf = pending_mlp.get(k)
+            if not buf:
+                continue
+            key, row = k
+            vt = torch.cat([x[0] for x in buf], 0).T.contiguous()  # [f, B_buf]
+            ids = torch.cat([x[1] for x in buf], 0)  # [B_buf]
+            buf.clear()
+            for p, sign in enumerate(signs):
+                merge(key, (row, p, slice(0, vt.shape[0])), vt if sign == 1 else -vt, ids)
+
     def drivers(l: int, reduced: dict, site: str = "mlp") -> None:
+        ids = cur["ids_i32"]
+        if site == "mlp":
+            row = nl[l]
+            for key, v in reduced.items():
+                slot = (key, row)
+                buf = pending_mlp.setdefault(slot, [])
+                buf.append((v, ids))
+                if len(buf) >= MERGE_EVERY:
+                    flush_mlp(slot)
+            return
         row, pre, sg = {
-            "mlp": (nl.get(l), "", signs), "ov": (al.get(l), "ov_", (1, -1)),
+            "ov": (al.get(l), "ov_", (1, -1)),
             "qk": (ql.get(l), "qk_", (1, -1)), "k": (kl.get(l), "k_", (1, -1)), "q": (kl.get(l), "q_", (1, -1)),
         }[site]
-        ids = cur["ids_i32"]
         for key, v in reduced.items():
+            vt = v.T.contiguous()
             for p, sign in enumerate(sg):
-                merge(pre + key, (row, p, slice(0, v.shape[-1])), sign * v.T, ids)
+                merge(pre + key, (row, p, slice(0, vt.shape[0])), vt if sign == 1 else -vt, ids)
 
     def out_hook(l: int):
         if l in al and ov_neurons.fitted(MODEL, l):
@@ -341,7 +360,7 @@ def main() -> None:
         """The token's output norm as the query, and ``key`` ``[D·B, H]``, the attention it receives."""
         Hl = geo[l].q_heads
         z = stash.pop(l)[:, 0].float().view(-1, Hl, geo[l].head_dim)  # [D·B, H, hd]: the token as the query
-        scale = arch.attn_scale(model.layers[l], out)  # Gemma 4: the post-attention norm's scale
+        scale = projections.attn_scale(model.layers[l], out)  # Gemma 4: the post-attention norm's scale
         if scale is not None:
             z = z * scale[:, 0, None, None]
         zt = z.transpose(0, 1)  # [H, D·B, hd]
@@ -476,6 +495,7 @@ def main() -> None:
                 restore_cache(full_cache, snap, args.batch)
                 run_model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
+                flush_mlp()
                 del full_cache, snap
                 dev_util.empty_cache(dev)
                 batch = docs[:, None, AT:].repeat(1, len(ids), 1)
@@ -486,6 +506,7 @@ def main() -> None:
                 del cache
             if (i // args.batch) % 100 == 0:
                 print(f"{time.strftime('%H:%M:%S')} {i + len(ids)}/{len(order)} tokens, {time.time() - t0:.0f}s", flush=True)
+        flush_mlp()
 
     for l in layers:
         cols = neuron_keys(l, f)

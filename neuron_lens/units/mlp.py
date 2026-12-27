@@ -8,7 +8,7 @@ writes column ``n`` of ``down_proj``. Gemma 4's MLP output then passes a post-fe
 whose scale the LN rule holds constant, and the layer's residual is multiplied by its
 ``layer_scalar``: what reaches the residual is ``s · γ_post ⊙ W_down[:, n]``, the write the
 catalog reads. Qwen3's is ``W_down[:, n]`` itself. GPT-NeoX's MLP is ungated, ``W_out GELU(W_in x + b)``: its input
-row plays the gate's part (``gate``; no ``up``), each neuron has one pole (``arch.n_poles``), and its rows are
+row plays the gate's part (``gate``; no ``up``), each neuron has one pole (``geometry.n_poles``), and its rows are
 ``centre``d, as its LayerNorm reads the centred residual.
 """
 
@@ -16,7 +16,9 @@ import torch
 
 from neuron_lens.estimator import metric
 from neuron_lens.models import anatomy
-from neuron_lens.models.arch import centre, layout, norm_scale
+from neuron_lens.models.geometry import centre, layout
+from neuron_lens.models.projections import norm_scale
+from neuron_lens.models.registry import text_config
 from neuron_lens.models.weights import tensors
 
 
@@ -64,7 +66,6 @@ def expert_weights(model_id: str, layer: int, dev="cpu") -> dict:
 def n_neurons(model_id: str, layer: int) -> int:
     """A layer's MLP neurons: a dense MLP's width, or a sparse one's experts side by side (``expert · I + i``), then its
     shared expert's."""
-    from neuron_lens.models.arch import text_config
     tc = text_config(model_id)
     if not anatomy.layer_parts(model_id, layer).sparse:
         return tc.intermediate_size
@@ -106,7 +107,7 @@ def writes(model_id: str, layer: int, dev="cpu") -> torch.Tensor:
 def directions(model_id: str, layer: int, dev="cpu") -> dict:
     """``write`` ``[d, f]`` (the direction each neuron adds to the residual; where a norm follows the MLP, Gemma 4's
     and OLMo's, its size at a position also scales with that norm there), and the read rows ``gate``, ``up``
-    ``[f, d]`` times the MLP input norm's scale (``arch.norm_scale``; none in OLMo 2 and 3), ``centre``d, in fp32; no
+    ``[f, d]`` times the MLP input norm's scale (``projections.norm_scale``; none in OLMo 2 and 3), ``centre``d, in fp32; no
     ``up`` for an ungated MLP."""
     p, lay = anatomy.layer_parts(model_id, layer), layout(model_id)[layer]
     if p.sparse:  # experts side by side, then the shared expert (n_neurons)
@@ -135,7 +136,6 @@ def directions(model_id: str, layer: int, dev="cpu") -> dict:
 
 def softcap(model_id: str) -> float | None:
     """The final logits' softcap (Gemma: ``30 · tanh(x / 30)``), or ``None``."""
-    from neuron_lens.models.arch import text_config
     return getattr(text_config(model_id), "final_logit_softcapping", None)
 
 
@@ -147,21 +147,24 @@ def read_rows(a: torch.Tensor, b: torch.Tensor, lobe: torch.Tensor) -> torch.Ten
     return torch.where(lobe.to(a)[:, None] < 0, torch.cat([-b, b]), torch.cat([a + b, a - b]))
 
 
-def poles(model_id: str, layer: int, lobe: torch.Tensor, dev="cpu", J: torch.Tensor | None = None) -> dict:
-    """A layer's neurons in the residual's metric (``neuron_lens.metric``, findings §29): ``write`` ``[d, f]``; ``a``, ``b``
+def poles(model_id: str, layer: int, lobe: torch.Tensor, dev="cpu", J: torch.Tensor | None = None,
+          sigma_in: torch.Tensor | None = None) -> dict:
+    """A layer's neurons in the residual's metric (``neuron_lens.estimator.metric``, findings §29): ``write`` ``[d, f]``; ``a``, ``b``
     ``[f, d]``, the gate and up rows times the MLP input norm (covectors) at unit length in the metric; ``cov`` ``[2f, d]``,
-    the poles' read covectors (``read_rows``), what the S-lens pulls back and a write meets; ``s2`` ``[d]``, the metric at
-    the MLP input. With the R-lens at the MLP input ``J`` (``R_mid``), also ``vec`` ``[2f, d]``, the vectors the R-lens
-    transports: the gate and up rows each at unit length in ``G = metric.read_metric`` (``S # Q⁻¹``), combined as
-    ``read_rows`` does, through ``G``, at unit length. An ungated MLP has no ``b``, and its poles' rows are ``a``
-    (``[f, d]``: one pole a neuron)."""
+    the poles' read covectors (``read_rows``), what the S-lens pulls back and a write meets; ``s2`` ``[d, d]``, the metric at
+    the MLP input. With the raw R-lens at the MLP input ``J`` (``R_mid``) and its canonical input Hessian ``sigma_in``,
+    also ``vec`` ``[2f, d]``, the vectors the R-lens transports: the gate and up rows each at unit length in
+    ``G = metric.read_metric(model_id, J, s2, sigma_in)``, combined as ``read_rows`` does, through ``G``, at unit length.
+    An ungated MLP has no ``b``, and its poles' rows are ``a`` (``[f, d]``: one pole a neuron)."""
     w = directions(model_id, layer, dev)
     s2 = metric.s2(model_id, "mid", layer, dev)
     a, b = (w[k] / metric.cov_norm(w[k], s2).clamp_min(1e-30) if k in w else None for k in ("gate", "up"))
     cov = a if b is None else read_rows(a, b, lobe)
     out = {"write": w["write"], "a": a, "b": b, "cov": cov, "s2": s2}
     if J is not None:
-        G = metric.read_metric(model_id, J.to(dev), s2)
+        if sigma_in is None:
+            raise ValueError("sigma_in is required when J is provided to mlp.poles")
+        G = metric.read_metric(model_id, J.to(dev), s2, sigma_in.to(dev))
         unit = lambda x: x / ((x @ G) * x).sum(1, keepdim=True).clamp_min(1e-30).sqrt()
         rows = unit(w["gate"]) if b is None else read_rows(unit(w["gate"]), unit(w["up"]), lobe)
         out["vec"] = metric.to_vector(rows, G)

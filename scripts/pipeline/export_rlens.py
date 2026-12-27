@@ -11,8 +11,20 @@ compare the halves neuron by neuron.
 import argparse
 from pathlib import Path
 
-from neuron_lens.estimator.lenses import load_fits, save_drowse_lens
+from neuron_lens.estimator.lenses import hess_fit_stem, load_fits, load_hess_fits, save_drowse_lens
 from neuron_lens.paths import LENS_HOMES
+
+
+def _discover_hess_paths(r_fits: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    for p in r_fits:
+        if not p.stem.startswith("r-"):
+            raise SystemExit(f"cannot infer sibling hess-r fit from {p}; pass --hess explicitly")
+        hp = p.with_name(f"{hess_fit_stem(p.stem)}.pt")
+        if not hp.exists():
+            raise SystemExit(f"sibling Hessian fit not found: {hp}; pass --hess explicitly")
+        out.append(hp)
+    return out
 
 
 def main() -> None:
@@ -20,11 +32,33 @@ def main() -> None:
     ap.add_argument("fits", nargs="+", type=Path)
     ap.add_argument("--name", required=True, help="Drowse home data/lenses/<name>/")
     ap.add_argument("--half", type=int, choices=(0, 1), default=None, help="even (0) or odd (1) documents only")
+    ap.add_argument("--raw", action="store_true",
+                    help="export raw unconditioned Jacobians (default: canonical two-sided trace_floor conditioning)")
+    ap.add_argument("--sides", choices=("out", "both", "in"), default="both",
+                    help="Hessian conditioning sides when conditioning is enabled (default: both)")
+    ap.add_argument("--power", type=float, default=0.5, help="conditioning exponent (default: 0.5)")
+    ap.add_argument("--hess", nargs="*", type=Path, default=None,
+                    help="sibling hess-r-*.pt fit files (auto-discovered from fits if omitted)")
     args = ap.parse_args()
     metas, acc = load_fits(args.fits, "R")
-    path = save_drowse_lens(metas, acc, LENS_HOMES / args.name, half=args.half)
+    cond = not args.raw
+    hess_acc = None
+    if cond:
+        h_paths = args.hess if args.hess else _discover_hess_paths(args.fits)
+        _, hess_acc = load_hess_fits(h_paths, "R", metas[0]["model"])
+    path = save_drowse_lens(
+        metas,
+        acc,
+        LENS_HOMES / args.name,
+        half=args.half,
+        hess_acc=hess_acc,
+        condition=cond,
+        condition_sides=args.sides,
+        condition_power=args.power,
+    )
     n = sum(acc.n_docs) if args.half is None else acc.n_docs[args.half]
-    print(f"{n} documents -> {path}")
+    tag = " (raw)" if args.raw else f" (trace_floor/{args.sides})"
+    print(f"{n} documents{tag} -> {path}")
     for site in ("out", "mid"):
         if (site, 0) in acc.sums:
             print(f"{site} split-half by layer (‖even − odd‖ / ‖mean‖): "

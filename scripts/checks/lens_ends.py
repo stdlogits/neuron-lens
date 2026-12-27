@@ -15,8 +15,8 @@ through the last block's averaged map).
 - ``han --roots <a>,<b>``: the share of Han characters in the top 16 of each R read in two catalogs' ``mlp_neurons/reads``
   tables (each root a data directory), by layer, against their share of the kept tokens.
 
-``--whole`` names the whole-model R-lens, a fit (``data/fits/<stem>.pt``; ``02_fit.py --layers <n>``), which
-``distance`` and ``run`` need (the 2.x release's, which these runs read, is no longer hosted), and ``--pen`` the penultimate one (default the lens of record, ``arch.fits``). ``distance`` and ``han`` write
+``--whole`` names the whole-model R-lens, a fit (``data/fits/<stem>.pt``; ``fit_lenses.py --layers <n>``), which
+``distance`` and ``run`` need (the 2.x release's, which these runs read, is no longer hosted), and ``--pen`` the penultimate one (default the lens of record, ``lenses.fits``). ``distance`` and ``han`` write
 ``data/summary/lens_ends_<model>.{json,log}`` (each part its own keys).
 
     python scripts/checks/lens_ends.py distance --whole <stem>
@@ -35,12 +35,12 @@ import pyarrow.parquet as pq
 import torch
 
 from neuron_lens.estimator import lenses
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, SITES, kept, tokenizer
 from neuron_lens.paths import SUMMARY
 
-STEM = arch.stem(MODEL)
-N = arch.text_config(MODEL).num_hidden_layers
+STEM = registry.stem(MODEL)
+N = registry.text_config(MODEL).num_hidden_layers
 K = 16
 HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 READS = ("write_R", "write_R_z", "read_R", "read_R_z")
@@ -49,12 +49,12 @@ READS = ("write_R", "write_R_z", "read_R", "read_R_z")
 def fits(args) -> tuple[str, str]:
     if not args.whole and args.part != "han":
         raise SystemExit("--whole: the whole-model R-lens's fit stem (02_fit.py --layers <n>)")
-    return args.whole, args.pen or arch.fits(MODEL)[0]
+    return args.whole, args.pen or lenses.fits(MODEL)[0]
 
 
-def composite(whole: str, pen: str) -> dict[str, torch.Tensor]:
+def composite(whole: str, pen: str, raw_fn=None) -> dict[str, torch.Tensor]:
     """``out`` and ``mid`` by layer: the penultimate lens followed by the whole-model lens's last block."""
-    lens = arch.lens
+    lens = raw_fn or lenses.raw_lens
     last = lens(MODEL, "R_out", whole)[N - 2].float()
     po, pm = lens(MODEL, "R_out", pen), lens(MODEL, "R_mid", pen)
     out = torch.stack([last @ po[l].float() for l in range(N - 1)])
@@ -62,11 +62,33 @@ def composite(whole: str, pen: str) -> dict[str, torch.Tensor]:
     return {"out": out, "mid": mid}
 
 
+def composite_hess(whole: str, pen: str, raw_fn=None, hess_fn=None) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """``(Sigma_out, Sigma_in)`` by layer for the composite R-lens: ``pen``'s body Hessians pushed through
+    ``whole``'s last block, stitched with ``whole``'s tail Hessian at ``mid[N − 1]``."""
+    raw_fn = raw_fn or lenses.raw_lens
+    hess_fn = hess_fn or lenses.hess_pair
+    last = raw_fn(MODEL, "R_out", whole)[N - 2].float()
+    last_scale = (last.pow(2).sum() / last.shape[0]).item()
+    po_so, po_si = hess_fn(MODEL, "R_out", pen)
+    pm_so, pm_si = hess_fn(MODEL, "R_mid", pen)
+    wm_so, wm_si = hess_fn(MODEL, "R_mid", whole)
+
+    def push(s: torch.Tensor) -> torch.Tensor:
+        m = last @ s.float() @ last.T
+        return 0.5 * (m + m.T)
+
+    out_so = torch.stack([push(po_so[l]) for l in range(N - 1)])
+    out_si = torch.stack([po_si[l].float() * last_scale for l in range(N - 1)])
+    mid_so = torch.stack([push(pm_so[l]) for l in range(N - 1)] + [wm_so[N - 1].float()])
+    mid_si = torch.stack([pm_si[l].float() * last_scale for l in range(N - 1)] + [wm_si[N - 1].float()])
+    return {"out": (out_so, out_si), "mid": (mid_so, mid_si)}
+
+
 def distance(whole: str, pen: str) -> tuple[list[str], dict]:
     comp = composite(whole, pen)
     out = {}
     for target in ("out", "mid"):
-        W, P = arch.lens(MODEL, f"R_{target}", whole), arch.lens(MODEL, f"R_{target}", pen)
+        W, P = lenses.raw_lens(MODEL, f"R_{target}", whole), lenses.raw_lens(MODEL, f"R_{target}", pen)
         rows = []
         for l in range(len(comp[target])):
             w, row = W[l].float(), {"layer": l}
@@ -105,21 +127,128 @@ def han(roots: list[str]) -> tuple[list[str], dict]:
     return lines, out
 
 
+def _slice_layers(mat: torch.Tensor, layers) -> torch.Tensor:
+    if layers is None:
+        return mat
+    idxs, squeeze = lenses._normalize_layers(layers, mat.shape[0])
+    if squeeze:
+        return mat[idxs[0]]
+    if not idxs:
+        return mat.new_empty((0, *mat.shape[1:]))
+    return mat[idxs]
+
+
 def run(whole: str, pen: str, argv: list[str]) -> None:
-    """``argv`` run as ``__main__`` with the fit spec ``composite`` (``arch.lens``) and the lens spec ``composite``
-    (``lenses.load_lens``) the composite."""
-    cache, lens, load = {}, arch.lens, lenses.load_lens
+    """``argv`` run as ``__main__`` with the fit spec ``composite`` (``lenses.*``) and the lens spec ``composite``
+    (``lenses.load_lens`` / ``lenses.load_hess``) the composite."""
+    from rslens.hessian import condition_trace_floor
+
+    cache, hcache, ccache = {}, {}, {}
+    raw, cond, lens_fn, load = lenses.raw_lens, lenses.conditioned_lens, lenses.lens, lenses.load_lens
+    hp, lh = lenses.hess_pair, lenses.load_hess
 
     def get():
         if not cache:
-            cache.update(composite(whole, pen))
+            cache.update(composite(whole, pen, raw))
         return cache
 
-    arch.lens = lambda m, kind, fit: get()[kind[2:]] if fit == "composite" and kind[0] == "R" else lens(m, kind, fit)
-    lenses.load_lens = lambda spec, m: (dict(enumerate(get()["mid" if spec.endswith("@mid") else "out"]))
-                                        if spec.partition("@")[0] == "composite" else load(spec, m))
+    def get_hess():
+        if not hcache:
+            hcache.update(composite_hess(whole, pen, raw, hp))
+        return hcache
+
+    def get_cond(tgt: str, sides="both", power: float = 0.5, device=None):
+        key = (tgt, sides, power)
+        if key not in ccache:
+            so, si = get_hess()[tgt]
+            dev = lenses._dev.default() if device is None else device
+            ccache[key] = condition_trace_floor(get()[tgt], so, si, sides=sides, power=power, device=dev)
+        return ccache[key]
+
+    def _raw_lens(m, kind, fit=None, **kw):
+        if fit == "composite" and kind[0] == "R":
+            return _slice_layers(get()[kind[2:]], kw.get("layers"))
+        return raw(m, kind, fit, **kw)
+
+    def _hess_pair(m, kind, fit=None, **kw):
+        if fit == "composite" and kind[0] == "R":
+            hess_side = kw.get("hess_side", "both")
+            lenses._check_hess_side(hess_side)
+            so, si = get_hess()[kind[2:]]
+            layers = kw.get("layers")
+            return (
+                _slice_layers(so, layers) if hess_side in ("out", "both") else None,
+                _slice_layers(si, layers) if hess_side in ("in", "both") else None,
+            )
+        return hp(m, kind, fit, **kw)
+
+    def _conditioned_lens(m, kind, fit=None, **kw):
+        if fit == "composite" and kind[0] == "R":
+            tgt = kind[2:]
+            layers = kw.get("layers")
+            device = kw.get("device")
+            if layers is None:
+                return get_cond(tgt, device=device)
+            if (tgt, "both", 0.5) in ccache:
+                return _slice_layers(ccache[(tgt, "both", 0.5)], layers)
+            so, si = get_hess()[tgt]
+            dev = lenses._dev.default() if device is None else device
+            return condition_trace_floor(
+                _slice_layers(get()[tgt], layers),
+                _slice_layers(so, layers),
+                _slice_layers(si, layers),
+                sides="both",
+                power=0.5,
+                device=dev,
+            )
+        return cond(m, kind, fit, **kw)
+
+    def _lens(m, kind, fit=None, **kw):
+        if fit == "composite" and kind[0] == "R":
+            if kw.get("conditioned"):
+                return _conditioned_lens(m, kind, fit, device=kw.get("device"), layers=kw.get("layers"))
+            return _raw_lens(m, kind, fit, layers=kw.get("layers"))
+        return lens_fn(m, kind, fit, **kw)
+
+    _lens.cache_clear = lenses.clear_cache
+
+    def _load_hess(spec, m, *, side="R", sides="both"):
+        if spec.removeprefix("fit:").partition("@")[0] == "composite" and side == "R":
+            lenses._check_hess_side(sides)
+            tgt = "mid" if spec.endswith("@mid") else "out"
+            so, si = get_hess()[tgt]
+            want = ("out", "in") if sides == "both" else (sides,)
+            mats = {"out": so, "in": si}
+            return {sd: {l: mats[sd][l] for l in range(len(mats[sd]))} for sd in want}
+        return lh(spec, m, side=side, sides=sides)
+
+    def _load_lens(spec, m, **kw):
+        if spec.removeprefix("fit:").partition("@")[0] == "composite":
+            tgt = "mid" if spec.endswith("@mid") else "out"
+            J = (get_cond(tgt, kw.get("condition_sides", "both"), kw.get("condition_power", 0.5),
+                          kw.get("condition_device"))
+                 if kw.get("condition", True) else get()[tgt])
+            return dict(enumerate(J))
+        return load(spec, m, **kw)
+
+    old_argv = sys.argv
+    lenses.raw_lens = _raw_lens
+    lenses.hess_pair = _hess_pair
+    lenses.conditioned_lens = _conditioned_lens
+    lenses.lens = _lens
+    lenses.load_hess = _load_hess
+    lenses.load_lens = _load_lens
     sys.argv = argv
-    runpy.run_path(argv[0], run_name="__main__")
+    try:
+        runpy.run_path(argv[0], run_name="__main__")
+    finally:
+        lenses.raw_lens = raw
+        lenses.hess_pair = hp
+        lenses.conditioned_lens = cond
+        lenses.lens = lens_fn
+        lenses.load_hess = lh
+        lenses.load_lens = load
+        sys.argv = old_argv
 
 
 def main() -> None:

@@ -38,7 +38,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from relp.adapters import decoder_stack
 from rslens import ica as rslens_ica
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
@@ -106,7 +106,7 @@ def main() -> None:
     docs = lens_docs(CORPUS_DIR / "act-dclm.jsonl", tok, args.docs, SEQ, 128)
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(args.device).eval().requires_grad_(False)
     stack = decoder_stack(lm)
-    cfg = arch.text_config(MODEL)
+    cfg = registry.text_config(MODEL)
     hd = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
     G, H = cfg.num_key_value_heads, cfg.num_attention_heads
     rep = H // G
@@ -168,7 +168,7 @@ def main() -> None:
               f"{n['top1_control']:.0%}), partners {n['pr']:.1f} ({n['pr_control']:.1f}), one-to-one {n['match']:.0%} "
               f"({n['match_control']:.0%}); {time.perf_counter() - t1:.0f}s", flush=True)
         del V, O
-    p = SUMMARY / f"ov_bases_{arch.stem(MODEL)}.json"
+    p = SUMMARY / f"ov_bases_{registry.stem(MODEL)}.json"
     p.write_text(json.dumps(out, indent=1))
     print(f"wrote {p}")
 

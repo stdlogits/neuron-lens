@@ -44,8 +44,8 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.estimator import metric
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import registry
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
@@ -197,8 +197,10 @@ def census(args) -> dict:
     del lm, stack
     seconds = time.perf_counter() - t0
 
-    R_FIT, S_FIT = arch.fits(MODEL)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    R_FIT, S_FIT = lenses.fits(MODEL)
+    J_in = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False)
+    _, R_in_si = lenses.attn_in_hess(MODEL, "R", R_FIT)
+    K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT)
     emb_pool = emb[kidx[pool].to(dev)].float()
     emb_pool = emb_pool / emb_pool.norm(dim=1, keepdim=True).clamp_min(1e-30)
     un_pool = unembed[kidx[pool].to(dev)].float()
@@ -230,9 +232,11 @@ def census(args) -> dict:
 
         sc = (cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)) @ emb_pool.T
         S_ids, Sz_ids = (x.topk(TOPR, dim=1).indices.cpu() for x in (sc, zside(sc, C)))
-        if l:
-            vec = metric.to_vector(c, metric.read_metric(MODEL, J_out[l - 1].to(dev), s2))
-            sc = ((vec @ J_out[l - 1].to(dev).T) * gamma[None]) @ un_pool.T
+        has_r = l > 0 or registry.is_bar(MODEL)
+        if has_r:
+            Jl = J_in[l].to(dev)
+            vec = metric.to_vector(c, metric.read_metric(MODEL, Jl, s2, R_in_si[l].to(dev)))
+            sc = ((vec @ Jl.T) * gamma[None]) @ un_pool.T
             R_ids, Rz_ids = (x.topk(TOPR, dim=1).indices.cpu() for x in (sc, zside(sc, C)))
         del sc
         fv, fp, fn = torch.cat(a.fv), torch.cat(a.fp), torch.cat(a.fn)
@@ -242,7 +246,7 @@ def census(args) -> dict:
         nan = torch.full((2 * C,), float("nan"))
         shape = (nk, dk, P)
         lift = {"S": lifts(S_ids, ftok, shape), "S_z": lifts(Sz_ids, ftok, shape), "M": lifts(M_ids, ftok, shape),
-                "R": lifts(R_ids, fnext, shape) if l else nan, "R_z": lifts(Rz_ids, fnext, shape) if l else nan}
+                "R": lifts(R_ids, fnext, shape) if has_r else nan, "R_z": lifts(Rz_ids, fnext, shape) if has_r else nan}
         rate = {k: v / a.n for k, v in a.rate.items()}
         live = {"k": rate["write"] >= ALIVE, "q": rate["query"] >= ALIVE}  # rows alive by their own activation
         side_rows = {"k": torch.arange(C, 2 * C)[live["k"]], "q": torch.arange(C)[live["q"]]}
@@ -300,7 +304,7 @@ def thirds(res: dict) -> list[dict]:
     layers = sorted(res)
     out = []
     for name, i in (("early", 0), ("middle", 1), ("late", 2)):
-        ls = [l for l in layers[i * len(layers) // 3:(i + 1) * len(layers) // 3] if l]
+        ls = [l for l in layers[i * len(layers) // 3:(i + 1) * len(layers) // 3] if l or registry.is_bar(MODEL)]
         row = {"third": name, "layers": ls}
         for s in "kq":
             hit = {n: torch.cat([res[l]["_lift"][n][res[l]["_live"][s]] >= LIFT for l in ls]).float() for n in ("S", "R", "M")}
@@ -342,7 +346,7 @@ def main() -> None:
                      + " | ".join(f"{f2(t['k'][n])} / {f2(t['q'][n])}" for n in ("S", "R", "S or R", "both", "M")) + " |")
     text = "\n".join(lines) + "\n"
     print(text)
-    stem = arch.stem(MODEL)
+    stem = registry.stem(MODEL)
     layers = {l: {k: v for k, v in r.items() if not k.startswith("_")} for l, r in res["layers"].items()}
     (SUMMARY / f"qk_census_{stem}.json").write_text(json.dumps({"model": MODEL, "docs": res["docs"], "layers": layers,
                                                                     "thirds": third}))

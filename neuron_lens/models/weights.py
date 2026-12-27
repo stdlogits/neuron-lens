@@ -32,7 +32,7 @@ def present(repo: str, names: list[str], revision: str | None = None) -> list[st
     """The subset of ``names`` present in ``repo``'s safetensors checkpoint."""
     from sprout import hf as sprout_hf
 
-    from neuron_lens.models import daughter
+    from neuron_lens.models.custom import daughter
     if daughter.is_daughter_repo(repo, revision):
         have = set(daughter.state_dict(repo, revision))
         return [n for n in names if n in have]
@@ -52,7 +52,7 @@ def tensors(repo: str, names: list[str], revision: str | None = None) -> dict[st
     one ``model.safetensors`` of an unsharded checkpoint, as Gemma 4 12B's)."""
     from sprout import hf as sprout_hf
 
-    from neuron_lens.models import daughter
+    from neuron_lens.models.custom import daughter
     if daughter.is_daughter_repo(repo, revision):
         sd = daughter.state_dict(repo, revision)
         return {name: sd[name] for name in names}

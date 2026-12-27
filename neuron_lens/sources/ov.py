@@ -15,7 +15,7 @@ from relp.layers.deltanet import _conv_t
 from relp.rules import attention, delta_parts, gate_proj, norm_weight
 
 from neuron_lens.data import corpus, graph
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     MODEL,
@@ -29,7 +29,7 @@ from neuron_lens.data.catalog import (
     tokenizer,
 )
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
-from neuron_lens.sources.heads import HeadSources
+from neuron_lens.sources.heads import HeadSources, keep_top
 from neuron_lens.sources.stream import (
     RANK,
     RANK_WITH,
@@ -37,20 +37,10 @@ from neuron_lens.sources.stream import (
     _input_norm,
     _normed,
     attention_map,
+    make_cap,
     mean_top,
     mixer_parts,
-    split,
 )
-
-
-def keep_top(ids: torch.Tensor, vals: torch.Tensor, new_ids: torch.Tensor, new_vals: torch.Tensor, k: int) -> tuple:
-    """A running top ``k`` by ``|value|``: ``(ids, vals)`` ``[N, k]`` merged with ``new_vals`` ``[N, n]``, whose ids are ``new_ids``
-    (``[n]``, or ``[N, n]``)."""
-    top = new_vals.abs().topk(min(k, new_vals.shape[1]), dim=1).indices
-    ni = new_ids[top] if new_ids.dim() == 1 else new_ids.gather(1, top)
-    ai, av = torch.cat([ids, ni], 1), torch.cat([vals, new_vals.gather(1, top)], 1)
-    best = av.abs().topk(k, dim=1).indices
-    return ai.gather(1, best), av.gather(1, best)
 
 
 def acts_at(cap: dict, l: int, B: int, T: int) -> torch.Tensor:
@@ -126,7 +116,7 @@ class OVSources(HeadSources):
         (``kq_neurons.attend_bgdn`` if bilinear, else ``qk_neurons.unrolled``), a softmax layer's attention and its
         K and Q neurons where the model has them (``attend``), else nothing."""
         lay = self.flow.layers[m]
-        g = arch.layout(MODEL)[m]
+        g = geometry.layout(MODEL)[m]
         if g.deltanet:
             la = anatomy.module(lay, anatomy.parts(lay).mixer)
             xn = _normed(_input_norm(lay), cap["y", m][bs])[0]
@@ -155,7 +145,7 @@ class OVSources(HeadSources):
 
     def doc_reads(self, m: int, prep, bi: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
         """``neuron_reads`` at one document's firings (``bi`` in the batch ``prepare`` saw)."""
-        delta = arch.layout(MODEL)[m].deltanet
+        delta = geometry.layout(MODEL)[m].deltanet
         state = None
         if isinstance(prep, kq_neurons.State):
             T = y.shape[0]
@@ -239,7 +229,7 @@ class OVSources(HeadSources):
         pre-activation's size for the gate (its parts signed by it). A gated attention fires with its gate near ``σ(0)``
         often enough (some percent of top firings) that shares of the gate itself would be ratios of near-zero
         numbers."""
-        flow, lay, g = self.flow, self.flow.layers[M], arch.layout(MODEL)[M]
+        flow, lay, g = self.flow, self.flow.layers[M], geometry.layout(MODEL)[M]
         n, F_, T = j % self.W, len(j), y.shape[0]
         ln = _input_norm(lay)
         gamma = 1.0 if ln is None else norm_weight(ln).float()
@@ -336,7 +326,7 @@ class OVSources(HeadSources):
     def split_rows(self, cap: dict, Ms: torch.Tensor, r: torch.Tensor, db: torch.Tensor,
                    fw: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
                    dense: tuple[torch.Tensor, torch.Tensor] | None = None,
-                   sparse: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> dict:
+                   sparse: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None) -> dict:
         """A batch's read rows ``r`` ``[F, d]`` of the residual entering their layers ``Ms`` (sorted), weighted over their
         document's (``db``, in the batch) positions either densely (``dense = (idx, w [Fd, T])``, e.g. OV values) or
         sparsely (``sparse = (idx, pos [Fs, K], wt [Fs, K])``, e.g. 1-hot OV gates / K&Q neurons, or 4-tap QK neurons):
@@ -416,8 +406,9 @@ class OVSources(HeadSources):
                 out["emb"][d_idx] = (r_d * mix_d(cap["emb"], 0, Fd)).sum(-1) * sc[Ms_d]
             out["const"][d_idx] = (r_d * flow.bias_in[Ms_d]).sum(-1) * w_d.sum(-1)
 
-        if sparse is not None:
-            s_idx, pos_s, wt_s = sparse
+        sparse_list = [] if sparse is None else ([sparse] if isinstance(sparse, tuple) else list(sparse))
+        sparse_infos = []
+        for s_idx, pos_s, wt_s in sparse_list:
             Ms_s, r_s, db_s = Ms[s_idx], r[s_idx], db[s_idx]
             Fs, Ks = pos_s.shape
             if Ks == 1:
@@ -426,29 +417,33 @@ class OVSources(HeadSources):
                 out["emb"][s_idx] = (r_s * cap["emb"][db_s, p0]).sum(-1) * emb_w
                 out["const"][s_idx] = (r_s * flow.bias_in[Ms_s]).sum(-1) * w0
             else:
+                p0 = w0 = None
                 wt_emb = (wt_s * bar_rw_sparse(Ms_s, db_s, pos_s, 0, 0)) if is_bar else wt_s
                 emb_s = torch.zeros(Fs, device=dev)
                 for tap in range(Ks):
                     emb_s += (r_s * cap["emb"][db_s, pos_s[:, tap]]).sum(-1) * wt_emb[:, tap]
                 out["emb"][s_idx] = emb_s if is_bar else emb_s * sc[Ms_s]
                 out["const"][s_idx] = (r_s * flow.bias_in[Ms_s]).sum(-1) * wt_s.sum(-1)
+            sparse_infos.append((s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0))
 
-        starts, geo = [0, *flow.head_end[:-1]], arch.layout(MODEL)
+        starts, geo = [0, *flow.head_end[:-1]], geometry.layout(MODEL)
         f_arange = torch.arange(f, device=dev)
         max_M = int(Ms.max())
         l_grid = torch.arange(max_M, device=dev)
         od_all = torch.searchsorted(Ms_d, l_grid, right=True).tolist() if dense is not None else None
-        os_all = torch.searchsorted(Ms_s, l_grid, right=True).tolist() if sparse is not None else None
+        os_all_list = [torch.searchsorted(info[3], l_grid, right=True).tolist() for info in sparse_infos]
         w0_all = torch.searchsorted(Mw, l_grid, right=True).tolist()
         for l in range(max_M):
             a0, a1 = starts[l], flow.head_end[l]
             slot_l = flow.bar_slot(l) if is_bar else -1
             w_d_l = None
-            w_s_l = None
             if is_bar and dense is not None and od_all[l] < Fd:
                 w_d_l = w_d[od_all[l]:] * bar_rw_dense(Ms_d, db_d, slot_l, od_all[l])
-            if is_bar and sparse is not None and os_all[l] < Fs:
-                w_s_l = wt_s[os_all[l]:] * bar_rw_sparse(Ms_s, db_s, pos_s, slot_l, os_all[l])
+            w_s_l_list = [
+                (info[2][os_all[l]:] * bar_rw_sparse(info[3], info[5], info[1], slot_l, os_all[l]))
+                if (is_bar and os_all[l] < info[6]) else None
+                for info, os_all in zip(sparse_infos, os_all_list)
+            ]
             z = cap["z", l] * (cap["attn", l][..., None] if ("attn", l) in cap else 1)
             if dense is not None:
                 od = od_all[l]
@@ -465,7 +460,7 @@ class OVSources(HeadSources):
                     if l in flow.ov_mu_post1:
                         kd_s = kd if is_bar else kd[:, 0]
                         out["const"][di] += (r_d[od:] @ flow.ov_mu_post1[l]) * mix_d(cap["attn", l][..., None], od, Fd, w_use, w_off)[:, 0] * kd_s
-            if sparse is not None:
+            for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
                 os_ = os_all[l]
                 if os_ < Fs:
                     ks = flow.attn_gains[l] if is_bar else (sc[Ms_s[os_:]] / sc[l])[:, None]
@@ -535,56 +530,63 @@ class OVSources(HeadSources):
                         ir_w = irp[col_w]
                         pid_w = l * P * f + col_w
                     wid[w0_idx:], wl[w0_idx:] = keep_top(wid[w0_idx:], wl[w0_idx:], pid_w, torch.where(fires_w, ir_w, 0.0), RANK_WITH)
+                need_sparse = any(os_all[l] < info[6] for info, os_all in zip(sparse_infos, os_all_list))
+                need_dense = dense is not None and od < Fd
+                w_down = experts.down_fp32(flow.layers[l], r.device) if (need_sparse or need_dense) else None
                 # Sparse-row MLP decomposition using active experts only (never materializes [B, T, E·I])
-                if sparse is not None and os_ < Fs:
+                if need_sparse:
                     ms_l = cap.get(("mlp", l))
-                    s_step = max(1, min(256, ROWS // (P * f))) if Ks > 1 else step
-                    for s in range(os_, Fs, s_step):
-                        e = min(s + s_step, Fs)
-                        N = e - s
-                        si = s_idx[s:e]
-                        ks = (sc[Ms_s[s:e]] / sc[l])[:, None]
-                        if Ks == 1:
-                            flat_p = db_s[s:e] * T + p0[s:e]
-                            exp = exp_u[flat_p]
-                            r_sc = r_s[s:e] * (ks * w0[s:e][:, None] * (ms_l[db_s[s:e], p0[s:e]][:, None] if ms_l is not None else 1.0))
-                            dots, sh_dots = experts.active_write_reads(self.stack.layers[l], r_sc, exp)
-                            act_p = act_u[flat_p]
-                            col = (exp[:, :, None] * I + i_range).view(N, k_ex * I)
-                            contrib = (dots * act_p).view(N, k_ex * I)
-                            act_f = act_p.view(N, k_ex * I)
-                            if sh_u is not None:
-                                sh_a = sh_u[flat_p]
-                                col = torch.cat([col, torch.arange(E * I, f, device=dev).expand(N, -1)], 1)
-                                contrib = torch.cat([contrib, sh_dots * sh_a], 1)
-                                act_f = torch.cat([act_f, sh_a], 1)
-                            out["mlp"][si] += contrib.sum(1)
-                            pid = l * P * f + col + (f * (act_f < 0).long() if P == 2 else 0)
-                            nid[si], nval[si] = keep_top(nid[si], nval[si], pid, contrib, RANK)
-                        else:
-                            parts = torch.zeros(N, P * f, device=dev)
-                            for tap in range(Ks):
-                                pt = pos_s[s:e, tap]
-                                wt_t = wt_s[s:e, tap]
-                                flat_p = db_s[s:e] * T + pt
+                    for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all in zip(sparse_infos, os_all_list):
+                        os_ = os_all[l]
+                        if os_ >= Fs:
+                            continue
+                        s_step = max(1, min(256, ROWS // (P * f))) if Ks > 1 else step
+                        for s in range(os_, Fs, s_step):
+                            e = min(s + s_step, Fs)
+                            N = e - s
+                            si = s_idx[s:e]
+                            ks = (sc[Ms_s[s:e]] / sc[l])[:, None]
+                            if Ks == 1:
+                                flat_p = db_s[s:e] * T + p0[s:e]
                                 exp = exp_u[flat_p]
-                                r_sc = r_s[s:e] * (ks * wt_t[:, None] * (ms_l[db_s[s:e], pt][:, None] if ms_l is not None else 1.0))
-                                dots, sh_dots = experts.active_write_reads(self.stack.layers[l], r_sc, exp)
+                                r_sc = r_s[s:e] * (ks * w0[s:e][:, None] * (ms_l[db_s[s:e], p0[s:e]][:, None] if ms_l is not None else 1.0))
+                                dots, sh_dots = experts.active_write_reads(flow.layers[l], r_sc, exp, w_down=w_down)
                                 act_p = act_u[flat_p]
                                 col = (exp[:, :, None] * I + i_range).view(N, k_ex * I)
-                                c_tap = (dots * act_p).view(N, k_ex * I)
-                                a_tap = act_p.view(N, k_ex * I)
+                                contrib = (dots * act_p).view(N, k_ex * I)
+                                act_f = act_p.view(N, k_ex * I)
                                 if sh_u is not None:
                                     sh_a = sh_u[flat_p]
                                     col = torch.cat([col, torch.arange(E * I, f, device=dev).expand(N, -1)], 1)
-                                    c_tap = torch.cat([c_tap, sh_dots * sh_a], 1)
-                                    a_tap = torch.cat([a_tap, sh_a], 1)
-                                idx_p = col + (f * (a_tap < 0).long() if P == 2 else 0)
-                                parts.scatter_add_(1, idx_p, c_tap)
-                            out["mlp"][si] += parts.sum(1)
-                            ids = l * P * f + torch.arange(P * f, device=dev)
-                            nid[si], nval[si] = keep_top(nid[si], nval[si], ids, parts, RANK)
-                if dense is not None and od < Fd:
+                                    contrib = torch.cat([contrib, sh_dots * sh_a], 1)
+                                    act_f = torch.cat([act_f, sh_a], 1)
+                                out["mlp"][si] += contrib.sum(1)
+                                pid = l * P * f + col + (f * (act_f < 0).long() if P == 2 else 0)
+                                nid[si], nval[si] = keep_top(nid[si], nval[si], pid, contrib, RANK)
+                            else:
+                                parts = torch.zeros(N, P * f, device=dev)
+                                for tap in range(Ks):
+                                    pt = pos_s[s:e, tap]
+                                    wt_t = wt_s[s:e, tap]
+                                    flat_p = db_s[s:e] * T + pt
+                                    exp = exp_u[flat_p]
+                                    r_sc = r_s[s:e] * (ks * wt_t[:, None] * (ms_l[db_s[s:e], pt][:, None] if ms_l is not None else 1.0))
+                                    dots, sh_dots = experts.active_write_reads(flow.layers[l], r_sc, exp, w_down=w_down)
+                                    act_p = act_u[flat_p]
+                                    col = (exp[:, :, None] * I + i_range).view(N, k_ex * I)
+                                    c_tap = (dots * act_p).view(N, k_ex * I)
+                                    a_tap = act_p.view(N, k_ex * I)
+                                    if sh_u is not None:
+                                        sh_a = sh_u[flat_p]
+                                        col = torch.cat([col, torch.arange(E * I, f, device=dev).expand(N, -1)], 1)
+                                        c_tap = torch.cat([c_tap, sh_dots * sh_a], 1)
+                                        a_tap = torch.cat([a_tap, sh_a], 1)
+                                    idx_p = col + (f * (a_tap < 0).long() if P == 2 else 0)
+                                    parts.scatter_add_(1, idx_p, c_tap)
+                                out["mlp"][si] += parts.sum(1)
+                                ids = l * P * f + torch.arange(P * f, device=dev)
+                                nid[si], nval[si] = keep_top(nid[si], nval[si], ids, parts, RANK)
+                if need_dense:
                     # One document at a time: materializes [T, f] (~134 MB on 35B-A3B) instead of [B, T, f] × 3 (~6.5 GB).
                     ids = l * P * f + torch.arange(P * f, device=dev)
                     ms_l = cap.get(("mlp", l))
@@ -604,13 +606,14 @@ class OVSources(HeadSources):
                         for c0 in range(0, len(loc), step):
                             sub = loc[c0:c0 + step]
                             di = d_idx[sub]
-                            rn = flow.layer_reads(r_d[sub], l) * (sc[Ms_d[sub]] / sc[l])[:, None]
+                            rn = experts.layer_write_reads(flow.layers[l], r_d[sub], w_down=w_down) * (sc[Ms_d[sub]] / sc[l])[:, None]
                             wb = w_d[sub]
                             pp, pn = rn * (wb @ Ap_b), rn * (wb @ An_b)
                             parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
                             out["mlp"][di] += parts.sum(1)
                             nid[di], nval[di] = keep_top(nid[di], nval[di], ids, parts, RANK)
                         del Ap_b, An_b
+                del w_down
                 continue
 
             # Dense model MLP at layer l (hoist write matrix once per layer for cast=True stacks)
@@ -632,7 +635,10 @@ class OVSources(HeadSources):
                 wid[s:e], wl[s:e] = keep_top(wid[s:e], wl[s:e], pid, lift, RANK_WITH)
 
             ms_l = cap.get(("mlp", l))
-            if sparse is not None and os_ < Fs:
+            for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
+                os_ = os_all[l]
+                if os_ >= Fs:
+                    continue
                 ids = l * P * f + torch.arange(P * f, device=dev)
                 for s in range(os_, Fs, step):
                     e = min(s + step, Fs)
@@ -681,7 +687,7 @@ class OVSources(HeadSources):
                     out["mlp"][di] += parts.sum(1)
                     nid[di], nval[di] = keep_top(nid[di], nval[di], ids, parts, RANK)
                 del Ap, An
-            del w_l
+            del a, w_l
         return out | {"ntop": (nid, nval), "atop": (aid, aval), "with": (wid, wl)}
 
     @torch.inference_mode()
@@ -690,14 +696,19 @@ class OVSources(HeadSources):
         """The documents holding a firing, ``batch_docs`` at a time (padded to a multiple of 64, which no earlier
         position sees). With ``acc`` (a ``HeadAccumulator``), accumulates ``before``/``attn``/``pred`` (and ``src`` from
         ``look``) in the same forward pass, eliminating a second full pass over the corpus."""
-        cap, per, dev = {}, self.per_layer, self.dev
-        hooks = self.input_hooks(cap, lambda h: h, only_layers=self.layers)
-        if acc is not None:
-            hooks += acc.hooks(self.stack)
+        per, dev = self.per_layer, self.dev
         self.docs = docs
         keep = self.doc < len(docs)
         doc, pos, row, rank = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long(), self.rank[keep]
         uniq = doc.unique_consecutive()
+        if not len(uniq):
+            return
+        max_t = max((len(docs[d]) for d in uniq.tolist()), default=256)
+        upto = max(self.layers) if self.layers else 0
+        cap = make_cap(self.flow, dev, batch_docs, max_t, len(self.layers), upto)
+        hooks = self.input_hooks(cap, lambda h: h, only_layers=self.layers)
+        if acc is not None:
+            hooks += acc.hooks(self.stack)
         t0 = time.perf_counter()
         for i in range(0, len(uniq), batch_docs):
             ds = uniq[i:i + batch_docs]
@@ -729,6 +740,7 @@ class OVSources(HeadSources):
             n_rows = 0
             for m in fM.unique_consecutive().tolist():
                 at_m = (fM == m).nonzero().squeeze(1)
+                seen_from = len(seen)
                 with fp32_layer(self.stack, m, mixer_parts(self.flow.layers[m])):  # each layer's mixer upcast once a batch
                     bs = fb[at_m].unique().tolist()
                     self._bs_lens = torch.tensor([lens[b] for b in bs], device=dev)
@@ -758,16 +770,19 @@ class OVSources(HeadSources):
                             R.append(rr), own.append(oo), wts.append(wt)
                             fi.append(idx), Ms.append(torch.full_like(idx, m)), ch.append(torch.full_like(idx, c))
                             db.append(fb[idx])
+                if acc is not None and "src" in acc.sites and len(seen) > seen_from:
+                    idx_m, at_pos, _ = (torch.cat(x) for x in zip(*seen[seen_from:]))
+                    ok_m = at_pos >= 0
+                    if ok_m.any():
+                        idx_m, at_pos = idx_m[ok_m], at_pos[ok_m]
+                        j_m = fr[idx_m] % per
+                        r_m = j_m if acc_row is None else acc_row(m, j_m)
+                        acc.add_src(m, cap["y", m], fb[idx_m], at_pos, r_m.long())
+                cap.pop(("y", m), None)
             self.flush()
             idx, at, sh = (torch.cat(x) for x in zip(*seen))
             ok = at >= 0
             idx, at, sh = idx[ok], at[ok], sh[ok]
-            if acc is not None and "src" in acc.sites and len(idx):
-                for m in fM[idx].unique().tolist():
-                    at_m = fM[idx] == m
-                    j_m = fr[idx[at_m]] % per
-                    r_m = j_m if acc_row is None else acc_row(m, j_m)
-                    acc.add_src(m, cap["y", m], fb[idx[at_m]], at[at_m], r_m.long())
             if acc is not None:
                 acc.flush()
             self.src_pos[fr[idx].cpu(), fk[idx].cpu()] = at.int().cpu()
@@ -794,7 +809,7 @@ class OVSources(HeadSources):
                 dd["emb"].index_add_(0, rs, emb_c[sel])
                 dd["mlp"].index_add_(0, rs, mlp_c[sel])
                 dd["const"].index_add_(0, rs, const_c[sel])
-                dd["heads"].index_add_(0, rs, heads_c[sel])
+                self.add_heads(name, rs, heads_c[sel])
                 self.err[name].scatter_reduce_(0, Mc[sel], err_c[sel], "amax")
                 for m in Mc[sel].unique().tolist():
                     at_m = sel & (Mc == m)
@@ -876,14 +891,17 @@ class OVSources(HeadSources):
         ov_through``): the documents holding a firing that is split into sources, ``batch_docs`` at a time, each such
         firing at a DeltaNet layer split exactly over the QK neurons it read through, at a softmax layer with K and Q
         neurons over them to first order (``read_into``, over a layer's firings at once), without the sources."""
-        cap, per, dev = {}, self.per_layer, self.dev
+        per, dev = self.per_layer, self.dev
         self.docs = docs
-        through = torch.tensor([(g.deltanet and self.QW > 0) or l in self.kq_layers for l, g in enumerate(arch.layout(MODEL))])
+        through = torch.tensor([(g.deltanet and self.QW > 0) or l in self.kq_layers for l, g in enumerate(geometry.layout(MODEL))])
         keep = (self.doc < len(docs)) & (self.rank < N_CONTEXTS) & through[self.row // per]
         doc, pos, row = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long()
         needed = sorted((row // per).unique().tolist())
         if not needed:
             return
+        uniq = doc.unique_consecutive()
+        max_t = max((len(docs[d]) for d in uniq.tolist()), default=256)
+        cap = make_cap(self.flow, dev, batch_docs, max_t, len(needed), 0)
         hooks = self.input_hooks(cap, lambda h: h, stream=False, only_layers=needed)
 
         class _Stop(Exception):
@@ -894,7 +912,6 @@ class OVSources(HeadSources):
         max_l = max(needed)
         if max_l < self.L - 1:
             hooks.append(self.flow.layers[max_l].register_forward_hook(_halt))
-        uniq = doc.unique_consecutive()
         t0 = time.perf_counter()
         for i in range(0, len(uniq), batch_docs):
             ds = uniq[i:i + batch_docs]
@@ -916,6 +933,7 @@ class OVSources(HeadSources):
                     bs = fb[at_m].unique()
                     prep = self.prepare(m, bs.tolist(), cap)
                 self.read_into(m, prep, torch.searchsorted(bs, fb[at_m]), ft[at_m], fr[at_m])
+                cap.pop(("y", m), None)
             self.flush()
             self.count.index_add_(0, fr.cpu(), torch.ones(len(fr)))
             if i // batch_docs % 200 == 0 or i + batch_docs >= len(uniq):

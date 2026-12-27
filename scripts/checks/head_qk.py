@@ -49,7 +49,8 @@ import time
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import geometry, plans, projections, registry
 from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, head_table, kept, vocab
 from neuron_lens.units.heads import norm_derivative, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
@@ -57,7 +58,7 @@ from neuron_lens.data.stats import centered_ranks
 from rslens.transport import SKIP_FIRST
 from neuron_lens.models.weights import tensors
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"
 CACHE = DATA / "heads" / f"{STEM}-qk-context.pt"
 EVERY = 16
@@ -71,7 +72,7 @@ EXAMPLES = ((1, 28, " Paris"), (20, 17, " she"), (20, 17, " he"))  # (layer, hea
 def collect(seqs: list[torch.Tensor], dev) -> dict:
     """The attention key tokens receive over ``seqs``, summed per target (``recv_<target>``
     ``[L, H, vocabulary]``), with the query-key pairs and key occurrences behind each."""
-    lm, stack = arch.load_model(MODEL, dev)
+    lm, stack = registry.load_model(MODEL, dev)
     cfg = lm.config
     L, H, V = cfg.num_hidden_layers, cfg.num_attention_heads, cfg.vocab_size
     st = {f"recv_{t}": torch.zeros(L, H, V, device=dev) for t in TARGETS}
@@ -122,7 +123,7 @@ def collect(seqs: list[torch.Tensor], dev) -> dict:
 
 
 def main() -> None:
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         raise SystemExit(f"head_qk.py reads Qwen3-8B's heads only, not {MODEL}")
     dev = "mps" if torch.backends.mps.is_available() else "cuda"
     saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
@@ -135,36 +136,41 @@ def main() -> None:
         CACHE.parent.mkdir(parents=True, exist_ok=True)
         torch.save(cached, CACHE)
 
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     L, H = len(geo), geo[0].q_heads
     keep = kept()
     V = len(keep)
     v_str = [vocab()[i] for i in keep.tolist()]
-    nm = arch.names(MODEL)
-    head = tensors(MODEL, sorted(set(nm.values())))
+    nm = projections.names(MODEL)
+    head = tensors(MODEL, sorted({nm["embed"], nm["unembed"]}))
     E = head[nm["embed"]][keep].float()
     E = (E - E.mean(0)).to(dev)
-    Wu = (head[nm["unembed"]][keep].float() * head[nm["norm"]].float()).to(dev)  # W_U diag(γ_f)
+    Wu = (head[nm["unembed"]][keep].float() * projections.final_scale(MODEL)).to(dev)  # W_U diag(γ_f)
     del head
-    R_FIT, S_FIT = arch.fits(MODEL)
-    K_out, J_out = arch.lens(MODEL, "S_out", S_FIT), arch.lens(MODEL, "R_out", R_FIT)
+    R_FIT, S_FIT = lenses.fits(MODEL)
+    K_in = lenses.attn_in_lens(MODEL, "S", S_FIT, conditioned=True)
+    J_in = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False)
+    _, HR_in_i = lenses.attn_in_hess(MODEL, "R", R_FIT)
     variants = ("S", "raw", "R")
     att = {v: torch.full((L, H, V), torch.nan, dtype=torch.float16) for v in variants}  # attends-to z
     queries = {}
     for layer in range(L):
         lay = geo[layer]
         kvh, hd = lay.kv_heads, lay.head_dim
-        qk = arch.qk(MODEL, lay, dev)  # Wq, Wk times γ₁
+        qk = projections.qk(MODEL, lay, dev)  # Wq, Wk times γ₁
         Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer].float().to(dev), tot["q_m"][layer, :, :hd, :hd].float().to(dev),
                              float(tot["n_q"]))
         Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
                              tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]))
         off = tot["offset"][layer].float().to(dev)
-        Rbar = rope_mean(off / off.sum(-1, keepdim=True), arch.layer_inv_freq(extra["inv_freq"], MODEL, layer).to(dev))
+        Rbar = rope_mean(off / off.sum(-1, keepdim=True), geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer).to(dev))
         qbar = (tot["q"][layer, :, :hd] / tot["n_q"]).float().to(dev)
-        inputs = {"S": E @ K_out[layer - 1].to(dev).T if layer else E, "raw": E}
-        if layer:
-            inputs["R"] = Wu @ J_out[layer - 1].to(dev)
+        inputs = {"S": E @ K_in[layer].to(dev).T if layer else E, "raw": E}
+        if layer or registry.is_bar(MODEL):
+            s2_in = metric.s2(MODEL, "in", layer, dev)
+            Jl = J_in[layer].to(dev)
+            G_in = metric.read_metric(MODEL, Jl, s2_in, HR_in_i[layer].to(dev))
+            inputs["R"] = metric.to_vector(Wu @ Jl, G_in)
         for v, X in inputs.items():
             Xu = X / X.norm(dim=1, keepdim=True)  # directions: a footprint's size would rank keys across tokens
             Kv = torch.einsum("gij,vgj->vgi", Ak, (Xu @ qk["Wk"].T).view(V, kvh, hd)).repeat_interleave(H // kvh, dim=1)
@@ -177,7 +183,7 @@ def main() -> None:
                     i = v_str.index(t)
                     q = Aq[h] @ (Xu[i] @ qk["Wq"].T).view(H, hd)[h]
                     row = Kr[:, h] @ q
-                    queries[f"{arch.head_id(MODEL, l, h)} {t!r}"] = [[v_str[j] for j in x.topk(TOP).indices.tolist()] for x in (row, -row)]
+                    queries[f"{geometry.head_id(MODEL, l, h)} {t!r}"] = [[v_str[j] for j in x.topk(TOP).indices.tolist()] for x in (row, -row)]
             del Kr, X, Xu
         print(f"{time.strftime('%H:%M:%S')} L{layer}", flush=True)
     diff = (att["S"].float() - torch.load(TOKEN_Z, weights_only=False, mmap=True)["qk_S"].float()).abs().max().item()
@@ -195,7 +201,7 @@ def main() -> None:
         n_seen[name] = int(seen.sum())
         for v in variants:
             own, ctl = torch.full((L, H), torch.nan), torch.full((L, H), torch.nan)
-            for l in range(1 if v == "R" else 0, L):
+            for l in range(1 if (v == "R" and not registry.is_bar(MODEL)) else 0, L):
                 c = nrm(centered_ranks(att[v][l][:, seen].to(dev).float())) @ nrm(centered_ranks(r[l].to(dev))).T  # [H, H']
                 own[l], ctl[l] = c.diagonal().cpu(), c[other[l].to(dev), hh].cpu()
             rho[v, name] = (own, ctl)
@@ -209,7 +215,7 @@ def main() -> None:
              f"next, far ({n_seen['next, far']:,}: the same attention by the token after the key)"), "",
              ("Spearman over tokens between the read and the attention received, mean over heads (own / control head), and "
              "the share of heads past +0.2 (own / control):")]
-    bands = arch.bands(MODEL) + [(0, L - 1)]
+    bands = plans.bands(MODEL) + [(0, L - 1)]
     table = {"context": {}, "layers": {}, "queries": queries, "tokens": n_seen, "qk_S_max_diff": diff}
     for name in targets:
         for v in variants:
@@ -227,10 +233,10 @@ def main() -> None:
     lines += ["", "S vs key (all), by layer: " + " ".join(f"L{l} {x:+.2f}" for l, x in enumerate(table["layers"]))]
     reads = pq.read_table(head_table("reads"), columns=["qk_S_str"]).column("qk_S_str").to_pylist()
     lines += ["", "heads best read by S vs key (all), by band, with heads/reads' qk_S:"]
-    for lo, hi in arch.bands(MODEL):
+    for lo, hi in plans.bands(MODEL):
         s = own[lo:hi + 1].nan_to_num(-9).flatten()
         for i in s.topk(3).indices.tolist():
-            lines.append(f"  {arch.head_id(MODEL, lo + i // H, i % H)} {s[i]:+.2f}: {reads[(lo + i // H) * H + i % H]}")
+            lines.append(f"  {geometry.head_id(MODEL, lo + i // H, i % H)} {s[i]:+.2f}: {reads[(lo + i // H) * H + i % H]}")
     lines += ["", "query reads (S input): the keys a query token favours ; disfavours"]
     lines += [f"  {k} → {' | '.join(f)} ; {' | '.join(d)}" for k, (f, d) in queries.items()]
     text = "\n".join(lines)

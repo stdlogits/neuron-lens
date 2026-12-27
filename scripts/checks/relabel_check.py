@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from neuron_lens.models import arch
+from neuron_lens.models import plans
 from neuron_lens.data.catalog import HELD_OUT, MODEL, N_CONTEXTS, context, documents, neuron_table, tokenizer
 from neuron_lens.paths import SUMMARY
 
@@ -160,7 +160,7 @@ def summarize(per: dict) -> dict:
     if both:
         summary["new_minus_old"] = stat([v["new"] - v["old"] for v in both])
         summary["fires_conf"] = {arm: sum(v["conf"][arm] for v in both) / len(both) for arm in ("new", "old")}
-    summary["new_by_band"] = {role: stat(xs) for role, (lo, hi) in arch.depth_bands(MODEL).items()
+    summary["new_by_band"] = {role: stat(xs) for role, (lo, hi) in plans.depth_bands(MODEL).items()
                               if (xs := [v["new"] for v in per.values() if "new" in v and lo <= v["layer"] <= hi])}
     return summary
 

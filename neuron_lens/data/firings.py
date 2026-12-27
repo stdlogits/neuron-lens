@@ -10,7 +10,7 @@ where ``top_val > 0``), per layer and pole, a running sum of
 
 ``before`` and ``mlp`` share the firing's scale, ``1 / rms(before)``, and so stay additive: the residual
 after the layer is ``before · s + mlp`` (``s`` Gemma 4's ``layer_scalar``, 1 for Qwen3), plus the layer's attention in
-a parallel block (GPT-NeoX's). Where the norms are LayerNorms (``arch.centred``) all three are centred, as every reader
+a parallel block (GPT-NeoX's). Where the norms are LayerNorms (``geometry.centred``) all three are centred, as every reader
 sees them, and the scale is ``1 / std``.
 
 Also per firing, what the pole does to the part of the residual it reads. Under RelP's rules (the norm's scale ``k = 1 / rms``
@@ -26,7 +26,7 @@ weight ``ρ`` at the firing (its shared expert's gate, for a shared neuron), hel
 import torch
 
 from neuron_lens import device as _dev
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, projections
 from relp.adapters import final_norm, probe_norm_offset
 from relp.rules import act_factor, is_centred, mlp_act
 
@@ -59,7 +59,7 @@ def weights(lay, dev=None) -> dict:
     references to the layer's parameters without fp32 copies; ``norm`` and centring means ``gm``, ``um``), the activation,
     and per neuron the inner products of those rows and its write ``w``, in fp32 on ``dev``. Ungated (GPT-NeoX): ``gate``
     is the input row, ``up`` is None, and ``b`` the pre-activation's constant ``W_in β + b_in``."""
-    norm_m = arch.mid_norm(lay)  # None: the MLP reads the residual itself (OLMo 2 and 3)
+    norm_m = projections.mid_norm(lay)  # None: the MLP reads the residual itself (OLMo 2 and 3)
     p, mlp = anatomy.parts(lay), lay.mlp
     if p.sparse:
         return _sparse_weights(lay, p, dev)
@@ -68,7 +68,7 @@ def weights(lay, dev=None) -> dict:
     dev = gate_p.device if dev is None else torch.device(dev)
     gate = gate_p.to(dev, torch.float32, non_blocking=True)
     norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]).to(dev), is_centred(norm_m)
-    w = arch.mlp_write(lay).to(dev).T
+    w = projections.mlp_write(lay).to(dev).T
     dot = lambda a, b: (a * b).sum(1)
     rg = gate * norm
     gm = rg.mean(1) if centred else torch.zeros(len(rg), device=dev)
@@ -102,8 +102,8 @@ def _sparse_weights(lay, p, dev=None) -> dict:
     norm = norm.to(dev)
     dot = lambda a, b: (a * b).sum(1)
     acc = {k: [] for k in ("gw", "gg", "ww", "uw", "uu", "gu")}
-    for (_, g), (_, u), (_, w) in zip(rows["gate"].blocks(), rows["up"].blocks(), rows["write"].blocks()):
-        rg, ru, w = g.to(dev) * norm, u.to(dev) * norm, w.to(dev)
+    for (_, g), (_, u), (_, w) in zip(rows["gate"].blocks(device=dev), rows["up"].blocks(device=dev), rows["write"].blocks(device=dev)):
+        rg, ru = g * norm, u * norm
         for k, (a, b) in {"gw": (rg, w), "gg": (rg, rg), "ww": (w, w), "uw": (ru, w), "uu": (ru, ru), "gu": (rg, ru)}.items():
             acc[k].append(dot(a, b))
     zeros = torch.zeros(len(rows["gate"]), device=dev)
@@ -115,7 +115,10 @@ def _sparse_weights(lay, p, dev=None) -> dict:
         out = torch.ones(len(n), device=xn.device)
         out[routed] = (top_w.float() * (idx == (n // I)[:, None])).sum(1)[routed]
         if shared_gate is not None and (~routed).any():
-            out[~routed] = torch.sigmoid(xn[~routed] @ shared_gate.weight.to(xn.device, torch.float32).T)[:, 0]
+            w_sg = shared_gate.weight
+            if w_sg.device != xn.device or w_sg.dtype != torch.float32:
+                w_sg = w_sg.to(xn.device, torch.float32, non_blocking=True)
+            out[~routed] = torch.sigmoid(xn[~routed] @ w_sg.T)[:, 0]
         return out
     return {"gate": rows["gate"], "up": rows["up"], "norm": norm, "gm": zeros, "um": zeros, "act": mlp.experts.act_fn,
             "centred": False, "rho": rho, **{k: torch.cat(v) for k, v in acc.items()}}
@@ -214,10 +217,10 @@ class Accumulator:
         out = []
         for l in self.layers:
             lay = stack.layers[l]
-            module, scalar = arch.mlp_output(lay)
+            module, scalar = projections.mlp_output(lay)
             self.weights[l] = weights(lay, self.dev)
-            out.append(arch.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
-            out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar, lay=lay: self.mlp(l, o, s, arch.mlp_scale(lay, a[0]))))
+            out.append(projections.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
+            out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar, lay=lay: self.mlp(l, o, s, projections.mlp_scale(lay, a[0]))))
         out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))
         return out
 
@@ -451,8 +454,8 @@ class ExpertAccumulator:
         for l in self.layers:
             lay = stack.layers[l]
             experts.check_outputs(lay)
-            module, scalar = arch.mlp_output(lay)
-            out.append(arch.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
+            module, scalar = projections.mlp_output(lay)
+            out.append(projections.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
             out += experts.Tap(lay.mlp, lambda rt, l=l, mlp=lay.mlp: self.out(l, mlp, rt), lambda shape, l=l: self.rows(l, shape)).hooks
             out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar: self.mlp(l, o, s)))
         out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))

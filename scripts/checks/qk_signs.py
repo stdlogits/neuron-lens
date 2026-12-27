@@ -24,7 +24,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
 from neuron_lens.data.corpus import lens_docs
@@ -173,7 +173,7 @@ def main() -> None:
                      f"{r['matched_qn']:.2f} | {r['baseline']:.2f} | {r['share_err']:.1e} |")
     text = "\n".join(lines) + "\n"
     print(text)
-    stem = arch.stem(MODEL)
+    stem = registry.stem(MODEL)
     (SUMMARY / f"qk_signs_{stem}.json").write_text(json.dumps({"model": MODEL, "source": source, "reads": args.reads,
                                                                    "documents": len(sub), "layers": out}))
     (SUMMARY / f"qk_signs_{stem}.md").write_text(text)

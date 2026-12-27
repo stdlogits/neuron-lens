@@ -14,9 +14,9 @@ DAUGHTER_SLICES = ("free", "prompted", "dialogue")  # Daughter's Chinese poetry 
 
 def act_slices(model: str | None = None) -> tuple[str, ...]:
     """The activation corpus slices for ``model``: Daughter's poetry slices, else ``ACT_SLICES``."""
-    from neuron_lens.models import arch
+    from neuron_lens.models import registry
     from neuron_lens.data.catalog import MODEL
-    return DAUGHTER_SLICES if arch.is_daughter(model or MODEL) else ACT_SLICES
+    return DAUGHTER_SLICES if registry.is_daughter(model or MODEL) else ACT_SLICES
 
 
 def batch(docs) -> tuple:
@@ -111,10 +111,10 @@ def act_file(name: str, model: str | None = None) -> Path:
     """An activation slice's JSONL (``05_act_corpus.py``). The chat slice is rendered for its model
     (in the chat template, or as plain turns), so each model has its own:
     ``act-chat-<model>.jsonl``. Daughter's slices live at ``act-daughter-<name>.jsonl``."""
-    from neuron_lens.models import arch
+    from neuron_lens.models import registry
     from neuron_lens.data.catalog import MODEL
     model = model or MODEL
-    if arch.is_daughter(model):
+    if registry.is_daughter(model):
         return CORPUS_DIR / f"act-daughter-{name}.jsonl"
     if name == "chat":
         return CORPUS_DIR / f"act-chat-{model.split('/')[-1].lower()}.jsonl"

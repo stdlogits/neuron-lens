@@ -44,12 +44,14 @@ import torch
 from transformers import AutoProcessor
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import geometry, plans, projections, registry
 from neuron_lens.data.stats import bh, spearman
 from neuron_lens.data.catalog import catalog_dir, head_keys, head_table, write_heads
 from neuron_lens.data.media import labelled_images, processed, slot_token, sounds
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.units.readout import rms_norm_columns, transport
+from relp.rules import norm_eps
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 PERMS = 200
@@ -110,19 +112,19 @@ def main() -> None:
     ap.add_argument("--layers", type=int, help="ablate only the first N layers (a smoke test)")
     args = ap.parse_args()
     dev = dev_util.default()
-    lm, stack = arch.load_model(MODEL, dev)
+    lm, stack = registry.load_model(MODEL, dev)
     proc = AutoProcessor.from_pretrained(MODEL)
     tok = proc.tokenizer
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     L, H = len(geo), geo[0].q_heads
     d = stack.config.hidden_size
-    nm = arch.names(MODEL)
+    nm = projections.names(MODEL)
     from neuron_lens.models.weights import tensors
     w = tensors(MODEL, sorted(set(nm.values())))
     unembed = w[nm["unembed"]].to(dev, torch.float16)
     gamma = w[nm["norm"]].to(dev, torch.float32)
     del w
-    J_mid = arch.lens_means(MODEL, parts=("J_mid",))["J_mid"]
+    J_mid = lenses.conditioned_lens(MODEL, "R_mid", lenses.fits(MODEL)[0])
     wo = [(b.post_attention_layernorm.weight.float()[:, None] * b.self_attn.o_proj.weight.float()) for b in stack.layers]
     cols = {}  # <modality>_<column>: [L · H], layer-major
     report = {}
@@ -174,7 +176,7 @@ def main() -> None:
             def hook(m, a, out):
                 if "rows" in ctx:
                     pa_ = stack.layers[l].post_attention_layernorm
-                    rho = torch.rsqrt(out[0][ctx["rows"], ctx["pos"]].float().pow(2).mean(-1) + arch.norm_eps(pa_))
+                    rho = torch.rsqrt(out[0][ctx["rows"], ctx["pos"]].float().pow(2).mean(-1) + norm_eps(pa_))
                     z = stash.pop(l).view(-1, H, geo[l].head_dim) * rho[:, None, None]
                     ctx["out"][l].append(torch.einsum("bhi,dhi->bhd", z, wo[l].view(d, H, -1)).half().cpu())
             return hook
@@ -197,7 +199,7 @@ def main() -> None:
                 hid = o.last_hidden_state
                 for i, (c, a) in enumerate(part):
                     pos = torch.arange(T0 + a - 1, T0 + len(c) - 1, device=dev)
-                    lp = torch.log_softmax(arch.logits(lm, hid[i, pos]), -1)
+                    lp = torch.log_softmax(registry.logits(lm, hid[i, pos]), -1)
                     out.append(-lp.gather(1, torch.tensor(c[a:], device=dev)[:, None]).mean().item())
                 if attn and rows:
                     for l, att in enumerate(o.attentions):  # [B, H, T, T]
@@ -252,7 +254,7 @@ def main() -> None:
                 zeroed.update(layer=l, head=h)
                 abl[l, h] = nll() - base_nll
             zeroed.clear()
-            print(f"  {modality} L{l}: top content head {arch.head_id(MODEL, l, int((abl[l, :, :n] - abl[l, :, n:]).mean(-1).argmax()))}, "
+            print(f"  {modality} L{l}: top content head {geometry.head_id(MODEL, l, int((abl[l, :, :n] - abl[l, :, n:]).mean(-1).argmax()))}, "
                   f"{time.perf_counter() - t0:.0f}s", flush=True)
         for hk in hooks:
             hk.remove()
@@ -279,12 +281,12 @@ def main() -> None:
         write_heads(head_keys(MODEL) | {k[len(m) + 1:]: pa.array(v.numpy()) for k, v in cols.items() if k.startswith(f"{m}_")},
                     out_dir / f"{m}.parquet")
 
-    pat_path, abl_path = head_table("acts", MODEL), DATA / "heads" / f"{arch.stem(MODEL)}-ablate-copy.pt"
+    pat_path, abl_path = head_table("acts", MODEL), DATA / "heads" / f"{registry.stem(MODEL)}-ablate-copy.pt"
     pat = pq.read_table(pat_path, columns=["sink", "prev", "induction", "duplicate"]).to_pydict() if pat_path.exists() else None
     if pat and abl_path.exists():
         pat["ablate_copy"] = torch.load(abl_path, weights_only=False)["ablate_copy"].flatten().tolist()
-    bands = arch.bands(MODEL)
-    hl = lambda i: arch.head_id(MODEL, i // H, i % H)  # noqa: E731
+    bands = plans.bands(MODEL)
+    hl = lambda i: geometry.head_id(MODEL, i // H, i % H)  # noqa: E731
     lines = [f"attention heads in image and audio contexts, {MODEL}: {L} × {H} heads; per modality N labelled documents in "
              "media.PROMPT, each followed by ' a <label>' (its own, and another class's)"]
     table = {}
@@ -334,8 +336,8 @@ def main() -> None:
         lines.append(f"heads carrying content in both (z > 3 in each): {len(both)}: " + ", ".join(hl(i) for i in both[:20]))
     text = "\n".join(lines)
     print(text)
-    (SUMMARY / f"head_media_{arch.stem(MODEL)}.log").write_text(text + "\n")
-    (SUMMARY / f"head_media_{arch.stem(MODEL)}.json").write_text(json.dumps(table))
+    (SUMMARY / f"head_media_{registry.stem(MODEL)}.log").write_text(text + "\n")
+    (SUMMARY / f"head_media_{registry.stem(MODEL)}.json").write_text(json.dumps(table))
 
 
 if __name__ == "__main__":

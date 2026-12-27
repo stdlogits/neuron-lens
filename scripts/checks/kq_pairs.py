@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, registry
 from neuron_lens.units import kq as kq_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.units.heads import rope_mean
@@ -47,7 +47,7 @@ def main() -> None:
     ap.add_argument("--draws", type=int, default=8)
     args = ap.parse_args()
     rng = np.random.default_rng(0)
-    acts_p = DATA / "acts" / f"{arch.stem(MODEL)}.pt"
+    acts_p = DATA / "acts" / f"{registry.stem(MODEL)}.pt"
     st_off = extra_inv = None
     if acts_p.exists():
         saved = torch.load(acts_p, weights_only=False, map_location="cpu", mmap=True)
@@ -55,9 +55,9 @@ def main() -> None:
         extra_inv = saved["state"]["extra"].get("inv_freq")
     out = {}
     for layer in kq_neurons.layers(MODEL):
-        geo = arch.layout(MODEL)[layer]
+        geo = geometry.layout(MODEL)[layer]
         hd, rep = geo.head_dim, geo.q_heads // geo.kv_heads
-        inv = arch.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
+        inv = geometry.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
         Rbar = None
         if inv is not None and st_off is not None:
             off = st_off[layer, :geo.q_heads].float()
@@ -87,7 +87,7 @@ def main() -> None:
               f"(control {med('pr_q_control'):.1f}); a K neuron's top partner {med('top1_k'):.0%} "
               f"(control {med('top1_k_control'):.0%}), partners {med('pr_k'):.1f} (control {med('pr_k_control'):.1f}); "
               f"row norm {med('row_norm'):.2f}, |β| {med('beta'):.2f}", flush=True)
-    p = SUMMARY / f"kq_pairs_{arch.stem(MODEL)}.json"
+    p = SUMMARY / f"kq_pairs_{registry.stem(MODEL)}.json"
     p.write_text(json.dumps(out, indent=1))
     print(f"wrote {p}")
 

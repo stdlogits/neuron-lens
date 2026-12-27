@@ -42,7 +42,7 @@ import random
 import statistics
 from pathlib import Path
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, N_CONTEXTS, SITES, load_layer, silent_floor, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
@@ -50,8 +50,8 @@ spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve()
 lb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lb)
 
-STEM = arch.stem(MODEL)
-L = arch.text_config(MODEL).num_hidden_layers
+STEM = registry.stem(MODEL)
+L = registry.text_config(MODEL).num_hidden_layers
 N_LAYERS, PER_LAYER, SHOW = 8, 8, 24
 READS = {  # site -> (input reads, write reads)
     "mlp": (("read_S", "read_S_z", "read_R", "read_R_z"), ("write_R", "write_R_z", "write_S", "write_S_z")),

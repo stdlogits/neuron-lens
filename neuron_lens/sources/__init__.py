@@ -7,7 +7,7 @@ the gate and up pre-activations ``g``, ``u`` split exactly over these sources, a
 by the half rule: source X contributes ``½ s (g u_X + u g_X)``, and the contributions sum to
 ``a = φ(g) u``. A share is a contribution over ``a``.
 
-What a model does to a write on its way to ``x`` is ``arch``'s: a norm after the attention or the MLP divides
+What a model does to a write on its way to ``x`` is ``projections``'s: a norm after the attention or the MLP divides
 it by that output's RMS at the position, and a layer scalar multiplies everything the layer passes on. At one
 firing these are numbers, so the sum stays exact (``Stream``).
 

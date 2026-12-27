@@ -32,7 +32,7 @@ from sprout.hf import (
     convert_state_dict,
 )
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, projections, registry
 from neuron_lens.units import kq as kq_neurons
 
 D, V = 16, 48
@@ -374,7 +374,7 @@ def test_bar_sources_exact_decomposition(monkeypatch, bilinear: bool):
     cfg = stack.config
     fake_id = f"stdlogits/sprout-1.1-test-{'b' if bilinear else 't'}"
     geo = tuple(
-        arch.Layer(
+        geometry.Layer(
             cfg.linear_num_value_heads if t == "linear_attention" else cfg.num_attention_heads,
             cfg.linear_num_key_heads if t == "linear_attention" else cfg.num_key_value_heads,
             cfg.linear_value_head_dim if t == "linear_attention" else cfg.head_dim,
@@ -393,10 +393,10 @@ def test_bar_sources_exact_decomposition(monkeypatch, bilinear: bool):
         for l, t in enumerate(TYPES)
     )
     monkeypatch.setattr(stream_mod, "MODEL", fake_id)
-    monkeypatch.setattr(arch, "layout", lambda m: geo if m == fake_id else arch.layout.__wrapped__(m))
-    monkeypatch.setattr(arch, "max_heads", lambda m: max(g.q_heads for g in geo) if m == fake_id else arch.max_heads.__wrapped__(m))
-    monkeypatch.setattr(arch, "text_config", lambda m: cfg if m == fake_id else arch.text_config.__wrapped__(m))
-    monkeypatch.setattr(arch, "is_bar", lambda m: True if m == fake_id else False)
+    monkeypatch.setattr(geometry, "layout", lambda m: geo if m == fake_id else geometry.layout.__wrapped__(m))
+    monkeypatch.setattr(geometry, "max_heads", lambda m: max(g.q_heads for g in geo) if m == fake_id else geometry.max_heads(m))
+    monkeypatch.setattr(registry, "text_config", lambda m: cfg if m == fake_id else registry.text_config.__wrapped__(m))
+    monkeypatch.setattr(registry, "is_bar", lambda m: True if m == fake_id else False)
     monkeypatch.setattr(stream_mod.ov_neurons, "fitted", lambda m, l: False if m == fake_id else stream_mod.ov_neurons.fitted(m, l))
 
     flow = stream_mod.Stream(stack)
@@ -494,7 +494,7 @@ def test_heads_weights_applies_qk_silu_sig(monkeypatch):
     lm = tiny_lm(bilinear=True, seed=13)
     cfg = lm.config
     fake_id = "stdlogits/sprout-1.1-test-sig"
-    lay = arch.Layer(
+    lay = geometry.Layer(
         cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, False,
         "full_attention", "model.layers.1.", 1,
         deltanet=False, gated=True, gate_own=True, qk_silu=True, bilinear=True, gate_act="sigmoid",
@@ -504,8 +504,8 @@ def test_heads_weights_applies_qk_silu_sig(monkeypatch):
     Wk0 = torch.ones(kvh * kd, D)
     Wv0 = torch.ones(kvh * kd, D)
     Wo0 = torch.ones(D, H * kd)
-    monkeypatch.setattr(arch, "qk", lambda m, l, d: {"Wq": Wq0.clone(), "Wk": Wk0.clone(), "q_norm": None, "k_norm": None})
-    monkeypatch.setattr(arch, "ov", lambda m, l, d: (Wv0.clone(), Wo0.clone()))
+    monkeypatch.setattr(projections, "qk", lambda m, l, d: {"Wq": Wq0.clone(), "Wk": Wk0.clone(), "q_norm": None, "k_norm": None})
+    monkeypatch.setattr(projections, "ov", lambda m, l, d: (Wv0.clone(), Wo0.clone()))
     sig = torch.zeros(N_LAYERS, (H + kvh) * kd, dtype=torch.float64)
     sig[1, :H * kd] = 3.0
     sig[1, H * kd:(H + kvh) * kd] = 5.0

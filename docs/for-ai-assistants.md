@@ -113,7 +113,7 @@ Measured on Qwen3-8B (README, Findings):
 ## Running it on another model
 
 The pipeline reads models built like the ones catalogued: Qwen3 (dense or mixture-of-experts), Qwen3.5, Gemma 4,
-OLMo 3, Olmo Hybrid, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`). Another architecture needs its geometry described in `neuron_lens/models/arch.py`.
+OLMo 3, Olmo Hybrid, Olmicro and GPT-NeoX (Pythia), training checkpoints included (`--revision`). Another architecture needs its geometry and projections described in `neuron_lens/models/{registry,geometry,projections}.py`.
 
 ```bash
 uv pip install -e .

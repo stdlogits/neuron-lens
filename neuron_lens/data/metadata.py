@@ -28,7 +28,8 @@ from neuron_lens.data.catalog import (
     silent_floor,
     write_table,
 )
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.estimator import lenses
+from neuron_lens.models import anatomy, experts, geometry, plans, registry
 from neuron_lens.paths import DATA
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 
@@ -165,12 +166,12 @@ def write_layers_table(
 ) -> Path:
     """Write ``<model>/layers.parquet`` (one row per decoder layer) with geometry, basis kinds, norm flags,
     reading plan, silent floors, residual RMS scales, and BAR routing statistics."""
-    cfg = arch.text_config(model)
-    geo = arch.layout(model)
+    cfg = registry.text_config(model)
+    geo = geometry.layout(model)
     L = len(geo)
     parts_list = [anatomy.layer_parts(model, l) for l in range(L)]
     mlp_w = experts.width(model)
-    n_poles_mlp = arch.n_poles(model)
+    n_poles_mlp = geometry.n_poles(model)
     n_exp, exp_w, n_routed, shared_w = 0, 0, 0, 0
     if any(p.sparse for p in parts_list):
         _, sk = anatomy.skeleton(model)
@@ -187,11 +188,11 @@ def write_layers_table(
     kq_fit_set = set(kq_neurons.fitted_layers(model))
 
     band_of = [""] * L
-    for role, (lo, hi) in arch.depth_bands(model).items():
+    for role, (lo, hi) in plans.depth_bands(model).items():
         for l in range(max(0, lo), min(L, hi + 1)):
             band_of[l] = role
 
-    plan = arch.plan(model)
+    plan = plans.plan(model)
     plan_mlp_in, plan_mlp_out, plan_head_ov, plan_ov_val, plan_ov_gate = [], [], [], [], []
     for l in range(L):
         if plan is None:
@@ -204,7 +205,7 @@ def write_layers_table(
             plan_mlp_in.append(plan.s_read if l <= plan.s_last else "read_R")
             plan_mlp_out.append("write_R")
             plan_head_ov.append(plan.heads_early_read if l <= plan.heads_early else "ov_R")
-            ov_r = arch.ov_reads(plan, l)
+            ov_r = plans.ov_reads(plan, l)
             plan_ov_val.append(",".join(ov_r["value"]))
             plan_ov_gate.append(",".join(ov_r["gate"]))
 
@@ -248,7 +249,7 @@ def write_layers_table(
         bar_ag, bar_mg = nan_l, nan_l
         bar_rwa, bar_rwm = [None] * L, [None] * L
 
-    centred = bool(arch.centred(model))
+    centred = bool(geometry.centred(model))
     sw = getattr(cfg, "sliding_window", None)
     _, sk_norms = anatomy.skeleton(model)
 
@@ -391,9 +392,9 @@ def _inventory(base: Path, model: str | None = None) -> dict:
                         "bytes": int(sub.stat().st_size),
                     }
     plain_files = [
-        ("token_counts.pt", base / "token_counts.pt", arch.counts_path(model) if model is not None else None),
+        ("token_counts.pt", base / "token_counts.pt", registry.counts_path(model) if model is not None else None),
         ("causal/causal.pt", base / "causal" / "causal.pt",
-         DATA / "causal" / f"{arch.stem(model)}-causal.pt" if model is not None else None),
+         DATA / "causal" / f"{registry.stem(model)}-causal.pt" if model is not None else None),
     ]
     for rel, in_tree, out_of_tree in plain_files:
         p = in_tree if in_tree.exists() else (out_of_tree if out_of_tree is not None and out_of_tree.exists() else None)
@@ -407,8 +408,8 @@ def write_manifest(model: str = MODEL) -> Path:
     from neuron_lens.units.mlp import softcap as _softcap
     from neuron_lens.data.corpus import act_slices
 
-    cfg = arch.text_config(model)
-    geo = arch.layout(model)
+    cfg = registry.text_config(model)
+    geo = geometry.layout(model)
     L = len(geo)
     base = catalog_dir(model)
     is_sparse = any(anatomy.layer_parts(model, l).sparse for l in range(L))
@@ -461,32 +462,32 @@ def write_manifest(model: str = MODEL) -> Path:
     parents |= {k + "-Base": v + "-Base" for k, v in parents.items()}
     children = {v: k for k, v in parents.items()}
 
-    lens_repo, dataset_repo, _ = arch.homes(model)
-    r_fit, s_fit = arch.fits(model)
-    r_target = L - 1 if (arch.is_bar(model) or arch.is_daughter(model)) else L - 2
+    lens_repo, dataset_repo, _ = registry.homes(model)
+    r_fit, s_fit = lenses.fits(model)
+    r_target = L - 1 if (registry.is_bar(model) or registry.is_daughter(model)) else L - 2
     cap = _softcap(model)
     doc = {
         "format_version": FORMAT_VERSION,
         "model": model,
-        "family": arch.family(model),
-        "stem": arch.stem(model),
+        "family": registry.family(model),
+        "stem": registry.stem(model),
         "n_layers": L,
         "d_model": int(cfg.hidden_size),
         "vocab_size": int(cfg.vocab_size),
         "mlp_width": int(experts.width(model)),
-        "n_poles_mlp": int(arch.n_poles(model)),
-        "max_heads": int(arch.max_heads(model)),
+        "n_poles_mlp": int(geometry.n_poles(model)),
+        "max_heads": int(geometry.max_heads(model)),
         "total_heads": int(sum(g.q_heads for g in geo)),
-        "is_bar": bool(arch.is_bar(model)),
+        "is_bar": bool(registry.is_bar(model)),
         "is_sparse": bool(is_sparse),
         "n_experts": n_exp,
         "expert_width": exp_w,
-        "centred_norm": bool(arch.centred(model)),
+        "centred_norm": bool(geometry.centred(model)),
         "softcap": None if cap is None else float(cap),
-        "bos_sink": bool(arch.is_gemma4(model)),
+        "bos_sink": bool(registry.is_gemma4(model)),
         "parent_model": parents.get(model),
         "child_model": children.get(model),
-        "label_sibling": arch.sibling(model),
+        "label_sibling": plans.sibling(model),
         "slices": list(act_slices(model)),
         "seq_len": int(min(256, getattr(cfg, "max_position_embeddings", 256))),
         "neuron_from": 1,
@@ -509,7 +510,7 @@ def write_manifest(model: str = MODEL) -> Path:
         "sites": sites,
         "site_dirs": {**SITES, "head": "heads", "expert": "experts", "shared_expert": "experts"},
         "aux_tables": aux_tables,
-        "depth_bands": {role: [int(lo), int(hi)] for role, (lo, hi) in arch.depth_bands(model).items()},
+        "depth_bands": {role: [int(lo), int(hi)] for role, (lo, hi) in plans.depth_bands(model).items()},
         "lenses": {
             "repo": lens_repo,
             "dataset": dataset_repo,

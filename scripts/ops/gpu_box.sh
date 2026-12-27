@@ -59,7 +59,11 @@ nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch; assert torch.cuda.is_available(), 'no CUDA'; x = torch.randn(4096, 4096, device='cuda', dtype=torch.bfloat16); print('torch', torch.__version__, 'cuda', torch.version.cuda, (x @ x).float().norm().item() > 0)"
 
 hf download Qwen/Qwen3-0.6B "${SKIP[@]}" > /dev/null
-hf download "$MODEL" "${SKIP[@]}" > /dev/null
+if [[ "$MODEL" == stdlogits/sprout-1.1-* ]]; then
+    python -c "import sys; from sprout.hf import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$MODEL"
+else
+    hf download "$MODEL" "${SKIP[@]}" > /dev/null
+fi
 rows=$( [ -f data/corpus/dclm.jsonl ] && wc -l < data/corpus/dclm.jsonl || echo 0 )
 [ "$rows" -ge "$DOCS" ] || python scripts/pipeline/lens_corpus.py --docs "$DOCS"
 

@@ -18,7 +18,7 @@ import json
 import numpy as np
 import pyarrow.parquet as pq
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.units import kq as kq_neurons
 from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
 from neuron_lens.paths import SUMMARY
@@ -57,7 +57,7 @@ def main() -> None:
             row = out[layer][side]
             print(f"L{layer} {side}: " + ", ".join(f"{kind} {row[kind]:.1%} (control {row[kind + '_control']:.1%})" for kind in r)
                   + f", median distance {row['median_distance']:.0f}", flush=True)
-    p = SUMMARY / f"kq_matches_{arch.stem(MODEL)}.json"
+    p = SUMMARY / f"kq_matches_{registry.stem(MODEL)}.json"
     p.write_text(json.dumps(out, indent=1))
     print(f"wrote {p}")
 

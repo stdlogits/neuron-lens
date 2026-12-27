@@ -25,13 +25,13 @@ import json
 import numpy as np
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.paths import SUMMARY
 from neuron_lens.models.weights import _weight_map, tensors
 
-STEM = arch.stem(MODEL)
-CFG = arch.text_config(MODEL)
+STEM = registry.stem(MODEL)
+CFG = registry.text_config(MODEL)
 L, D, E, I = CFG.num_hidden_layers, CFG.hidden_size, CFG.num_experts, CFG.moe_intermediate_size
 WMAP = _weight_map(MODEL, None)
 PRE = next(p for p in ("model.language_model.layers.", "model.layers.") if f"{p}0.mlp.gate.weight" in WMAP)

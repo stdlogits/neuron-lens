@@ -49,7 +49,7 @@ import pyarrow.parquet as pq
 import torch
 from describe_cards import NAME, OUT
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import (
     MODEL,
     HELD_OUT,
@@ -95,7 +95,7 @@ def make(args) -> None:
     random_docs = sorted(rng.sample([d for d in range(len(tokens)) if len(tokens[d]) >= 64], lb.N_RANDOM_DOCS))
     docs = {d: [int(x) for x in tokens[d]] for d in sorted({d for p in scored for d, _, _ in p["pos"]} | set(random_docs))}
     tok = tokenizer()
-    lm, _ = arch.load_model(MODEL, args.device)
+    lm, _ = registry.load_model(MODEL, args.device)
     acts = lb.pole_acts(lm, scored, docs, tok.pad_token_id, args.batch)
     sets, ratios = {}, []
     for i, p in enumerate(scored):
@@ -206,7 +206,7 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps")
     ap.add_argument("--batch", type=int, default=16, help="make: documents a forward pass")
     args = ap.parse_args()
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         raise SystemExit(f"the description pilot is Qwen3-8B's (its named poles and causal sample); not {MODEL}")
     {"make": make, "prompt": prompt, "grade": grade}[args.what](args)
 

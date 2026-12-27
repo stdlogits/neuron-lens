@@ -210,7 +210,8 @@ def depth_bands(model_id: str) -> dict[str, tuple[int, int]]:
     mixtures of experts) gets quarters, named by their layers."""
     p = plan(model_id)
     if p is None:
-        n = __import__('neuron_lens.models.arch', fromlist=['text_config']).text_config(model_id).num_hidden_layers
+        from neuron_lens.models.registry import text_config
+        n = text_config(model_id).num_hidden_layers
         if n < 4:
             return {f"L{i}-L{i}": (i, i) for i in range(n)}
         q = n // 4

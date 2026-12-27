@@ -21,7 +21,7 @@ import json
 import torch
 
 from neuron_lens.data import corpus
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry, registry
 from neuron_lens.units import kq as kq_neurons
 from neuron_lens.data.catalog import MODEL, documents
 from neuron_lens.paths import SUMMARY
@@ -30,10 +30,10 @@ from relp.rules import attention
 
 def capture(docs, device, batch_docs=32):
     layers = kq_neurons.layers(MODEL)
-    lm, stack = arch.load_model(MODEL, device, eager=False)
+    lm, stack = registry.load_model(MODEL, device, eager=False)
     got = {(s, l): [] for s in "kq" for l in layers}
     hooks = []
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     for l in layers:
         at = attention(stack.layers[l])
         hd = geo[l].head_dim
@@ -79,7 +79,7 @@ def main() -> None:
     docs = documents()[args.offset::args.stride]
     got = capture(docs, args.device)
     _, skel = anatomy.skeleton(MODEL)
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     out = {"documents": len(docs), "layers": {}}
     for l in kq_neurons.layers(MODEL):
         scale = float(getattr(attention(skel.layers[l]), "scaling", geo[l].head_dim ** -0.5))
@@ -103,7 +103,7 @@ def main() -> None:
             r = [x for x in rows if x["side"] == side]
             m = {k: med(torch.tensor([x[k] for x in r])) for k in ("native", "pca", "rotation", "ica", "dual") if k in r[0]}
             print(f"L{l} {side}: " + ", ".join(f"{k} {v:.2f}" for k, v in m.items()), flush=True)
-    p = SUMMARY / f"kq_basis_controls_{arch.stem(MODEL)}.json"
+    p = SUMMARY / f"kq_basis_controls_{registry.stem(MODEL)}.json"
     p.write_text(json.dumps(out, indent=1))
     print(f"wrote {p}")
 

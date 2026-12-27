@@ -22,6 +22,15 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 DOCS="${DOCS:-512}"
 LENSES="${LENSES:-cov R S}"  # which fits to run (a model whose other lenses are released: LENSES=R)
 DROP_GB="${DROP_GB:-10}"
+FIT_SAVE_MINUTES="${FIT_SAVE_MINUTES:-30}"
+_nv_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || true)"
+VRAM_GB="${VRAM_GB:-$(( ${_nv_mib:-81920} / 1024 ))}"
+if [ -z "${HOST_RAM_PER_GPU_GB:-}" ]; then
+    _total_ram_gb="$(awk '/MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )))"
+    _box_gpus="$(nvidia-smi -L 2>/dev/null | wc -l | tr -dc '0-9')"
+    [ -n "$_box_gpus" ] && [ "$_box_gpus" -gt 0 ] || _box_gpus=1
+    HOST_RAM_PER_GPU_GB=$(( _total_ram_gb / _box_gpus ))
+fi
 _GPU_DEVS=()
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     IFS=',' read -ra _GPU_DEVS <<< "$CUDA_VISIBLE_DEVICES"
@@ -47,12 +56,50 @@ model_dtype_flag() {  # prints "--dtype fp8" for bf16 models on CC>=8.9 when DTY
         is_bf16="$(python - "$model" "$rev" <<'EOF'
 import sys, torch
 from transformers import AutoConfig
-from neuron_lens.models.arch import half_dtype
+from neuron_lens.models.registry import half_dtype
 print(int(half_dtype(AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2])) == torch.bfloat16))
 EOF
 )"
         [ "$is_bf16" = 1 ] && echo "--dtype fp8"
     fi
+}
+model_shape() {  # model_shape <model> <rev>: prints "<L> <d>"
+    python - "$1" "$2" <<'EOF'
+import sys
+from transformers import AutoConfig
+tc = AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2]).get_text_config()
+print(int(tc.num_hidden_layers), int(tc.hidden_size))
+EOF
+}
+compute_offload() {  # compute_offload <model> <rev> <vram_gb> [work_gb]: prints keep-layers count when offloading is needed, else empty
+    local model="$1" rev="$2" vram_gb="$3" work_gb="${4:-}"
+    [ "$vram_gb" -gt 0 ] || return 0
+    python - "$model" "$rev" "$vram_gb" "$work_gb" <<'EOF'
+import sys, torch
+from transformers import AutoConfig
+from neuron_lens.models.registry import half_dtype
+cfg = AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2])
+tc = cfg.get_text_config()
+vram_gb = int(sys.argv[3])
+L = int(tc.num_hidden_layers)
+d = int(tc.hidden_size)
+work_gb = float(sys.argv[4]) if sys.argv[4] else (26.0 if d >= 5120 else 13.0)
+n_exp = int(getattr(tc, "num_experts", 0) or 0)
+exp_w = int(getattr(tc, "moe_intermediate_size", 0) or 0)
+sh_w = int(getattr(tc, "shared_expert_intermediate_size", 0) or 0)
+mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(tc, "intermediate_size", 0) or 0)
+vocab = int(getattr(tc, "vocab_size", 0) or 0)
+tied = bool(getattr(tc, "tie_word_embeddings", getattr(cfg, "tie_word_embeddings", False)))
+bpe = 2 if half_dtype(cfg) in (torch.float16, torch.bfloat16) else 4
+layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
+non_layer_gb = vocab * d * (1 if tied else 2) * bpe / (1 << 30)
+total_gb = layer_gb + non_layer_gb
+if L > 1 and layer_gb > 0 and (total_gb + work_gb) > vram_gb:
+    avail = max(0.0, vram_gb - work_gb - non_layer_gb)
+    per_layer_gb = layer_gb / L
+    keep = max(0, min(L - 1, int(avail / per_layer_gb)))
+    print(keep)
+EOF
 }
 fit() {  # fit <gpu> <lenses_csv> <model> <stem> [fit_lenses.py flags]
     local gpu="$1" spec="$2" model="$3" stem="$4"; shift 4
@@ -76,7 +123,7 @@ fit() {  # fit <gpu> <lenses_csv> <model> <stem> [fit_lenses.py flags]
         env_prefix=(env "CUDA_VISIBLE_DEVICES=$gpu")
     fi
     if "${env_prefix[@]}" python scripts/pipeline/fit_lenses.py --lens "$csv" --model "$model" --docs "$DOCS" \
-            --device cuda "$@" >> "logs/$tag.log" 2>&1; then
+            --save-minutes "$FIT_SAVE_MINUTES" --device cuda "$@" >> "logs/$tag.log" 2>&1; then
         for l in "${want[@]}"; do touch "logs/fit_${l,,}_$stem.done"; done
         echo "$(date '+%F %T') done $tag"
     else
@@ -87,6 +134,7 @@ fit() {  # fit <gpu> <lenses_csv> <model> <stem> [fit_lenses.py flags]
 upload() {  # upload <model> <stem>: in the background, after any upload still running
     [ "$UPLOAD" = 1 ] && [ ! -e "logs/upload_$2.done" ] || return 0
     (
+        export CUDA_VISIBLE_DEVICES=""
         flock 9
         echo "$(date '+%F %T') start upload_$2"
         if NEURON_LENS_MODEL="$1" python scripts/release/publish.py --lenses "$(tr -s ' ' <<< "$LENSES" | sed 's/^ //;s/ $//' | tr 'A-Z ' 'a-z,')" \
@@ -142,6 +190,15 @@ for i in "${!specs[@]}"; do
         fetch "${specs[$((i + 1))]}" > /dev/null 2>&1 &
         fetch_pid=$!
     fi
+    read -r model_L model_d <<< "$(model_shape "$model" "$rev")"
+    if [[ " ${flags[*]} " != *" --offload "* ]]; then
+        fit_work_gb=$(( model_d >= 5120 ? 26 : 13 ))
+        auto_offload="$(compute_offload "$model" "$rev" "$VRAM_GB" "$fit_work_gb")"
+        if [ -n "$auto_offload" ]; then
+            flags+=(--offload "$auto_offload")
+            echo "$(date '+%F %T') auto-offload $model: --offload $auto_offload (vram=${VRAM_GB}GB work=${fit_work_gb}GB)"
+        fi
+    fi
     dt_flags=()
     read -ra dt_flags <<< "$(model_dtype_flag "$model" "$rev")"
     if [ "$NGPU" -ge 2 ]; then
@@ -152,9 +209,25 @@ for i in "${!specs[@]}"; do
         wait $r; ok_r=$?
         wait $s; ok_s=$?
     else
-        fit 0 cov,R,S "$model" "$stem" --revision "$rev" "${dt_flags[@]}" "${flags[@]}"
-        ok_r=$?
-        ok_s=$ok_r
+        split_fit="${SPLIT_FIT:-0}"
+        if { [ "$model_d" -ge 5120 ] && [ "$model_L" -ge 60 ]; } || { [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ "$HOST_RAM_PER_GPU_GB" -lt 220 ]; }; then
+            split_fit=1
+        fi
+        if [ "$split_fit" = 1 ]; then
+            echo "$(date '+%F %T') sequential fit $model (L=$model_L d=$model_d host_ram_per_gpu=${HOST_RAM_PER_GPU_GB}GB): cov,R then S"
+            fit 0 cov,R "$model" "$stem" --revision "$rev" "${dt_flags[@]}" "${flags[@]}"
+            ok_r=$?
+            if [ $ok_r = 0 ]; then
+                fit 0 S "$model" "$stem" --revision "$rev" "${dt_flags[@]}" "${flags[@]}"
+                ok_s=$?
+            else
+                ok_s=1
+            fi
+        else
+            fit 0 cov,R,S "$model" "$stem" --revision "$rev" "${dt_flags[@]}" "${flags[@]}"
+            ok_r=$?
+            ok_s=$ok_r
+        fi
     fi
     if [ $ok_r != 0 ] || [ $ok_s != 0 ]; then
         failed=1

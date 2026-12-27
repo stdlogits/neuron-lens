@@ -1,1 +1,2 @@
-"""Model anatomy, geometry, reading plans, weights, sparse experts, and custom architectures."""
+"""Model registry, anatomy, geometry, projections, weights, sparse experts, reading plans, and custom HF models."""
+from neuron_lens.models import custom as _custom  # noqa: F401

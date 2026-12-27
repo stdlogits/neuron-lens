@@ -17,11 +17,11 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import plans, registry
 from neuron_lens.data.catalog import MODEL, column, firing_tokens, flat_tokens, kept, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 SITES = ("before_R", "mlp_R", "pred", "before_R_z", "mlp_R_z", "pred_z")
 REFS = ("write_R", "write_orth_R", "read_R")
 
@@ -35,13 +35,13 @@ def main() -> None:
     ap.add_argument("--k", type=int, default=16)
     args = ap.parse_args()
     k = args.k
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     flat, start = flat_tokens()
     causal = torch.load(DATA / "causal" / f"{STEM}-causal.pt", weights_only=False)
     picks = {(int(l), int(n)): i for i, (l, n) in enumerate(causal["picks"])}
     keep = kept()
     table, lines = {}, [f"firing reads, {MODEL}: top {k} tokens; matched (control: the next pole), medians over poles with firings", ""]
-    for lo, hi in arch.bands(MODEL):
+    for lo, hi in plans.bands(MODEL):
         acc = {}
         for l in range(lo, hi + 1):
             fr = pq.read_table(neuron_table("firings", l), columns=[f"{s}_ids" for s in SITES] + ["n_firings"])

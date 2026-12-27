@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import torch
 
 from neuron_lens import device as _dev
-from neuron_lens.models import anatomy, arch, weights
+from neuron_lens.models import anatomy, registry, weights
 
 
 class Fp32Cast:
@@ -127,7 +127,7 @@ def load_fp32_stack(model_id: str, device: str, offload: int | None = None, cast
         stack = decoder_stack(lm).to(dev)
         del lm
         return stack
-    dt = arch.half_dtype(AutoConfig.from_pretrained(model_id))
+    dt = registry.half_dtype(AutoConfig.from_pretrained(model_id))
     lm = AutoModelForCausalLM.from_pretrained(model_id, dtype=dt).eval().requires_grad_(False)
     stack = decoder_stack(lm)
     del lm

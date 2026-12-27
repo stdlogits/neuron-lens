@@ -11,12 +11,12 @@ import json
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import plans, registry
 from neuron_lens.data.catalog import MODEL, column, neuron_table
 from neuron_lens.paths import SUMMARY
 
-STEM = arch.stem(MODEL)
-L = arch.text_config(MODEL).num_hidden_layers
+STEM = registry.stem(MODEL)
+L = registry.text_config(MODEL).num_hidden_layers
 SILENT = 0.05  # act_top under this: near-silent (findings §8)
 
 
@@ -28,7 +28,7 @@ def main() -> None:
         quiet = act < SILENT
         per.append((top / act.clamp_min(1e-3))[~quiet])
     table, lines = {}, [f"the top exact driver's activation over act_top, {MODEL}: medians over each band's poles that aren't near-silent", ""]
-    for lo, hi in tuple(arch.bands(MODEL)) + ((0, L - 1),):
+    for lo, hi in tuple(plans.bands(MODEL)) + ((0, L - 1),):
         table[f"L{lo}-{hi}"] = torch.cat(per[lo:hi + 1]).median().item()
         lines.append(f"L{lo}-{hi}".ljust(9) + f"{table[f'L{lo}-{hi}']:.2f}")
     text = "\n".join(lines)

@@ -242,26 +242,28 @@ its vector for the R-lens (below), and `norm` the final RMSNorm with its weight 
   projection, and `pipeline/edges.py` its cosines and pushes. A read row read through the R-lens (`read_R`; an OV
   neuron's `value_R`, `gate_R`; a head's `gate_R`, `beta_R`, `decay_R`, and `qk_self_R`'s query; an expert's
   `router_R`) goes one step further, through the R-lens's polar factor taken in that metric, `v = (S # Q⁻¹) c`
-  (`metric.read_metric`, the geometric mean), with `S = diag(s²)` and `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄`
-  the kept tokens' unembedding rows times the final norm's weight, centred): the residual's metric, and the one that
-  whitens a read under the lens it is read through, as `metric.polar` does for the S-lens. `S^½ Q S^½`'s eigenvalues
-  are floored at 10% of their mean without the loudest one (the readout's offset, §21). It names a pole's drivers
-  as often as `s² ⊙ c` or more through L17 of Qwen3-1.7B under the penultimate lens, and later by eye gives the same
-  lists; on Gemma 4 it ties `s² ⊙ c` by eye with fewer hub tokens, where the lens's polar factor alone fails (§29). A
-  length the model takes itself stays
+  (`metric.read_metric`, the geometric mean), with `S` the full residual covariance metric (`cov.pt`) and
+  `Q = Jᵀ W̄ᵀ W̄ J` the lens's readout Gram (`W̄` the kept tokens' unembedding rows times the final norm's weight,
+  centred): the residual's metric, and the one that whitens a read under the lens it is read through, as
+  `metric.polar` does for the S-lens. Both converters are zero-tuning: `S^½ Q S^½` is floored by the R-lens's
+  canonical input-side Hessian noise energy (`tr(S^½ Σ_in S^½) / d`, from `r-lens/hess.pt`), and `J` itself is kept
+  raw when entering `read_metric`. Natural-handed reads (`R-out`, `R-residual`, `S-in`) instead apply two-sided
+  `trace_floor` Hessian conditioning (`lenses.conditioned_lens`, `sides="both"`, `power=0.5`) directly to the raw
+  lens with no polar/Gram converter. It names a pole's drivers as often as `s² ⊙ c` or more through L17 of
+  Qwen3-1.7B under the penultimate lens, and later by eye gives the same lists; on Gemma 4 it ties `s² ⊙ c` by eye
+  with fewer hub tokens, where the lens's polar factor alone fails (§29). A length the model takes itself stays
   Euclidean: every RMSNorm divides by the raw basis's rms, so a QK footprint's size as a head sees it, and a write's
   energy as the final norm sees it (`null_share`), are Euclidean.
 - **Vectors against footprints** (`write_S`, `write_orth_S`, `ov_S`, and the firings' `before_S`, `mlp_S`; §29). Two
   vectors, a write and a token's S-lens footprint `K ē_v`, and the question is which input token would put the write
   there: an inverse problem. The transpose, `ē · Kᵀ w` (Euclidean), answers it only where `K` doesn't stretch; the
   inverse, `ē · K⁻¹ w`, is unstable where `K` is nearly null (most of Gemma 4's spectrum). `metric.polar` takes their
-  midpoint, `ē · Kᵀ (K Kᵀ)^-½ w = (U ē) · w` with `K = (K Kᵀ)^½ U`: the footprints with the lens's stretch removed by
-  its nearest rotation `U`. The S-lenses are numerically singular (Gemma 4's at L11-L13 carry gain in about 5% of the
-  residual's directions), and a polar factor is unique only on the range, so `K Kᵀ`'s eigenvalues are floored at 10%
-  of their mean, which keeps the null space out (any floor from 1% to 50% reads alike; without one the read
-  collapses). Of the powers `(K Kᵀ)^-p`, `p = ½` reads the peak tokens best on both models; the data's statistics
-  (whitening, the within-token discriminant) and the model's downstream reads (the next layer's rows, the logit
-  pullback) read them worse than the transpose (§29).
+  midpoint in the embedding-Gram frame, `(K G_E Kᵀ + ν̄ I)^-½` applied to the raw `S`-lens, where `ν̄ = tr(Σ_out) / d`
+  is the S-lens's canonical output-side Hessian noise energy (`s-lens/hess.pt`, zero tuning): removing the lens's
+  stretch while keeping the null space out without any hand-picked `floor_frac`. Of the powers `(K G_E Kᵀ)^-p`,
+  `p = ½` reads the peak tokens best on both models; the data's statistics (whitening, the within-token discriminant)
+  and the model's downstream reads (the next layer's rows, the logit pullback) read them worse than the transpose
+  (§29).
 - **Orthogonal writes** (`write_orth_R`, `write_orth_S`, each with `_z`): the write minus its parts along the
   neuron's gate and up patterns (`s² ⊙ â`, `s² ⊙ b̂`), so that neither row reads it (`units.mlp.orthogonal_write`),
   the part that adds something beyond anything it reads (§6). The idea of reading this part is [Matthew
@@ -529,9 +531,9 @@ dataset written by ChatGPT on both sides.
 The second model is the base model `google/gemma-4-12B` (`gemma4_unified`): 48 decoder layers, a
 3,840-dimensional residual stream, 15,360 GELU-tanh MLP neurons and 16 query heads a layer, 262,144
 tokens, and image and audio inputs. `NEURON_LENS_MODEL=google/gemma-4-12B` selects it for every
-stage. `neuron_lens/models/arch.py` holds its geometry, `neuron_lens/units/mlp.py` its MLP neurons' directions,
+stage. `neuron_lens/models/{registry,geometry,projections}.py` hold its routing, geometry and weight projections, `neuron_lens/units/mlp.py` its MLP neurons' directions,
 `neuron_lens/data/media.py` its image and audio documents (and `multimodal_embeds`, their residual input);
-its layers are composed from `neuron_lens/estimator/layers/`'s components. The
+its layers are composed from `relp.layers`'s components. The
 tables, tests and conventions are Qwen3-8B's, with these differences:
 
 - **The write and read.** The MLP output passes a post-feedforward RMSNorm before the residual, and
@@ -780,7 +782,7 @@ same order, and keeps 154 checkpoints of each run (steps 0, 1, 2, 4, …, 512, t
 143,000; each a branch of the model's repo, `main` the last). It is the size ladder without
 Qwen3's confounds (findings §20): one data order, sizes trained from scratch, and checkpoints that
 compare sizes at equal tokens. The estimator and the catalog stages cover its architecture; three facts in
-`models/arch.py` (`n_poles`, `parallel`, `centred`) carry the differences, which the stages read instead of branching on
+`models/geometry.py` (`n_poles`, `parallel`, `centred`) carry the differences, which the stages read instead of branching on
 the model.
 
 - **Architecture.** LayerNorms with biases; attention through one fused `query_key_value`
@@ -812,7 +814,7 @@ the model.
   is the layer's input: `mid[L]` is `out[L − 1]` for both lenses (the R-lens's `mid[0]` is its
   read of the embeddings, the S-lens's the identity). The fits keep both targets, so every
   stage reads Pythia's lenses as it reads the others'. Both sublayers write `out`, so a read of a
-  head's write that takes the R-lens's `mid` on the other models takes its `out` here (`arch.head_write_lens`).
+  head's write that takes the R-lens's `mid` on the other models takes its `out` here (`lenses.head_write_lens`).
 - **Checkpoints.** `pipeline/fit_lenses.py --revision step<N>` fits a checkpoint, written as
   `<lens>-pythia-<size>-step<N>-L<layers>-dclm.pt`; `scripts/ops/fit_queue.sh` takes `model@step<N>`.
   The release has no place for checkpoints yet, so the queue keeps them local.
@@ -831,9 +833,9 @@ the model.
   read's own `W β + b`. The `sources` and `heads/sources` tables carry its share (`const_share`, zero for a model
   without biases), so the shares still sum to 1 exactly. In a parallel block a layer's MLP reads its input, so its
   head sources are the earlier layers'.
-- **Running it.** Each GPU pass loads the model in fp16 (`arch.half_dtype`); HF's eager attention forms `q·k` in
+- **Running it.** Each GPU pass loads the model in fp16 (`registry.half_dtype`); HF's eager attention forms `q·k` in
   fp16, which overflows on Pythia (NaN loss), so the passes that need attention weights score them in fp32
-  (`arch.attn_implementation`). 17 runs in fp32 as for every model.
+  (`registry.attn_implementation`). 17 runs in fp32 as for every model.
 
 ## OLMo (in progress)
 
@@ -859,16 +861,16 @@ Instruct-DPO's reading plan, whose labels the other three take.
   both), with values wider than keys and `β = 2σ(W_b x)` up to 2 (`allow_neg_eigval`). Near 2 the triangular solve
   carries fp32 roundoff to about 2·10⁻⁵ of the largest entry, which the tests' tolerance (10⁻⁴) leaves room for.
   The checkpoints store its convolution as three (`q_conv1d`, `k_conv1d`, `v_conv1d`), which transformers
-  concatenates as it loads them; the reads from weights alone (`arch._delta_rows`) concatenate them the same way.
+  concatenates as it loads them; the reads from weights alone (`projections._delta_rows`) concatenate them the same way.
 - **Olmicro** (275M to 2.7B, four DeltaNet layers to each attention layer, Olmo Hybrid's DeltaNet) ships modelling
-  code pinned to older transformers, so `neuron_lens/models/olmicro.py` rebuilds it from transformers' Olmo Hybrid parts,
+  code pinned to older transformers, so `neuron_lens/models/custom/olmicro.py` rebuilds it from transformers' Olmo Hybrid parts,
   loads the checkpoints' three convolutions as one, and registers it with the Auto classes when the package is
   imported. On the 275M its logits match the checkpoint's own code to 4·10⁻⁵ (of 25), and `estimator/layers/`'s forward
   pass matches the model's to 10⁻⁶. It differs from Olmo Hybrid in four places:
   - **peri-norm**, a norm on each sublayer's input and output (`ffn_layernorm` the MLP's input norm), which
     `anatomy.parts` reads as Gemma 4's sandwich;
   - **an embedding norm:** the residual starts at `embed_norm(E · embed_scale)`, so both lenses start at the norm's
-    output; `anatomy.embed` gives the residual's input, and `arch.embed_rows` the rows a token read starts from
+    output; `anatomy.embed` gives the residual's input, and `projections.embed_rows` the rows a token read starts from
     (Gemma 4's `√d` scaling goes through it too);
   - **a gate of its own:** the attention's output gate `σ(W_g x)` has its own projection (`attn_gate`), where
     Qwen3.5's rides in `q_proj`; `estimator/layers/` interleaves its rows with the query's per head, as Qwen3.5's are, so

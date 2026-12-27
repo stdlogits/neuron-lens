@@ -33,15 +33,15 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import plans, registry
 from neuron_lens.data.catalog import lobe_signs
 from neuron_lens.units.mlp import poles
-from neuron_lens.paths import DATA, FITS
+from neuron_lens.paths import DATA
 from relp.adapters import decoder_stack
-from rslens.transport import Accumulator
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 MEDIA = DATA / "catalog" / STEM / "media"
 GENERIC = {"photo scene", "speech", "music", "noise", "text", "texture", "food", "car", "aircraft", "flower", "painting",
            "doodle", "satellite image", "chest X-ray", "handwritten digit", "app screen", "captioned photo", "captioned sound",
@@ -64,8 +64,8 @@ def rank_of(scores, own):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default=dev_util.default())
-    ap.add_argument("--r-fit", default=arch.fits(MODEL)[0], help="default the R-lens of record (arch.fits)")
-    ap.add_argument("--s-fit", default=arch.fits(MODEL)[1], help="default the S-lens of record (arch.fits)")
+    ap.add_argument("--r-fit", default=lenses.fits(MODEL)[0], help="default the R-lens of record (lenses.fits)")
+    ap.add_argument("--s-fit", default=lenses.fits(MODEL)[1], help="default the S-lens of record (lenses.fits)")
     ap.add_argument("--min-z", type=float, default=0.0)
     ap.add_argument("--media", default=str(MEDIA), help="directory of the exemplar files")
     args = ap.parse_args()
@@ -114,18 +114,10 @@ def main():
         rng = np.random.default_rng(0)
         lab_emb = torch.stack([Ec[t].mean(0) for t in tids])  # [labels, d] centred embeddings
         first = torch.tensor([t[0] for t in tids], device=dev)
-        if (FITS / f"{args.s_fit}.pt").exists() and (FITS / f"{args.r_fit}.pt").exists():
-            s_acc = Accumulator.from_state(torch.load(FITS / f"{args.s_fit}.pt", map_location="cpu", weights_only=False, mmap=True)["state"])
-            r_acc = Accumulator.from_state(torch.load(FITS / f"{args.r_fit}.pt", map_location="cpu", weights_only=False, mmap=True)["state"])
-            r_n = len(r_acc.sums[("out", 0)])
-            K_of = lambda l: (s_acc.sums[("mid", 0)][l] + s_acc.sums[("mid", 1)][l]).float() / sum(s_acc.weights)
-            J_of = lambda l: ((r_acc.sums[("out", 0)][l] + r_acc.sums[("out", 1)][l]).float() / sum(r_acc.weights)
-                              if l < r_n else torch.eye(s_acc.sums[("mid", 0)].shape[-1]))
-        else:  # the released lenses (12_release.py): fp32 means
-            from huggingface_hub import hf_hub_download
-            Ks = torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{STEM}/s-lens/mid.pt"), weights_only=True, mmap=True)["K"]
-            Js = torch.load(hf_hub_download(arch.homes(MODEL)[0], f"{STEM}/r-lens/lens.pt"), weights_only=True, mmap=True)["J"]
-            K_of, J_of = (lambda l: Ks[l].float()), (lambda l: Js[l].float())
+        K_mid = lenses.conditioned_lens(MODEL, "S_mid", args.s_fit)
+        J_out = lenses.conditioned_lens(MODEL, "R_out", args.r_fit)
+        K_of = lambda l: K_mid[l].float()
+        J_of = lambda l: J_out[l].float() if l < len(J_out) else torch.eye(K_mid.shape[-1])
         Uf = model.embed_tokens.weight.float()[first] * model.norm.weight.float()  # tied W_U rows of the label tokens, final γ
         for p in (1, -1):
             e = ex["mean"][p]
@@ -162,7 +154,7 @@ def main():
         print(f"{modality}: {len(res['who'])} neuron poles with a reliable concept label", flush=True)
         for key, nk in (("fire", "null_fire"), ("s_read", "null_s"), ("r_write", "null_r")):
             bands = {}
-            for a_, b_ in arch.bands(MODEL):
+            for a_, b_ in plans.bands(MODEL):
                 sel = (layers >= a_) & (layers <= b_)
                 if sel.any():
                     bands[f"L{a_}-{b_}"] = (round(float(cat[key][sel].median()), 3), round(float((cat[key][sel] >= 0.95).float().mean()), 3),

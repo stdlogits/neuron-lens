@@ -29,15 +29,15 @@ from transformers import AutoModelForCausalLM
 sys.path.insert(0, str(Path(__file__).parent))
 from causal_lens import random_neurons  # noqa: E402
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_table, vocab  # noqa: E402
-from neuron_lens.estimator import metric
+from neuron_lens.estimator import lenses, metric
 from neuron_lens.units.mlp import directions, orthogonal_write  # noqa: E402
 from neuron_lens.paths import DATA, SUMMARY  # noqa: E402
 from neuron_lens.units.readout import rms_norm_columns  # noqa: E402
 from neuron_lens.data.stats import pearson  # noqa: E402
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 OUT = SUMMARY / "write_parts"
 ORDER = [20, 12, 28, 8, 16, 24, 32, 4, 6, 10, 14, 18, 22, 26, 30, 34]
 PER_LAYER, FIRST, WINDOW, FIRINGS, TOP_TOKENS = 16, 16, 8, 8, 24
@@ -52,8 +52,9 @@ def measure(args) -> None:
     dev = torch.device(args.device)
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(dev).eval()
     layers = lm.model.layers
-    fit = arch.fits(MODEL)[0]
-    J_mid = arch.lens(MODEL, "R_mid", fit).to(dev, torch.float32)
+    fit = lenses.fits(MODEL)[0]
+    J_mid = lenses.raw_lens(MODEL, "R_mid", fit).to(dev, torch.float32)
+    _, R_mid_si = lenses.hess_pair(MODEL, "R_mid", fit)
     gamma = lm.model.norm.weight.detach().float()
     keep = kept().to(dev)
     U = lm.lm_head.weight.detach().float()[keep]
@@ -101,7 +102,7 @@ def measure(args) -> None:
         ns = torch.tensor([picks[i][1] for i in idx], device=dev)
         plane = orthogonal_write(W, gn, un, s2)
         state["L"] = L
-        G = metric.read_metric(MODEL, J_mid[L], s2)  # the read direction as the catalog's read_R takes it (S # Q⁻¹)
+        G = metric.read_metric(MODEL, J_mid[L], s2, R_mid_si[L].to(dev))  # the read direction as the catalog's read_R takes it (S # Q⁻¹)
         gq, uq = (d[k][ns] / ((d[k][ns] @ G) * d[k][ns]).sum(1, keepdim=True).clamp_min(1e-30).sqrt() for k in ("gate", "up"))
         rd = {pi: lens(metric.to_vector(gq + s * uq, G), J_mid[L]) for pi, s in enumerate((1.0, -1.0))}
         t = pq.read_table(neuron_table("reads", L), columns=["read_R_ids"])

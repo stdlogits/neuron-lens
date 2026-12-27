@@ -30,7 +30,7 @@ import pyarrow.parquet as pq
 
 import torch
 
-from neuron_lens.models import anatomy, arch, weights
+from neuron_lens.models import anatomy, registry, weights
 from neuron_lens.data.catalog import neuron_table, tokenizer
 from neuron_lens.data.corpus import _rows, act_file
 from neuron_lens.paths import DATA, SUMMARY
@@ -49,7 +49,7 @@ def acts(base: str, post: str, docs: int, dev: str, batch: int) -> tuple[dict, l
         full = (r for r in _rows(act_file(name), tok, SEQ) if len(r) == SEQ)
         ids += [r for r, _ in zip(full, range(docs // 3))]
     ids = torch.tensor(ids)
-    L, n = arch.text_config(post).num_hidden_layers, arch.text_config(post).intermediate_size
+    L, n = registry.text_config(post).num_hidden_layers, registry.text_config(post).intermediate_size
     g = torch.Generator().manual_seed(0)
     pick = {layer: torch.randperm(n, generator=g)[:SAMPLE] for layer in range(L)}
     S = {k: torch.zeros(L, n, dtype=torch.float64) for k in ("x", "xx", "y", "yy", "xy")}
@@ -106,7 +106,7 @@ def acts(base: str, post: str, docs: int, dev: str, batch: int) -> tuple[dict, l
 
 
 def weights_part(base: str, post: str) -> tuple[dict, list[str]]:
-    L = arch.text_config(post).num_hidden_layers
+    L = registry.text_config(post).num_hidden_layers
     rows, lines = [], []
     for layer in range(L):
         names = {}
@@ -138,7 +138,7 @@ def weights_part(base: str, post: str) -> tuple[dict, list[str]]:
 def docs_part(base: str, post: str, least: int = 12) -> tuple[dict, list[str]]:
     rng = random.Random(0)
     rows, lines = [], []
-    L = arch.text_config(post).num_hidden_layers
+    L = registry.text_config(post).num_hidden_layers
     page = [f"# {base} against {post}: the same pole in both", "",
             "Six random poles a depth among those firing at a rate over 1e-4 in both; `docs` is the share of the second "
             "model's top documents among the first's.", ""]
@@ -164,7 +164,7 @@ def docs_part(base: str, post: str, least: int = 12) -> tuple[dict, list[str]]:
         print(lines[-1], flush=True)
         if layer in {round(L * f) for f in (0.125, 0.375, 0.625, 0.8125, 0.9375)}:
             page += [f"## Layer {layer}", ""] + pole_pages(layer, base, post, dp, db, rng)
-    out = DATA / "pages" / f"base_pair_{arch.stem(base)}.md"
+    out = DATA / "pages" / f"base_pair_{registry.stem(base)}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(page))
     return {"layers": rows}, lines
@@ -178,7 +178,7 @@ def pole_pages(layer: int, base: str, post: str, dp: list[set], db: list[set], r
         out += [f"### mlp{p[i]['unit']} {'+' if p[i]['pole'] > 0 else '−'} (rate {b[i]['rate']:.1e} and {p[i]['rate']:.1e}; "
                 f"docs {len(dp[i] & db[i]) / max(len(dp[i]), 1):.2f})", ""]
         for m, r in ((base, b[i]), (post, p[i])):
-            out.append(f"- **{arch.stem(m)}** peak: `{r['peak_tokens']}`")
+            out.append(f"- **{registry.stem(m)}** peak: `{r['peak_tokens']}`")
             out += [f"  - {c}" for c in (r["contexts"] or ())[:5] if c]
         out.append("")
     return out
@@ -195,7 +195,7 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=8)
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
-    out = SUMMARY / f"base_pair_{arch.stem(args.base)}.json"
+    out = SUMMARY / f"base_pair_{registry.stem(args.base)}.json"
     res = json.loads(out.read_text()) if out.exists() else {}
     res |= {"base": args.base, "post": args.post}
     logs = res.pop("_log", {})

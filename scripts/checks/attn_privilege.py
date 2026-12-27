@@ -27,7 +27,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import anatomy, arch
+from neuron_lens.models import anatomy, geometry, registry
 from neuron_lens.units import ov as ov_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
@@ -109,7 +109,7 @@ def main() -> None:
     docs = lens_docs(CORPUS_DIR / "act-dclm.jsonl", tok, args.docs, SEQ, 128)
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(args.device).eval().requires_grad_(False)
     gen = torch.Generator().manual_seed(0)
-    geo, stats, gates, pending, hooks = arch.layout(MODEL), {}, {}, {}, []
+    geo, stats, gates, pending, hooks = geometry.layout(MODEL), {}, {}, {}, []
     for l, layer in enumerate(decoder_stack(lm).layers):
         lay, p = geo[l], anatomy.parts(layer)
         stats[l, "out"] = Moments(lay.q_heads, lay.head_dim, gen)
@@ -155,7 +155,7 @@ def main() -> None:
                  f"{g['head_shared']:.2f}, PR {g['logit_pr']:.1f}"
         lines.append(s)
     print("\n".join(lines))
-    stem = arch.stem(MODEL)
+    stem = registry.stem(MODEL)
     (SUMMARY / f"attn_privilege_{stem}.json").write_text(json.dumps({"model": MODEL, "docs": len(docs), "layers": rows}))
     (SUMMARY / f"attn_privilege_{stem}.log").write_text("\n".join(lines) + "\n")
 

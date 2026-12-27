@@ -25,7 +25,9 @@ from relp import layers
 from relp.layers.compose import _run as _run_layers
 from rslens.transport import SKIP_FIRST
 
-from neuron_lens.models import arch, daughter
+from neuron_lens.estimator import lenses
+from neuron_lens.models import registry
+from neuron_lens.models.custom.daughter import modeling as daughter
 from neuron_lens.units import mlp as mlp_neurons
 from neuron_lens.data.catalog import TOP, catalog_dir, fixed, head_keys, kept, neuron_keys, put, round_tf32, tokenizer, write, write_heads
 from neuron_lens.data.corpus import lens_docs
@@ -264,7 +266,7 @@ def fit_copy_lens(model_id: str = daughter.DAUGHTER_REPO, docs: int = 1000, max_
     acc = CopyAccumulator(L, d, V, max_lag=max_lag, device=device)
     for i, r in enumerate(rows):
         copy_r_lens_doc(lm, torch.tensor(r, dtype=torch.long), acc, i % 2, max_lag=max_lag)
-    path = FITS / f"copy-{arch.stem(model_id)}-L{L}-daughter.pt"
+    path = FITS / f"copy-{registry.stem(model_id)}-L{L}-daughter.pt"
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"meta": {"model": model_id, "layers": L, "docs": len(rows), "max_lag": max_lag}, "state": acc.state()}
     torch.save(payload, path)
@@ -290,22 +292,22 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
     """Write Daughter's copy-head and descriptor catalog tables under ``data/catalog/<model>/``."""
     tok = daughter.load_tokenizer(model_id)
     sd = daughter.state_dict(model_id)
-    L = arch.text_config(model_id).num_hidden_layers
-    d = arch.text_config(model_id).hidden_size
+    L = registry.text_config(model_id).num_hidden_layers
+    d = registry.text_config(model_id).hidden_size
     keep = kept(model_id)
     V = len(keep)
 
-    copy_path = FITS / f"copy-{arch.stem(model_id)}-L{L}-daughter.pt"
+    copy_path = FITS / f"copy-{registry.stem(model_id)}-L{L}-daughter.pt"
     if not copy_path.exists():
         fit_copy_lens(model_id, device=device)
     cacc = CopyAccumulator.from_state(torch.load(copy_path, weights_only=False, map_location="cpu")["state"])
 
-    # Whole-model R-lens (L2) and S-lens (L2)
-    r_fit, s_fit = arch.fits(model_id)
-    J_out = arch.lens(model_id, "R_out", r_fit)  # [L-1, d, d]
-    J_mid = arch.lens(model_id, "R_mid", r_fit)  # [L, d, d]
-    K_mid = arch.lens(model_id, "S_mid", s_fit)  # [L, d, d]
-    K_out = arch.lens(model_id, "S_out", s_fit)  # [L, d, d]
+    # Whole-model R-lens (L2) and S-lens (L2), canonical two-sided trace_floor conditioned
+    r_fit, s_fit = lenses.fits(model_id)
+    J_out = lenses.conditioned_lens(model_id, "R_out", r_fit)  # natural-handed write / pointer QK transport
+    J_mid = lenses.conditioned_lens(model_id, "R_mid", r_fit)  # natural-handed head/OV write
+    K_mid = lenses.conditioned_lens(model_id, "S_mid", s_fit)  # natural-handed read_S
+    K_out = lenses.conditioned_lens(model_id, "S_out", s_fit)  # natural-handed final residual key footprints
     # Full transport from layer L output to final residual: J_out[0] for L0, I for L1
     J_final = [J_out[l].float() if l < len(J_out) else torch.eye(d) for l in range(L)]
 
@@ -440,7 +442,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         print(f"ov_neurons/copy_reads/L{layer:02d}.parquet written ({2 * n_ov} poles)", flush=True)
 
     # Head copy_reads table (each head's mean output direction across its top firings)
-    h_acts = torch.load(catalog_dir(model_id).parent.parent / "acts" / f"{arch.stem(model_id)}.pt",
+    h_acts = torch.load(catalog_dir(model_id).parent.parent / "acts" / f"{registry.stem(model_id)}.pt",
                         weights_only=False, map_location="cpu")
     h_out = h_acts["state"]["top"]["h_out"].float()  # [L, H, K, d]
     H = h_out.shape[1]

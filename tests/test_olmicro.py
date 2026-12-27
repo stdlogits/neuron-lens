@@ -1,4 +1,4 @@
-"""The layer maps (``neuron_lens.layers``) on Olmicro (``neuron_lens.olmicro``) against autograd through the model under the
+"""The layer maps (``relp.layers``) on Olmicro (``neuron_lens.models.custom.olmicro``) against autograd through the model under the
 rules (``rules.relp_rules``), on tiny random models: peri-norm layers (a norm on each sublayer's input and output),
 Olmo Hybrid's Gated DeltaNet (separate projections, values wider than keys, β up to 2), attention without RoPE whose
 output gate has its own projection, and embeddings that enter the residual through an RMSNorm, so both lenses start at
@@ -9,7 +9,7 @@ from relp.rules import relp_rules
 from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
 
 from neuron_lens.models import anatomy
-from neuron_lens.models.olmicro import OlmicroConfig, OlmicroModel
+from neuron_lens.models.custom.olmicro import OlmicroConfig, OlmicroModel
 
 D, V = 16, 50
 TYPES = ["linear_attention", "linear_attention", "full_attention", "linear_attention"]

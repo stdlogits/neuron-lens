@@ -1,6 +1,6 @@
 """Residual-stream decomposition core: ``Stream``, ``split``, ``Held`` and ranking/column helpers."""
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import pyarrow.parquet as pq
 import torch
@@ -10,7 +10,8 @@ from relp.layers.attention import _attention_primal
 from relp.layers.norms import _normed_spec
 from relp.rules import attention as _attention_mod, is_centred, mlp_act, norm_eps, norm_weight
 
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens import device as dev_util
+from neuron_lens.models import anatomy, experts, geometry, projections
 from neuron_lens.units import ov as ov_neurons
 from neuron_lens.data.catalog import MODEL, TOP, neuron_table
 
@@ -91,53 +92,254 @@ def joined(parts: list[torch.Tensor]) -> torch.Tensor:
     return whole
 
 
+def _cast_matmul(r: torch.Tensor, raw: torch.Tensor, start: int, end: int) -> torch.Tensor:
+    """Compute ``r @ raw[:, start:end].float()`` in column chunks bounded to ~128 MiB of fp32 scratch."""
+    cols = end - start
+    if cols <= 0:
+        return r.new_empty(*r.shape[:-1], 0)
+    step = max(1, (32 * 2**20) // max(1, raw.shape[0]))
+    if cols <= step:
+        return times(r, raw[:, start:end].float())
+    out = r.new_empty(*r.shape[:-1], cols)
+    for s in range(start, end, step):
+        e = min(s + step, end)
+        out[..., s - start:e - start] = times(r, raw[:, s:e].float())
+    return out
+
+
+class _CastMatrix:
+    """Half-stored ``[d, C]`` matrix that upcasts slices to fp32 on demand (keeps ``Stream.all_heads`` half-sized
+    on ``cast=True`` stacks while preserving fp32 math for every caller)."""
+
+    def __init__(self, raw: torch.Tensor):
+        self._raw = raw
+
+    @property
+    def shape(self):
+        return self._raw.shape
+
+    @property
+    def ndim(self) -> int:
+        return self._raw.ndim
+
+    @property
+    def device(self) -> torch.device:
+        return self._raw.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return torch.float32
+
+    def numel(self) -> int:
+        return self._raw.numel()
+
+    def size(self, *args):
+        return self._raw.size(*args)
+
+    def __getitem__(self, key) -> torch.Tensor:
+        return self._raw[key].float()
+
+    def __rmatmul__(self, other: torch.Tensor) -> torch.Tensor:
+        return _cast_matmul(other, self._raw, 0, self._raw.shape[1])
+
+    def float(self) -> torch.Tensor:
+        return self._raw.float()
+
+    @property
+    def T(self) -> torch.Tensor:
+        return self._raw.T.float()
+
+
+class _CompactCap(dict):
+    """``cap`` dict storing large per-layer activations (``x``, ``y``, ``z``, ``a``) in half precision (and optionally
+    offloading ``a`` to reusable pinned host buffers on CUDA), materializing one layer at a time to fp32 on ``dev``
+    when read with a bounded GPU read-cache for ``a``."""
+
+    def __init__(self, dev, *, dtype: torch.dtype | None = None, offload_a: bool = False,
+                 max_a_cache_bytes: int = 512 * 2**20):
+        super().__init__()
+        dev_t = torch.device(dev)
+        if dev_t.type == "cuda" and dev_t.index is None and torch.cuda.is_available():
+            dev_t = torch.device("cuda", torch.cuda.current_device())
+        self._dev = dev_t
+        self._dtype = dtype
+        self._offload_a = offload_a
+        self._max_a_cache_bytes = max_a_cache_bytes
+        self._y_cache: tuple[object, torch.Tensor] | None = None
+        self._pinned_a: dict[int, torch.Tensor] = {}
+        self._a_cache: dict[object, torch.Tensor] = {}
+        self._a_cache_bytes: int = 0
+
+    def _evict_a_key(self, key) -> None:
+        old = self._a_cache.pop(key, None)
+        if old is not None:
+            self._a_cache_bytes -= old.numel() * old.element_size()
+
+    def __setitem__(self, key, val):
+        if isinstance(key, tuple) and torch.is_tensor(val):
+            kind = key[0]
+            if kind == "a" and self._offload_a:
+                dt = self._dtype or val.dtype
+                src = val.to(dtype=dt)
+                if self._dev.type == "cuda" and torch.cuda.is_available():
+                    l = key[1]
+                    n_el = src.numel()
+                    raw = self._pinned_a.get(l)
+                    if raw is None or raw.dtype != dt or raw.numel() < n_el:
+                        raw = torch.empty(n_el, dtype=dt, pin_memory=True)
+                        self._pinned_a[l] = raw
+                    buf = raw[:n_el].view(src.shape)
+                    buf.copy_(src, non_blocking=(src.device.type == "cuda"))
+                    val = buf
+                else:
+                    val = src.cpu()
+            elif kind in ("x", "y", "z", "a") and self._dtype is not None:
+                val = val.to(dtype=self._dtype)
+        if self._y_cache is not None and self._y_cache[0] == key:
+            self._y_cache = None
+        self._evict_a_key(key)
+        super().__setitem__(key, val)
+
+    def __getitem__(self, key):
+        if self._y_cache is not None and self._y_cache[0] == key:
+            return self._y_cache[1]
+        if key in self._a_cache:
+            val = self._a_cache.pop(key)
+            self._a_cache[key] = val
+            return val
+        val = super().__getitem__(key)
+        if isinstance(key, tuple) and key[0] in ("x", "y", "z", "a") and torch.is_tensor(val):
+            if val.device != self._dev:
+                val = val.to(device=self._dev, non_blocking=True)
+            if val.dtype != torch.float32:
+                val = val.float()
+            if key[0] in ("x", "y"):
+                self._y_cache = (key, val)
+            elif key[0] == "a" and self._max_a_cache_bytes > 0:
+                nbytes = val.numel() * val.element_size()
+                if nbytes <= self._max_a_cache_bytes:
+                    while self._a_cache and self._a_cache_bytes + nbytes > self._max_a_cache_bytes:
+                        old_k = next(iter(self._a_cache))
+                        old_v = self._a_cache.pop(old_k)
+                        self._a_cache_bytes -= old_v.numel() * old_v.element_size()
+                    self._a_cache[key] = val
+                    self._a_cache_bytes += nbytes
+        return val
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+    def pop(self, key, *default):
+        if self._y_cache is not None and self._y_cache[0] == key:
+            self._y_cache = None
+        self._evict_a_key(key)
+        return super().pop(key, *default)
+
+    def clear(self):
+        self._y_cache = None
+        self._a_cache.clear()
+        self._a_cache_bytes = 0
+        super().clear()
+
+
+def make_cap(flow: "Stream", dev, batch_docs: int, max_t: int, n_y_layers: int, upto: int) -> dict:
+    """Create a ``cap`` dict for ``run_fused`` / ``HeadSources.run`` / ``Sources``: plain ``dict`` when small, or
+    ``_CompactCap`` storing ``x``/``y``/``z``/``a`` in half precision (and offloading ``a`` to CPU when VRAM is tight)
+    when large."""
+    dev_t = torch.device(dev)
+    if dev_t.type == "cuda" and dev_t.index is None and torch.cuda.is_available():
+        dev_t = torch.device("cuda", torch.cuda.current_device())
+    d = flow.all_heads.shape[0]
+    z_cols = flow.head_end[upto - 1] if upto > 0 else 0
+    a_cols = 0 if (flow.sparse or upto <= 0) else upto * flow.f
+    y_cols = n_y_layers * d
+    total_elems = (y_cols + z_cols + a_cols) * batch_docs * max_t
+    fp32_bytes = 4 * total_elems
+    bf16_bytes = 2 * total_elems
+    use_compact = flow.cast or (dev_t.type in ("cuda", "mps") and fp32_bytes > 4 * 2**30)
+    if not use_compact:
+        return {}
+    compact_dt = flow._heads_raw.dtype if flow.cast else torch.bfloat16
+    offload_a = False
+    if (not flow.sparse) and dev_t.type == "cuda":
+        if (total_mem := dev_util.total_memory(dev_t)) is not None:
+            avail = max(0, total_mem - torch.cuda.memory_allocated(dev_t))
+            if bf16_bytes > int(avail * 0.35):
+                offload_a = True
+        elif bf16_bytes > 6 * 2**30:
+            offload_a = True
+    return _CompactCap(dev_t, dtype=compact_dt, offload_a=offload_a)
+
+
 class Stream:
-    """A decoder stack's residual as a sum of writes, for any model ``arch``'s geometry covers."""
+    """A decoder stack's residual as a sum of writes, for any model ``geometry``/``projections`` covers."""
 
     def __init__(self, stack):
         self.layers, self.embed = stack.layers, stack.get_input_embeddings()
         self.input = anatomy.residual_input(stack)  # its output is the residual's first term (Olmicro: the embedding norm)
-        geo = arch.layout(MODEL)
-        self.n_heads = arch.max_heads(MODEL)  # heads on the grid: head h of layer l is l · n_heads + h
+        geo = geometry.layout(MODEL)
+        self.n_heads = geometry.max_heads(MODEL)  # heads on the grid: head h of layer l is l · n_heads + h
         first = stack.layers[0]
         self.parallel = anatomy.parts(first).parallel
         self.centred = any(is_centred(anatomy.module(first, n)) for n in anatomy.parts(first).norms)
         dev = self.embed.weight.device
-        heads = [arch.head_write(lay).to(dev) for lay in self.layers]  # [d, H·hd], hd may differ by layer (Gemma 4's full-attention layers)
-        d = heads[0].shape[0]
+        self.cast = getattr(stack, "_fp32_cast", None) is not None
         self.ov_bases = {l: ov_neurons.basis(MODEL, l, dev) for l in range(len(self.layers)) if ov_neurons.fitted(MODEL, l)}
+        first_out = anatomy.module(first, anatomy.parts(first).out).weight
+        d = first_out.shape[0]
+        head_cols = [
+            int(self.ov_bases[l]["A"].shape[0] * self.ov_bases[l]["A"].shape[2]) if l in self.ov_bases
+            else int(anatomy.module(lay, anatomy.parts(lay).out).weight.shape[1])
+            for l, lay in enumerate(self.layers)
+        ]
+        head_dtype = (first_out.dtype if first_out.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16) if self.cast else torch.float32
+        # Pre-allocate once and fill one layer at a time to avoid a 2x peak allocation (10 GiB + 10 GiB on 32B).
+        raw_heads = torch.empty(d, sum(head_cols), dtype=head_dtype, device=dev)
         ov_mu_bias, self.ov_mu_post1 = {}, {}
-        for l, b in self.ov_bases.items():
-            Wo = heads[l].view(d, geo[l].q_heads, geo[l].head_dim)
-            mu_v = torch.einsum("dhc,hc->d", Wo, b["mu"])
-            if anatomy.parts(self.layers[l]).post1 is not None:
-                self.ov_mu_post1[l] = mu_v  # scaled per-position by cap["attn", l]
+        start = 0
+        for l, lay in enumerate(self.layers):
+            end = start + head_cols[l]
+            w = projections.head_write(lay).to(dev)
+            if l in self.ov_bases:
+                b = self.ov_bases[l]
+                Wo = w.view(d, geo[l].q_heads, geo[l].head_dim)
+                mu_v = torch.einsum("dhc,hc->d", Wo, b["mu"])
+                if anatomy.parts(lay).post1 is not None:
+                    self.ov_mu_post1[l] = mu_v  # scaled per-position by cap["attn", l]
+                else:
+                    ov_mu_bias[l] = mu_v
+                w = torch.einsum("dhc,hck->dhk", Wo, b["A"]).reshape(d, -1)
+            if self.cast:
+                raw_heads[:, start:end] = w.to(head_dtype)
             else:
-                ov_mu_bias[l] = mu_v
-            heads[l] = torch.einsum("dhc,hck->dhk", Wo, b["A"]).reshape(d, -1).contiguous()
-        self.all_heads = joined(heads)  # a layer's sources are a prefix of these
+                raw_heads[:, start:end] = w
+                if isinstance(w, torch.nn.Parameter):
+                    w.data = raw_heads[:, start:end]
+            del w
+            start = end
+        self._heads_raw = raw_heads
+        self.all_heads = _CastMatrix(raw_heads) if self.cast else raw_heads  # a layer's sources are a prefix of these
         self.f = experts.stack_width(stack)  # a sparse layer's: its experts' neurons side by side, then its shared expert's
         # a sparse stack's writes stay its experts' own weights (Qwen3.5-35B-A3B's side by side would be 43 GB), and a
         # half-stored cast stack avoids a second full fp32 copy: its reads are made a layer at a time (neuron_reads)
         self.sparse = any(experts.sparse(lay) for lay in self.layers)
-        self.cast = getattr(stack, "_fp32_cast", None) is not None
-        self.all_neurons = None if (self.sparse or self.cast) else joined([arch.mlp_write(lay) for lay in self.layers])  # [d, L·f]
+        self.all_neurons = None if (self.sparse or self.cast) else joined([projections.mlp_write(lay) for lay in self.layers])  # [d, L·f]
         self.neurons = None if self.all_neurons is None else self.all_neurons.split(self.f, 1)  # per layer, views of it
         self.rows = {}  # a sparse layer's gate and up rows (experts.layer_rows), by layer
-        self.head_end = torch.tensor([w.shape[1] for w in heads]).cumsum(0).tolist()  # layer l's heads end at this column
-        self.head_of = torch.cat([l * self.n_heads + torch.arange(w.shape[1], device=dev) // geo[l].head_dim
-                                  for l, w in enumerate(heads)])  # the head each column of all_heads belongs to
+        self.head_end = torch.tensor(head_cols).cumsum(0).tolist()  # layer l's heads end at this column
+        self.head_of = torch.cat([l * self.n_heads + torch.arange(c, device=dev) // geo[l].head_dim
+                                  for l, c in enumerate(head_cols)])  # the head each column of all_heads belongs to
         # gated or fitted synthetic-OV layers' columns are OV neurons (neuron_lens.ov_neurons): their + poles' ids on
         # the grid, layer · 2W + n, W the widest OV layer's width
         self.ov_width = W = ov_neurons.width(MODEL)
         ov_layers = ov_neurons.layers(MODEL)
         for l in ov_layers:
-            if heads[l].shape[1] != ov_neurons.width(MODEL, l):
+            if head_cols[l] != ov_neurons.width(MODEL, l):
                 raise ValueError(f"{MODEL}: L{l}'s output projection isn't {ov_neurons.width(MODEL, l)} units wide")
         starts, none = [0, *self.head_end[:-1]], [torch.zeros(0, dtype=torch.long)]
-        self.ov_cols = torch.cat([starts[l] + torch.arange(heads[l].shape[1]) for l in ov_layers] or none).to(dev)
-        self.ov_ids = torch.cat([l * 2 * W + torch.arange(heads[l].shape[1]) for l in ov_layers] or none).to(dev)
-        self.scalars = torch.tensor([arch.layer_scale(lay) for lay in self.layers], device=dev)
+        self.ov_cols = torch.cat([starts[l] + torch.arange(head_cols[l]) for l in ov_layers] or none).to(dev)
+        self.ov_ids = torch.cat([l * 2 * W + torch.arange(head_cols[l]) for l in ov_layers] or none).to(dev)
+        self.scalars = torch.tensor([projections.layer_scale(lay) for lay in self.layers], device=dev)
         self.bar = hasattr(stack, "readout_router")
         self.rbs = int(getattr(stack.config, "routing_block_size", 0)) if self.bar else 0
         self.attn_gains = torch.tensor([float(lay.attn_gain()) for lay in self.layers], device=dev) if self.bar else None
@@ -167,12 +369,13 @@ class Stream:
         top = vals.abs().topk(min(k, 2 * K), dim=1).indices
         return torch.cat([ids, ids + self.ov_width])[top], vals.gather(1, top)
 
-    def hooks(self, cap: dict, at: Callable, upto: int | None = None, need_x: bool = True) -> list:
+    def hooks(self, cap: dict, at: Callable, upto: int | None = None, need_x: bool = True,
+              x_layers: Iterable[int] | None = None) -> list:
         """Forward hooks filling ``cap`` during a pass, each value at the positions ``at`` picks from a
         ``[B, T, ...]`` tensor: ``"emb"``; per layer, ``("z", l)`` the heads' pre-``o_proj`` outputs, ``("x", l)`` the
-        residual entering the MLP's norm (skipped when ``need_x=False``, e.g. for head/OV/QK/KQ sources), ``("a", l)``
-        the activations and, where a norm follows, ``("attn", l)`` and ``("mlp", l)`` its scale. ``upto``: stop at that
-        layer's MLP input (or mixer input when ``need_x=False``)."""
+        residual entering the MLP's norm (skipped when ``need_x=False``, or limited to ``x_layers`` when given),
+        ``("a", l)`` the activations and, where a norm follows, ``("attn", l)`` and ``("mlp", l)`` its scale.
+        ``upto``: stop at that layer's MLP input (or mixer input when ``need_x=False``)."""
         def store(key):
             return lambda mod, a: cap.__setitem__(key, at(a[0]).float())
 
@@ -188,31 +391,42 @@ class Stream:
             return hook
         out = [self.input.register_forward_hook(lambda mod, a, o: cap.__setitem__("emb", at(o).float()))]
         end = len(self.layers) if upto is None else upto + 1
+        x_set = None if x_layers is None else set(x_layers)
         for l, lay in enumerate(self.layers[:end]):
+            want_x = need_x and (x_set is None or l in x_set)
             if self.bar:
                 if getattr(lay, "attn_router", None) is not None and not need_x:
                     out.append(lay.attn_router.register_forward_hook(
                         lambda mod, a, o, l=l: cap.__setitem__(("rw_a", l), at(o[1].permute(1, 2, 0)).float())))
-                if getattr(lay, "mlp_router", None) is not None and need_x:
+                if getattr(lay, "mlp_router", None) is not None and want_x:
                     out.append(lay.mlp_router.register_forward_hook(
                         lambda mod, a, o, l=l: cap.__setitem__(("rw_m", l), at(o[1].permute(1, 2, 0)).float())))
             if l < end - 1 or need_x or upto is None:
                 out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(
                     store_ov(l) if l in self.ov_bases else store(("z", l))))
                 out.append(anatomy.module(lay, anatomy.parts(lay).mixer).register_forward_hook(  # (attention or a DeltaNet)
-                    scale(("attn", l), lambda o, lay=lay: arch.attn_scale(lay, o))))
-            if need_x:
-                out.append(arch.mid_point(lay).register_forward_pre_hook(store(("x", l))))
+                    scale(("attn", l), lambda o, lay=lay: projections.attn_scale(lay, o))))
+            if want_x:
+                out.append(projections.mid_point(lay).register_forward_pre_hook(store(("x", l))))
             if l != upto and experts.sparse(lay):  # the activations at the picked positions alone (experts.Picked)
                 out += self._sparse_hook(cap, at, l, lay)
-                out.append(lay.mlp.register_forward_hook(scale(("mlp", l), lambda o, lay=lay: arch.mlp_scale(lay, o))))
+                out.append(lay.mlp.register_forward_hook(scale(("mlp", l), lambda o, lay=lay: projections.mlp_scale(lay, o))))
             elif l != upto:
                 out.append(_down(lay).register_forward_pre_hook(store(("a", l))))
-                out.append(lay.mlp.register_forward_hook(scale(("mlp", l), lambda o, lay=lay: arch.mlp_scale(lay, o))))
+                out.append(lay.mlp.register_forward_hook(scale(("mlp", l), lambda o, lay=lay: projections.mlp_scale(lay, o))))
         return out
+
+    def _sparse_dtype(self, cap: dict, lay) -> torch.dtype:
+        if self.cast:
+            return self._heads_raw.dtype
+        if isinstance(cap, _CompactCap) and cap._dtype is not None:
+            return cap._dtype
+        w_dt = lay.mlp.experts.gate_up_proj.dtype
+        return w_dt if w_dt in (torch.bfloat16, torch.float16) else torch.float32
 
     def _sparse_hook(self, cap: dict, at: Callable, l: int, lay) -> list:
         picked = {}
+        dt = self._sparse_dtype(cap, lay)
 
         def rows(shape):  # the rows of the positions ``at`` picks, in its order
             idx = at(torch.arange(shape.numel(), device=self.all_heads.device).view(shape)).flatten()
@@ -220,17 +434,22 @@ class Stream:
             mask = torch.zeros(shape.numel(), dtype=torch.bool, device=idx.device)
             mask[idx] = True
             return mask
-        return experts.Tap(lay.mlp, lambda r: cap.__setitem__(("a", l), experts.Picked(r, picked["rows"])), rows).hooks
+        return experts.Tap(
+            lay.mlp,
+            lambda r: cap.__setitem__(("a", l), experts.Picked(r, picked["rows"], dtype=dt)),
+            rows,
+            compact=True,
+        ).hooks
 
     def layer_write(self, l: int, device) -> torch.Tensor:
-        """``[d, f]`` fp32 write matrix of dense layer ``l`` on ``device`` (matches ``arch.mlp_write``, without
+        """``[d, f]`` fp32 write matrix of dense layer ``l`` on ``device`` (matches ``projections.mlp_write``, without
         ``layer_scale`` which callers apply via ``scalars[l:M].prod()``; moves raw weights before fp32 upcast)."""
         if self.neurons is not None:
             return self.neurons[l]
         lay = self.layers[l]
         p = anatomy.parts(lay)
         w = anatomy.module(lay, p.down).weight.to(device, torch.float32, non_blocking=True)
-        if arch.centred(MODEL):
+        if geometry.centred(MODEL):
             w = w - w.mean(0, keepdim=True)
         if p.post2 is not None:
             w = w * norm_weight(anatomy.module(lay, p.post2)).to(device, torch.float32, non_blocking=True)[:, None]
@@ -245,6 +464,12 @@ class Stream:
         if self.neurons is not None:
             return times(r, self.neurons[l])
         return times(r, self.layer_write(l, r.device))
+
+    def head_reads(self, r: torch.Tensor, end: int, start: int = 0) -> torch.Tensor:
+        """``[N, end - start]`` fp32 product ``r @ all_heads[:, start:end]``, chunking the fp32 upcast on ``cast`` stacks."""
+        if self.cast:
+            return _cast_matmul(r, self._heads_raw, start, end)
+        return times(r, self.all_heads[:, start:end])
 
     def neuron_reads(self, r: torch.Tensor, M: int) -> torch.Tensor:
         """``[n, M·f]``: read rows ``r`` against the writes of every neuron of layers ``< M``."""
@@ -268,7 +493,7 @@ class Stream:
     def mlp_input(self, cap: dict, M: int, u: torch.Tensor) -> tuple:
         """At the positions ``u`` (indices into ``cap``'s): the residual entering layer ``M``'s MLP norm ``x`` ``[N, d]``,
         the norm's scale ``inv`` ``[N, 1]`` (centred, where the norm centres) and its weight ``gamma``."""
-        norm = arch.mid_norm(self.layers[M])  # no norm: the MLP reads the residual itself (OLMo)
+        norm = projections.mid_norm(self.layers[M])  # no norm: the MLP reads the residual itself (OLMo)
         x = cap["x", M][u]
         xc = x - x.mean(-1, keepdim=True) if self.centred else x
         inv = torch.ones_like(x[:, :1]) if norm is None else torch.rsqrt(xc.pow(2).mean(-1) + norm_eps(norm))[:, None]
@@ -295,21 +520,22 @@ class Stream:
 
         z = torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else r_eff[:, :0]
         emb_v = cap["emb"][u] * (w_m[:, 0:1] if self.bar else self.scalars[:M].prod())
-        each = (r_eff @ self.all_heads[:, :end]) * z
+        each = self.head_reads(r_eff, end) * z
         heads = torch.zeros(len(r_eff), nh * self.n_heads, device=r_eff.device).index_add_(1, self.head_of[:end], each)
         pick = self.ov_pick(end)
+        z_sign = (torch.cat([cap["z", l][u] for l in range(nh)], 1) if (pick and nh and (self.bar or (self.scalars[:nh] < 0).any())) else z)
         const = r_eff @ self.bias_mid[M] + own
         for l, mu_v in self.ov_mu_post1.items():
             if l < nh:
                 sc = w_m[:, self.bar_slot(l)] * self.attn_gains[l] if self.bar else self.scalars[l:M].prod()
                 const = const + (r_eff @ mu_v) * cap["attn", l][u] * sc
         return {"r_eff": r_eff, "emb": (r_eff * emb_v).sum(-1), "const": const, "heads": heads,
-                "ov": pick(each, z) if pick else None}
+                "ov": pick(each, z_sign) if pick else None}
 
     def neuron_base(self, cap: dict, M: int, neuron: torch.Tensor, u: torch.Tensor) -> dict:
         """Per firing: ``r_eff`` ``[N, d]`` and the non-neuron shares ``emb``, ``const`` ``[N]``, ``heads``
         ``[N, nh·H]`` and ``ov`` (exact same formulas as ``sources``/``split``, without upstream MLP neuron writes)."""
-        lay, norm = self.layers[M], arch.mid_norm(self.layers[M])
+        lay, norm = self.layers[M], projections.mid_norm(self.layers[M])
         x, inv, gamma = self.mlp_input(cap, M, u)
         rg, ru, gp = self.read_rows(lay, M, neuron, gamma)
         b0 = torch.zeros(len(neuron), device=x.device) if gp is None or gp.bias is None else gp.bias[neuron.to(gp.bias.device)].to(x.device, torch.float32)
@@ -330,7 +556,7 @@ class Stream:
         """``split`` for the firings ``u`` (indices into ``cap``'s positions) of ``neuron`` ``[N]`` in layer ``M``.
         Pass ``acts_raw`` (``[N, M·f]`` unscaled activations) to avoid concatenating them twice when no post-MLP norm
         or layer scalar rescales them."""
-        lay, norm = self.layers[M], arch.mid_norm(self.layers[M])  # no norm: the MLP reads the residual itself (OLMo)
+        lay, norm = self.layers[M], projections.mid_norm(self.layers[M])  # no norm: the MLP reads the residual itself (OLMo)
         x = cap["x", M][u]
         xc = x - x.mean(-1, keepdim=True) if self.centred else x
         inv = torch.ones_like(x[:, :1]) if norm is None else torch.rsqrt(xc.pow(2).mean(-1) + norm_eps(norm))[:, None]
@@ -373,7 +599,7 @@ class Stream:
         return split(rg, ru, x, inv, cap["emb"][u] * (w_m[:, 0:1] if self.bar else self.scalars[:M].prod()),
                      torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else x[:, :0],
                      acts,
-                     lambda r: self.neuron_reads(r, M), self.all_heads[:, :end],
+                     lambda r: self.neuron_reads(r, M), lambda r: self.head_reads(r, end),
                      self.head_of[:end], nh * self.n_heads, mlp.experts.act_fn if p.sparse else mlp_act(mlp),
                      bias_m, b0, self.ov_pick(end))
 
@@ -394,7 +620,7 @@ def times(r: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def split(rg: torch.Tensor, ru: torch.Tensor | None, x: torch.Tensor, inv: torch.Tensor, emb: torch.Tensor,
-          z: torch.Tensor, acts: torch.Tensor, downs: Callable, wos: torch.Tensor, head_of: torch.Tensor, n_heads: int,
+          z: torch.Tensor, acts: torch.Tensor, downs: Callable, wos: torch.Tensor | Callable, head_of: torch.Tensor, n_heads: int,
           act: Callable, bias: torch.Tensor, b0: torch.Tensor, ov: Callable | None = None) -> dict:
     """Per firing (rows): ``rg``, ``ru`` ``[N, d]``, the neuron's gate and up rows times the norm's weight;
     ``x`` ``[N, d]``, the residual entering the norm; ``inv`` ``[N, 1]``, the norm's scale; ``emb`` the
@@ -410,7 +636,7 @@ def split(rg: torch.Tensor, ru: torch.Tensor | None, x: torch.Tensor, inv: torch
     if ru is None:
         g = (rg * x).sum(-1) * inv[:, 0] + b0
         r_eff = (inv / g[:, None]) * rg
-        each = (r_eff @ wos) * z
+        each = (wos(r_eff) if callable(wos) else (r_eff @ wos)) * z
         heads = torch.zeros(len(rg), n_heads, device=z.device).index_add_(1, head_of, each)
         bc = (r_eff * bias).sum(-1) if bias.dim() == 2 else r_eff @ bias
         return {"g": g, "a": act(g), "emb": (r_eff * emb).sum(-1),
@@ -421,7 +647,7 @@ def split(rg: torch.Tensor, ru: torch.Tensor | None, x: torch.Tensor, inv: torch
     # By linearity, ½ (gx / g + ux / u) collapses into one effective read row r_eff = ½ inv (rg / g + ru / u),
     # halving the large [N, d] @ [d, M·f] and [N, d] @ [d, C] GEMMs exactly.
     r_eff = (0.5 * inv / g[:, None]) * rg + (0.5 * inv / u[:, None]) * ru
-    each = (r_eff @ wos) * z
+    each = (wos(r_eff) if callable(wos) else (r_eff @ wos)) * z
     heads = torch.zeros(len(rg), n_heads, device=z.device).index_add_(1, head_of, each)
     bc = (r_eff * bias).sum(-1) if bias.dim() == 2 else r_eff @ bias
     return {"g": g, "a": a, "emb": (r_eff * emb).sum(-1), "const": bc, "heads": heads,

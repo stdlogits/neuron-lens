@@ -40,7 +40,7 @@ scalar is the model's own); log-probs are after the final softcap; no named pole
     python scripts/checks/causal_lens.py score --lenses record#even,record#odd,fit:r-qwen3-8b-L35-act-chat-qwen3-8b \
         --tag chat-vs-dclm  # §1: the chat lens against the halves of the lens of record
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py measure --per-layer 24
-    NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py score --lenses logit,hub
+    NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py score --lenses logit,record
 """
 import argparse
 import json
@@ -53,12 +53,12 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry, projections, registry
 from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_table
 from neuron_lens.data.corpus import act_file, act_slices, lens_docs
 from neuron_lens.data.known import EXTERNAL, KNOWN
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
-from relp.rules import norm_weight
+from relp.rules import norm_eps, norm_weight
 from neuron_lens.data.stats import pearson
 
 SKIP_FIRST = 16
@@ -66,7 +66,7 @@ WINDOW = 8
 DOSES = (1.0, 4.0)
 PASS_Q = 0.99  # a read predicts its pole's effect past this quantile of the control's r
 CAUSAL = DATA / "causal"
-SIGNS = arch.signs(MODEL)  # the poles
+SIGNS = geometry.signs(MODEL)  # the poles
 
 
 def random_neurons(n_layers: int, f: int, per_layer: int, seed: int = 0) -> list[tuple[int, int]]:
@@ -76,7 +76,7 @@ def random_neurons(n_layers: int, f: int, per_layer: int, seed: int = 0) -> list
 
 def sample_neurons(n_layers: int, f: int, per_layer: int, seed: int = 0) -> list[tuple[int, int]]:
     """``per_layer`` random neurons of every layer, plus the known and outside-labelled ones (Qwen3-8B's)."""
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         return random_neurons(n_layers, f, per_layer, seed)
     named = {(l, n) for l, n, _ in KNOWN.values()} | {(l, n) for _, _, l, n, _ in EXTERNAL}
     return sorted(set(random_neurons(n_layers, f, per_layer, seed)) | named)
@@ -84,7 +84,7 @@ def sample_neurons(n_layers: int, f: int, per_layer: int, seed: int = 0) -> list
 
 def named_poles() -> dict[tuple[int, int, int], str]:
     """(layer, neuron, sign) -> label for the known and outside-labelled poles (both, if unsigned)."""
-    if MODEL != arch.QWEN:
+    if MODEL != registry.QWEN:
         return {}
     named = {(l, n, s): f"persona experiment: {name}" for name, (l, n, s) in KNOWN.items()}
     for source, label, l, n, s in EXTERNAL:
@@ -96,7 +96,7 @@ def named_poles() -> dict[tuple[int, int, int], str]:
 def lsm_chunks(lm_head, h: torch.Tensor, chunk: int = 1024):
     """Log-softmax of ``lm_head(h)`` rows in fp32 (after Gemma's final softcap), ``chunk`` rows at a time."""
     for s in range(0, h.shape[0], chunk):
-        yield s, torch.log_softmax(arch.cap(MODEL, lm_head(h[s:s + chunk]).float()), dim=-1)
+        yield s, torch.log_softmax(registry.cap(MODEL, lm_head(h[s:s + chunk]).float()), dim=-1)
 
 
 def catalog_top(layers, f: int, k: int) -> dict:
@@ -155,14 +155,95 @@ def _ablation(blk, rows: torch.Tensor, pos: torch.Tensor, neu: torch.Tensor) -> 
     return tap.hooks + [blk.mlp.register_forward_hook(subtract)]
 
 
+class _LayerOffload:
+    """Keep layers ``0..keep-1`` and the text stack's non-layer modules (embeddings, norm, rotary_emb, lm_head — not
+    multimodal vision/audio towers) on ``device`` and stream remaining decoder layers one at a time from pinned host
+    RAM during forward passes."""
+
+    def __init__(self, lm, model, device: torch.device | str, keep: int):
+        self.model, self.dev, self.keep = model, torch.device(device), keep
+        self.active: int | None = None
+        layer_ids = {id(t) for lay in model.layers for t in (*lay.parameters(), *lay.buffers())}
+        lm_head = lm.get_output_embeddings() if callable(getattr(lm, "get_output_embeddings", None)) else None
+        if lm_head is None:
+            lm_head = getattr(lm, "lm_head", None)
+        text_roots = [model] + ([lm_head] if lm_head is not None and lm_head is not model else [])
+        self._moved: list[tuple[torch.Tensor, torch.Tensor]] = []
+        moved_ids: set[int] = set()
+
+        def _move(t: torch.Tensor) -> None:
+            tid = id(t)
+            if tid not in moved_ids:
+                moved_ids.add(tid)
+                self._moved.append((t, t.data))
+                t.data = t.data.to(self.dev)
+
+        for root in text_roots:
+            for t in (*root.parameters(), *root.buffers()):
+                if id(t) not in layer_ids:
+                    _move(t)
+        self.saved: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.hooks = []
+        for i, lay in enumerate(model.layers):
+            if i < keep:
+                for t in (*lay.parameters(), *lay.buffers()):
+                    _move(t)
+                continue
+            for b in lay.buffers():
+                if not b.is_floating_point():
+                    _move(b)
+            ts = [t for t in (*lay.parameters(), *lay.buffers()) if t.is_floating_point()]
+            if self.dev.type == "cuda":
+                for t in ts:
+                    t.data = t.data.pin_memory()
+            self.saved[i] = [(t, t.data) for t in ts]
+            self.hooks.append(lay.register_forward_pre_hook(lambda m, a, i=i: self.enter(i)))
+            self.hooks.append(lay.register_forward_hook(lambda m, a, o, i=i: self.exit(i)))
+
+    def enter(self, i: int) -> None:
+        if self.active == i:
+            return
+        if self.active is not None:
+            self.exit(self.active)
+        for t, orig in self.saved[i]:
+            t.data = orig.to(self.dev, non_blocking=True)
+        self.active = i
+
+    def exit(self, i: int) -> None:
+        if self.active != i:
+            return
+        la = getattr(self.model.layers[i], "linear_attn", None)
+        if la is not None and hasattr(la, "_qkv_cat_cache"):
+            delattr(la, "_qkv_cat_cache")
+        for t, orig in self.saved[i]:
+            t.data = orig
+        self.active = None
+
+    def restore(self) -> None:
+        if self.active is not None:
+            self.exit(self.active)
+
+    def remove(self) -> None:
+        self.restore()
+        for h in self.hooks:
+            h.remove()
+        self.hooks.clear()
+        for t, orig in self._moved:
+            t.data = orig
+        self._moved.clear()
+
+
 def measure(args) -> None:
     device = args.device
     dev_util.enable_tf32(device)
     tok = AutoTokenizer.from_pretrained(args.model)
-    lm = AutoModelForCausalLM.from_pretrained(args.model, dtype=arch.half_dtype(AutoConfig.from_pretrained(args.model)))
-    lm = lm.to(device).eval().requires_grad_(False)
+    lm = AutoModelForCausalLM.from_pretrained(args.model, dtype=registry.half_dtype(AutoConfig.from_pretrained(args.model)))
+    lm = lm.eval().requires_grad_(False)
     from relp.adapters import decoder_stack
     model, lm_head = decoder_stack(lm), lm.get_output_embeddings()
+    offload_mgr = _LayerOffload(lm, model, device, args.offload) if args.offload is not None else None
+    if offload_mgr is None:
+        lm = lm.to(device)
     NP = len(SIGNS)
     L, f = len(model.layers), experts.stack_width(model)  # a sparse layer's experts' neurons, then its shared expert's
     picks = sample_neurons(L, f, args.per_layer)
@@ -171,7 +252,7 @@ def measure(args) -> None:
     K = args.top_contexts
     top = catalog_top(sorted({l for l, _ in picks}), f, K)
     tokens = documents(args.model)
-    ctx_len = min(args.ctx_len, getattr(arch.text_config(args.model), "max_position_embeddings", args.ctx_len))
+    ctx_len = min(args.ctx_len, getattr(registry.text_config(args.model), "max_position_embeddings", args.ctx_len))
     ctx = lens_docs(act_file(act_slices(args.model)[0], args.model), tok, 4 * args.contexts, ctx_len, ctx_len)[:args.contexts]
     ctx = torch.tensor(ctx, device=device)
     C, T = ctx.shape
@@ -179,7 +260,7 @@ def measure(args) -> None:
     P = len(picks)
     meta = {"model": args.model, "contexts_from": "catalog", "docs": len(tokens), "per_layer": args.per_layer,
             "contexts": C, "ctx_len": T, "doses": list(DOSES), "window": WINDOW, "top_contexts": K}
-    path = CAUSAL / f"{arch.stem(args.model)}-causal.pt"
+    path = CAUSAL / f"{registry.stem(args.model)}-causal.pt"
     partial = path.with_name(f"{path.stem}-partial.pt")
     if partial.exists():
         out = torch.load(partial, weights_only=False)
@@ -218,7 +299,7 @@ def measure(args) -> None:
             continue
         blk = model.layers[layer]
         wd = _write(blk)  # a neuron's column of W_down, [d]
-        post = arch.mlp_norm(blk)  # a norm on the MLP's output (Gemma 4's, OLMo's), or none
+        post = projections.mlp_norm(blk)  # a norm on the MLP's output (Gemma 4's, OLMo's), or none
         if post is not None:  # what reaches the residual per unit activation: γ_post ⊙ W_down (its scale per position below)
             wd = _scaled(wd, norm_weight(post).float())
         for s in range(0, len(conds), args.cond_batch):
@@ -227,24 +308,28 @@ def measure(args) -> None:
             delta = torch.stack([torch.zeros_like(wd(0))] + [
                 SIGNS[p] * DOSES[di] * alpha[i, p].item() * wd(picks[i][1])
                 for i, p, di in part])  # [1 + n_c, d]
-            rows = delta.repeat_interleave(C, 0)[:, None, :]
+            rows = delta.to(device).repeat_interleave(C, 0)[:, None, :]
             posmask = (torch.arange(T, device=device) >= SKIP_FIRST)[None, :, None].to(rows.dtype)
             if post is not None:  # after the norm on the MLP's output, at its scale: the LN rule's write
                 hook = post.register_forward_hook(lambda mod, a, o, post=post: o + rows * posmask * torch.rsqrt(
-                    a[0].float().pow(2).mean(-1, keepdim=True) + arch.norm_eps(post)).to(o.dtype))
+                    a[0].float().pow(2).mean(-1, keepdim=True) + norm_eps(post)).to(o.dtype))
             else:
                 hook = blk.mlp.register_forward_hook(lambda mod, a, o: o + rows * posmask)
-            with torch.inference_mode():
-                hs = model(input_ids=ctx.repeat(len(delta), 1), use_cache=False).last_hidden_state[:, SKIP_FIRST:]
-                hs = hs.reshape(len(delta), -1, hs.shape[-1])
-                mean = torch.zeros(len(delta), V, device=device)
-                for c in range(len(delta)):
-                    for _, lsm in lsm_chunks(lm_head, hs[c]):
-                        mean[c] += lsm.sum(0)
-                mean /= hs.shape[1]
-                for c, (i, p, di) in enumerate(part, 1):
-                    steer[i, p, di] = (mean[c] - mean[0]).half().cpu()
-            hook.remove()
+            try:
+                with torch.inference_mode():
+                    hs = model(input_ids=ctx.repeat(len(delta), 1), use_cache=False).last_hidden_state[:, SKIP_FIRST:]
+                    hs = hs.reshape(len(delta), -1, hs.shape[-1])
+                    mean = torch.zeros(len(delta), V, device=device)
+                    for c in range(len(delta)):
+                        for _, lsm in lsm_chunks(lm_head, hs[c]):
+                            mean[c] += lsm.sum(0)
+                    mean /= hs.shape[1]
+                    for c, (i, p, di) in enumerate(part, 1):
+                        steer[i, p, di] = (mean[c] - mean[0]).half().cpu()
+            finally:
+                hook.remove()
+                if offload_mgr is not None:
+                    offload_mgr.restore()
         out["done"]["steer"].append(layer)
         checkpoint()
         print(f"{time.strftime('%H:%M:%S')} steer L{layer}: {len(conds)} conditions, "
@@ -281,26 +366,30 @@ def measure(args) -> None:
             pos_t = torch.tensor([pos for *_, pos in part], device=device)
             neu_t = torch.tensor([picks[i][1] for i, *_ in part], device=device)
             hooks = _ablation(model.layers[layer], rows, pos_t, neu_t)
-            with torch.inference_mode():
-                hs = model(input_ids=ids.to(device), attention_mask=attn.to(device), use_cache=False).last_hidden_state
-                ends = [min(pos + 1 + WINDOW, len(seqs[r])) for r, (*_, pos) in enumerate(part)]
-                lens = [ends[r] - pos for r, (*_, pos) in enumerate(part)]
-                h_cat = torch.cat([hs[2 * r, pos:ends[r]] for r, (*_, pos) in enumerate(part)] +
-                                  [hs[2 * r + 1, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
-                lsm_all = torch.empty((len(h_cat), V), device=device, dtype=torch.float32)
-                for off, lsm in lsm_chunks(lm_head, h_cat):
-                    lsm_all[off:off + len(lsm)] = lsm
-                n_tok = sum(lens)
-                lc_all, la_all = lsm_all[:n_tok].split(lens), lsm_all[n_tok:].split(lens)
-                for r, (i, p, j, d, pos) in enumerate(part):
-                    diff = lc_all[r] - la_all[r]
-                    sums_pos[(i, p)] = sums_pos.get((i, p), 0) + diff[0]
-                    sums_win[(i, p)] = sums_win.get((i, p), 0) + diff.sum(0)
-                    counts[(i, p)] = counts.get((i, p), 0) + 1
-                    if pos + 1 < len(seqs[r]):
-                        out["dlogp_next"][i, p, j] = diff[0, seqs[r][pos + 1]].item()
-            for h in hooks:
-                h.remove()
+            try:
+                with torch.inference_mode():
+                    hs = model(input_ids=ids.to(device), attention_mask=attn.to(device), use_cache=False).last_hidden_state
+                    ends = [min(pos + 1 + WINDOW, len(seqs[r])) for r, (*_, pos) in enumerate(part)]
+                    lens = [ends[r] - pos for r, (*_, pos) in enumerate(part)]
+                    h_cat = torch.cat([hs[2 * r, pos:ends[r]] for r, (*_, pos) in enumerate(part)] +
+                                      [hs[2 * r + 1, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
+                    lsm_all = torch.empty((len(h_cat), V), device=device, dtype=torch.float32)
+                    for off, lsm in lsm_chunks(lm_head, h_cat):
+                        lsm_all[off:off + len(lsm)] = lsm
+                    n_tok = sum(lens)
+                    lc_all, la_all = lsm_all[:n_tok].split(lens), lsm_all[n_tok:].split(lens)
+                    for r, (i, p, j, d, pos) in enumerate(part):
+                        diff = lc_all[r] - la_all[r]
+                        sums_pos[(i, p)] = sums_pos.get((i, p), 0) + diff[0]
+                        sums_win[(i, p)] = sums_win.get((i, p), 0) + diff.sum(0)
+                        counts[(i, p)] = counts.get((i, p), 0) + 1
+                        if pos + 1 < len(seqs[r]):
+                            out["dlogp_next"][i, p, j] = diff[0, seqs[r][pos + 1]].item()
+            finally:
+                for h in hooks:
+                    h.remove()
+                if offload_mgr is not None:
+                    offload_mgr.restore()
         for key, c in counts.items():
             out["ablate_pos"][key] = (sums_pos[key] / c).half().cpu()
             out["ablate_win"][key] = (sums_win[key] / c).half().cpu()
@@ -308,6 +397,8 @@ def measure(args) -> None:
         checkpoint()
         print(f"{time.strftime('%H:%M:%S')} ablate L{layer}: {len(jobs)} contexts, "
               f"{time.perf_counter() - t0:.0f}s", flush=True)
+    if offload_mgr is not None:
+        offload_mgr.remove()
     del out["done"]
     torch.save(out, path)
     partial.unlink(missing_ok=True)
@@ -325,7 +416,7 @@ def score(args) -> None:
     from neuron_lens.units.mlp import directions
     from neuron_lens.models.weights import tensors
 
-    saved = torch.load(CAUSAL / f"{arch.stem(args.model)}-causal.pt", weights_only=False)
+    saved = torch.load(CAUSAL / f"{registry.stem(args.model)}-causal.pt", weights_only=False)
     picks = saved["picks"]
     tok = AutoTokenizer.from_pretrained(args.model)
     nv = len(tok)  # rows past the tokenizer are padding
@@ -336,10 +427,10 @@ def score(args) -> None:
     kept_ids = kept(args.model)
     keep_vocab = torch.zeros(nv, dtype=torch.bool, device=dev)
     keep_vocab[kept_ids[kept_ids < nv].to(dev)] = True
-    nm = arch.names(args.model)
-    head = tensors(args.model, sorted({nm["unembed"], nm["norm"]}))
+    nm = projections.names(args.model)
+    head = tensors(args.model, [nm["unembed"]])
     unembed = head[nm["unembed"]][:nv].to(dev, torch.float32)
-    gamma = arch.final_scale(MODEL, dev)
+    gamma = projections.final_scale(args.model, dev)
     specs = args.lenses.split(",")
     lenses = {s: load_lens(s, args.model) for s in specs}
     cfg = AutoConfig.from_pretrained(args.model).get_text_config()
@@ -361,7 +452,7 @@ def score(args) -> None:
         cols = wd[:, [picks[i][1] for i in idx]]
         for s in specs:
             jac = None if lenses[s] is None else lenses[s].get(layer)
-            lg = arch.cap(args.model, (unembed @ rms_norm_columns(transport(cols, jac), gamma, centre=arch.centred(args.model))).T)  # [n, V]
+            lg = registry.cap(args.model, (unembed @ rms_norm_columns(transport(cols, jac), gamma, centre=geometry.centred(args.model))).T)  # [n, V]
             pred = torch.cat([sg * lg for sg in SIGNS])  # poles +, −
             ctrl = torch.cat([sg * lg[other] for sg in SIGNS])
             NP = len(SIGNS)
@@ -418,7 +509,7 @@ def score(args) -> None:
         lines.append(f"  L{l} mlp{n} {'+' if sign > 0 else '−'} [{named[pole]}]  " + "   ".join(cells))
     text = "\n".join(lines)
     print(text)
-    stem = f"causal_lens_{args.tag + '_' if args.tag else ''}{arch.stem(args.model)}"
+    stem = f"causal_lens_{args.tag + '_' if args.tag else ''}{registry.stem(args.model)}"
     (SUMMARY / f"{stem}.log").write_text(text + "\n")
     table = {name: {s: {"layer": [], "pass_threshold": round(thr[name, s], 4)} for s in specs} for name in targets}
     for (l, name, s), st in stats.items():
@@ -454,9 +545,10 @@ def main() -> None:
     ap.add_argument("--cond-batch", type=int, default=16)
     ap.add_argument("--ctx-batch", type=int, default=64)
     ap.add_argument("--save-minutes", type=float, default=10)
-    ap.add_argument("--lenses", default="logit,J,record" if MODEL == arch.QWEN else "logit,record")
+    ap.add_argument("--lenses", default="logit,J,record" if MODEL == registry.QWEN else "logit,record")
     ap.add_argument("--layers", default=None, help="measure only these layers (a,b,c)")
     ap.add_argument("--tag", default="", help="score: name the summary causal_lens_<tag>_<model>")
+    ap.add_argument("--offload", type=int, default=None, help="measure: keep the first N layers on the device and stream the rest from CPU")
     ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     args.model = MODEL

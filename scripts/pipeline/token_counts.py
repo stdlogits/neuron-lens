@@ -15,7 +15,7 @@ import os
 import torch
 from transformers import AutoTokenizer
 
-from neuron_lens.models.arch import counts_path
+from neuron_lens.models.registry import counts_path
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import act_file, act_slices
 

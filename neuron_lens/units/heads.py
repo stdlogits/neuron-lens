@@ -2,7 +2,7 @@
 
 A head ``h`` of layer ``L`` reads the normed residual at layer ``L − 1``'s output and writes into
 layer ``L``'s MLP input (in a parallel block, GPT-NeoX's, into layer ``L``'s output: ``mid`` becomes ``out``
-below, ``arch.head_write_lens``). Reading a token ``v`` there means its S-lens footprint
+below, ``lenses.head_write_lens``). Reading a token ``v`` there means its S-lens footprint
 ``X_v = K^out_{L−1}(e_v − ē)`` (the centred embedding at L0); a token ``u`` in the write means the
 R-lens direction ``J^{mid⊤}_L γ_f u_u`` (``ov_R``) or the S-lens footprint ``K^mid_L(e_u − ē)``
 (``ov_S``). A token map ``M = A Bᵀ`` over the vocabulary is never built: its rows and columns are
@@ -93,17 +93,17 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
     true derivatives (or GPT-NeoX's input-norm derivative), average RoPE rotation, gated-attention
     output gates, and DeltaNet SiLU ratios. Without ``st``, falls back to pure checkpoint weights."""
     from neuron_lens.estimator import metric
-    from neuron_lens.models import arch
+    from neuron_lens.models import geometry, projections
     Hl, kvh, hd, kd = lay.q_heads, lay.kv_heads, lay.head_dim, lay.kd
     if st is not None:
         qk = weights(model_id, lay, st, dev)
         n_q, n_k = float(st["n_q"]), float(st["n_k"])
     else:
-        qk = arch.qk(model_id, lay, dev)
-        qk["Wv"], qk["Wo"] = arch.ov(model_id, lay, dev)
+        qk = projections.qk(model_id, lay, dev)
+        qk["Wv"], qk["Wo"] = projections.ov(model_id, lay, dev)
         n_q = n_k = None
     s2_in = metric.s2(model_id, "in", lay.index, dev)
-    s2_w = metric.s2(model_id, "out" if arch.parallel(model_id) else "mid", lay.index, dev)
+    s2_w = metric.s2(model_id, "out" if geometry.parallel(model_id) else "mid", lay.index, dev)
     Wv = qk["Wv"].view(lay.v_heads, hd, -1)
     if st is not None and "v_r" in st and float(st["v_r"][lay.index, :kvh].abs().sum()) > 0:
         Av = norm_derivative(torch.ones(hd, device=dev), st["v_r"][lay.index, :kvh].float().to(dev),
@@ -129,10 +129,10 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
                                  st["k_m"][lay.index, :kvh, :kd, :kd].float().to(dev), n_k, qk["k_width"])
             Q = torch.einsum("hij,hjd->hid", Aq, Wq)
             K = torch.einsum("gij,gjd->gid", Ak, Wk).repeat_interleave(Hl // kvh, dim=0)
-        inv = arch.layer_inv_freq(extra["inv_freq"], model_id, lay.index) if extra is not None else None
+        inv = geometry.layer_inv_freq(extra["inv_freq"], model_id, lay.index) if extra is not None else None
         if inv is not None:
             off = st["offset"][lay.index, :Hl].float().to(dev)
-            Rbar = rope_mean(off, inv.to(dev), kd, attn_scale=arch.layer_rope_attn_scale(model_id, lay.index))
+            Rbar = rope_mean(off, inv.to(dev), kd, attn_scale=geometry.layer_rope_attn_scale(model_id, lay.index))
             K = torch.einsum("hij,hjd->hid", Rbar, K)
     else:
         Q = Wq
@@ -150,14 +150,14 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
 
 
 def weights(model_id: str, lay, st: dict, dev) -> dict:
-    """A layer's head circuits' weights as the reads take them: ``arch.qk``'s (``Wq``, ``Wk``, ``bq``, the q/k norms) and
-    ``arch.ov``'s (``Wv``, ``Wo``), with the factors ``06_activations.py``'s sums ``st`` give, averaged over positions: a
+    """A layer's head circuits' weights as the reads take them: ``projections.qk``'s (``Wq``, ``Wk``, ``bq``, the q/k norms) and
+    ``projections.ov``'s (``Wv``, ``Wo``), with the factors ``06_activations.py``'s sums ``st`` give, averaged over positions: a
     Gated DeltaNet's SiLU ratio ``σ(c)`` per channel after its convolution (the identity rule's; on the queries at the
     queries, on the keys and values at the keys), and an output gate's per channel on ``W_O`` (gated attention's
     ``σ(gate)``, a DeltaNet's output norm's scale and ``silu(z)``), at the queries."""
-    from neuron_lens.models import arch
-    out = arch.qk(model_id, lay, dev)
-    out["Wv"], out["Wo"] = arch.ov(model_id, lay, dev)
+    from neuron_lens.models import projections
+    out = projections.qk(model_id, lay, dev)
+    out["Wv"], out["Wo"] = projections.ov(model_id, lay, dev)
     n_q, n_k = float(st["n_q"]), float(st["n_k"])
     H, kvh, hd, kd = lay.q_heads, lay.kv_heads, lay.head_dim, lay.kd
     if lay.deltanet:

@@ -34,8 +34,11 @@ floor. Edges involving heads or experts use gauge-invariant effective operators,
 """
 import argparse
 import functools
+import gc
 import json
 import math
+from pathlib import Path
+import tempfile
 import time
 
 import numpy as np
@@ -46,7 +49,7 @@ import torch
 from neuron_lens import device as dev_util
 from neuron_lens.data import corpus, graph, metadata
 from neuron_lens.estimator import metric
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry, plans, projections, registry
 from neuron_lens.units import heads as head_ops, kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     MODEL,
@@ -65,19 +68,139 @@ from neuron_lens.data.catalog import (
 from neuron_lens.units.mlp import directions, poles as layer_poles, writes as mlp_writes
 from neuron_lens.paths import SUMMARY
 
-STEM = arch.stem(MODEL)
-SIGNS = arch.signs(MODEL)
+STEM = registry.stem(MODEL)
+SIGNS = geometry.signs(MODEL)
 P = len(SIGNS)  # an MLP neuron's poles
 CHANNELS = ("v", "q", "k")
 SIGMAS = 5.0
 RMS_DOCS = 64
-STORE = 2**34  # bytes of lists and writes kept on the device; past it (a sparse model's) they wait on the CPU
+STORE = 2**34  # fallback bytes of lists and writes kept on the device (CPU/MPS or when VRAM is unavailable)
+
+
+def _store_budget(dev) -> int:
+    """Device memory budget in bytes for cached lists and writes: 55% of VRAM on CUDA, else ``STORE`` (16 GiB,
+    clamped to 55% of device memory on MPS when smaller)."""
+    dt = torch.device(dev).type
+    mem = dev_util.total_memory(dev)
+    if dt == "cuda" and mem:
+        return int(0.55 * mem)
+    if dt == "mps" and mem:
+        return min(STORE, int(0.55 * mem))
+    return STORE
+
+
+def _nbytes(obj) -> int:
+    """Exact byte footprint of a tensor (including ``_metric_pack`` on metrics) or nested tuple/list/dict."""
+    if isinstance(obj, torch.Tensor):
+        n = obj.numel() * obj.element_size()
+        pack = getattr(obj, "_metric_pack", None)
+        if pack is not None:
+            n += sum(t.numel() * t.element_size() for t in pack)
+        return n
+    if isinstance(obj, dict):
+        return sum(_nbytes(v) for v in obj.values())
+    if isinstance(obj, (tuple, list)):
+        return sum(_nbytes(v) for v in obj)
+    return 0
+
+
+def _on_device_bytes(obj, dev: torch.device) -> int:
+    """Bytes of ``obj`` currently resident on ``dev`` (matched by device type)."""
+    if isinstance(obj, torch.Tensor):
+        n = obj.numel() * obj.element_size() if obj.device.type == dev.type else 0
+        pack = getattr(obj, "_metric_pack", None)
+        if pack is not None:
+            n += sum(t.numel() * t.element_size() for t in pack if t.device.type == dev.type)
+        return n
+    if isinstance(obj, dict):
+        return sum(_on_device_bytes(v, dev) for v in obj.values())
+    if isinstance(obj, (tuple, list)):
+        return sum(_on_device_bytes(v, dev) for v in obj)
+    return 0
+
+
+def _move(obj, where):
+    """Move a tensor (preserving ``_metric_pack``), tuple, list, or dict of tensors to ``where``."""
+    if isinstance(obj, torch.Tensor):
+        return metric.to(obj, where) if hasattr(obj, "_metric_pack") else obj.to(where)
+    if isinstance(obj, dict):
+        return {k: _move(v, where) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return tuple(_move(v, where) for v in obj)
+    if isinstance(obj, list):
+        return [_move(v, where) for v in obj]
+    return obj
+
+
+class _Budget:
+    """Shared device-memory budget across all cached operators, metrics and edge lists in one stage.
+
+    Caps total pinned accelerator bytes at ``_store_budget(dev)``, spilling anything that does not fit to CPU
+    and reclaiming bytes as tensors are evicted or freed."""
+
+    def __init__(self, dev, limit: int | None = None):
+        self.dev = torch.device(dev)
+        self.is_cpu = self.dev.type == "cpu"
+        self.limit = _store_budget(dev) if limit is None else int(limit)
+        self.used = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+    def place(self, nbytes: int) -> torch.device | str:
+        """Return ``self.dev`` and debit ``nbytes`` if it fits in remaining budget, else ``"cpu"``."""
+        if self.is_cpu:
+            return self.dev
+        if nbytes <= self.remaining:
+            self.used += nbytes
+            return self.dev
+        return "cpu"
+
+    def reserve(self, nbytes: int) -> None:
+        """Account for a small mandatory device allocation in the shared budget."""
+        if not self.is_cpu and nbytes > 0:
+            self.used += nbytes
+
+    def release(self, nbytes: int) -> None:
+        if not self.is_cpu and nbytes > 0:
+            self.used = max(0, self.used - nbytes)
+
+    def store(self, obj):
+        """Keep ``obj`` on ``self.dev`` if it fits in remaining budget, else move it to CPU."""
+        return _move(obj, self.place(_nbytes(obj)))
+
+    def evict(self, obj):
+        """Move ``obj`` to CPU and return any device bytes it held to the budget."""
+        if self.is_cpu or obj is None:
+            return obj
+        n = _on_device_bytes(obj, self.dev)
+        out = _move(obj, "cpu")
+        self.release(n)
+        return out
+
+    def drop(self, obj) -> None:
+        """Reclaim budget for ``obj`` about to be deleted."""
+        if not self.is_cpu and obj is not None:
+            self.release(_on_device_bytes(obj, self.dev))
+
+    def try_promote(self, obj):
+        """Move a CPU-resident ``obj`` onto ``self.dev`` if it fits in the remaining budget."""
+        if self.is_cpu or obj is None or _on_device_bytes(obj, self.dev) > 0:
+            return obj
+        where = self.place(_nbytes(obj))
+        return _move(obj, where) if where != "cpu" else obj
 
 
 def _tile(dev) -> int:
-    """Element budget for one fp32 cosine block, capped at ~1 GiB (or 1/16 of GPU memory) to avoid OOM spikes."""
+    """Element budget for one fp32 cosine block: 1/16 of GPU memory in fp32 elements (``mem // 64``), capped at
+    ``2**28`` (~1 GiB) on smaller/MPS devices and up to ``7 << 28`` (~7 GiB, < 2³¹ elements for 32-bit CUDA
+    indexing) on 70+ GiB CUDA GPUs."""
     mem = dev_util.total_memory(dev)
-    return min(2**28, max(2**23, mem // 64)) if mem else 2**28
+    if not mem:
+        return 2**28
+    cap = 7 << 28 if (torch.device(dev).type == "cuda" and mem >= 70 << 30) else 2**28
+    return min(cap, max(2**23, mem // 64))
 
 
 @torch.inference_mode()
@@ -93,7 +216,7 @@ def residual_stats(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch
         if rs is not None and len(rs) == 5:
             print(f"{time.strftime('%H:%M:%S')} residual_stats: loaded from {acts_path().name}", flush=True)
             return tuple(torch.as_tensor(t, dtype=torch.float32) for t in rs)
-    lm, stack = arch.load_model(MODEL, dev, eager=False)
+    lm, stack = registry.load_model(MODEL, dev, eager=False)
     seen_mid = [[] for _ in stack.layers]
     seen_in = [[] for _ in stack.layers]
     scales = [[] for _ in stack.layers]
@@ -101,13 +224,13 @@ def residual_stats(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch
     valid = [None]  # [B, T - 1] bool mask of real positions from 1
 
     def keep_scale(mod, a, o, i, lay):
-        s = arch.mlp_scale(lay, o)
+        s = projections.mlp_scale(lay, o)
         if s is not None:
             scales[i].append(s[:, 1:][valid[0]].cpu())
 
     def keep_attn_scale(mod, a, o, i, lay):
         t = o[0] if isinstance(o, tuple) else o
-        s = arch.attn_scale(lay, t)
+        s = projections.attn_scale(lay, t)
         if s is not None:
             ascales[i].append(s[:, 1:][valid[0]].cpu())
     hooks = []
@@ -117,15 +240,15 @@ def residual_stats(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch
         if n1 is not None:
             hooks.append(n1.register_forward_pre_hook(
                 lambda mod, a, i=i: seen_in[i].append(
-                    arch.centre(a[0][:, 1:][valid[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
+                    geometry.centre(a[0][:, 1:][valid[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
         else:
             hooks.append(lay.register_forward_pre_hook(
                 lambda mod, a, kw, i=i: seen_in[i].append(
-                    arch.centre((a[0] if a else kw["hidden_states"])[:, 1:][valid[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu()),
+                    geometry.centre((a[0] if a else kw["hidden_states"])[:, 1:][valid[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu()),
                 with_kwargs=True))
-        hooks.append(arch.mid_point(lay).register_forward_pre_hook(
+        hooks.append(projections.mid_point(lay).register_forward_pre_hook(
             lambda mod, a, i=i: seen_mid[i].append(
-                arch.centre(a[0][:, 1:][valid[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
+                geometry.centre(a[0][:, 1:][valid[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
         hooks.append(lay.mlp.register_forward_hook(lambda mod, a, o, i=i, lay=lay: keep_scale(mod, a, o, i, lay)))
         if p.post1 is not None:
             hooks.append(anatomy.module(lay, p.mixer).register_forward_hook(
@@ -141,7 +264,7 @@ def residual_stats(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch
         stack(input_ids=ids, attention_mask=mask)
     for h in hooks:
         h.remove()
-    scalars = torch.tensor([arch.layer_scale(lay) for lay in stack.layers])
+    scalars = torch.tensor([projections.layer_scale(lay) for lay in stack.layers])
     del lm, stack
     return (torch.stack([torch.cat(s).median() for s in seen_mid]),
             torch.stack([torch.cat(s).median() for s in seen_in]),
@@ -190,7 +313,7 @@ _BAR_STATS_CACHE: list[dict | None] = []
 
 def _bar_stats(dev) -> dict | None:
     """Mean BAR routing weights and branch gains (for BAR models), cached from ``acts.pt`` or ``edges_<model>.json``."""
-    if not arch.is_bar(MODEL):
+    if not registry.is_bar(MODEL):
         return None
     if _BAR_STATS_CACHE:
         return _BAR_STATS_CACHE[0]
@@ -207,7 +330,7 @@ def _bar_stats(dev) -> dict | None:
             _BAR_STATS_CACHE.append(bs)
             return bs
     # Fallback: measure directly over RMS_DOCS documents
-    lm, stack = arch.load_model(MODEL, dev, eager=False)
+    lm, stack = registry.load_model(MODEL, dev, eager=False)
     L = len(stack.layers)
     bar_rwa, bar_rwm = [[] for _ in range(L)], [[] for _ in range(L)]
     valid = [None]
@@ -300,12 +423,72 @@ def _write_cache_dtype(w: torch.Tensor) -> torch.dtype:
 
 
 def _cache_write(w: torch.Tensor, store) -> torch.Tensor:
-    """Move a layer's ``down_proj`` writes to ``store``; when caching on CPU, keep lossless half precision."""
-    if torch.device(store).type == "cpu":
-        dt = _write_cache_dtype(w)
-        if dt != w.dtype:
-            return w.to(dt).cpu()
-    return w.to(store)
+    """Move a layer's ``down_proj`` writes to ``store`` in lossless half precision (on GPU as well as CPU)."""
+    dt = _write_cache_dtype(w)
+    wc = w.to(dt) if dt != w.dtype else w
+    return wc.to(store)
+
+
+def _store_write(w: torch.Tensor, act: torch.Tensor, budget: _Budget) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compress ``w`` to its lossless half dtype (if any) before budgeting, then place ``(w, act)`` on GPU or CPU."""
+    dt = _write_cache_dtype(w)
+    wc = w.to(dt) if dt != w.dtype else w
+    store = budget.place(_nbytes(wc) + _nbytes(act))
+    return wc.to(store), act.to(store)
+
+
+def _vec_norm_linv(w_T: torch.Tensor, L_inv: torch.Tensor) -> torch.Tensor:
+    """``[n]``: ``metric.vec_norm(w_T, s2).squeeze(1)`` using only ``L_inv`` (``L_inv.T @ L_inv == S^{-1}``)."""
+    return (w_T @ L_inv.to(w_T.device, w_T.dtype).T).norm(dim=-1)
+
+
+class _EdgeStream:
+    """Per-destination-layer temporary Parquet buffer for streaming large write-once edge lists off Host RAM."""
+
+    def __init__(self, tmp_dir: Path):
+        self.tmp_dir = tmp_dir
+        self._writers: dict[int, pq.ParquetWriter] = {}
+
+    def _path(self, dst_layer: int) -> Path:
+        return self.tmp_dir / f"L{dst_layer:02d}.parquet"
+
+    def add(self, dst_layer: int, tab: pa.Table) -> None:
+        if tab.num_rows == 0:
+            return
+        w = self._writers.get(dst_layer)
+        if w is None:
+            w = pq.ParquetWriter(self._path(dst_layer), graph.GRAPH_SCHEMA, compression="zstd", compression_level=1)
+            self._writers[dst_layer] = w
+        w.write_table(tab, row_group_size=graph.GRAPH_ROW_GROUP_SIZE)
+
+    def add_by_dst_layer(self, tab: pa.Table) -> None:
+        if tab.num_rows == 0:
+            return
+        dl = tab.column("dst_layer").to_numpy(zero_copy_only=False)
+        if int(dl.min()) == int(dl.max()):
+            self.add(int(dl[0]), tab)
+            return
+        order = np.argsort(dl, kind="stable")
+        dl_s = dl[order]
+        uniq, starts, counts = np.unique(dl_s, return_index=True, return_counts=True)
+        for u, s, c in zip(uniq.tolist(), starts.tolist(), counts.tolist()):
+            self.add(int(u), tab.take(pa.array(order[s:s + c], pa.int64())))
+
+    def take(self, dst_layer: int) -> pa.Table:
+        w = self._writers.pop(dst_layer, None)
+        if w is not None:
+            w.close()
+        p = self._path(dst_layer)
+        if not p.exists():
+            return graph.empty_table()
+        tab = pq.read_table(p)
+        p.unlink(missing_ok=True)
+        return tab
+
+    def close(self) -> None:
+        for w in self._writers.values():
+            w.close()
+        self._writers.clear()
 
 
 def merge(best: tuple, new: tuple, k: int) -> tuple:
@@ -331,27 +514,35 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
     tile = _tile(dev)
     first = poles(0, dev)
     d, f = first[0].shape
-    store = "cpu" if L * P * f * (k * 20 + d * 2) > STORE else dev
+    budget = _Budget(dev)
+    budget.reserve(d * d * 4)  # rot
+    outs_store = budget.place(L * P * f * k * 16)
     to = lambda x, where: tuple(t.to(where) for t in x)
-    units = {0: (_cache_write(first[0], store), first[1].to(store))} if L > 1 else {}
+    cpu = lambda x: tuple(t.cpu() for t in x)
+    units = {}
+    if L > 1:
+        units[0] = _store_write(first[0], first[1], budget)
     del first
 
     def unit(w, s2):
         nrm = metric.vec_norm(w.T, s2).squeeze(1)
         return w / nrm.clamp_min(1e-30)[None, :], nrm
     floor = SIGMAS / d ** 0.5
-    ins, outs = [_empty(P * f, k, store) for _ in range(L)], [_empty(P * f, k, store) for _ in range(L)]
-    rot = torch.linalg.qr(torch.randn(d, d, generator=torch.Generator().manual_seed(0)))[0].to(dev)
+    ins = [_empty(P * f, k, "cpu") for _ in range(L)]  # write-once per m
+    outs = [_empty(P * f, k, outs_store) for _ in range(L)]
+    qr_dev = torch.device("cpu") if torch.device(dev).type == "mps" else torch.device(dev)
+    rot = torch.linalg.qr(torch.randn(d, d, device=qr_dev, dtype=torch.float32,
+                                      generator=torch.Generator(device=qr_dev).manual_seed(0)))[0].to(dev)
     prev = torch.full((L, 2, P * f), float("nan"))
     cb = f if (P * f) ** 2 <= tile else max(1, tile // (P * f * P))
     t0 = time.perf_counter()
     for m in range(1, L):
         wm, am, read, s2 = poles(m, dev)
         if m < L - 1:
-            units[m] = (_cache_write(wm, store), am.to(store))
+            units[m] = _store_write(wm, am, budget)
         del wm, am
         read_w = metric.whiten_cov(read, s2)
-        in_m = to(ins[m], dev)
+        in_m = _empty(P * f, k, dev)
         for l in range(m):
             w, norm = unit(units[l][0].to(dev, torch.float32), s2)
             size = units[l][1].to(dev) * torch.cat([norm] * P)
@@ -371,6 +562,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
                 # monotone in |c[i, n]| across all target rows i, so both poles share one contiguous dim=1 topk.
                 c_ok = torch.where(ok, ac, -1.0)
                 top_out = c_ok.T.contiguous().topk(min(k, c.shape[0]), dim=1).indices  # [c1-c0, k]
+                del c_ok
                 c_out = c.T.gather(1, top_out)  # [c1-c0, k]
                 ok_out = c_out.abs() >= floor
                 g_sgn = -1.0 if g_scale < 0 else 1.0
@@ -391,70 +583,103 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
                     new = merge(tuple(t[cols_p] for t in out_l), (sc_out, m * P * f + top_out, push_p, cos_p), k)
                     for t, v in zip(out_l, new):
                         t[cols_p] = v
-                del c, ac, ok, c_ok, top_out, c_out, ok_out
+                del c, ac, ok, top_out, c_out, ok_out
             if l == m - 1:
                 prev[m] = near.cpu()
-            outs[l] = to(out_l, store)
+            outs[l] = to(out_l, outs_store)
             del out_l, w
-        ins[m] = to(in_m, store)
-        del read
+        ins[m] = cpu(in_m)
+        del read, in_m
         print(f"{time.strftime('%H:%M:%S')} L{m}: in from L0-L{m - 1}, {time.perf_counter() - t0:.0f}s", flush=True)
     del units
-    return [tuple(t.cpu() for t in x) for x in ins], [tuple(t.cpu() for t in x) for x in outs], rms, mlp_scale, prev
+    return ins, [cpu(x) for x in outs], rms, mlp_scale, prev
 
 
-def _head_write_lengths(ops: list[dict], s2: torch.Tensor, h_out: torch.Tensor | None,
+def _head_write_lengths(src: torch.Tensor, s2: torch.Tensor, h_out: torch.Tensor | None,
                         out_top: torch.Tensor, geo: list, l: int) -> torch.Tensor:
     """``[Hl]``: each head's typical high-firing write length in the receiving metric ``s2``."""
     Hl = geo[l].q_heads
     if h_out is not None:
         o = h_out[l, :Hl, :TYPICAL].to(s2.device, torch.float32)  # [Hl, TYPICAL, d]
         return metric.whiten_vec(o, s2).norm(dim=-1).median(dim=-1).values
-    src = ops[l]["src"]  # [Hl, d, hd]
     raw_f = src.flatten(1).norm(dim=1).clamp_min(1e-30)
     met_f = metric.whiten_vec(src, s2, dim=1).flatten(1).norm(dim=1)
     return out_top[l, :Hl].to(s2.device) * (met_f / raw_f)
 
 
-def compute_head_edges(k: int, dev, stats: tuple) -> dict:
+def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = None) -> dict:
     """Direct weight edges involving attention heads: ``attn -> MLP``, ``MLP -> attn`` and ``attn -> attn``,
     using gauge-invariant effective head operators (``neuron_lens.heads.operators``) and Haar tail-matched floors."""
     dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars, attn_scale = stats
     bar = _bar_stats(dev)
-    geo = arch.layout(MODEL)
-    L, H = len(geo), arch.max_heads(MODEL)
-    par = int(arch.parallel(MODEL))
-    d, f = arch.text_config(MODEL).hidden_size, experts.width(MODEL)
+    geo = geometry.layout(MODEL)
+    L, H = len(geo), geometry.max_heads(MODEL)
+    par = int(geometry.parallel(MODEL))
+    d, f = registry.text_config(MODEL).hidden_size, experts.width(MODEL)
     st = extra = h_out = None
     if acts_path().exists():
         saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
         st, extra = saved["state"]["total"], saved["state"]["extra"]
         h_out = saved["state"]["top"]["h_out"]  # [L, H, TOP, d]
     act_top = gridded(pq.read_table(head_table("acts"), columns=["act_top"]).column(0).to_numpy().copy()).float()
-    ops = [head_ops.operators(MODEL, g, st, extra, dev) for g in geo]
-    store = "cpu" if L * P * f * (k * 20 + d * 2) > STORE else dev
-    to = lambda x, where: tuple(t.to(where) for t in x)
-    n_in_head = [_empty(P * f, k, store) for _ in range(L)]
-    n_out_head = {c: [_empty(P * f, k, store) for _ in range(L)] for c in CHANNELS}
+    budget = _Budget(dev)
+    cpu = lambda tup: tuple(t.cpu() for t in tup)
+    # Write-once per outer layer: stream directly off Host RAM when a sink is provided, else keep on CPU.
+    mlp_u, mlp_p = _pole_arrays(f, SIGNS) if stream is not None else (None, None)
+    n_in_head = None if stream is not None else [_empty(P * f, k, "cpu") for _ in range(L)]
+    n_out_head = None if stream is not None else {c: [_empty(P * f, k, "cpu") for _ in range(L)] for c in CHANNELS}
+    budget.reserve(L * H * k * 16 * (1 + 3 * len(CHANNELS)))
     h_in_pole = {c: _empty(L * H, k, dev) for c in CHANNELS}
     h_out_pole = _empty(L * H, k, dev)
     h_in_head = {c: _empty(L * H, k, dev) for c in CHANNELS}
     h_out_head = {c: _empty(L * H, k, dev) for c in CHANNELS}
     t0 = time.perf_counter()
 
+    # Build per-layer operators and receiving stats against one shared GPU budget.
+    # If all srcs + recvs + s2_ins fit simultaneously, keep everything on GPU; otherwise prioritize srcs on GPU
+    # for Phase 1, then evict srcs and promote the highest-reuse late recvs + s2_ins onto GPU for Phase 2.
+    srcs_est = sum(geo[l].q_heads * d * geo[l].head_dim * 4 for l in range(L - (1 if par else 0)))
+    recvs_est = sum(geo[m].q_heads * (geo[m].head_dim + 2 * geo[m].kd) * d * 4 + 3 * d * d * 4 for m in range(1, L))
+    all_fit = budget.is_cpu or (srcs_est + recvs_est <= budget.remaining)
+    srcs: list[torch.Tensor | None] = [None] * L
+    recvs: dict[int, dict[str, tuple]] = {}
+    s2_ins: dict[int, torch.Tensor] = {}
+    for l, g in enumerate(geo):
+        op = head_ops.operators(MODEL, g, st, extra, dev)
+        src = op.pop("src")
+        if l < L - 1 or par == 0:
+            srcs[l] = budget.store(src)
+        del src
+        if l >= 1:
+            Hm = g.q_heads
+            s2_m = metric.s2(MODEL, "in", l, dev)
+            recvs[l] = {}
+            for c in CHANNELS:
+                R = op.pop(c)  # [Hm, r, d]
+                r = R.shape[1]
+                rnorm, q2 = _recv_stats(R, s2_m)
+                fl_mlp = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [Hm, 1]
+                R_flat = R.reshape(Hm * r, d)
+                R_stored = budget.store(R_flat) if all_fit else R_flat.cpu()
+                recvs[l][c] = (R_stored, r, rnorm, q2, fl_mlp)
+                del R, R_flat
+            s2_ins[l] = budget.store(s2_m) if all_fit else metric.to(s2_m, "cpu")
+            del s2_m
+        del op
+
     # 1. attn -> MLP: heads of layer l <= m - par into poles of layer m.
     for m in range(par, L):
         _, _, read, s2 = poles(m, dev)  # [P·f, d]
-        in_m = to(n_in_head[m], dev)
+        in_m = _empty(P * f, k, dev)
         for l in range(m - par + 1):
             Hl, hd = geo[l].q_heads, geo[l].head_dim
-            src = ops[l]["src"]  # [Hl, d, hd]
+            src = srcs[l].to(dev)  # [Hl, d, hd]
             unorm, p2 = _factor_stats(src, s2)
             num = (read @ src.permute(1, 0, 2).reshape(d, Hl * hd)).view(P * f, Hl, hd).norm(dim=-1)  # [P·f, Hl]
             cos = num / unorm[None, :]
             fl = cos_floor(p2, 1.0, d, SIGMAS)[None, :]
-            a_t = _head_write_lengths(ops, s2, h_out, act_top, geo, l)
+            a_t = _head_write_lengths(src, s2, h_out, act_top, geo, l)
             gain = abs(_path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar))
             push = cos * a_t[None, :] * gain / rms_mid[m].item()
             score = torch.where((cos >= fl) & (push > 0), push, -1.0)
@@ -467,29 +692,45 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
             new = merge(tuple(t[h_rows] for t in h_out_pole), (pick(score), m * P * f + top, pick(push), pick(cos)), k)
             for t, v in zip(h_out_pole, new):
                 t[h_rows] = v
-        n_in_head[m] = to(in_m, store)
-        del read
+            del src
+        if stream is not None:
+            s_, ids, push, cos = cpu(in_m)
+            stream.add(m, graph.from_unsigned_in("head", "mlp", m, mlp_u, mlp_p, ids, push, H,
+                                                 channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+            del s_, ids, push, cos
+        else:
+            n_in_head[m] = cpu(in_m)
+        del read, s2, in_m
 
-    # 2. MLP -> attn and attn -> attn: precompute per-layer receiving head factors once, then iterate source layer l
-    # outer so write_poles(l) is loaded once and n_out_head[c][l] crosses PCIe once instead of L - l times.
-    recvs, s2_ins = {}, {}
-    s2_store = "cpu" if L * 3 * d * d * 4 > STORE else dev
-    for m in range(1, L):
-        Hm = geo[m].q_heads
-        s2_m = metric.s2(MODEL, "in", m, dev)
-        recvs[m] = {}
-        for c in CHANNELS:
-            R = ops[m][c]  # [Hm, r, d]
-            r = R.shape[1]
-            rnorm, q2 = _recv_stats(R, s2_m)
-            fl_mlp = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [Hm, 1]
-            recvs[m][c] = (R.reshape(Hm * r, d), r, rnorm, q2, fl_mlp)
-        s2_ins[m] = metric.to(s2_m, s2_store)
+    # Transition Phase 1 -> Phase 2: drop srcs[L-1] (unused in Phase 2); if any Phase 2 targets spilled to CPU,
+    # evict srcs (each visited only once in Phase 2) and promote the highest-reuse late layers onto GPU.
+    budget.drop(srcs[L - 1])
+    srcs[L - 1] = None
+    if not budget.is_cpu and any(
+        _on_device_bytes(s2_ins[m], budget.dev) == 0
+        or any(_on_device_bytes(recvs[m][c][0], budget.dev) == 0 for c in CHANNELS)
+        for m in range(1, L)
+    ):
+        for l in range(L - 1):
+            srcs[l] = budget.evict(srcs[l])
+        for m in range(L - 1, 0, -1):
+            s2_ins[m] = budget.try_promote(s2_ins[m])
+            for c in CHANNELS:
+                R_raw, r, rnorm, q2, fl_mlp = recvs[m][c]
+                recvs[m][c] = (budget.try_promote(R_raw), r, rnorm, q2, fl_mlp)
+
+    # 2. MLP -> attn and attn -> attn: source layer l outer so write_poles(l) and srcs[l] are staged once,
+    # and a single inner loop over m > l stages s2_ins[m] and recvs[m][c] at most once per (l, m) pair.
     for l in range(L - 1):
-        # 2a. MLP[l] -> attn[m > l]
         w_l, act_l = write_poles(l, dev)
-        out_l = {c: to(n_out_head[c][l], dev) for c in CHANNELS}
+        out_l = {c: _empty(P * f, k, dev) for c in CHANNELS}
         p_ids = l * P * f + torch.arange(P * f, device=dev)
+        Hl, hd1 = geo[l].q_heads, geo[l].head_dim
+        src = srcs[l].to(dev)  # [Hl, d, hd1]
+        budget.drop(srcs[l])
+        srcs[l] = None
+        src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd1)
+        h_rows_l = l * H + torch.arange(Hl, device=dev)
         for m in range(l + 1, L):
             Hm, s2, rm = geo[m].q_heads, metric.to(s2_ins[m], dev), rms_in[m].item()
             h_rows_m = m * H + torch.arange(Hm, device=dev)
@@ -497,8 +738,13 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
             w_u = w_l / wnorm[None, :]
             size = act_l * torch.cat([wnorm] * P)  # [P·f]
             gain_n = abs(_path_gain(l, "mlp", m, "in", mlp_scale, scalars, attn_scale, bar))
+            unorm, p2 = _factor_stats(src, s2)
+            a_t = _head_write_lengths(src, s2, h_out, act_top, geo, l)
+            gain_h = abs(_path_gain(l, "attn", m, "in", mlp_scale, scalars, attn_scale, bar))
             for c in CHANNELS:
-                R_flat, r, rnorm, q2, fl = recvs[m][c]
+                R_raw, r, rnorm, q2, fl = recvs[m][c]
+                R_flat = R_raw.to(dev)
+                # 2a. MLP[l] -> attn[m > l]
                 cos_n = (R_flat @ w_u).view(Hm, r, f).norm(dim=1) / rnorm[:, None]  # [Hm, f]
                 cos = cos_n.repeat(1, P)  # [Hm, P·f]
                 push = cos * size[None, :] * gain_n / rm
@@ -512,29 +758,12 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
                 pick = lambda t, top=top: t.T.gather(1, top)
                 out_l[c] = merge(out_l[c], (pick(score), h_rows_m[top], pick(push), pick(cos)), k)
                 del cos_n, cos, push, score
-            del w_u
-        for c in CHANNELS:
-            n_out_head[c][l] = to(out_l[c], store)
-        del w_l, act_l, out_l
-
-        # 2b. attn[l] -> attn[m > l]
-        Hl, hd1 = geo[l].q_heads, geo[l].head_dim
-        src = ops[l]["src"]  # [Hl, d, hd1]
-        src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd1)
-        h_rows_l = l * H + torch.arange(Hl, device=dev)
-        for m in range(l + 1, L):
-            Hm, s2, rm = geo[m].q_heads, metric.to(s2_ins[m], dev), rms_in[m].item()
-            h_rows_m = m * H + torch.arange(Hm, device=dev)
-            unorm, p2 = _factor_stats(src, s2)
-            a_t = _head_write_lengths(ops, s2, h_out, act_top, geo, l)
-            gain_h = abs(_path_gain(l, "attn", m, "in", mlp_scale, scalars, attn_scale, bar))
-            for c in CHANNELS:
-                R_flat, r, rnorm, q2, _ = recvs[m][c]
+                # 2b. attn[l] -> attn[m > l]
                 num = (R_flat @ src_flat).view(Hm, r, Hl, hd1).pow(2).sum((1, 3)).sqrt()  # [Hm, Hl]
                 cos = num / (rnorm[:, None] * unorm[None, :])
-                fl = cos_floor(p2[None, :], q2[:, None], d, SIGMAS)
+                fl_h = cos_floor(p2[None, :], q2[:, None], d, SIGMAS)
                 push = cos * a_t[None, :] * gain_h / rm
-                score = torch.where((cos >= fl) & (push > 0), push, -1.0)
+                score = torch.where((cos >= fl_h) & (push > 0), push, -1.0)
                 top = score.topk(min(k, Hl), dim=1).indices
                 new = merge(tuple(t[h_rows_m] for t in h_in_head[c]),
                             (score.gather(1, top), h_rows_l[top], push.gather(1, top), cos.gather(1, top)), k)
@@ -546,11 +775,25 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
                             (pick(score), h_rows_m[top], pick(push), pick(cos)), k)
                 for t, v in zip(h_out_head[c], new):
                     t[h_rows_l] = v
+                del R_flat, num, cos, fl_h, push, score
+            del s2, w_u
+        if stream is not None:
+            for c in CHANNELS:
+                s_, ids, push, cos = cpu(out_l[c])
+                stream.add_by_dst_layer(graph.from_unsigned_out("mlp", l, mlp_u, mlp_p, "head", ids, push, H,
+                                                                channel=c, mechanism="weight", aux=cos, valid=s_ > 0))
+                del s_, ids, push, cos
+        else:
+            for c in CHANNELS:
+                n_out_head[c][l] = cpu(out_l[c])
+        del w_l, act_l, out_l, src, src_flat
+        # Layer m = l + 1 is never visited again in Phase 2 (future iterations have m > l' >= l + 1).
+        budget.drop(s2_ins.pop(l + 1))
+        budget.drop(recvs.pop(l + 1))
     print(f"{time.strftime('%H:%M:%S')} head weight edges (attn↔MLP, attn→attn) in {time.perf_counter() - t0:.1f}s", flush=True)
-    cpu = lambda tup: tuple(t.cpu() for t in tup)
     return {
-        "n_in_head": [cpu(x) for x in n_in_head],
-        "n_out_head": {c: [cpu(x) for x in v] for c, v in n_out_head.items()},
+        "n_in_head": n_in_head,
+        "n_out_head": n_out_head,
         "h_in_pole": {c: cpu(v) for c, v in h_in_pole.items()},
         "h_out_pole": cpu(h_out_pole),
         "h_in_head": {c: cpu(v) for c, v in h_in_head.items()},
@@ -570,7 +813,7 @@ def ov_units(layer: int, dev) -> tuple:
     return u["write"].to(dev), torch.from_numpy(act).float().to(dev), {c: r.to(dev) for c, r in reads.items()}, u["s2"].to(dev)
 
 
-def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tuple, s2: torch.Tensor, gain: float,
+def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tuple, s2: torch.Tensor | None, gain: float,
          lists_in: tuple, lists_out: tuple, src0: int, tgt0: int, k: int,
          stride: int | None = None, pre: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[tuple, tuple]:
     """One source layer's poles into one target layer's rows: ``read`` ``[T, d]`` the targets' unit covectors,
@@ -596,6 +839,7 @@ def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tupl
         # Out-edges: |push[i, j]| is monotone in |c[i, j]| across target rows i, so both poles share one transpose+topk.
         c_ok = torch.where(ok, ac, -1.0)
         topo = c_ok.T.contiguous().topk(min(k, T), dim=1).indices  # [c1 - c0, min(k, T)]
+        del c_ok
         c_out = c.T.gather(1, topo)
         ok_out = c_out.abs() >= floor
         g_sgn = -1.0 if gain < 0 else 1.0
@@ -619,75 +863,163 @@ def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tupl
     return lists_in, tuple(outs)
 
 
-def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
+def _ov_sign_grid(A: list[int], L: int, n: int, w: dict[int, int], chs: tuple[str, ...]) -> tuple[dict, dict]:
+    sign_grid = {c: torch.ones((L, 2, n), dtype=torch.int8) for c in chs}
+    if "v" in sign_grid:
+        sign_grid["v"][:, 1] = -1
+    signs_by_m = {}
+    for m in A:
+        val_sign, gate_sign = ov_signs(m)
+        wm = w[m]
+        signs_by_m[m] = {"v": (val_sign[:wm], val_sign[wm:]), "g": (gate_sign[:wm], gate_sign[wm:])}
+        sign_grid["v"][m, 0, :wm] = val_sign[:wm].to(torch.int8)
+        sign_grid["v"][m, 1, :wm] = val_sign[wm:].to(torch.int8)
+        if "g" in sign_grid:
+            sign_grid["g"][m, 0, :wm] = gate_sign[:wm].to(torch.int8)
+            sign_grid["g"][m, 1, :wm] = gate_sign[wm:].to(torch.int8)
+    return sign_grid, signs_by_m
+
+
+def compute_ov_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = None) -> dict:
     """Edges into and out of OV neurons (MLP → OV, OV → MLP, OV → OV): per gated layer the OV neurons' lists, per
     layer the MLP poles' new ones."""
     dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars, attn_scale = stats
     bar = _bar_stats(dev)
     L, A = len(rms_mid), ov_neurons.layers(MODEL)
-    par = int(arch.parallel(MODEL))
+    A_set = set(A)
+    par = int(geometry.parallel(MODEL))
     n = ov_neurons.width(MODEL)  # the grid's: ids layer · 2n + row as targets' (+ poles, then −), layer · n + unit
     w = {l: ov_neurons.width(MODEL, l) for l in A}  # each layer's own
-    d, f = arch.text_config(MODEL).hidden_size, experts.width(MODEL)
-    store = "cpu" if L * P * f * (k * 40 + d * 2) > STORE else dev
+    d, f = registry.text_config(MODEL).hidden_size, experts.width(MODEL)
+    budget = _Budget(dev)
     to = lambda x, where: tuple(t.to(where) for t in x)  # noqa: E731
+    cpu = lambda x: tuple(t.cpu() for t in x)  # noqa: E731
     na = 2 * n
-    s2_store = "cpu" if len(A) * 3 * d * d * 4 > STORE // 2 else dev
+    chs = ("v", "g") if any(not ov_neurons.fitted(MODEL, l) for l in A) else ("v",)
+    a_out_store = budget.place(sum(2 * w[l] * k * 16 for l in A))
+    a_in_store = budget.place(len(chs) * sum(w[m] * k * 16 for m in A))
+    a_in_ov_store = budget.place(len(chs) * sum(w[m] * k * 16 for m in A))
+    a_in = {c: {m: _empty(w[m], k, a_in_store) for m in A} for c in chs}            # units', from MLP poles
+    a_in_ov = {c: {m: _empty(w[m], k, a_in_ov_store) for m in A} for c in chs}      # units', from OV neurons
+    a_out = {l: _empty(2 * w[l], k, a_out_store) for l in A}                        # into MLP poles
+    # Write-once per outer layer m: stream off Host RAM when a sink is given, else keep on CPU.
+    a_out_ov = {c: {l: _empty(2 * w[l], k, "cpu") for l in A} for c in chs}         # into OV neurons
+    mlp_u, mlp_p = _pole_arrays(f, SIGNS) if stream is not None else (None, None)
+    sign_grid = _ov_sign_grid(A, L, n, w, chs)[0] if stream is not None else None
+    n_in_ov = None if stream is not None else [_empty(P * f, k, "cpu") for _ in range(L)]
+    n_out_ov = None if stream is not None else {c: [_empty(P * f, k, "cpu") for _ in range(L)] for c in chs}
+    # Budget source-side (u0, u1) in forward order (l = 0..L-2), and target-side (u2, L_inv) in reverse order
+    # (t = L-1..1) storing ONLY L_inv (3x smaller than the full (S, L, L_inv) metric pack) so high-reuse late
+    # target layers pin on GPU first.
+    src_est = sum((d * w[l] + 2 * w[l]) * 4 for l in A if l < L - 1 or par == 0)
+    tgt_est = sum((len(chs) * w[l] * d + d * d) * 4 for l in A if l > 0)
+    all_fit = budget.is_cpu or (src_est + tgt_est <= budget.remaining)
     units = {}
     for l in A:
         u0, u1, u2, u3 = ov_units(l, dev)
-        units[l] = (u0, u1, u2, metric.to(u3, s2_store))
-    chs = ("v", "g") if any("g" in units[l][2] for l in A) else ("v",)
-    a_in = {c: {m: _empty(w[m], k, dev) for m in A} for c in chs}            # units', from MLP poles
-    a_in_ov = {c: {m: _empty(w[m], k, dev) for m in A} for c in chs}         # units', from OV neurons
-    a_out = {l: _empty(2 * w[l], k, dev) for l in A}                         # into MLP poles
-    a_out_ov = {c: {l: _empty(2 * w[l], k, dev) for l in A} for c in chs}    # into OV neurons
-    n_in_ov = [_empty(P * f, k, store) for _ in range(L)]
-    n_out_ov = {c: [_empty(P * f, k, store) for _ in range(L)] for c in chs}
+        if l < L - 1 or par == 0:
+            u0_dev = budget.place(_nbytes(u0) + _nbytes(u1))
+            u0_s, u1_s = u0.to(u0_dev), u1.to(u0_dev)
+        else:
+            u0_s = u1_s = None
+        if l > 0:
+            _, li = metric._unpack(u3)
+            if all_fit:
+                u2_s = {c: budget.store(r) for c, r in u2.items()}
+                li_s = budget.store(li)
+            else:
+                u2_s = {c: r.cpu() for c, r in u2.items()}
+                li_s = li.cpu()
+            del li
+        else:
+            u2_s = li_s = None
+        units[l] = (u0_s, u1_s, u2_s, li_s)
+        del u0, u1, u2, u3
+    if not all_fit:
+        for t in reversed(A):
+            if t > 0:
+                u0_s, u1_s, u2_s, li_s = units[t]
+                li_s = budget.try_promote(li_s)
+                u2_s = {c: budget.try_promote(r) for c, r in u2_s.items()}
+                units[t] = (u0_s, u1_s, u2_s, li_s)
     t0 = time.perf_counter()
     for m in range(L):
         w_m, act_m, read_m, s2_mid = poles(m, dev)
         # OV neurons of layer l <= m - par into layer m's MLP poles (a serial mixer writes before the MLP reads)
-        lists = to(n_in_ov[m], dev)
+        lists = _empty(P * f, k, dev)
         for l in (l for l in A if l <= m - par):
             gain = _path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar) / rms_mid[m].item()
-            lists, a_out[l] = pair(read_m, units[l][0], units[l][1], (1, -1), s2_mid, gain, lists, a_out[l],
+            w_ov, act_ov = units[l][0].to(dev), units[l][1].to(dev)
+            lists, a_out[l] = pair(read_m, w_ov, act_ov, (1, -1), s2_mid, gain, lists, a_out[l],
                                    l * na, m * P * f, k, n)
-        n_in_ov[m] = to(lists, store)
-        # layer m's MLP poles into later OV neurons' channels (share w_m norm in each target's s2)
-        outs = {c: to(n_out_ov[c][m], dev) for c in chs}
-        for t in (t for t in A if t > m):
-            s2 = metric.to(units[t][3], dev)
-            norm = metric.vec_norm(w_m.T, s2).squeeze(1)
-            pre = (w_m / norm.clamp_min(1e-30), norm)
-            gain = _path_gain(m, "mlp", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
-            for c in chs:
-                if c in units[t][2]:
-                    a_in[c][t], outs[c] = pair(units[t][2][c], w_m, act_m, SIGNS, s2, gain, a_in[c][t], outs[c],
-                                               m * P * f, t * n, k, pre=pre)
-        for c in chs:
-            n_out_ov[c][m] = to(outs[c], store)
-        del w_m, act_m, read_m, outs
-        # layer m's OV neurons into later OV neurons' channels
-        if m in A:
-            for t in (t for t in A if t > m):
-                s2 = metric.to(units[t][3], dev)
-                norm = metric.vec_norm(units[m][0].T, s2).squeeze(1)
-                pre = (units[m][0] / norm.clamp_min(1e-30), norm)
-                gain = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
+            del w_ov, act_ov
+        if stream is not None:
+            s_, ids, push, cos = cpu(lists)
+            stream.add(m, graph.from_pole_in("ov", "mlp", m, mlp_u, mlp_p, ids, push, n, 2,
+                                             channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+            del s_, ids, push, cos
+        else:
+            n_in_ov[m] = cpu(lists)
+        del lists, read_m, s2_mid
+        # layer m's MLP poles (and OV neurons when m in A) into later OV neurons' channels, sharing each target's L_inv & reads
+        targets = [t for t in A if t > m]
+        if targets:
+            outs = {c: _empty(P * f, k, dev) for c in chs}
+            has_m = m in A_set
+            if has_m:
+                w_ov_m, act_ov_m = units[m][0].to(dev), units[m][1].to(dev)
+                out_ov_m = {c: _empty(2 * w[m], k, dev) for c in chs}
+            for t in targets:
+                L_inv = units[t][3].to(dev)
+                norm = _vec_norm_linv(w_m.T, L_inv)
+                pre = (w_m / norm.clamp_min(1e-30), norm)
+                gain = _path_gain(m, "mlp", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
+                if has_m:
+                    norm_ov = _vec_norm_linv(w_ov_m.T, L_inv)
+                    pre_ov = (w_ov_m / norm_ov.clamp_min(1e-30), norm_ov)
+                    gain_ov = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
                 for c in chs:
                     if c in units[t][2]:
-                        a_in_ov[c][t], a_out_ov[c][m] = pair(units[t][2][c], units[m][0], units[m][1], (1, -1),
-                                                             s2, gain, a_in_ov[c][t], a_out_ov[c][m],
-                                                             m * na, t * n, k, n, pre=pre)
+                        read_tc = units[t][2][c].to(dev)
+                        in_t = to(a_in[c][t], dev)
+                        in_t, outs[c] = pair(read_tc, w_m, act_m, SIGNS, None, gain, in_t, outs[c],
+                                             m * P * f, t * n, k, pre=pre)
+                        a_in[c][t] = to(in_t, a_in_store)
+                        if has_m:
+                            in_ov_t = to(a_in_ov[c][t], dev)
+                            in_ov_t, out_ov_m[c] = pair(read_tc, w_ov_m, act_ov_m, (1, -1), None, gain_ov,
+                                                        in_ov_t, out_ov_m[c], m * na, t * n, k, n, pre=pre_ov)
+                            a_in_ov[c][t] = to(in_ov_t, a_in_ov_store)
+                        del read_tc
+                del L_inv, pre
+                if has_m:
+                    del pre_ov
+            if stream is not None:
+                for c in chs:
+                    stream.add_by_dst_layer(graph.from_unit_out("mlp", m, mlp_u, mlp_p, "ov", cpu(outs[c]),
+                                                                n, c, sign_grid[c]))
+            else:
+                for c in chs:
+                    n_out_ov[c][m] = cpu(outs[c])
+            del outs
+            if has_m:
+                for c in chs:
+                    a_out_ov[c][m] = cpu(out_ov_m[c])
+                del w_ov_m, act_ov_m, out_ov_m
+        del w_m, act_m
+        # Target-side reads and L_inv for layer m + 1 are never visited again (future iterations have t > m' >= m + 1).
+        if (m + 1) in units:
+            u0_s, u1_s, u2_s, li_s = units[m + 1]
+            budget.drop(u2_s)
+            budget.drop(li_s)
+            units[m + 1] = (u0_s, u1_s, None, None)
         print(f"{time.strftime('%H:%M:%S')} OV neuron edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
-    cpu = lambda x: tuple(t.cpu() for t in x)  # noqa: E731
+    del units
     return {"n": n, "w": w, "f": f, "chs": chs, "a_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in.items()},
             "a_in_ov": {c: {m: cpu(v) for m, v in x.items()} for c, x in a_in_ov.items()},
             "a_out": {l: cpu(v) for l, v in a_out.items()},
-            "a_out_ov": {c: {l: cpu(v) for l, v in x.items()} for c, x in a_out_ov.items()},
-            "n_in_ov": [cpu(v) for v in n_in_ov], "n_out_ov": {c: [cpu(v) for v in x] for c, x in n_out_ov.items()}}
+            "a_out_ov": a_out_ov, "n_in_ov": n_in_ov, "n_out_ov": n_out_ov}
 
 
 def _pole_arrays(n: int, signs: tuple[int, ...] = SIGNS) -> tuple[np.ndarray, np.ndarray]:
@@ -748,35 +1080,27 @@ def _unit_in_graph(
     return pa.concat_tables(nonempty) if nonempty else graph.empty_table()
 
 
-def ov_tables(e: dict) -> None:
+def ov_tables(e: dict, *, stream: _EdgeStream | None = None) -> None:
     """Write ``graph/weights_ov_L<m>.parquet`` (all ``mlp→ov``, ``ov→mlp``, ``ov→ov`` weight edges partitioned by
     destination layer, bidirectionally deduplicated)."""
     n, f, chs = e["n"], e["f"], e["chs"]
-    L = len(arch.layout(MODEL))
+    L = len(geometry.layout(MODEL))
     A = ov_neurons.layers(MODEL)
-    par = int(arch.parallel(MODEL))
-    sign_grid = {c: torch.ones((L, 2, n), dtype=torch.int8) for c in chs}
-    if "v" in sign_grid:
-        sign_grid["v"][:, 1] = -1
-    signs_by_m = {}
-    for m in A:
-        val_sign, gate_sign = ov_signs(m)
-        wm = e["w"][m]
-        signs_by_m[m] = {"v": (val_sign[:wm], val_sign[wm:]), "g": (gate_sign[:wm], gate_sign[wm:])}
-        sign_grid["v"][m, 0, :wm] = val_sign[:wm].to(torch.int8)
-        sign_grid["v"][m, 1, :wm] = val_sign[wm:].to(torch.int8)
-        if "g" in sign_grid:
-            sign_grid["g"][m, 0, :wm] = gate_sign[:wm].to(torch.int8)
-            sign_grid["g"][m, 1, :wm] = gate_sign[wm:].to(torch.int8)
+    par = int(geometry.parallel(MODEL))
+    sign_grid, signs_by_m = _ov_sign_grid(A, L, n, e["w"], chs)
 
     mlp_u, mlp_p = _pole_arrays(f, SIGNS)
     ov_up = {l: _pole_arrays(e["w"][l], (1, -1)) for l in A}
     for m in range(L):
         parts = []
-        # ov -> mlp targeting layer m
-        s_, ids, push, cos = e["n_in_ov"][m]
-        parts.append(graph.from_pole_in("ov", "mlp", m, mlp_u, mlp_p, ids, push, n, 2,
-                                        channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+        if stream is not None:
+            parts.append(stream.take(m))
+        else:
+            # ov -> mlp targeting layer m
+            s_, ids, push, cos = e["n_in_ov"][m]
+            e["n_in_ov"][m] = None
+            parts.append(graph.from_pole_in("ov", "mlp", m, mlp_u, mlp_p, ids, push, n, 2,
+                                            channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
         for l in A:
             if l <= m - par:
                 s_, ids, push, cos = e["a_out"][l]
@@ -789,9 +1113,10 @@ def ov_tables(e: dict) -> None:
                 sp_m = signs_by_m[m][c]
                 parts.append(_unit_in_graph("mlp", "ov", m, e["a_in"][c][m], f, P, c, sp_m))
                 parts.append(_unit_in_graph("ov", "ov", m, e["a_in_ov"][c][m], n, 2, c, sp_m))
-                for l in range(m):
-                    parts.append(graph.from_unit_out("mlp", l, mlp_u, mlp_p, "ov", e["n_out_ov"][c][l],
-                                                     n, c, sign_grid[c], filter_dst_layer=m))
+                if stream is None:
+                    for l in range(m):
+                        parts.append(graph.from_unit_out("mlp", l, mlp_u, mlp_p, "ov", e["n_out_ov"][c][l],
+                                                         n, c, sign_grid[c], filter_dst_layer=m))
                 for l in A:
                     if l < m:
                         parts.append(graph.from_unit_out("ov", l, *ov_up[l], "ov", e["a_out_ov"][c][l],
@@ -800,6 +1125,8 @@ def ov_tables(e: dict) -> None:
         graph.write_graph(pa.concat_tables(nonempty) if nonempty else graph.empty_table(),
                           graph.graph_path("weights_ov", m), dedup=True)
 
+    e.pop("n_in_ov", None)
+    e.pop("n_out_ov", None)
     gated_m = {m for m in A if not ov_neurons.fitted(MODEL, m)}
     lines = [f"OV neuron edges, {MODEL}: share of OV neuron poles with an edge, median top |cos|"]
     pairs_log = ([(f"mlp_to_ov_{c}", {m: v for m, v in e["a_in"][c].items() if c != "g" or m in gated_m}) for c in chs]
@@ -825,7 +1152,7 @@ def read_units(kind: str, layer: int, dev) -> tuple[dict, torch.Tensor]:
     return {s: (r[s] / metric.cov_norm(r[s], s2).clamp_min(1e-30)).to(dev) for s in "kq"}, s2.to(dev)
 
 
-def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
+def compute_read_edges(kind: str, k: int, dev, stats: tuple, *, stream: _EdgeStream | None = None) -> dict:
     """Edges into rank-one readers (``read_units``: QK neurons' sides, or K and Q neurons), from MLP poles and OV neurons:
     per target layer the readers' lists, per layer the MLP poles' new ones, per gated layer the OV neurons'."""
     dev_util.enable_tf32(dev)
@@ -833,63 +1160,98 @@ def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
     bar = _bar_stats(dev)
     qk = kind == "qk"
     L, Q, A = len(rms_mid), (qk_neurons if qk else kq_neurons).layers(MODEL), ov_neurons.layers(MODEL)
+    A_set = set(A)
     width = lambda s, t=None: qk_neurons.width(MODEL, t) if qk else kq_neurons.width(MODEL, s, t)  # noqa: E731
     grid, na = {s: width(s) for s in "kq"}, ov_neurons.width(MODEL)  # the grids': a target's id layer · grid + unit
     w = {s: {t: width(s, t) for t in Q} for s in "kq"}
-    d, f = arch.text_config(MODEL).hidden_size, experts.width(MODEL)
-    store = "cpu" if L * P * f * (k * 40 + d * 2) > STORE else dev
+    d, f = registry.text_config(MODEL).hidden_size, experts.width(MODEL)
+    budget = _Budget(dev)
     to = lambda x, where: tuple(t.to(where) for t in x)
-    q_in = {s: {t: _empty(w[s][t], k, dev) for t in Q} for s in "kq"}     # readers', from MLP poles
-    q_in_ov = {s: {t: _empty(w[s][t], k, dev) for t in Q} for s in "kq"}  # readers', from OV neurons
-    n_out = {s: [_empty(P * f, k, store) for _ in range(L)] for s in "kq"}
-    a_out = {s: {l: _empty(2 * ov_neurons.width(MODEL, l), k, dev) for l in A} for s in "kq"}
-    units = {t: read_units(kind, t, dev) for t in Q}
+    cpu = lambda x: tuple(t.cpu() for t in x)
+    q_in_store = budget.place(sum(w[s][t] * k * 16 for s in "kq" for t in Q))
+    q_in_ov_store = budget.place(sum(w[s][t] * k * 16 for s in "kq" for t in Q))
+    q_in = {s: {t: _empty(w[s][t], k, q_in_store) for t in Q} for s in "kq"}        # readers', from MLP poles
+    q_in_ov = {s: {t: _empty(w[s][t], k, q_in_ov_store) for t in Q} for s in "kq"}  # readers', from OV neurons
+    # Write-once per outer layer m: stream off Host RAM when a sink is given, else keep on CPU.
+    mlp_u, mlp_p = _pole_arrays(f, SIGNS) if stream is not None else (None, None)
+    n_out = None if stream is not None else {s: [_empty(P * f, k, "cpu") for _ in range(L)] for s in "kq"}
+    a_out = {s: {l: _empty(2 * ov_neurons.width(MODEL, l), k, "cpu") for l in A} for s in "kq"}
+    # Load target readers in reverse layer order (late layers are visited most often; t = 0 is never a target t > m),
+    # storing ONLY L_inv (3x smaller than the full (S, L, L_inv) metric pack).
+    units = {}
+    for t in sorted((t for t in Q if t > 0), reverse=True):
+        rows_t, s2_t = read_units(kind, t, dev)
+        _, li_t = metric._unpack(s2_t)
+        units[t] = ({s: budget.store(rows_t[s]) for s in "kq"}, budget.store(li_t))
+        del rows_t, s2_t, li_t
     t0 = time.perf_counter()
     for m in range(L):
-        w_m, act_m = write_poles(m, dev)
-        outs = {s: to(n_out[s][m], dev) for s in "kq"}
-        for t in (t for t in Q if t > m):  # layer m's MLP poles into later readers (share w_m norm in s2)
-            s2 = units[t][1]
-            norm = metric.vec_norm(w_m.T, s2).squeeze(1)
-            pre = (w_m / norm.clamp_min(1e-30), norm)
-            gain = _path_gain(m, "mlp", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
-            for s in "kq":
-                q_in[s][t], outs[s] = pair(units[t][0][s], w_m, act_m, SIGNS, s2, gain, q_in[s][t], outs[s],
-                                           m * P * f, t * grid[s], k, pre=pre)
-        for s in "kq":
-            n_out[s][m] = to(outs[s], store)
-        del w_m, act_m, outs
-        if m in A:  # layer m's OV neurons into later readers (loaded on demand; never reused across m)
-            ov_w, ov_act, _, _ = ov_units(m, dev)
-            for t in (t for t in Q if t > m):
-                s2 = units[t][1]
-                norm = metric.vec_norm(ov_w.T, s2).squeeze(1)
-                pre = (ov_w / norm.clamp_min(1e-30), norm)
-                gain = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
+        targets = [t for t in Q if t > m]
+        if targets:
+            w_m, act_m = write_poles(m, dev)
+            outs = {s: _empty(P * f, k, dev) for s in "kq"}
+            has_ov = m in A_set
+            if has_ov:
+                ov_w, ov_act, _, _ = ov_units(m, dev)
+                ov_outs = {s: _empty(2 * ov_neurons.width(MODEL, m), k, dev) for s in "kq"}
+            for t in targets:  # layer m's MLP poles and OV neurons into later readers (stage L_inv and rows once per (m, t))
+                L_inv = units[t][1].to(dev)
+                norm = _vec_norm_linv(w_m.T, L_inv)
+                pre = (w_m / norm.clamp_min(1e-30), norm)
+                gain = _path_gain(m, "mlp", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
+                if has_ov:
+                    ov_norm = _vec_norm_linv(ov_w.T, L_inv)
+                    ov_pre = (ov_w / ov_norm.clamp_min(1e-30), ov_norm)
+                    gain_ov = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
                 for s in "kq":
-                    q_in_ov[s][t], a_out[s][m] = pair(units[t][0][s], ov_w, ov_act, (1, -1), s2,
-                                                      gain, q_in_ov[s][t], a_out[s][m], m * 2 * na, t * grid[s], k, na, pre=pre)
-            del ov_w, ov_act
+                    row_ts = units[t][0][s].to(dev)
+                    in_t = to(q_in[s][t], dev)
+                    in_t, outs[s] = pair(row_ts, w_m, act_m, SIGNS, None, gain, in_t, outs[s],
+                                         m * P * f, t * grid[s], k, pre=pre)
+                    q_in[s][t] = to(in_t, q_in_store)
+                    if has_ov:
+                        in_ov_t = to(q_in_ov[s][t], dev)
+                        in_ov_t, ov_outs[s] = pair(row_ts, ov_w, ov_act, (1, -1), None, gain_ov, in_ov_t, ov_outs[s],
+                                                   m * 2 * na, t * grid[s], k, na, pre=ov_pre)
+                        q_in_ov[s][t] = to(in_ov_t, q_in_ov_store)
+                    del row_ts
+                del L_inv, pre
+                if has_ov:
+                    del ov_pre
+            if stream is not None:
+                for s in "kq":
+                    dst_site = "qk" if qk else s
+                    stream.add_by_dst_layer(graph.from_unit_out("mlp", m, mlp_u, mlp_p, dst_site, cpu(outs[s]),
+                                                                grid[s], s))
+            else:
+                for s in "kq":
+                    n_out[s][m] = cpu(outs[s])
+            del w_m, act_m, outs
+            if has_ov:
+                for s in "kq":
+                    a_out[s][m] = cpu(ov_outs[s])
+                del ov_w, ov_act, ov_outs
+        if (m + 1) in units:
+            budget.drop(units.pop(m + 1))
         print(f"{time.strftime('%H:%M:%S')} {'QK' if qk else 'K and Q'} neuron edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
-    cpu = lambda x: tuple(t.cpu() for t in x)
+    del units
     return {"kind": kind, "grid": grid, "na": na, "w": w, "f": f,
             "q_in": {s: {t: cpu(v) for t, v in x.items()} for s, x in q_in.items()},
             "q_in_ov": {s: {t: cpu(v) for t, v in x.items()} for s, x in q_in_ov.items()},
-            "n_out": {s: [cpu(v) for v in x] for s, x in n_out.items()},
-            "a_out": {s: {l: cpu(v) for l, v in x.items()} for s, x in a_out.items()}}
+            "n_out": n_out, "a_out": a_out}
 
 
 def _bilinear_m_graph(layer: int, st_off, extra_inv) -> pa.Table:
     """Canonical ``bilinear_M`` edges (``src_site="k", dst_site="q", channel="pair"``) for layer ``layer``,
     emitting both K's top-``TOP`` Q partners (``rank_out``) and Q's top-``TOP`` K partners (``rank_in``) so
     ``dedup_bidirectional`` merges mutual pairs into one row."""
-    geo = arch.layout(MODEL)[layer]
+    geo = geometry.layout(MODEL)[layer]
     hd = geo.kd
-    inv = arch.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
+    inv = geometry.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
     Rbar = None
     if inv is not None and st_off is not None:
         off = st_off[layer, :geo.q_heads].float()
-        Rbar = head_ops.rope_mean(off, inv, hd, attn_scale=arch.layer_rope_attn_scale(MODEL, layer))
+        Rbar = head_ops.rope_mean(off, inv, hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
     elif kq_neurons.rotary_mask(MODEL, layer).any():
         print(f"WARNING: edges bilinear_M L{layer} has RoPE but acts.pt lacks offset/inv_freq; falling back to Rbar=I",
               flush=True)
@@ -947,7 +1309,7 @@ def _bilinear_m_graph(layer: int, st_off, extra_inv) -> pa.Table:
     return pa.concat_tables(nonempty) if nonempty else graph.empty_table()
 
 
-def read_tables(e: dict) -> None:
+def read_tables(e: dict, *, stream: _EdgeStream | None = None) -> None:
     """Write ``graph/weights_qk_L<t>.parquet`` or ``graph/weights_kq_L<t>.parquet`` (including ``bilinear_M`` K↔Q
     pairings for ``kq``), bidirectionally deduplicated per destination layer."""
     kind, grid, na, f = e["kind"], e["grid"], e["na"], e["f"]
@@ -963,14 +1325,17 @@ def read_tables(e: dict) -> None:
 
     for t in (qk_neurons if qk else kq_neurons).layers(MODEL):
         parts = []
+        if stream is not None:
+            parts.append(stream.take(t))
         for s in "kq":
             dst_site = "qk" if qk else s
             parts.append(_unit_in_graph("mlp", dst_site, t, e["q_in"][s][t], f, P, s))
             if na:
                 parts.append(_unit_in_graph("ov", dst_site, t, e["q_in_ov"][s][t], na, 2, s))
-            for m in range(t):
-                parts.append(graph.from_unit_out("mlp", m, mlp_u, mlp_p, dst_site, e["n_out"][s][m],
-                                                 grid[s], s, filter_dst_layer=t))
+            if stream is None:
+                for m in range(t):
+                    parts.append(graph.from_unit_out("mlp", m, mlp_u, mlp_p, dst_site, e["n_out"][s][m],
+                                                     grid[s], s, filter_dst_layer=t))
             for m in A:
                 if m < t:
                     parts.append(graph.from_unit_out("ov", m, *ov_up[m], dst_site, e["a_out"][s][m],
@@ -981,6 +1346,7 @@ def read_tables(e: dict) -> None:
         graph.write_graph(pa.concat_tables(nonempty) if nonempty else graph.empty_table(),
                           graph.graph_path(f"weights_{kind}", t), dedup=True)
 
+    e.pop("n_out", None)
     names = {"k": "qk_key", "q": "qk_query"} if qk else {"k": "k", "q": "q"}
     lines = [f"{'QK' if qk else 'K and Q'} neuron edges, {MODEL}: share of poles with an edge, median top |cos|"]
     for src, key in (("mlp", "q_in"), ("ov", "q_in_ov")):
@@ -998,7 +1364,7 @@ def _chol(G: torch.Tensor) -> torch.Tensor:
     neuron contributing nothing still factors; eigenvalues where Cholesky fails): any factor serves, an edge's
     composition reading only ``L Lᵀ``."""
     on = dev_util.f64_device(G.device)
-    Gd = G.to(on, torch.float64)
+    Gd = G.to(on).to(torch.float64)
     Gd = 0.5 * (Gd + Gd.mT)
     eps = 1e-10 * Gd.diagonal(dim1=-2, dim2=-1).amax(-1).clamp_min(1e-30)
     L, info = torch.linalg.cholesky_ex(Gd + eps[..., None, None] * torch.eye(G.shape[-1], dtype=torch.float64, device=on))
@@ -1028,9 +1394,9 @@ def expert_ops(layer: int, dev, cg: torch.Tensor, cu: torch.Tensor) -> dict:
     Ds = metric.whiten_vec(W_down, metric.s2(MODEL, "out", layer, dev), dim=1)
     o = _chol(Ds.mT @ Ds).mT @ W_eff
     del Ws, Ds, W_eff, W_down
-    lay = arch.layout(MODEL)[layer]
-    r = arch._weights(MODEL, lay, {"r": ("mlp.gate", "weight")}, dev)["r"].float()
-    g = arch.norm_scale(MODEL, lay, anatomy.layer_parts(MODEL, layer).n2, dev)
+    lay = geometry.layout(MODEL)[layer]
+    r = projections._weights(MODEL, lay, {"r": ("mlp.gate", "weight")}, dev)["r"].float()
+    g = projections.norm_scale(MODEL, lay, anatomy.layer_parts(MODEL, layer).n2, dev)
     r = r if g is None else r * g
     return {"L_in": L_in, "o": o, "r": r - r.mean(0)}
 
@@ -1080,7 +1446,7 @@ def _both(score: torch.Tensor, push: torch.Tensor, cos: torch.Tensor, row_ids: t
     _into(cols_out, cols, (sT.gather(1, top), row_ids[top], push.T.gather(1, top), cos.T.gather(1, top)), k)
 
 
-def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
+def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = None) -> dict:
     """Edges into and out of a sparse model's experts, read as heads are (``expert_ops``): into an expert's output
     channel (``o``, its mean map's receiving factor) and its router (``r``) from earlier poles, heads and experts; out of
     it (its write factor) into later poles, heads (``v``, ``q``, ``k``) and experts; with the reverse lists on the poles'
@@ -1089,92 +1455,102 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
     rms_mid, rms_in, mlp_scale, scalars, attn_scale = stats
     bar = _bar_stats(dev)
     tile = _tile(dev)
-    geo = arch.layout(MODEL)
-    L, H = len(geo), arch.max_heads(MODEL)
-    par = int(arch.parallel(MODEL))
+    geo = geometry.layout(MODEL)
+    L, H = len(geo), geometry.max_heads(MODEL)
+    par = int(geometry.parallel(MODEL))
     X = [l for l in range(L) if anatomy.layer_parts(MODEL, l).sparse]
+    X_set = set(X)
     acts = pq.read_table(expert_table("acts"), columns=["layer", "act_top", "mean_cg", "mean_cu"])
     at = acts.column("layer").to_numpy()
     E = int((at == X[0]).sum())
     sub = lambda l, name: column(acts.take((at == l).nonzero()[0]), name)
-    d, f = arch.text_config(MODEL).hidden_size, experts.width(MODEL)
+    d, f = registry.text_config(MODEL).hidden_size, experts.width(MODEL)
     st = extra = h_out = e_out = e_val = None
     if acts_path().exists():
         saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
         st, extra, top = saved["state"]["total"], saved["state"]["extra"], saved["state"]["top"]
         h_out, e_out, e_val = top["h_out"], top["e_out"], top["e_val"]
     h_top = gridded(pq.read_table(head_table("acts"), columns=["act_top"]).column(0).to_numpy().copy()).float()
-    ops = [head_ops.operators(MODEL, g, st, extra, dev) for g in geo]
-    store = "cpu" if L * P * f * (k * 60 + d * 2) > STORE else dev
+    budget = _Budget(dev)
     to = lambda x, where: tuple(t.to(where) for t in x)
+    cpu = lambda x: tuple(t.cpu() for t in x)
     XO = ("o", "r")
-    x_in = {c: {m: _empty(E, k, dev) for m in X} for c in XO}            # experts', from poles
-    x_in_head = {c: {m: _empty(E, k, dev) for m in X} for c in XO}       # from heads
-    x_in_expert = {c: {m: _empty(E, k, dev) for m in X} for c in XO}     # from experts
-    x_out = {l: _empty(E, k, dev) for l in X}                            # into poles
-    x_out_head = {c: {l: _empty(E, k, dev) for l in X} for c in CHANNELS}
-    x_out_expert = {c: {l: _empty(E, k, dev) for l in X} for c in XO}
-    n_in_expert = [_empty(P * f, k, store) for _ in range(L)]
-    n_out_expert = {c: [_empty(P * f, k, store) for _ in range(L)] for c in XO}
-    h_in_expert = {c: _empty(L * H, k, dev) for c in CHANNELS}
-    h_out_expert = {c: _empty(L * H, k, dev) for c in XO}
-    n_writes, n_acts = {}, {}
+    small_bytes = (len(X) * (1 + len(CHANNELS) + 4 * len(XO)) * E + L * H * (len(CHANNELS) + len(XO))) * k * 16
+    small_store = budget.place(small_bytes)
+    x_in = {c: {m: _empty(E, k, small_store) for m in X} for c in XO}            # experts', from poles
+    x_in_head = {c: {m: _empty(E, k, small_store) for m in X} for c in XO}       # from heads
+    x_in_expert = {c: {m: _empty(E, k, small_store) for m in X} for c in XO}     # from experts
+    x_out = {l: _empty(E, k, small_store) for l in X}                            # into poles
+    x_out_head = {c: {l: _empty(E, k, small_store) for l in X} for c in CHANNELS}
+    x_out_expert = {c: {l: _empty(E, k, small_store) for l in X} for c in XO}
+    mlp_u, mlp_p = _pole_arrays(f, SIGNS) if stream is not None else (None, None)
+    n_in_expert = None if stream is not None else [_empty(P * f, k, "cpu") for _ in range(L)]
+    n_in_top0 = ([(torch.full((P * f,), -1.0), torch.full((P * f,), float("nan"))) for _ in range(L)]
+                 if stream is not None else None)
+    # Allocate n_out_expert lazily per layer l < max_x so early high-reuse layers get GPU budget first.
+    n_out_expert: dict[str, list[tuple | None]] = {c: [None] * L for c in XO}
+    h_in_expert = {c: _empty(L * H, k, small_store) for c in CHANNELS}
+    h_out_expert = {c: _empty(L * H, k, small_store) for c in XO}
+    n_writes, n_acts, ops_src = {}, {}, {}
     L_in_cache, alive, out_top = {}, {}, {}
     eff = {}  # each layer's experts' effective ranks in their own write metric
+    max_x = max(X)
+    I = 0
     t0 = time.perf_counter()
     for m in range(L):
-        s2_mid, s2_in = metric.s2(MODEL, "mid", m, dev), metric.s2(MODEL, "in", m, dev)
-        if m in X:
+        # Compute layer m's head operators lazily: retain only src (budgeted) for l <= m - par, and consume v/q/k once at m.
+        op_m = head_ops.operators(MODEL, geo[m], st, extra, dev)
+        src_m = op_m.pop("src")
+        if m <= max_x - par:
+            ops_src[m] = budget.store(src_m)
+        del src_m
+        sources = [l for l in X if l < m]
+        has_src = bool(sources)
+        in_X = m in X_set
+        if has_src:
+            w_m, act_m, read_m, s2_mid = poles(m, dev)
+            s2_in = metric.s2(MODEL, "in", m, dev)
+            heads_m = {}
+            Hm = geo[m].q_heads
+            for c in CHANNELS:
+                R = op_m.pop(c)
+                heads_m[c] = (R.reshape(-1, d), R.shape[1], *_recv_stats(R, s2_in))
+                del R
+            h_rows_m = m * H + torch.arange(Hm, device=dev)
+            n_in = _empty(P * f, k, dev)
+        else:
+            s2_mid = metric.s2(MODEL, "mid", m, dev)
+            w_m, act_m = write_poles(m, dev) if (in_X or m < max_x) else (None, None)
+            read_m = s2_in = heads_m = h_rows_m = n_in = None
+        del op_m
+
+        if in_X:
             out_top[m] = torch.from_numpy(acts.column("act_top").to_numpy()[at == m].copy()).float()
             alive[m] = out_top[m].isfinite().to(dev)
             x = expert_ops(m, dev, sub(m, "mean_cg").float(), sub(m, "mean_cu").float())
             I = x["L_in"].shape[-1]
-            w_m, act_m = write_poles(m, dev)
-            src = torch.bmm(w_m[:, :E * I].view(d, E, I).permute(1, 0, 2), x["L_in"]) * alive[m][:, None, None]
-            eff[m] = (1 / _factor_stats(src, metric.s2(MODEL, "out", m, dev))[1])[alive[m]].cpu()
-            del src
+            src_self = torch.bmm(w_m[:, :E * I].view(d, E, I).permute(1, 0, 2), x["L_in"]) * alive[m][:, None, None]
+            eff[m] = (1 / _factor_stats(src_self, metric.s2(MODEL, "out", m, dev))[1])[alive[m]].cpu()
+            del src_self
             if m < L - 1:
-                n_writes[m] = _cache_write(w_m, store)
-                n_acts[m] = act_m.to(store)
-                L_in_cache[m] = x["L_in"].to(store)
-            del w_m, act_m
+                if m < max_x:
+                    st_o = budget.place(len(XO) * P * f * k * 16)
+                    for c in XO:
+                        n_out_expert[c][m] = _empty(P * f, k, st_o)
+                n_writes[m], n_acts[m] = _store_write(w_m, act_m, budget)
+                L_in_cache[m] = budget.store(x["L_in"])
             o_flat = x["o"].reshape(E * I, d)
             rnorm, q2 = _recv_stats(x["o"], s2_mid)
             r_unit = x["r"] / metric.cov_norm(x["r"], s2_mid).clamp_min(1e-30)
             fl_o1 = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [E, 1]: o from a rank-one write
             del x
             x_rows = m * E + torch.arange(E, device=dev)
-            # 1. poles of layer l < m into the experts of m
-            for l in range(m):
-                w_l = n_writes[l].to(dev, torch.float32)
-                act_l = n_acts[l].to(dev)
-                gain = _path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar) / rms_mid[m].item()
-                gain_o = abs(gain)
-                wnorm = metric.vec_norm(w_l.T, s2_mid).squeeze(1).clamp_min(1e-30)
-                w_u = w_l / wnorm[None, :]
-                size = act_l * torch.cat([wnorm] * P)
-                outs = to(n_out_expert["o"][l], dev)
-                fc = max(1, tile // (E * I))
-                for c0 in range(0, f, fc):
-                    c1 = min(c0 + fc, f)
-                    cos_n = (o_flat @ w_u[:, c0:c1]).view(E, I, c1 - c0).norm(dim=1) / rnorm[:, None]  # [E, c]
-                    for p_idx in range(P):
-                        cols = torch.arange(c0, c1, device=dev) + p_idx * f
-                        push = cos_n * size[cols][None, :] * gain_o
-                        score = torch.where((cos_n >= fl_o1) & (push > 0), push, -1.0)
-                        _both(score, push, cos_n, x_rows, l * P * f + cols, x_in["o"][m],
-                              torch.arange(E, device=dev), outs, cols, k)
-                    del cos_n
-                n_out_expert["o"][l] = to(outs, store)
-                x_in["r"][m], n_out_expert["r"][l] = pair(r_unit, w_l, act_l, SIGNS, s2_mid, gain,
-                                                          x_in["r"][m], n_out_expert["r"][l], l * P * f, m * E, k)
-                del w_l, act_l, w_u
             # 2. heads of layer l <= m - par into the experts of m
             for l in range(m - par + 1):
                 Hl, hd = geo[l].q_heads, geo[l].head_dim
-                src = ops[l]["src"]
+                src = ops_src[l].to(dev)
                 unorm, p2 = _factor_stats(src, s2_mid)
-                a_t = _head_write_lengths(ops, s2_mid, h_out, h_top, geo, l)
+                a_t = _head_write_lengths(src, s2_mid, h_out, h_top, geo, l)
                 gain = abs(_path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar)) / rms_mid[m].item()
                 src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd)
                 h_ids = l * H + torch.arange(Hl, device=dev)
@@ -1187,108 +1563,183 @@ def compute_expert_edges(k: int, dev, stats: tuple) -> dict:
                     score = torch.where((cos[c] >= fl[c]) & (push > 0), push, -1.0)
                     _both(score, push, cos[c], x_rows, h_ids, x_in_head[c][m], torch.arange(E, device=dev),
                           h_out_expert[c], h_ids, k)
-        elif m < L - 1:
-            w_m, act_m = write_poles(m, dev)
-            n_writes[m] = _cache_write(w_m, store)
-            n_acts[m] = act_m.to(store)
-            del w_m, act_m
-        # 3. experts of layer l < m into the experts, poles and heads of m
-        sources = [l for l in X if l < m]
-        if not sources:
-            continue
-        _, _, read_m, _ = poles(m, dev)  # [P·f, d], unit covectors in the metric at the MLP input
-        heads_m = {}
-        Hm = geo[m].q_heads
-        for c in CHANNELS:
-            R = ops[m][c]
-            heads_m[c] = (R.reshape(-1, d), R.shape[1], *_recv_stats(R, s2_in))
-        h_rows_m = m * H + torch.arange(Hm, device=dev)
-        n_in = to(n_in_expert[m], dev)
-        for l in sources:
-            L_in_l = L_in_cache[l].to(dev)
-            I = L_in_l.shape[-1]
-            src = torch.bmm(n_writes[l][:, :E * I].to(dev, torch.float32).view(d, E, I).permute(1, 0, 2), L_in_l) * alive[l][:, None, None]
-            del L_in_l
-            src_flat = src.permute(1, 0, 2).reshape(d, E * I)
-            gain_mid = abs(_path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar))
-            gain_in = abs(_path_gain(l, "mlp", m, "in", mlp_scale, scalars, attn_scale, bar))
-            src_ids = l * E + torch.arange(E, device=dev)
-            unorm, p2 = _factor_stats(src, s2_mid)
-            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_mid, l)
-            # 3a. into the experts of m
-            if m in X:
-                cos = {"o": torch.empty(E, E, device=dev),
-                       "r": (r_unit @ src_flat).view(E, E, I).norm(dim=-1) / unorm[None, :]}
-                ec = max(1, tile // (E * I * I))
-                for e0 in range(0, E, ec):
-                    e1 = min(e0 + ec, E)
-                    num = (o_flat @ src_flat[:, e0 * I:e1 * I]).view(E, I, e1 - e0, I).pow(2).sum((1, 3)).sqrt()
-                    cos["o"][:, e0:e1] = num / (rnorm[:, None] * unorm[None, e0:e1])
-                fl = {"o": cos_floor(p2[None, :], q2[:, None], d, SIGMAS), "r": cos_floor(p2, 1.0, d, SIGMAS)[None, :]}
-                for c in XO:
-                    push = cos[c] * a_t[None, :] * gain_mid / rms_mid[m].item()
-                    score = torch.where((cos[c] >= fl[c]) & (push > 0), push, -1.0)
-                    _both(score, push, cos[c], x_rows, src_ids, x_in_expert[c][m], torch.arange(E, device=dev),
-                          x_out_expert[c][l], torch.arange(E, device=dev), k)
-            # 3b. into the poles of m
-            fl = cos_floor(p2, 1.0, d, SIGMAS)
-            ec = max(1, tile // (P * f * I))
-            p_rows = torch.arange(P * f, device=dev)
-            for e0 in range(0, E, ec):
-                e1 = min(e0 + ec, E)
-                cos = (read_m @ src_flat[:, e0 * I:e1 * I]).view(P * f, e1 - e0, I).norm(dim=-1) / unorm[None, e0:e1]
-                push = cos * a_t[None, e0:e1] * gain_mid / rms_mid[m].item()
-                score = torch.where((cos >= fl[None, e0:e1]) & (push > 0), push, -1.0)
-                _both(score, push, cos, m * P * f + p_rows, src_ids[e0:e1], n_in, p_rows, x_out[l],
-                      torch.arange(e0, e1, device=dev), k)
-                del cos, push, score
-            # 3c. into the heads of m
-            unorm, p2 = _factor_stats(src, s2_in)
-            a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_in, l)
-            for c in CHANNELS:
-                R_flat, r, hnorm, hq2 = heads_m[c]
-                cos = torch.empty(Hm, E, device=dev)
-                ec = max(1, tile // (Hm * r * I))
-                for e0 in range(0, E, ec):
-                    e1 = min(e0 + ec, E)
-                    num = (R_flat @ src_flat[:, e0 * I:e1 * I]).view(Hm, r, e1 - e0, I).pow(2).sum((1, 3)).sqrt()
-                    cos[:, e0:e1] = num / (hnorm[:, None] * unorm[None, e0:e1])
-                push = cos * a_t[None, :] * gain_in / rms_in[m].item()
-                score = torch.where((cos >= cos_floor(p2[None, :], hq2[:, None], d, SIGMAS)) & (push > 0), push, -1.0)
-                _both(score, push, cos, h_rows_m, src_ids, h_in_expert[c], h_rows_m, x_out_head[c][l],
-                      torch.arange(E, device=dev), k)
-            del src, src_flat
-        n_in_expert[m] = to(n_in, store)
-        del read_m, n_in
+                del src, src_flat
+        elif m < max_x:
+            st_o = budget.place(len(XO) * P * f * k * 16)
+            for c in XO:
+                n_out_expert[c][m] = _empty(P * f, k, st_o)
+            n_writes[m], n_acts[m] = _store_write(w_m, act_m, budget)
+        del w_m, act_m
+
+        # Fused Step 1 (poles[l] -> experts[m]) and Step 3 (experts[l] -> experts, poles, heads[m]):
+        # each n_writes[l] is transferred to dev at most ONCE per (m, l) pair.
+        if in_X or has_src:
+            for l in range(m):
+                do_s1 = in_X
+                do_s3 = l in X_set
+                if not do_s1 and not do_s3:
+                    continue
+                if do_s1:
+                    w_l = n_writes[l].to(dev, torch.float32)
+                    act_l = n_acts[l].to(dev)
+                    gain = _path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar) / rms_mid[m].item()
+                    gain_o = abs(gain)
+                    wnorm = metric.vec_norm(w_l.T, s2_mid).squeeze(1)
+                    w_u = w_l / wnorm.clamp_min(1e-30)[None, :]
+                    size = act_l * torch.cat([wnorm] * P)
+                    st_o_l = n_out_expert["o"][l][0].device
+                    outs = to(n_out_expert["o"][l], dev)
+                    fc = max(1, tile // (E * I))
+                    for c0 in range(0, f, fc):
+                        c1 = min(c0 + fc, f)
+                        cos_n = (o_flat @ w_u[:, c0:c1]).view(E, I, c1 - c0).norm(dim=1) / rnorm[:, None]  # [E, c]
+                        for p_idx in range(P):
+                            cols = torch.arange(c0, c1, device=dev) + p_idx * f
+                            push = cos_n * size[cols][None, :] * gain_o
+                            score = torch.where((cos_n >= fl_o1) & (push > 0), push, -1.0)
+                            _both(score, push, cos_n, x_rows, l * P * f + cols, x_in["o"][m],
+                                  torch.arange(E, device=dev), outs, cols, k)
+                        del cos_n
+                    n_out_expert["o"][l] = to(outs, st_o_l)
+                    del outs
+                    st_r_l = n_out_expert["r"][l][0].device
+                    outs_r = to(n_out_expert["r"][l], dev)
+                    x_in_r = to(x_in["r"][m], dev)
+                    x_in_r, outs_r = pair(r_unit, w_l, act_l, SIGNS, s2_mid, gain,
+                                          x_in_r, outs_r, l * P * f, m * E, k, pre=(w_u, wnorm))
+                    x_in["r"][m] = to(x_in_r, small_store)
+                    n_out_expert["r"][l] = to(outs_r, st_r_l)
+                    del outs_r, x_in_r, act_l, w_u, wnorm, size
+                if do_s3:
+                    L_in_l = L_in_cache[l].to(dev)
+                    I_l = L_in_l.shape[-1]
+                    w_slice = w_l[:, :E * I_l] if do_s1 else n_writes[l][:, :E * I_l].to(dev, torch.float32)
+                    src = torch.bmm(w_slice.view(d, E, I_l).permute(1, 0, 2), L_in_l) * alive[l][:, None, None]
+                    del L_in_l, w_slice
+                    if do_s1:
+                        del w_l
+                    src_flat = src.permute(1, 0, 2).reshape(d, E * I_l)
+                    gain_mid = abs(_path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar))
+                    gain_in = abs(_path_gain(l, "mlp", m, "in", mlp_scale, scalars, attn_scale, bar))
+                    src_ids = l * E + torch.arange(E, device=dev)
+                    unorm, p2 = _factor_stats(src, s2_mid)
+                    a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_mid, l)
+                    # 3a. into the experts of m
+                    if in_X:
+                        cos = {"o": torch.empty(E, E, device=dev),
+                               "r": (r_unit @ src_flat).view(E, E, I_l).norm(dim=-1) / unorm[None, :]}
+                        ec = max(1, tile // (E * I_l * I_l))
+                        for e0 in range(0, E, ec):
+                            e1 = min(e0 + ec, E)
+                            num = (o_flat @ src_flat[:, e0 * I_l:e1 * I_l]).view(E, I, e1 - e0, I_l).pow(2).sum((1, 3)).sqrt()
+                            cos["o"][:, e0:e1] = num / (rnorm[:, None] * unorm[None, e0:e1])
+                        fl = {"o": cos_floor(p2[None, :], q2[:, None], d, SIGMAS), "r": cos_floor(p2, 1.0, d, SIGMAS)[None, :]}
+                        for c in XO:
+                            push = cos[c] * a_t[None, :] * gain_mid / rms_mid[m].item()
+                            score = torch.where((cos[c] >= fl[c]) & (push > 0), push, -1.0)
+                            _both(score, push, cos[c], x_rows, src_ids, x_in_expert[c][m], torch.arange(E, device=dev),
+                                  x_out_expert[c][l], torch.arange(E, device=dev), k)
+                    # 3b. into the poles of m
+                    fl = cos_floor(p2, 1.0, d, SIGMAS)
+                    ec = max(1, tile // (P * f * I_l))
+                    p_rows = torch.arange(P * f, device=dev)
+                    for e0 in range(0, E, ec):
+                        e1 = min(e0 + ec, E)
+                        cos = (read_m @ src_flat[:, e0 * I_l:e1 * I_l]).view(P * f, e1 - e0, I_l).norm(dim=-1) / unorm[None, e0:e1]
+                        push = cos * a_t[None, e0:e1] * gain_mid / rms_mid[m].item()
+                        score = torch.where((cos >= fl[None, e0:e1]) & (push > 0), push, -1.0)
+                        _both(score, push, cos, m * P * f + p_rows, src_ids[e0:e1], n_in, p_rows, x_out[l],
+                              torch.arange(e0, e1, device=dev), k)
+                        del cos, push, score
+                    # 3c. into the heads of m
+                    unorm, p2 = _factor_stats(src, s2_in)
+                    a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_in, l)
+                    for c in CHANNELS:
+                        R_flat, r, hnorm, hq2 = heads_m[c]
+                        cos = torch.empty(Hm, E, device=dev)
+                        ec = max(1, tile // (Hm * r * I_l))
+                        for e0 in range(0, E, ec):
+                            e1 = min(e0 + ec, E)
+                            num = (R_flat @ src_flat[:, e0 * I_l:e1 * I_l]).view(Hm, r, e1 - e0, I_l).pow(2).sum((1, 3)).sqrt()
+                            cos[:, e0:e1] = num / (hnorm[:, None] * unorm[None, e0:e1])
+                        push = cos * a_t[None, :] * gain_in / rms_in[m].item()
+                        score = torch.where((cos >= cos_floor(p2[None, :], hq2[:, None], d, SIGMAS)) & (push > 0), push, -1.0)
+                        _both(score, push, cos, h_rows_m, src_ids, h_in_expert[c], h_rows_m, x_out_head[c][l],
+                              torch.arange(E, device=dev), k)
+                    del src, src_flat
+                elif do_s1:
+                    del w_l
+
+        if has_src:
+            if stream is not None:
+                n_in_cpu = cpu(n_in)
+                n_in_top0[m] = (n_in_cpu[0][:, 0].clone(), n_in_cpu[3][:, 0].clone())
+                s_, ids, push, cos = n_in_cpu
+                stream.add(m, graph.from_unsigned_in("expert", "mlp", m, mlp_u, mlp_p, ids, push, E,
+                                                     channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+                del n_in_cpu, s_, ids, push, cos
+            else:
+                n_in_expert[m] = cpu(n_in)
+            del read_m, n_in, heads_m, s2_in
+        if in_X:
+            del o_flat, rnorm, q2, r_unit, fl_o1
+        del s2_mid
+        if m == max_x:
+            for l_drop in list(ops_src):
+                budget.drop(ops_src.pop(l_drop))
+            for l_drop in list(n_acts):
+                budget.drop(n_acts.pop(l_drop))
+            for l_drop in [l for l in list(n_writes) if l not in X_set]:
+                budget.drop(n_writes.pop(l_drop))
         print(f"{time.strftime('%H:%M:%S')} expert edges L{m}, {time.perf_counter() - t0:.0f}s", flush=True)
-    del n_writes, n_acts, L_in_cache
-    cpu = lambda x: tuple(t.cpu() for t in x)
-    return {"layers": X, "E": E, "f": f, "H": H, "eff_rank": eff, "I": I,
+    del n_writes, n_acts, L_in_cache, ops_src
+    if stream is not None:
+        for c in XO:
+            for l in range(max_x):
+                tup = n_out_expert[c][l]
+                n_out_expert[c][l] = None
+                if tup is None:
+                    continue
+                s_, ids, push, cos = cpu(tup)
+                del tup
+                stream.add_by_dst_layer(graph.from_unsigned_out("mlp", l, mlp_u, mlp_p, "expert", ids, push, E,
+                                                                channel=c, mechanism="weight", aux=cos, valid=s_ > 0))
+                del s_, ids, push, cos
+        n_out_ret = None
+    else:
+        n_out_ret = {c: [cpu(v) if v is not None else _empty(P * f, k, "cpu") for v in x]
+                     for c, x in n_out_expert.items()}
+    del n_out_expert
+    return {"layers": X, "E": E, "f": f, "H": H, "L": L, "eff_rank": eff, "I": I,
             "x_in": {c: {m: cpu(v) for m, v in x.items()} for c, x in x_in.items()},
             "x_in_head": {c: {m: cpu(v) for m, v in x.items()} for c, x in x_in_head.items()},
             "x_in_expert": {c: {m: cpu(v) for m, v in x.items()} for c, x in x_in_expert.items()},
             "x_out": {l: cpu(v) for l, v in x_out.items()},
             "x_out_head": {c: {l: cpu(v) for l, v in x.items()} for c, x in x_out_head.items()},
             "x_out_expert": {c: {l: cpu(v) for l, v in x.items()} for c, x in x_out_expert.items()},
-            "n_in_expert": [cpu(v) for v in n_in_expert],
-            "n_out_expert": {c: [cpu(v) for v in x] for c, x in n_out_expert.items()},
+            "n_in_expert": n_in_expert,
+            "n_in_expert_top0": n_in_top0,
+            "n_out_expert": n_out_ret,
             "h_in_expert": {c: cpu(v) for c, v in h_in_expert.items()},
             "h_out_expert": {c: cpu(v) for c, v in h_out_expert.items()}}
 
 
-def expert_edge_tables(e: dict) -> None:
+def expert_edge_tables(e: dict, *, stream: _EdgeStream | None = None) -> None:
     """Write ``graph/weights_experts_L<m>.parquet`` (all expert-involving weight edges partitioned by destination
     layer, bidirectionally deduplicated)."""
     X, E, f, H = e["layers"], e["E"], e["f"], e["H"]
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     L = len(geo)
-    par = int(arch.parallel(MODEL))
+    par = int(geometry.parallel(MODEL))
     mlp_u, mlp_p = _pole_arrays(f, SIGNS)
     exp_u, exp_p = np.arange(E, dtype=np.int32), np.zeros(E, dtype=np.int8)
     X_set = set(X)
+    max_x = max(X)
 
     for m in range(L):
         parts = []
+        if stream is not None:
+            parts.append(stream.take(m))
         Hm = geo[m].q_heads
         hm_u, hm_p = np.arange(Hm, dtype=np.int32), np.zeros(Hm, dtype=np.int8)
         if m in X_set:
@@ -1302,11 +1753,12 @@ def expert_edge_tables(e: dict) -> None:
                 s_, ids, push, cos = e["x_in_expert"][c][m]
                 parts.append(graph.from_unsigned_in("expert", "expert", m, exp_u, exp_p, ids, push, E,
                                                     channel=c, mechanism="weight", aux=cos, valid=s_ > 0))
-                for l in range(m):
-                    s_, ids, push, cos = e["n_out_expert"][c][l]
-                    parts.append(graph.from_unsigned_out("mlp", l, mlp_u, mlp_p, "expert", ids, push, E,
-                                                         channel=c, mechanism="weight", aux=cos,
-                                                         valid=s_ > 0, filter_dst_layer=m))
+                if stream is None:
+                    for l in range(m):
+                        s_, ids, push, cos = e["n_out_expert"][c][l]
+                        parts.append(graph.from_unsigned_out("mlp", l, mlp_u, mlp_p, "expert", ids, push, E,
+                                                             channel=c, mechanism="weight", aux=cos,
+                                                             valid=s_ > 0, filter_dst_layer=m))
                 for l in range(m - par + 1):
                     Hl = geo[l].q_heads
                     hl_u, hl_p = np.arange(Hl, dtype=np.int32), np.zeros(Hl, dtype=np.int8)
@@ -1321,10 +1773,13 @@ def expert_edge_tables(e: dict) -> None:
                         parts.append(graph.from_unsigned_out("expert", l, exp_u, exp_p, "expert", ids, push, E,
                                                              channel=c, mechanism="weight", aux=cos,
                                                              valid=s_ > 0, filter_dst_layer=m))
+        if m == max_x and stream is None:
+            e.pop("n_out_expert", None)
         # expert -> mlp targeting m
-        s_, ids, push, cos = e["n_in_expert"][m]
-        parts.append(graph.from_unsigned_in("expert", "mlp", m, mlp_u, mlp_p, ids, push, E,
-                                            channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+        if stream is None:
+            s_, ids, push, cos = e["n_in_expert"][m]
+            parts.append(graph.from_unsigned_in("expert", "mlp", m, mlp_u, mlp_p, ids, push, E,
+                                                channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
         for l in X:
             if l < m:
                 s_, ids, push, cos = e["x_out"][l]
@@ -1347,15 +1802,16 @@ def expert_edge_tables(e: dict) -> None:
         graph.write_graph(pa.concat_tables(nonempty) if nonempty else graph.empty_table(),
                           graph.graph_path("weights_experts", m), dedup=True)
 
+    e.pop("n_out_expert", None)
     lines = [(f"expert edges, {MODEL}: share of experts (or of the receiving poles and heads) with an edge, median "
               "top |cos|, by band")]
     named = [*((f"mlp_to_expert_{c}", e["x_in"][c]) for c in ("o", "r")),
              *((f"attn_to_expert_{c}", e["x_in_head"][c]) for c in ("o", "r")),
              *((f"expert_to_expert_{c}", e["x_in_expert"][c]) for c in ("o", "r"))]
-    for lo, hi in arch.bands(MODEL) + [(0, len(e["n_in_expert"]) - 1)]:
+    n_layers = e.get("L", len(e["n_in_expert"]) if e["n_in_expert"] is not None else len(e["n_in_expert_top0"]))
+    for lo, hi in plans.bands(MODEL) + [(0, n_layers - 1)]:
         lines.append(f"L{lo}-{hi}")
         rows = [(n, [v for m, v in x.items() if lo <= m <= hi]) for n, x in named]
-        rows.append(("expert_to_mlp", [e["n_in_expert"][m] for m in range(lo, hi + 1)]))
         for name, lists in rows:
             if not lists:
                 continue
@@ -1363,6 +1819,15 @@ def expert_edge_tables(e: dict) -> None:
             has = s_[:, 0] > 0
             lines.append(f"  {name:19s} {has.float().mean().item():5.2f}  "
                          f"{cs[has, 0].abs().median().item() if has.any() else float('nan'):6.3f}")
+        if e["n_in_expert"] is not None:
+            s0 = torch.cat([e["n_in_expert"][m][0][:, 0] for m in range(lo, hi + 1)])
+            c0 = torch.cat([e["n_in_expert"][m][3][:, 0] for m in range(lo, hi + 1)])
+        else:
+            s0 = torch.cat([e["n_in_expert_top0"][m][0] for m in range(lo, hi + 1)])
+            c0 = torch.cat([e["n_in_expert_top0"][m][1] for m in range(lo, hi + 1)])
+        has = s0 > 0
+        lines.append(f"  {'expert_to_mlp':19s} {has.float().mean().item():5.2f}  "
+                     f"{c0[has].abs().median().item() if has.any() else float('nan'):6.3f}")
         rk = [e["eff_rank"][l] for l in X if lo <= l <= hi and l in e["eff_rank"]]
         if rk:
             rk = torch.cat(rk)
@@ -1372,33 +1837,37 @@ def expert_edge_tables(e: dict) -> None:
     (SUMMARY / f"edges_experts_{STEM}.log").write_text("\n".join(lines) + "\n")
 
 
-def mlp_head_graph(ins: list, outs: list, he: dict) -> None:
+def mlp_head_graph(ins: list | None, outs: list | None, he: dict, *,
+                   stream: _EdgeStream | None = None, f_override: int | None = None) -> None:
     """Write ``graph/weights_mlp_L<m>.parquet`` for every layer ``m`` (``mlp→mlp``, ``head→mlp``, ``mlp→head``,
     ``head→head``, bidirectionally deduplicated)."""
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     L, H = len(geo), he["H"]
-    f = ins[0][0].shape[0] // P
-    par = int(arch.parallel(MODEL))
+    f = f_override if f_override is not None else ins[0][0].shape[0] // P
+    par = int(geometry.parallel(MODEL))
     mlp_u, mlp_p = _pole_arrays(f, SIGNS)
 
     for m in range(L):
         parts = []
+        if stream is not None:
+            parts.append(stream.take(m))
         Hm = geo[m].q_heads
         hm_u, hm_p = np.arange(Hm, dtype=np.int32), np.zeros(Hm, dtype=np.int8)
-        # mlp -> mlp
-        s_, ids, push, cos = ins[m]
-        parts.append(graph.from_pole_in("mlp", "mlp", m, mlp_u, mlp_p, ids, push, f, P,
-                                        channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
-        for l in range(m):
-            s_, ids, push, cos = outs[l]
-            parts.append(graph.from_pole_out("mlp", l, mlp_u, mlp_p, "mlp", ids, push, f, P,
-                                             channel="read", mechanism="weight", aux=cos,
-                                             valid=s_ > 0, filter_dst_layer=m))
-        # head -> mlp
-        s_, ids, push, cos = he["n_in_head"][m]
-        he["n_in_head"][m] = None  # consumed once for layer m; release ~257 MiB/layer on 35B MoE
-        parts.append(graph.from_unsigned_in("head", "mlp", m, mlp_u, mlp_p, ids, push, H,
+        if stream is None:
+            # mlp -> mlp
+            s_, ids, push, cos = ins[m]
+            parts.append(graph.from_pole_in("mlp", "mlp", m, mlp_u, mlp_p, ids, push, f, P,
                                             channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+            for l in range(m):
+                s_, ids, push, cos = outs[l]
+                parts.append(graph.from_pole_out("mlp", l, mlp_u, mlp_p, "mlp", ids, push, f, P,
+                                                 channel="read", mechanism="weight", aux=cos,
+                                                 valid=s_ > 0, filter_dst_layer=m))
+            # head -> mlp
+            s_, ids, push, cos = he["n_in_head"][m]
+            he["n_in_head"][m] = None  # consumed once for layer m; release ~257 MiB/layer on 35B MoE
+            parts.append(graph.from_unsigned_in("head", "mlp", m, mlp_u, mlp_p, ids, push, H,
+                                                channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
         for l in range(m - par + 1):
             Hl = geo[l].q_heads
             hl_u, hl_p = np.arange(Hl, dtype=np.int32), np.zeros(Hl, dtype=np.int8)
@@ -1413,11 +1882,12 @@ def mlp_head_graph(ins: list, outs: list, he: dict) -> None:
             s_, ids, push, cos = (t[sl_m] for t in he["h_in_pole"][c])
             parts.append(graph.from_pole_in("mlp", "head", m, hm_u, hm_p, ids, push, f, P,
                                             channel=c, mechanism="weight", aux=cos, valid=s_ > 0))
-            for l in range(m):
-                s_, ids, push, cos = he["n_out_head"][c][l]
-                parts.append(graph.from_unsigned_out("mlp", l, mlp_u, mlp_p, "head", ids, push, H,
-                                                     channel=c, mechanism="weight", aux=cos,
-                                                     valid=s_ > 0, filter_dst_layer=m))
+            if stream is None:
+                for l in range(m):
+                    s_, ids, push, cos = he["n_out_head"][c][l]
+                    parts.append(graph.from_unsigned_out("mlp", l, mlp_u, mlp_p, "head", ids, push, H,
+                                                         channel=c, mechanism="weight", aux=cos,
+                                                         valid=s_ > 0, filter_dst_layer=m))
             s_, ids, push, cos = (t[sl_m] for t in he["h_in_head"][c])
             parts.append(graph.from_unsigned_in("head", "head", m, hm_u, hm_p, ids, push, H,
                                                 channel=c, mechanism="weight", aux=cos, valid=s_ > 0))
@@ -1434,8 +1904,37 @@ def mlp_head_graph(ins: list, outs: list, he: dict) -> None:
                           graph.graph_path("weights_mlp", m), dedup=True)
 
 
+def _mlp_band_stats(ins: list, outs: list, prev: torch.Tensor, L: int, f: int) -> dict:
+    table = {}
+    for lo, hi in plans.bands(MODEL) + [(0, L - 1)]:
+        cat = lambda lists, i, a=lo, b=hi: torch.cat([lists[m][i] for m in range(max(a, 0), b + 1)])
+        s_in, id_in, p_in, c_in = (cat(ins, i) for i in range(4))
+        s_out, id_out = cat(outs, 0), cat(outs, 1)
+        own = torch.cat([torch.full((P * f,), m) for m in range(lo, hi + 1)])
+        has, has_out = s_in[:, 0] > 0, s_out[:, 0] > 0
+        listed = id_in[s_in > 0]
+        counts = torch.bincount(listed - listed.min()).sort(descending=True).values if len(listed) else torch.zeros(1)
+        n_hub = max(1, int(0.01 * (counts > 0).sum()))
+        p = prev[max(lo, 1):hi + 1]
+        table[f"L{lo}-{hi}"] = {
+            "poles": len(has), "prev": p[:, 0].median().item(), "rotated": p[:, 1].median().item(),
+            "edged": has.float().mean().item(),
+            "top_cos": c_in[has, 0].abs().median().item() if has.any() else float("nan"),
+            "top_push": p_in[has, 0].abs().median().item() if has.any() else float("nan"),
+            "in_edges": (s_in > 0).sum(1).float().median().item(),
+            "gap1": (own[has] - id_in[has, 0] // (P * f) == 1).float().mean().item() if has.any() else float("nan"),
+            "gap": (own[has] - id_in[has, 0] // (P * f)).float().median().item() if has.any() else float("nan"),
+            "pos": (p_in[has, 0] > 0).float().mean().item() if has.any() else float("nan"),
+            "hubs": (counts[:n_hub].sum() / counts.sum()).item() if len(listed) else float("nan"),
+            "out_edged": has_out.float().mean().item(),
+            "out_edges": (s_out > 0).sum(1).float().median().item(),
+            "out_gap": (id_out[has_out, 0] // (P * f) - own[has_out]).float().median().item() if has_out.any() else float("nan"),
+        }
+    return table
+
+
 def head_summary(he: dict) -> dict:
-    grid = arch.head_grid(MODEL).flatten()
+    grid = geometry.head_grid(MODEL).flatten()
     out = {}
     for name, tup in (("attn_to_mlp", he["h_out_pole"]),
                       *((f"mlp_to_attn_{c}", he["h_in_pole"][c]) for c in CHANNELS),
@@ -1452,10 +1951,13 @@ def head_summary(he: dict) -> dict:
     return out
 
 
-def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, prev: torch.Tensor, k: int, d: int,
+def summary(ins: list | None, outs: list | None, rms: torch.Tensor, mlp_scale: torch.Tensor,
+            prev: torch.Tensor | None, k: int, d: int,
             he: dict | None = None, rms_in: torch.Tensor | None = None, scalars: torch.Tensor | None = None,
-            attn_scale: torch.Tensor | None = None, bar_stats: dict | None = None) -> None:
-    L, f = len(ins), ins[0][0].shape[0] // P
+            attn_scale: torch.Tensor | None = None, bar_stats: dict | None = None,
+            band_table: dict | None = None) -> None:
+    L = len(rms)
+    table = band_table if band_table is not None else _mlp_band_stats(ins, outs, prev, L, ins[0][0].shape[0] // P)
     lines = [f"direct weight edges, {MODEL}: top {k} in and out per pole by |push| among |cos| >= {SIGMAS}/sqrt(d) "
              f"= {SIGMAS / d ** 0.5:.3f}; residual RMS at the MLP input "
              + ", ".join(f"L{i} {r:.1f}" for i, r in enumerate(rms.tolist()) if i % 4 == 0 or i == L - 1), "",
@@ -1464,29 +1966,8 @@ def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, p
              "in-edges: median count above the floor, of k; gap1: share of strongest in-edges from the layer before; "
              "gap: median layer gap; pos: share of strongest in-edges that drive the pole; hubs: share of the band's "
              "in-list entries held by the 1% most-listed sources; out-: the same for out-lists)"]
-    table = {}
-    for lo, hi in arch.bands(MODEL) + [(0, L - 1)]:
-        cat = lambda lists, i, a=lo, b=hi: torch.cat([lists[m][i] for m in range(max(a, 0), b + 1)])
-        s_in, id_in, p_in, c_in = (cat(ins, i) for i in range(4))
-        s_out, id_out = cat(outs, 0), cat(outs, 1)
-        own = torch.cat([torch.full((P * f,), m) for m in range(lo, hi + 1)])
-        has, has_out = s_in[:, 0] > 0, s_out[:, 0] > 0
-        listed = id_in[s_in > 0]
-        counts = torch.bincount(listed - listed.min()).sort(descending=True).values if len(listed) else torch.zeros(1)
-        n_hub = max(1, int(0.01 * (counts > 0).sum()))
-        p = prev[max(lo, 1):hi + 1]
-        row = {"poles": len(has), "prev": p[:, 0].median().item(), "rotated": p[:, 1].median().item(), "edged": has.float().mean().item(),
-               "top_cos": c_in[has, 0].abs().median().item() if has.any() else float("nan"),
-               "top_push": p_in[has, 0].abs().median().item() if has.any() else float("nan"),
-               "in_edges": (s_in > 0).sum(1).float().median().item(),
-               "gap1": (own[has] - id_in[has, 0] // (P * f) == 1).float().mean().item() if has.any() else float("nan"),
-               "gap": (own[has] - id_in[has, 0] // (P * f)).float().median().item() if has.any() else float("nan"),
-               "pos": (p_in[has, 0] > 0).float().mean().item() if has.any() else float("nan"),
-               "hubs": (counts[:n_hub].sum() / counts.sum()).item() if len(listed) else float("nan"),
-               "out_edged": has_out.float().mean().item(),
-               "out_edges": (s_out > 0).sum(1).float().median().item(),
-               "out_gap": (id_out[has_out, 0] // (P * f) - own[has_out]).float().median().item() if has_out.any() else float("nan")}
-        table[f"L{lo}-{hi}"] = row
+    for lo, hi in plans.bands(MODEL) + [(0, L - 1)]:
+        row = table[f"L{lo}-{hi}"]
         lines.append(f"L{lo}-{hi}".ljust(8) + f" {row['prev']:4.3f}  {row['rotated']:7.3f}  {row['edged']:5.2f}  {row['top_cos']:8.3f}  {row['top_push']:8.3f}  "
                      f"{row['in_edges']:8.0f}  {row['gap1']:4.2f}  {row['gap']:3.0f}  {row['pos']:4.2f}  {row['hubs']:4.2f} | "
                      f"{row['out_edged']:9.2f}  {row['out_edges']:9.0f}  {row['out_gap']:7.0f}")
@@ -1523,22 +2004,50 @@ def main() -> None:
     sites = [s for s in order if s in req]
     stats = residual_stats(args.device) if "mlp" in sites else load_stats(args.device)
     bar_st = _bar_stats(args.device)
+    graph.graph_dir(MODEL).mkdir(parents=True, exist_ok=True)
     for site in sites:
-        if site == "mlp":
-            ins, outs, rms, mlp_scale, prev = compute(TOP, args.device, stats=stats)
-            he = compute_head_edges(TOP, args.device, stats)
-            mlp_head_graph(ins, outs, he)
-            he.pop("n_in_head", None)
-            he.pop("n_out_head", None)  # ~41 GiB on 35B-A3B; unused by summary() / head_summary()
-            summary(ins, outs, rms, mlp_scale, prev, TOP, mlp_writes(MODEL, 0).shape[0], he,
-                    rms_in=stats[1], scalars=stats[3], attn_scale=stats[4], bar_stats=bar_st)
-            del ins, outs, he, prev
-        elif site == "ov":
-            ov_tables(compute_ov_edges(TOP, args.device, stats))
-        elif site in ("qk", "kq"):
-            read_tables(compute_read_edges(site, TOP, args.device, stats))
-        elif site == "experts":
-            expert_edge_tables(compute_expert_edges(TOP, args.device, stats))
+        with tempfile.TemporaryDirectory(dir=graph.graph_dir(MODEL), prefix=f".edges_{site}_") as td:
+            stream = _EdgeStream(Path(td))
+            try:
+                if site == "mlp":
+                    ins, outs, rms, mlp_scale, prev = compute(TOP, args.device, stats=stats)
+                    L_m = len(ins)
+                    f_m = ins[0][0].shape[0] // P
+                    mlp_table = _mlp_band_stats(ins, outs, prev, L_m, f_m)
+                    del prev
+                    mlp_u, mlp_p = _pole_arrays(f_m, SIGNS)
+                    for m in range(L_m):
+                        s_, ids, push, cos = ins[m]
+                        ins[m] = None
+                        stream.add(m, graph.from_pole_in("mlp", "mlp", m, mlp_u, mlp_p, ids, push, f_m, P,
+                                                         channel="read", mechanism="weight", aux=cos, valid=s_ > 0))
+                        del s_, ids, push, cos
+                    del ins
+                    for l in range(L_m):
+                        s_, ids, push, cos = outs[l]
+                        outs[l] = None
+                        stream.add_by_dst_layer(graph.from_pole_out("mlp", l, mlp_u, mlp_p, "mlp", ids, push, f_m, P,
+                                                                    channel="read", mechanism="weight", aux=cos,
+                                                                    valid=s_ > 0))
+                        del s_, ids, push, cos
+                    del outs
+                    gc.collect()
+                    dev_util.empty_cache(args.device)
+                    he = compute_head_edges(TOP, args.device, stats, stream=stream)
+                    mlp_head_graph(None, None, he, stream=stream, f_override=f_m)
+                    summary(None, None, rms, mlp_scale, None, TOP, mlp_writes(MODEL, 0).shape[0], he,
+                            rms_in=stats[1], scalars=stats[3], attn_scale=stats[4], bar_stats=bar_st,
+                            band_table=mlp_table)
+                    del he
+                elif site == "ov":
+                    ov_tables(compute_ov_edges(TOP, args.device, stats, stream=stream), stream=stream)
+                elif site in ("qk", "kq"):
+                    read_tables(compute_read_edges(site, TOP, args.device, stats, stream=stream), stream=stream)
+                elif site == "experts":
+                    expert_edge_tables(compute_expert_edges(TOP, args.device, stats, stream=stream), stream=stream)
+            finally:
+                stream.close()
+        gc.collect()
         dev_util.empty_cache(args.device)
     metadata.write_layers_table(MODEL, residual_stats=stats, bar_stats=bar_st)
     metadata.write_manifest(MODEL)

@@ -34,19 +34,20 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoConfig
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses, metric
+from neuron_lens.models import plans, projections, registry
 from neuron_lens.data.catalog import MODEL, acts_path, head_table, kept, kept_index
-from neuron_lens.estimator.lenses import load_fits
-from neuron_lens.paths import FITS, SUMMARY
+from neuron_lens.paths import SUMMARY
 from neuron_lens.data.stats import centered_ranks, spearman
 from neuron_lens.models.weights import readout_names, tensors
 
 STEM = MODEL.split("/")[-1].lower()
 ACTS = acts_path()
 CLASSES = {"prev": 0.5, "induction": 0.3, "duplicate": 0.3, "sink": 0.9}
-R_FIT, S_FIT = arch.fits(MODEL)  # the lenses of record (local fit files)
+R_FIT, S_FIT = lenses.fits(MODEL)  # the lenses of record
 VARIANTS = ("S→S", "S→R", "R→S", "R→R")
-BANDS = [(max(lo, 1), hi) for lo, hi in arch.bands(MODEL)] + [(1, arch.text_config(MODEL).num_hidden_layers - 1)]  # from L1
+FIRST_LAYER = 0 if registry.is_bar(MODEL) else 1
+BANDS = [(max(lo, FIRST_LAYER), hi) for lo, hi in plans.bands(MODEL)] + [(FIRST_LAYER, registry.text_config(MODEL).num_hidden_layers - 1)]  # from L1 (L0 on BAR)
 
 
 def main() -> None:
@@ -64,32 +65,38 @@ def main() -> None:
                         flat[(start[doc] + src + 1).clamp_max(len(flat) - 1)].long(), -1)
     tgt = {"S": kidx[flat[start[doc] + src].long()], "R": torch.where(after >= 0, kidx[after.clamp_min(0)], -1)}
     ok = (src < pos) & (tgt["S"] >= 0) & (tgt["R"] >= 0)
-    ok[0] = False
+    if not registry.is_bar(MODEL):
+        ok[0] = False
     other = (torch.arange(H)[None, :] + torch.randint(1, H, (L, H), generator=torch.Generator().manual_seed(0))) % H
 
     head = tensors(MODEL, readout_names() + ["model.embed_tokens.weight"])
     E = head["model.embed_tokens.weight"][keep].float()
     E = (E - E.mean(0)).to(dev)
-    Wu = (head["lm_head.weight"][keep].float() * head["model.norm.weight"].float()).to(dev)
-    _, s_acc = load_fits([FITS / f"{S_FIT}.pt"], "S", MODEL)
-    K_out, K_mid = s_acc.mean("out"), s_acc.mean("mid")
-    del s_acc
-    _, r_acc = load_fits([FITS / f"{R_FIT}.pt"], "R", MODEL)
-    J_out, J_mid = r_acc.mean("out"), r_acc.mean("mid")
-    del r_acc
+    Wu = (head["lm_head.weight"][keep].float() * projections.final_scale(MODEL)).to(dev)
+    K_in = lenses.attn_in_lens(MODEL, "S", S_FIT, conditioned=True)
+    K_mid = lenses.raw_lens(MODEL, "S_mid", S_FIT)
+    HS_mid_o, _ = lenses.hess_pair(MODEL, "S_mid", S_FIT)
+    J_in = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False)
+    _, HR_in_i = lenses.attn_in_hess(MODEL, "R", R_FIT)
+    J_mid = lenses.conditioned_lens(MODEL, "R_mid", R_FIT)
 
     res = {v: {k: torch.full((L, H, K), torch.nan) for k in ("w_own", "w_ctl", "ctx", "col_own", "col_ctl")}
            for v in VARIANTS}
-    for layer in range(1, L):
+    for layer in range(FIRST_LAYER, L):
         p = f"model.layers.{layer}."
         w = tensors(MODEL, [p + "self_attn.v_proj.weight", p + "self_attn.o_proj.weight", p + "input_layernorm.weight"])
         Wv = (w[p + "self_attn.v_proj.weight"].float() * w[p + "input_layernorm.weight"].float()).to(dev)  # [kvh·hd, d]
         Wo = w[p + "self_attn.o_proj.weight"].float().to(dev)  # [d, H·hd]
         O = top["h_out"][layer].reshape(H * K, -1).to(dev, torch.float32).T  # [d, H·K]: the actual outputs
         jm, km = J_mid[layer].to(dev), K_mid[layer].to(dev)
-        reads = {"R": Wu @ (jm @ O), "S": E @ (km.T @ O)}  # [V, H·K]: each output read through each lens
-        A = {"R": (Wu @ (jm @ Wo)).view(V, H, hd), "S": (E @ (km.T @ Wo)).view(V, H, hd)}  # U_u through W_O^h
-        X = {"S": lambda t: E[t] @ K_out[layer - 1].to(dev).T, "R": lambda t: Wu[t] @ J_out[layer - 1].to(dev)}
+        PK_mid = metric.polar(MODEL, km, HS_mid_o[layer].to(dev)) @ km
+        reads = {"R": Wu @ (jm @ O), "S": E @ (PK_mid.T @ O)}  # [V, H·K]: each output read through each lens
+        A = {"R": (Wu @ (jm @ Wo)).view(V, H, hd), "S": (E @ (PK_mid.T @ Wo)).view(V, H, hd)}  # U_u through W_O^h
+        s2_in = metric.s2(MODEL, "in", layer, dev)
+        Jl = J_in[layer].to(dev)
+        G_in = metric.read_metric(MODEL, Jl, s2_in, HR_in_i[layer].to(dev))
+        Kl = K_in[layer].to(dev)
+        X = {"S": lambda t: E[t] @ Kl.T, "R": lambda t: metric.to_vector(Wu[t] @ Jl, G_in)}
         hh, oth = torch.arange(H, device=dev), other[layer].to(dev)
         for out in ("R", "S"):
             rd = reads[out]
@@ -147,7 +154,8 @@ def main() -> None:
     lines += ["", "by pattern class, L1-35: column margin (own − control), mean over the class's heads"]
     for name, cls in classes.items():
         c = cls.clone()
-        c[0] = False
+        if not registry.is_bar(MODEL):
+            c[0] = False
         x = {v: margin[v][c].nanmean().item() for v in VARIANTS}
         table["classes"][name] = x | {"heads": int(c.sum())}
         lines.append(f"  {name:9s} ({int(c.sum()):2d} heads)  " + "  ".join(f"{v} {x[v]:+.3f}" for v in VARIANTS))

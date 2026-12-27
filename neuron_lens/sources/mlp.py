@@ -5,7 +5,7 @@ import pyarrow.parquet as pq
 import torch
 
 from neuron_lens.data import graph
-from neuron_lens.models import arch, experts
+from neuron_lens.models import experts, geometry
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -22,6 +22,7 @@ from neuron_lens.sources.stream import (
     Held,
     Stream,
     acts_column,
+    make_cap,
 )
 
 
@@ -29,13 +30,13 @@ class Sources:
     """The source columns folded into ``mlp_neurons/firings`` and ``graph/context_mlp_L<l>.parquet``, filled over a
     forward pass: ``locate`` a batch's firings, run the stack, ``split`` them."""
 
-    def __init__(self, stack, layers: list[int], dev, positions: int):
+    def __init__(self, stack, layers: list[int], dev, positions: int, batch_docs: int = 8):
         self.stack, self.layers, self.dev, self.flow = stack, layers, dev, Stream(stack)
         self.ov_width = self.flow.ov_width  # (the flow goes with the stack, before the tables)
         self.rate_floor = 1 / positions  # a pole seen firing at all fires at least once
         self.L, self.f, self.H = len(stack.layers), self.flow.f, self.flow.n_heads  # f: a sparse layer's experts' and shared
         # expert's neurons (the config's is a dense MLP's); heads on the grid
-        self.P = arch.n_poles(MODEL)
+        self.P = geometry.n_poles(MODEL)
         self.act_top = torch.stack([acts_column(l, "act_top") for l in range(self.L)]).to(dev)  # [L, P·f]
         self.rate = torch.stack([acts_column(l, "rate") for l in range(self.L)]).to(dev)  # [L, P·f]
         # Pre-split per-pole thresholds and inverse rates by sign (avoids materializing [N, M·f] int64 pole ids).
@@ -54,13 +55,19 @@ class Sources:
             doc, pos, row = firing_plan(column(t, "top_doc", N_CONTEXTS).long(), column(t, "top_pos", N_CONTEXTS).long(), column(t, "top_val", N_CONTEXTS))
             self.doc_cpu[l] = doc.cpu()
             self.plan[l] = (doc.to(dev), pos.to(dev), row.to(dev))
-        self.cap = {}
+        upto = max(layers) if layers else 0
+        self.cap = make_cap(self.flow, dev, batch_docs, 256, len(self.layers), upto)
         self.rate_cpu = self.rate.cpu()
         self.held = {l: Held(self.plan[l][2], self.P * self.f, bool(self.ov_width)) for l in layers}  # the lists, on the CPU
         rows, nh = self.P * self.f, lambda l: l + (not self.flow.parallel)  # a layer's poles; the layers whose heads reach its MLP
         # Keep small dense accumulators on device; keep `heads` on device when total footprint fits comfortably.
         heads_bytes = sum(rows * nh(l) * self.H * 4 for l in layers)
-        heads_dev = dev if (not self.flow.sparse and heads_bytes <= 4 * 2**30) else "cpu"
+        dev_t = torch.device(dev)
+        heads_limit = 4 * 2**30
+        if dev_t.type == "cuda":
+            avail = torch.cuda.mem_get_info(dev_t)[0]
+            heads_limit = min(heads_limit, int(avail * 0.25))
+        heads_dev = dev if (not self.flow.sparse and heads_bytes <= heads_limit) else "cpu"
         self.heads_dev = heads_dev
         self.dense = {l: {"heads": torch.zeros(rows, nh(l) * self.H, device=heads_dev),
                           "emb": torch.zeros(rows, device=dev), "mlp": torch.zeros(rows, device=dev),
@@ -69,7 +76,9 @@ class Sources:
         self.at, self.pending = None, {}
 
     def hooks(self) -> list:
-        return self.flow.hooks(self.cap, lambda h: h[self.at], upto=max(self.layers) if self.layers else None)
+        return self.flow.hooks(self.cap, lambda h: h[self.at],
+                               upto=max(self.layers) if self.layers else None,
+                               x_layers=self.layers)
 
     def locate(self, a: int, b: int, T: int) -> None:
         """Documents ``a..b`` (rows ``0..``, ``T`` tokens): the positions some firing sits at, for the hooks to keep."""
@@ -296,6 +305,7 @@ class Sources:
             U, k = exp_u.shape
             E, I = picked.r.E, picked.r.I
             i_range = torch.arange(I, device=dev)
+            w_down = experts.down_fp32(self.stack.layers[l], all_r.device)
             # Chunk firings so transient [chunk, k·I] tensors stay under ~1.5 GB even on dense MoE batches.
             sp_chunk = max(1, (16 * 2**20) // max(1, k * I))
             for s in range(offset, N_tot, sp_chunk):
@@ -304,7 +314,7 @@ class Sources:
                 u = all_u[s:e]
                 N = e - s
                 exp = exp_u[u]
-                dots, sh_dots = experts.active_write_reads(self.stack.layers[l], r, exp)
+                dots, sh_dots = experts.active_write_reads(self.stack.layers[l], r, exp, w_down=w_down)
                 if ("mlp", l) in cap:
                     ms = cap["mlp", l][u]
                     dots = dots * ms[:, None, None]
@@ -345,6 +355,7 @@ class Sources:
                 drv_abs[s:e] = best_a
                 drv_val[s:e] = mv.gather(1, best_i)
                 drv_pid[s:e] = mp.gather(1, best_i)
+            del w_down
             u = all_u[offset:]
             # Fires-with at layer l: computed once over unique positions U, then merged into active firings.
             col_u = (exp_u[:, :, None] * I + i_range).view(U, k * I)
@@ -459,7 +470,7 @@ class Sources:
         held = self.held[M]
         held.flush(d["n"], self.rate_cpu, self.rate_floor)
         dst_u = np.tile(np.arange(f, dtype=np.int32), P)
-        dst_p = np.concatenate([np.full(f, s, dtype=np.int8) for s in arch.signs(MODEL)])
+        dst_p = np.concatenate([np.full(f, s, dtype=np.int8) for s in geometry.signs(MODEL)])
         parts = [
             graph.head_top_to_table("mlp", M, dst_u, dst_p, mean_heads, H, d["n"] == 0, channel="read"),
             graph.from_pole_in("mlp", "mlp", M, dst_u, dst_p, *held.out["driven"], f, P,
@@ -494,11 +505,13 @@ class ExpertSources(Sources):
     A table row's rows here are ``e`` (output) and ``E + e`` (router) of its layer; each firing is planned twice."""
     channels = ("o", "r")
 
-    def __init__(self, stack, dev, positions: int, plan: dict[int, tuple], E: int):
+    def __init__(self, stack, dev, positions: int, plan: dict[int, tuple], E: int, batch_docs: int = 8):
         """``plan``: per layer ``(doc, pos, expert)``, sorted by document (``firings.firing_plan``), the documents
         counted in the pass's list."""
-        super().__init__(stack, [], dev, positions)
+        super().__init__(stack, [], dev, positions, batch_docs=batch_docs)
         self.E, self.layers = E, sorted(plan)
+        upto = max(self.layers) if self.layers else 0
+        self.cap = make_cap(self.flow, dev, batch_docs, 256, len(self.layers), upto)
         for l, (doc, pos, row) in plan.items():
             order = torch.cat([doc, doc]).argsort(stable=True)
             d_ord = torch.cat((doc, doc))[order]

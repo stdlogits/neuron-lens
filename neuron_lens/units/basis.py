@@ -5,13 +5,13 @@ from pathlib import Path
 
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.paths import FITS, atomic_save
 
 
 def path(model_id: str, kind: str) -> Path:
     """Local fit file ``data/fits/<kind>_basis_<model>.pt``."""
-    return FITS / f"{kind}_basis_{arch.stem(model_id)}.pt"
+    return FITS / f"{kind}_basis_{registry.stem(model_id)}.pt"
 
 
 def pack_heads(heads: list[dict]) -> dict[str, torch.Tensor]:
@@ -64,14 +64,14 @@ def write_layer(model_id: str, kind: str, sections: tuple[str, ...], section: st
 
 def load_file(model_id: str, kind: str, *, optional: bool = False) -> dict | None:
     """Load ``data/fits/<kind>_basis_<model>.pt`` if present, else ``<model>/<kind>-basis.pt`` from
-    the model's lens repo (``arch.homes``). With ``optional=True``, returns ``None`` if absent."""
+    the model's lens repo (``registry.homes``). With ``optional=True``, returns ``None`` if absent."""
     p = path(model_id, kind)
     if p.exists():
         return torch.load(p, weights_only=True, map_location="cpu")
     try:
         from huggingface_hub import hf_hub_download
-        repo, _, rev = arch.homes(model_id)
-        return torch.load(hf_hub_download(repo, f"{arch.stem(model_id)}/{kind}-basis.pt", revision=rev),
+        repo, _, rev = registry.homes(model_id)
+        return torch.load(hf_hub_download(repo, f"{registry.stem(model_id)}/{kind}-basis.pt", revision=rev),
                           weights_only=True, map_location="cpu")
     except Exception:
         if optional:

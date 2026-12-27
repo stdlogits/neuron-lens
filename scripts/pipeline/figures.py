@@ -31,7 +31,7 @@ from matplotlib.colors import to_rgb
 from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, Rectangle
 from matplotlib.path import Path
 
-from neuron_lens.models import arch
+from neuron_lens.models import geometry, plans, registry
 from neuron_lens.data.catalog import catalog_dir
 from neuron_lens.paths import DATA, SUMMARY
 
@@ -39,7 +39,7 @@ MODEL = "Qwen/Qwen3-8B"
 STEM = "qwen3-8b"
 CHAT_FIT = f"r-{STEM}-L35-act-chat-{STEM}"  # §1's chat lens: 02_fit.py --corpus act-chat-qwen3-8b.jsonl --docs 500
 OUT = DATA.parent / "docs" / "figures"
-RELEASE = DATA / "release" / arch.family(MODEL) / "lenses" / STEM
+RELEASE = DATA / "release" / registry.family(MODEL) / "lenses" / STEM
 GEMMA, GEMMA_STEM, GEMMA_LAYERS = "google/gemma-4-12B", "gemma-4-12b", 48  # figures 18-25
 
 
@@ -88,7 +88,7 @@ SURFACE, MUTED, GRID = PAPER, INK3, PAPER  # the page; references and sources; t
 BASE = mix(INK3, PAPER, 0.4)  # a schematic's residual stream and zero lines
 R_COLOR, S_COLOR = LATE, DEEP  # the R-lens reads toward the output, the S-lens back to the input
 HEAD_COLOR, NEURON_COLOR = DEEP, LATE  # the anatomy schematic's two units
-BANDS = arch.bands("Qwen/Qwen3-8B")  # the depth bands (arch.depth_bands)
+BANDS = plans.bands("Qwen/Qwen3-8B")  # the depth bands (plans.depth_bands)
 FONTS = pathlib.Path(__file__).resolve().parents[1] / "fonts"  # Logprob's Wix Madefor faces at static weights (SIL Open Font License)
 for _f in sorted(FONTS.glob("*.ttf")):
     matplotlib.font_manager.fontManager.addfont(str(_f))
@@ -898,7 +898,7 @@ def fig_library() -> None:
 def fig_head_lens_sides() -> None:
     d = summary(f"head_lens_sides_{STEM}.json")
     keys = [f"L{max(lo, 1)}-{hi}" for lo, hi in BANDS]  # the summary's bands, from L1
-    names = [f"{role}\nL{max(lo, 1)}-L{hi}" for role, (lo, hi) in arch.depth_bands("Qwen/Qwen3-8B").items()]
+    names = [f"{role}\nL{max(lo, 1)}-L{hi}" for role, (lo, hi) in plans.depth_bands("Qwen/Qwen3-8B").items()]
     brackets = [("S→S", "S-lens in, S-lens out (ov_S)", S_COLOR, 1.0), ("R→S", "R-lens in, S-lens out", S_COLOR, 0.32),
                 ("S→R", "S-lens in, R-lens out (ov_R)", R_COLOR, 1.0), ("R→R", "R-lens in, R-lens out", R_COLOR, 0.32)]
     fig, axes = figure(2, width=9.0, height=4.9, bottom=0.27)
@@ -1209,7 +1209,7 @@ def fig_heads_media() -> None:
     b.set_title("Images: the layer's strongest content carrier")
     b.set_ylabel("z of the right label's extra loss")
     top = t.sort_values("image_content_z", ascending=False).head(4)
-    w_lo, w_hi = arch.depth_bands(GEMMA)["workspace"]
+    w_lo, w_hi = plans.depth_bands(GEMMA)["workspace"]
     mid = t[(t.layer >= w_lo) & (t.layer <= w_hi)]
     aud = next(t.sort_values("audio_read_ratio", ascending=False).itertuples())
     acc = summary(f"head_media_{GEMMA_STEM}.json")["audio"]["accuracy"]
@@ -1219,9 +1219,9 @@ def fig_heads_media() -> None:
            "findings §18; data/summary/head_media_gemma-4-12b.json; heads/image, heads/audio",
            "Left: attention from the text after the image or sound to its 64 slots, as a multiple of an even spread over "
            "the keys, for the layer's strongest head and its median head. The text reads images most at L23-L31 and L44 "
-           f"(up to {t.image_read_ratio.max():.2f} of an even spread) and sounds most at L0-L10 ({arch.head_id(GEMMA, aud.layer, aud.unit)}: "
+           f"(up to {t.image_read_ratio.max():.2f} of an even spread) and sounds most at L0-L10 ({geometry.head_id(GEMMA, aud.layer, aud.unit)}: "
            f"{aud.audio_read_ratio:.2f} times). Right: zeroing single heads raises the right image label's loss more than a "
-           "wrong one's, most for " + ", ".join(f"{arch.head_id(GEMMA, r.layer, r.unit)} (z {r.image_content_z:.1f})"
+           "wrong one's, most for " + ", ".join(f"{geometry.head_id(GEMMA, r.layer, r.unit)} (z {r.image_content_z:.1f})"
                                                  for r in top.itertuples()) +
            f"; {100 * (mid.image_content_z > 3).mean():.0f}% of the workspace band's heads (L{w_lo}-L{w_hi}) exceed z = 3. For sound none does "
            f"(the largest z is {t.audio_content_z.max():.1f}), and the model ranks a sound's own label above another's "

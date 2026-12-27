@@ -13,12 +13,11 @@ from relp import layers
 from relp.rules import attention
 
 from neuron_lens.data import corpus
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, geometry
 from neuron_lens.units import kq as kq_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import MODEL, N_CONTEXTS
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
-from neuron_lens.sources.heads import _DocPicked
-from neuron_lens.sources.stream import _input_norm, _normed, attention_map, mixer_parts
+from neuron_lens.sources.stream import _input_norm, _normed, attention_map, make_cap, mixer_parts
 
 
 def _slice_plan(plan: dict, ds: torch.Tensor, dev) -> tuple | None:
@@ -54,9 +53,9 @@ def _ov_like_add_src(m: int, y_m: torch.Tensor, batch: tuple, state: dict, acc, 
         acc.add_src(m, y_m, fb[idx], at, r_m.long())
 
 
-def _ov_like_finish(src, cap: dict, batch: tuple, state: dict, acc, acc_row, T: int, dev) -> None:
-    """Finish one batch for ``OVSources`` or ``QKSources``: ``acc.flush``, ``src_pos``/``src_share``,
-    and ``split_rows`` accumulation (``acc.add_src`` already ran per layer before ``cap['y', m]`` was freed)."""
+def _ov_like_prepare_split(src, batch: tuple, state: dict, acc) -> dict | None:
+    """Flush per-batch buffers and build a ``split_rows`` job dict for ``OVSources`` or ``QKSources``
+    (``acc.add_src`` already ran per layer before ``cap['y', m]`` was freed)."""
     fb, ft, fr, fM, fk = batch
     src.flush()
     seen = state["seen"]
@@ -70,19 +69,33 @@ def _ov_like_finish(src, cap: dict, batch: tuple, state: dict, acc, acc_row, T: 
         acc.flush()
     R = state["R"]
     if not R:
-        return
+        return None
     split = fk < N_CONTEXTS
     fb_s, ft_s, fr_s, fM_s = fb[split], ft[split], fr[split], fM[split]
     fi = torch.searchsorted(split.nonzero().squeeze(1), torch.cat(state["fi"]))
-    R_t = torch.cat(R)
-    own_t = torch.cat(state["own"])
-    wts_t = torch.cat(state["wts"])
-    Ms_t = torch.cat(state["Ms"])
-    ch_t = torch.cat(state["ch"])
-    db_t = torch.cat(state["db"])
-    dense_arg = (torch.cat(state["d_pos"]), torch.cat(state["d_wt"])) if state["d_pos"] else None
-    sparse_arg = (torch.cat(state["s_pos_i"]), torch.cat(state["s_pos"]), torch.cat(state["s_wt"])) if state["s_pos_i"] else None
-    s = src.split_rows(cap, Ms_t, R_t, db_t, (fM_s, fb_s, ft_s), dense=dense_arg, sparse=sparse_arg)
+    return {
+        "kind": "ov_like",
+        "src": src,
+        "Ms": torch.cat(state["Ms"]),
+        "R": torch.cat(R),
+        "db": torch.cat(state["db"]),
+        "own": torch.cat(state["own"]),
+        "wts": torch.cat(state["wts"]),
+        "ch": torch.cat(state["ch"]),
+        "fi": fi,
+        "fr_s": fr_s,
+        "fM_s": fM_s,
+        "fw": (fM_s, fb_s, ft_s),
+        "dense": (torch.cat(state["d_pos"]), torch.cat(state["d_wt"])) if state["d_pos"] else None,
+        "sparse": (torch.cat(state["s_pos_i"]), torch.cat(state["s_pos"]), torch.cat(state["s_wt"])) if state["s_pos_i"] else None,
+    }
+
+
+def _ov_like_scatter(job: dict, s: dict) -> None:
+    """Scatter ``split_rows`` outputs into ``OVSources`` or ``QKSources`` accumulators."""
+    src = job["src"]
+    own_t, wts_t, Ms_t, ch_t = job["own"], job["wts"], job["Ms"], job["ch"]
+    fi, fr_s, fM_s = job["fi"], job["fr_s"], job["fM_s"]
     total = s["emb"] + s["const"] + own_t + s["heads"].sum(1) + s["mlp"]
     rows, Mc, ch_c = fr_s[fi].cpu(), Ms_t.cpu(), ch_t.cpu()
     wts_c, err_c = wts_t.cpu(), (total - wts_t).abs().cpu()
@@ -97,7 +110,7 @@ def _ov_like_finish(src, cap: dict, batch: tuple, state: dict, acc, acc_row, T: 
         dd["emb"].index_add_(0, rs, emb_c[sel])
         dd["mlp"].index_add_(0, rs, mlp_c[sel])
         dd["const"].index_add_(0, rs, const_c[sel])
-        dd["heads"].index_add_(0, rs, heads_c[sel])
+        src.add_heads(name, rs, heads_c[sel])
         src.err[name].scatter_reduce_(0, Mc[sel], err_c[sel], "amax")
         for m in Mc[sel].unique().tolist():
             at_m = sel & (Mc == m)
@@ -109,6 +122,117 @@ def _ov_like_finish(src, cap: dict, batch: tuple, state: dict, acc, acc_row, T: 
     for m in fM_s[n_w].unique().tolist():
         at_m = fM_s[n_w] == m
         src.sparse["with"][m].append((fr_s[n_w][at_m].cpu(), wid[n_w, j_w][at_m].int().cpu()))
+
+
+def _kq_scatter(job: dict, s: dict) -> None:
+    """Scatter ``split_rows`` outputs into ``KQSources`` accumulators."""
+    ksrc = job["src"]
+    own_t, wts_t, Ms_t, Fr_t = job["own"], job["wts"], job["Ms"], job["fr_s"]
+    total = s["emb"] + s["const"] + own_t + s["heads"].sum(1) + s["mlp"]
+    rows_c, Mc = Fr_t.cpu(), Ms_t.cpu()
+    wts_c, err_c = wts_t.cpu(), (total - wts_t).abs().cpu()
+    dd = ksrc.dense["x"]
+    ksrc.weight["x"].index_add_(0, rows_c, wts_c)
+    dd["emb"].index_add_(0, rows_c, s["emb"].cpu())
+    dd["mlp"].index_add_(0, rows_c, s["mlp"].cpu())
+    dd["const"].index_add_(0, rows_c, (s["const"] + own_t).cpu())
+    ksrc.add_heads("x", rows_c, s["heads"].cpu())
+    ksrc.err["x"].scatter_reduce_(0, Mc, err_c, "amax")
+    ni_c, nv_c = s["ntop"][0].cpu().int(), s["ntop"][1].cpu()
+    ai_c, av_c = s["atop"][0].cpu().int(), s["atop"][1].cpu()
+    for m in Mc.unique().tolist():
+        at_m = Mc == m
+        ksrc.sparse["x"][m].append((rows_c[at_m], ni_c[at_m], nv_c[at_m]))
+        ksrc.ov["x"][m].append((rows_c[at_m], ai_c[at_m], av_c[at_m]))
+    ksrc.count.index_add_(0, rows_c, torch.ones(len(Ms_t)))
+    wid, wl = s["with"]
+    n_w, j_w = (wl > 0).nonzero(as_tuple=True)
+    for m in Ms_t[n_w].unique().tolist():
+        at_m = Ms_t[n_w] == m
+        ksrc.sparse["with"][m].append((Fr_t[n_w][at_m].cpu(), wid[n_w, j_w][at_m].int().cpu()))
+
+
+def _run_merged_split_rows(cap: dict, jobs: list[dict], dev) -> None:
+    """Run ``OVSources.split_rows`` ONCE across all active ``ov``/``qk``/``kq`` consumers so each upstream layer's
+    ``cap['a', l]``, ``cap['z', l]``, and ``layer_write(l)`` are transferred and upcast at most once across them."""
+    if not jobs:
+        return
+    if len(jobs) == 1:
+        j = jobs[0]
+        s = j["src"].split_rows(cap, j["Ms"], j["R"], j["db"], j["fw"], dense=j["dense"], sparse=j["sparse"])
+        (_ov_like_scatter if j["kind"] == "ov_like" else _kq_scatter)(j, s)
+        return
+
+    row_slices, fw_slices = [], []
+    r_off = fw_off = 0
+    dense_parts, sp_one, sp_multi = [], [], []
+    for j in jobs:
+        n_r = len(j["Ms"])
+        n_fw = len(j["fw"][0])
+        row_slices.append(slice(r_off, r_off + n_r))
+        fw_slices.append(slice(fw_off, fw_off + n_fw))
+        if j["dense"] is not None:
+            d_idx, w_d = j["dense"]
+            dense_parts.append((d_idx + r_off, w_d))
+        if j["sparse"] is not None:
+            s_idx, pos_s, wt_s = j["sparse"]
+            target = sp_one if pos_s.shape[1] == 1 else sp_multi
+            target.append((s_idx + r_off, pos_s, wt_s))
+        r_off += n_r
+        fw_off += n_fw
+
+    Ms_all = torch.cat([j["Ms"] for j in jobs])
+    R_all = torch.cat([j["R"] for j in jobs])
+    db_all = torch.cat([j["db"] for j in jobs])
+    Mw_cat = torch.cat([j["fw"][0] for j in jobs])
+    dw_cat = torch.cat([j["fw"][1] for j in jobs])
+    tw_cat = torch.cat([j["fw"][2] for j in jobs])
+    ord_fw = Mw_cat.argsort(stable=True)
+    fw_all = (Mw_cat[ord_fw], dw_cat[ord_fw], tw_cat[ord_fw])
+
+    dense_all = None
+    if dense_parts:
+        d_idx_all = torch.cat([p[0] for p in dense_parts])
+        w_d_all = torch.cat([p[1] for p in dense_parts])
+        ord_d = Ms_all[d_idx_all].argsort(stable=True)
+        dense_all = (d_idx_all[ord_d], w_d_all[ord_d])
+
+    sparse_groups = []
+    if sp_one:
+        s_idx = torch.cat([p[0] for p in sp_one])
+        pos_s = torch.cat([p[1] for p in sp_one])
+        wt_s = torch.cat([p[2] for p in sp_one])
+        ord_s = Ms_all[s_idx].argsort(stable=True)
+        sparse_groups.append((s_idx[ord_s], pos_s[ord_s], wt_s[ord_s]))
+    if sp_multi:
+        max_k = max(p[1].shape[1] for p in sp_multi)
+        s_idx = torch.cat([p[0] for p in sp_multi])
+        pos_s = torch.cat([
+            p[1] if p[1].shape[1] == max_k else torch.cat([p[1], p[1][:, :1].expand(-1, max_k - p[1].shape[1])], 1)
+            for p in sp_multi
+        ])
+        wt_s = torch.cat([
+            p[2] if p[2].shape[1] == max_k else torch.nn.functional.pad(p[2], (0, max_k - p[2].shape[1]))
+            for p in sp_multi
+        ])
+        ord_s = Ms_all[s_idx].argsort(stable=True)
+        sparse_groups.append((s_idx[ord_s], pos_s[ord_s], wt_s[ord_s]))
+    sparse_all = None if not sparse_groups else (sparse_groups[0] if len(sparse_groups) == 1 else sparse_groups)
+
+    s_all = jobs[0]["src"].split_rows(cap, Ms_all, R_all, db_all, fw_all, dense=dense_all, sparse=sparse_all)
+    wid_s, wl_s = s_all["with"]
+    inv_fw = torch.empty_like(ord_fw)
+    inv_fw[ord_fw] = torch.arange(len(ord_fw), device=dev)
+    wid_u, wl_u = wid_s[inv_fw], wl_s[inv_fw]
+    for j, rsl, fsl in zip(jobs, row_slices, fw_slices):
+        sj = {
+            "emb": s_all["emb"][rsl], "const": s_all["const"][rsl],
+            "heads": s_all["heads"][rsl], "mlp": s_all["mlp"][rsl],
+            "ntop": (s_all["ntop"][0][rsl], s_all["ntop"][1][rsl]),
+            "atop": (s_all["atop"][0][rsl], s_all["atop"][1][rsl]),
+            "with": (wid_u[fsl], wl_u[fsl]),
+        }
+        (_ov_like_scatter if j["kind"] == "ov_like" else _kq_scatter)(j, sj)
 
 
 def _ov_like_layer(src, m: int, prep, bs_u: list[int], batch: tuple, cap: dict, lens: list[int],
@@ -168,7 +292,7 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
         return
     primary = active_srcs[0]
     flow = primary.flow
-    geo = arch.layout(MODEL)
+    geo = geometry.layout(MODEL)
     L = len(geo)
     n_docs = len(docs)
 
@@ -224,7 +348,9 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
     for spec in (ov, qk, kq):
         if spec is not None:
             y_layers.update(spec["src"].layers)
-    cap: dict = {}
+    max_t = max((len(docs[d]) for d in uniq.tolist()), default=256)
+    upto = max(y_layers) if y_layers else 0
+    cap = make_cap(flow, dev, batch_docs, max_t, len(y_layers), upto)
     hooks = primary.input_hooks(cap, lambda h: h, only_layers=sorted(y_layers))
     if ov is not None and ov.get("acc") is not None:
         hooks += ov["acc"].hooks(stack)
@@ -331,8 +457,8 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
         layers_hd = set(b_hd[3].unique_consecutive().tolist()) if b_hd is not None else set()
         ov_state = _new_ov_state() if b_ov is not None else None
         qk_state = _new_ov_state() if b_qk is not None else None
+        hd_state = heads["src"].new_batch_state() if b_hd is not None else None
         kq_R, kq_Pos_s, kq_Wt_s, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr = [], [], [], [], [], [], [], [], []
-        doc_caps: dict[int, dict] = {}
 
         for m in sorted(layers_ov | layers_qk | layers_kq | layers_hd):
             lay = flow.layers[m]
@@ -345,28 +471,32 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
             bs_ov = b_ov[0][b_ov[3] == m].unique().tolist() if has_ov_m else []
             bs_qk = b_qk[0][b_qk[3] == m].unique().tolist() if has_qk_m else []
             bs_kq = b_kq[0][b_kq[3] == m].unique().tolist() if has_kq_m else []
+            bs_hd = b_hd[0][b_hd[3] == m].unique().tolist() if has_hd_m else []
             ov_needs_kq = has_ov_m and (m in ov["src"].kq_layers)
 
             with fp32_layer(stack, m, mixer_parts(lay)):
                 prep = None
+                xn_prep = None
                 bs_u: list[int] = []
                 if is_dn:
-                    bs_u = sorted(set(bs_ov) | set(bs_qk) | (set(bs_kq) if is_bgdn else set()))
-                    if bs_u:
-                        bs_ut = torch.tensor(bs_u, device=dev)
-                        xn = _normed(_input_norm(lay), cap["y", m][bs_ut])[0]
-                        la = anatomy.module(lay, anatomy.parts(lay).mixer)
-                        prep = kq_neurons.attend_bgdn(la, xn) if is_bgdn else qk_neurons.unrolled(la, xn)
+                    need_unrolled = has_ov_m or has_qk_m or (has_kq_m and is_bgdn)
+                    if need_unrolled:
+                        bs_u = sorted(set(bs_ov) | set(bs_qk) | (set(bs_kq) if is_bgdn else set()) | set(bs_hd))
+                        if bs_u:
+                            bs_ut = torch.tensor(bs_u, device=dev)
+                            xn_prep = _normed(_input_norm(lay), cap["y", m][bs_ut])[0]
+                            la = anatomy.module(lay, anatomy.parts(lay).mixer)
+                            prep = kq_neurons.attend_bgdn(la, xn_prep) if is_bgdn else qk_neurons.unrolled(la, xn_prep)
                 elif has_kq_m or ov_needs_kq:
-                    bs_u = sorted(set(bs_kq) | (set(bs_ov) if ov_needs_kq else set()))
+                    bs_u = sorted(set(bs_kq) | (set(bs_ov) if ov_needs_kq else set()) | set(bs_hd))
                     if bs_u:
                         if m not in kq_bases:
                             kq_bases[m] = kq_neurons.basis(MODEL, m, dev)
                         bs_ut = torch.tensor(bs_u, device=dev)
-                        xn = _normed(_input_norm(lay), cap["y", m][bs_ut])[0]
-                        cos, sin = kq_neurons.rope_tables(stack, m, xn)
+                        xn_prep = _normed(_input_norm(lay), cap["y", m][bs_ut])[0]
+                        cos, sin = kq_neurons.rope_tables(stack, m, xn_prep)
                         prep = kq_neurons.attend(
-                            attention(lay), xn, kq_bases[m], need_ov=(ov_needs_kq or has_kq_m),
+                            attention(lay), xn_prep, kq_bases[m], need_ov=(ov_needs_kq or has_kq_m or has_hd_m),
                             ov_basis=flow.ov_bases.get(m), cos=cos, sin=sin,
                         )
 
@@ -418,32 +548,54 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                     by_doc: dict[int, list[tuple[int, int]]] = {}
                     for b_i, t_i, r_i in zip(hfb[at_m].tolist(), hft[at_m].tolist(), hfr[at_m].tolist()):
                         by_doc.setdefault(b_i, []).append((t_i, r_i))
-                    for b_i, b_items in by_doc.items():
-                        if b_i not in doc_caps:
+                    if prep is not None:
+                        bs_pos = {b: idx for idx, b in enumerate(bs_u)}
+                        mix_shared = prep.un if isinstance(prep, kq_neurons.DeltaKQState) else prep
+                        for b_i, b_items in by_doc.items():
+                            bi = bs_pos[b_i]
                             Lb = lens_list[b_i]
-                            doc_caps[b_i] = {k: (_DocPicked(v, b_i * T, Lb) if isinstance(v, experts.Picked) else v[b_i, :Lb])
-                                             for k, v in cap.items() if k[0] != "y"}
-                        cap_b = doc_caps[b_i]
-                        Lb = lens_list[b_i]
-                        y = cap["y", m][b_i, :Lb]
-                        inv = hsrc.input_scale(y, m)
-                        xn = _normed(_input_norm(lay), y)[0]
-                        mix = (layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn[None])
-                               if is_dn else attention_map(stack, m, xn))
-                        for t_i, r_i in b_items:
-                            hsrc.firing(cap_b, mix, m, r_i, t_i, inv)
+                            inv = hsrc.input_scale(cap["y", m][b_i, :Lb], m)
+                            xn_b = None if is_dn else xn_prep[bi, :Lb]
+                            for t_i, r_i in b_items:
+                                hsrc.collect_firing(hd_state, mix_shared, m, b_i, r_i, t_i, inv, bi=bi, xn=xn_b)
+                    elif is_dn:
+                        bs_hd_t = torch.tensor(bs_hd, device=dev)
+                        xn_hd = _normed(_input_norm(lay), cap["y", m][bs_hd_t])[0]
+                        mix_dn = layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn_hd)
+                        bs_pos = {b: idx for idx, b in enumerate(bs_hd)}
+                        for b_i, b_items in by_doc.items():
+                            bi = bs_pos[b_i]
+                            Lb = lens_list[b_i]
+                            inv = hsrc.input_scale(cap["y", m][b_i, :Lb], m)
+                            for t_i, r_i in b_items:
+                                hsrc.collect_firing(hd_state, mix_dn, m, b_i, r_i, t_i, inv, bi=bi)
+                    else:
+                        for b_i, b_items in by_doc.items():
+                            Lb = lens_list[b_i]
+                            y = cap["y", m][b_i, :Lb]
+                            inv = hsrc.input_scale(y, m)
+                            xn = _normed(_input_norm(lay), y)[0]
+                            mix = attention_map(stack, m, xn)
+                            for t_i, r_i in b_items:
+                                hsrc.collect_firing(hd_state, mix, m, b_i, r_i, t_i, inv)
             cap.pop(("y", m), None)
-        doc_caps.clear()
 
-        # Finish batch source splits on the shared cap
+        # Finish batch source splits on the shared cap (merge ov/qk/kq into one split_rows pass)
+        if heads is not None and b_hd is not None:
+            heads["src"].finish_batch(cap, hd_state, T)
+        split_jobs = []
         if ov is not None:
             if b_ov is not None:
-                _ov_like_finish(ov["src"], cap, b_ov, ov_state, ov.get("acc"), ov.get("acc_row"), T, dev)
+                job = _ov_like_prepare_split(ov["src"], b_ov, ov_state, ov.get("acc"))
+                if job is not None:
+                    split_jobs.append(job)
             elif ov.get("acc") is not None:
                 ov["acc"].flush()
         if qk is not None:
             if b_qk is not None:
-                _ov_like_finish(qk["src"], cap, b_qk, qk_state, qk.get("acc"), None, T, dev)
+                job = _ov_like_prepare_split(qk["src"], b_qk, qk_state, qk.get("acc"))
+                if job is not None:
+                    split_jobs.append(job)
             elif qk.get("acc") is not None:
                 qk["acc"].flush()
         if kq is not None:
@@ -458,30 +610,21 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                     torch.cat(x) for x in (kq_R, kq_Pos_s, kq_Wt_s, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr)
                 )
                 Fs = len(Ms_t)
-                s = ksrc.split_rows(cap, Ms_t, R_t, Db_t, (Ms_t, Db_t, Pos_t),
-                                    sparse=(torch.arange(Fs, device=dev), Pos_st, Wt_st))
-                total = s["emb"] + s["const"] + own_t + s["heads"].sum(1) + s["mlp"]
-                rows_c, Mc = Fr_t.cpu(), Ms_t.cpu()
-                wts_c, err_c = wts_t.cpu(), (total - wts_t).abs().cpu()
-                dd = ksrc.dense["x"]
-                ksrc.weight["x"].index_add_(0, rows_c, wts_c)
-                dd["emb"].index_add_(0, rows_c, s["emb"].cpu())
-                dd["mlp"].index_add_(0, rows_c, s["mlp"].cpu())
-                dd["const"].index_add_(0, rows_c, (s["const"] + own_t).cpu())
-                dd["heads"].index_add_(0, rows_c, s["heads"].cpu())
-                ksrc.err["x"].scatter_reduce_(0, Mc, err_c, "amax")
-                ni_c, nv_c = s["ntop"][0].cpu().int(), s["ntop"][1].cpu()
-                ai_c, av_c = s["atop"][0].cpu().int(), s["atop"][1].cpu()
-                for m in Mc.unique().tolist():
-                    at_m = Mc == m
-                    ksrc.sparse["x"][m].append((rows_c[at_m], ni_c[at_m], nv_c[at_m]))
-                    ksrc.ov["x"][m].append((rows_c[at_m], ai_c[at_m], av_c[at_m]))
-                ksrc.count.index_add_(0, rows_c, torch.ones(Fs))
-                wid, wl = s["with"]
-                n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-                for m in Ms_t[n_w].unique().tolist():
-                    at_m = Ms_t[n_w] == m
-                    ksrc.sparse["with"][m].append((Fr_t[n_w][at_m].cpu(), wid[n_w, j_w][at_m].int().cpu()))
+                split_jobs.append({
+                    "kind": "kq",
+                    "src": ksrc,
+                    "Ms": Ms_t,
+                    "R": R_t,
+                    "db": Db_t,
+                    "own": own_t,
+                    "wts": wts_t,
+                    "fr_s": Fr_t,
+                    "fw": (Ms_t, Db_t, Pos_t),
+                    "dense": None,
+                    "sparse": (torch.arange(Fs, device=dev), Pos_st, Wt_st),
+                })
+        _run_merged_split_rows(cap, split_jobs, dev)
+        cap.clear()
 
         if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
             print(f"{time.strftime('%H:%M:%S')} fused[{what_tag}]: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "

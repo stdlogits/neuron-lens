@@ -1,4 +1,5 @@
 """Hub dataset-card (neuron-lens-<family>) and stub-card rendering."""
+from neuron_lens.models import geometry, plans, registry
 from scripts.release.facts import *  # noqa: F401,F403
 from scripts.release.lens_card import other_families  # noqa: F401
 
@@ -84,7 +85,7 @@ def catalog_models_table(fam: str, f: dict) -> str:
             continue
         L = x["layers"]
         neurons = f"{L} × {x['experts']} × {x['expert_width']:,}" if "experts" in x else f"{L} × {x['mlp_neurons']:,}"
-        poles = arch.n_poles(m) * L * x["mlp_neurons"]
+        poles = geometry.n_poles(m) * L * x["mlp_neurons"]
         heads = f"{x['total_heads']:,}" if "total_heads" in x else f"{L} × {x['heads']}"
         lab = ", ".join(labelled(x)) or "–"
         rows.append(f"| {model_link(m)} | `{x['dir']}/` (`{split_name(x['dir'])}`) | {neurons} | {poles:,} | {heads} |"
@@ -316,7 +317,7 @@ fewer) and `writes` (what its write pushes the model toward when amplified), eac
             continue
         checks = [label_check_text(ms, "ov").strip()] if side == "ov" and label_check_text(ms, "ov") else []
         for m in ms:
-            path = SUMMARY / f"labels_{side}_{arch.stem(m)}.md"
+            path = SUMMARY / f"labels_{side}_{registry.stem(m)}.md"
             text = path.read_text() if path.exists() else ""
             if "**Checked blind**" in text:
                 checks.append(f"**{name(m)}'s {unit} labels, checked blind**" + text.split("**Checked blind**", 1)[1].rstrip())
@@ -557,7 +558,7 @@ writes, and its QK circuit decides where it reads, both over the whole vocabular
 | `ov_S`, `ov_S_neg` | the same against the S-lens's footprints, through the lens's polar factor: whether the write makes the residual look as if `v` were there |
 | `qk_S`, `qk_S_neg` | each key token's z over the vocabulary under the head's mean query: what it attends to and avoids, whatever the query |
 | `qk_self_S` | each token's z in its own row of the QK map, its footprint as the query too: where a position holding the token ranks earlier copies of it among the keys |
-| `qk_self_R` | the same with the query the R-lens direction at `L − 1`'s output that promotes the token, as a vector through `S # Q⁻¹`: where a position about to say it ranks earlier copies of it (from L1; empty at L0) |
+| `qk_self_R` | the same with the query the R-lens direction at `L − 1`'s output that promotes the token, as a vector through the Hessian-floored R-lens read metric: where a position about to say it ranks earlier copies of it (from L1; empty at L0) |
 | `ov_R_copy`, `ov_S_copy` | Elhage et al.'s copying score Σλ/Σ\\|λ\\| of each OV map: +1 copies what it reads, −1 suppresses it |
 | `qk_self_S_med`, `qk_self_R_med` | each diagonal's median z over tokens: duplicate-token heads score high on `qk_self_S_med`; late heads that look up what is about to be said on `qk_self_R_med`, copy suppressors among them where `ov_R_copy` is negative |
 | `qk_ctx_rho` | Spearman over tokens between `qk_S` and the attention each token receives in context |
@@ -815,7 +816,7 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     media_load = (f'\n\nimage = pd.read_parquet(f"{{base}}/mlp_neurons/image/L33.parquet").query("unit == 6099 and pole == 1").iloc[0]\n'
                   f'docs = pd.read_parquet(f"{{base}}/media/image_docs.parquet")\n'
                   'image[["label", "labels_str", "text_fire_rank"]], docs.loc[image["top_doc"][:4], ["labels", "link"]]') if media else ""
-    gated_ov = [l for l, g in enumerate(arch.layout(lead)) if g.gated or g.deltanet]
+    gated_ov = [l for l, g in enumerate(geometry.layout(lead)) if g.gated or g.deltanet]
     ov_l = gated_ov[-1] if gated_ov else x["layers"] - 5
     ov_load = (f'\nov = pd.read_parquet(f"{{base}}/ov_neurons/reads/L{ov_l:02d}.parquet")\n'
                'ov.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam in DELTANET else ""
@@ -887,7 +888,7 @@ The lenses are {repo_link(lrepo)} at revision `{lens_rev}`. Code, methods and fi
 
 ## Which read to use where
 
-No read works at every depth. A reading plan (`arch.PLANS` on GitHub, §8) names the most coherent read at each depth of
+No read works at every depth. A reading plan (`plans.PLANS` on GitHub, §8) names the most coherent read at each depth of
 a model, and its edges cut the depth bands the labels and neuron-lens.com use; a model without one is cut into quarters.
 Plans are priors: a description weighs a unit's reads, contexts and drivers together.
 
@@ -906,9 +907,9 @@ Plans are priors: a description weighs a unit's reads, contexts and drivers toge
 | columns | read | of |
 |---|---|---|
 | `write_R`, `write_R_z` | the R-lens, `softmax(W_U · norm(J^out_L w))`; `_val` are probabilities (the logit lens from the penultimate layer on) | the write `w` (`±W_down[:, n]`) |
-| `write_S`, `write_S_z` | against the S-lens's footprints at the layer's output, through the lens's polar factor (`w · U ē`, `K = (K Kᵀ)^½ U`): input tokens whose footprint the write imitates | the write |
+| `write_S`, `write_S_z` | against the S-lens's footprints at the layer's output, through the embedding-Gram polar whitener `(K Γ_E Kᵀ + ν̄_S I)^−½` (with Hessian noise floor `ν̄_S` from `s-lens/hess.pt`): input tokens whose footprint the write imitates | the write |
 | `write_orth_R`, `write_orth_S`, each with `_z` | the same two lenses | the write with its components along the read rows removed (oblique, in the metric): what it adds beyond anything it reads (§6; the idea is [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty)'s) |
-| `read_R`, `read_R_z` | the R-lens from the MLP input: what the residual says when it drives the pole | the read direction as a vector through the lens's polar factor in the residual's metric, `(S # Q⁻¹)(â ± b̂)` (§29) |
+| `read_R`, `read_R_z` | the R-lens from the MLP input: what the residual says when it drives the pole | the read direction as a vector through the Hessian-floored R-lens read metric, `L (Lᵀ Q L + ν̄_R I)^−½ Lᵀ (â ± b̂)` (§29) |
 | `read_S`, `read_S_z` | the S-lens to the MLP input: input tokens that drive the pole | the read direction |
 
 `â` and `b̂` are the neuron's gate and up rows times the MLP input norm's weight (covectors, what the activation applies to

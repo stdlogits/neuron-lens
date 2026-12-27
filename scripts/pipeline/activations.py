@@ -95,6 +95,7 @@ on its most common query token, or attending most to its most common token (find
 """
 import argparse
 import functools
+import gc
 import os
 import subprocess
 import sys
@@ -108,12 +109,12 @@ import torch
 
 from relp.kernels import cuda as kernels, mps as mps_kernels
 from relp.layers import delta_pattern
-from relp.rules import attention
+from relp.rules import attention, is_centred, norm_eps, norm_weight
 from rslens.transport import SKIP_FIRST
 
 from neuron_lens import device as dev_util
 from neuron_lens.data import corpus, metadata, ngrams
-from neuron_lens.models import anatomy, arch, experts
+from neuron_lens.models import anatomy, experts, geometry, projections, registry
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     CONTEXT_AFTER,
@@ -148,12 +149,13 @@ from neuron_lens.paths import atomic_save, detach
 from neuron_lens.data.stats import modal_share
 
 SLICES = act_slices(MODEL)
-SEQ = min(256, getattr(arch.text_config(MODEL), "max_position_embeddings", 256))
+SEQ = min(256, getattr(registry.text_config(MODEL), "max_position_embeddings", 256))
 NEURON_FROM, HEAD_FROM = 1, SKIP_FIRST
 EDGES = torch.tensor([0.0] + [2.0 ** (k / 4) for k in range(-40, 41)])  # counts of |x| past each
 NB = len(EDGES) + 1  # bins: 0 is x = 0, i is (EDGES[i-1], EDGES[i]], the last past 2¹⁰
 FLUSH = 50  # batches between moving the device's running sums into the float64 totals
 MERGE_EVERY = 4  # batches buffered before merging the units' top-k (cuts GPU→CPU .nonzero() syncs 4×)
+MERGE_EVERY_SPARSE = 2  # smaller buffer for wide sparse MLPs to keep VRAM bounded
 CHUNK = 2048  # positions per counting step
 REP_SEQS, REP_LEN = 64, min(64, SEQ // 2)
 FIRST_K = 3
@@ -198,12 +200,12 @@ def buffers(L: int, nl: int, f: int, E: int, I: int, H: int, kvh: int, hd: int, 
 
 class Collector:
     def __init__(self, model, n_slices: int, device, layers: list[int] | None = None, heads: bool = True,
-                 site: str = "mlp"):
+                 site: str = "mlp", batch_docs: int = 32, pending_budget: int = 2**30):
         """``site``: the units the neuron buffers hold, the MLP neurons or (without the heads) a gated mixer's OV neurons
         (``ov``, ``neuron_lens.ov_neurons``) or a DeltaNet's QK neurons' sided channels (``qk``,
         ``neuron_lens.qk_neurons``: ``2W`` columns, the key sides then the query sides)."""
         cfg = model.config  # the decoder stack's (text) config
-        L, H = cfg.num_hidden_layers, arch.max_heads(MODEL)  # heads: a grid, each layer's first
+        L, H = cfg.num_hidden_layers, geometry.max_heads(MODEL)  # heads: a grid, each layer's first
         # a sparse layer's: its experts' MLP neurons side by side, then its shared expert's; OV neurons: the grid's
         f = {"mlp": lambda: experts.stack_width(model), "ov": lambda: ov_neurons.width(MODEL),
              "qk": lambda: 2 * qk_neurons.width(MODEL), "k": lambda: kq_neurons.width(MODEL, "k"),
@@ -213,9 +215,9 @@ class Collector:
         self.has_gate = site not in ("k", "q") and not (site == "ov" and all(ov_neurons.fitted(MODEL, l) for l in ov_neurons.layers(MODEL)))
         sparse = [lay.mlp.experts for lay in model.layers if experts.sparse(lay)] if site == "mlp" else []
         self.E, self.I = (sparse[0].num_experts, sparse[0].intermediate_dim) if sparse else (0, 0)
-        kvh, hd = arch.padded(MODEL)  # per-layer statistics sit in the leading block of these
+        kvh, hd = geometry.padded(MODEL)  # per-layer statistics sit in the leading block of these
         d, V = cfg.hidden_size, cfg.vocab_size
-        self.geo = arch.layout(MODEL)
+        self.geo = geometry.layout(MODEL)
         self.L, self.f, self.H, self.hd, self.d, self.dev = L, f, H, hd, d, device
         self.dn = d if any(not hasattr(lay, "linear_attn") and getattr(attention(lay), "q_norm", None) is None
                            for lay in model.layers) else 0  # no q/k norms: the scores read the input norm's true derivative
@@ -253,15 +255,29 @@ class Collector:
         self.extra = {**({"expert_width": self.I} if self.E else {}),"first_val": torch.full((nl, P, FIRST_K, f), -torch.inf), "first_tok": torch.zeros((nl, P, FIRST_K, f), dtype=torch.int32),
                       "first_chat": torch.zeros(nl, f), "induction": torch.zeros(L, H), "duplicate": torch.zeros(L, H)}
         self.layers = model.layers
-        self.wo = [arch.head_write(layer).view(d, g.q_heads, g.head_dim) for layer, g in zip(model.layers, self.geo)] if heads else []
-        self.gram = [torch.einsum("dhi,dhj->hij", w, w).float() for w in self.wo]  # |W_O^h z|² = zᵀ G_h z
+        self.gram, self.wo_mod, self.wo_centred, self.wo_scale = [], [], [], []
+        if heads:
+            for layer, g in zip(model.layers, self.geo):
+                w = projections.head_write(layer).view(d, g.q_heads, g.head_dim)
+                self.gram.append(torch.einsum("dhi,dhj->hij", w, w).float())  # |W_O^h z|² = zᵀ G_h z
+                del w
+                p = anatomy.parts(layer)
+                self.wo_mod.append(anatomy.module(layer, p.out))
+                self.wo_centred.append(any(is_centred(anatomy.module(layer, n)) for n in p.norms))
+                norm = projections.attn_norm(layer)
+                nw = None if norm is None else norm_weight(norm)
+                self.wo_scale.append(None if nw is None else nw.detach().float())
         self.first_pos = 0  # the token's position in the first-position and repeated passes (1 after <bos>)
         self.edges, self.bins = EDGES.to(device), bf16_bins().to(device)
+        max_every = MERGE_EVERY_SPARSE if self.E else MERGE_EVERY
+        bytes_per_batch = nl * P * batch_docs * f * (10 if self.has_gate else 6)
+        self.merge_every = max(1, min(max_every, pending_budget // max(1, bytes_per_batch)))
         self.pending_top: dict[tuple[int, int], list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
         self.ctx, self.stash = {}, {}
         self.mode = "main"
 
     def state(self) -> dict:
+        self.flush_top()
         return {"total": self.total, "top": {k: v.cpu() for k, v in self.top.items()}, "extra": self.extra}
 
     def load(self, state: dict) -> None:
@@ -328,11 +344,17 @@ class Collector:
         for k, x in new.items():
             self.top[k][li, p][:, cols] = torch.cat([self.top[k][li, p][:, cols], x]).gather(0, i)
 
-    def queue_top(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor | None) -> None:
-        """Buffer a batch's extremes and merge every ``MERGE_EVERY`` batches to amortize ``.nonzero()`` syncs."""
+    def queue_top(self, li: int, p: int, ext: torch.Tensor, pos: torch.Tensor, gate_at: torch.Tensor | None,
+                  every: int | None = None) -> None:
+        """Buffer a batch's extremes and merge every ``every`` batches to amortize ``.nonzero()`` syncs."""
+        if every is None:
+            every = self.merge_every
+        if every <= 1:
+            self._merge_now(li, p, ext, pos.to(torch.int16), gate_at, self.ctx["doc"])
+            return
         buf = self.pending_top.setdefault((li, p), [])
         buf.append((ext, pos.to(torch.int16), gate_at, self.ctx["doc"]))
-        if len(buf) >= MERGE_EVERY:
+        if len(buf) >= every:
             self.flush_top((li, p))
 
     def flush_top(self, key: tuple[int, int] | None = None) -> None:
@@ -451,7 +473,7 @@ class Collector:
                 se, sp = (sign * sh).masked_fill(~m[..., None], -torch.inf).max(1)  # [B, Is]
                 ext[:, E * I:], pos[:, E * I:] = se, sp
                 g_at[:, E * I:] = r.shared_gate.view(B, T, -1).gather(1, sp[:, None]).squeeze(1)
-            self._merge_now(li, p, ext, pos, g_at, self.ctx["doc"])
+            self.queue_top(li, p, ext, pos, g_at)
 
     def expert(self, l: int, r: experts.Routed) -> None:
         """An expert's statistics, as a head's (``expert_tables``), at the positions the neurons count (from
@@ -508,7 +530,7 @@ class Collector:
     def input_norm(self, l: int, x: torch.Tensor, eps: float) -> None:
         if self.mode == "main":
             x = x.float()
-            if arch.centred(MODEL):
+            if geometry.centred(MODEL):
                 x = x - x.mean(-1, keepdim=True)
             self.ctx["inv_rho"] = r = torch.rsqrt(x.pow(2).mean(-1) + eps)  # [B, T]
             if self.dn:  # the sums of its true derivative r I − r³ x xᵀ / d, at the queries' positions
@@ -605,6 +627,19 @@ class Collector:
         a = p.A.abs()
         self.attention(l, a / a.sum(-1, keepdim=True).clamp_min(1e-30), out)
 
+    def _head_out(self, l: int, zh_sel: torch.Tensor) -> torch.Tensor:
+        """Per-head residual writes ``[H, B, d]`` in fp32 matching ``projections.head_write(layer)``, computed directly
+        from the model's output-projection weight without retaining a permanent fp32 copy of ``W_O``."""
+        H, hd = self.geo[l].q_heads, self.geo[l].head_dim
+        w = self.wo_mod[l].weight.view(self.d, H, hd)
+        o = torch.bmm(zh_sel.transpose(0, 1).to(w.dtype), w.permute(1, 2, 0)).float()
+        if self.wo_centred[l]:
+            o = o - o.mean(-1, keepdim=True)
+        scale = self.wo_scale[l]
+        if scale is not None:
+            o = o * scale
+        return o
+
     def attention(self, l: int, a: torch.Tensor, attn_out: torch.Tensor | None) -> None:  # a: [B, H, T, T]
         H = self.geo[l].q_heads  # this layer's heads, the leading block of the grid's
         if self.mode == "rep":
@@ -620,7 +655,7 @@ class Collector:
         hd = self.geo[l].head_dim
         hm = self.ctx["h_mask"]
         zh = z.view(B, T, H, hd).float()
-        scale = arch.attn_scale(self.layers[l], attn_out)  # Gemma 4: the post-attention norm's scale
+        scale = projections.attn_scale(self.layers[l], attn_out)  # Gemma 4: the post-attention norm's scale
         if scale is not None:
             zh = zh * scale[..., None, None]
         zh_bmm = zh.permute(2, 0, 1, 3).reshape(H, B * T, hd)
@@ -634,13 +669,13 @@ class Collector:
         rows = a[bi, hi, t].float()  # [B, H, T]: the attention rows there
         rows[..., 0] = -1.0
         src = rows.argmax(-1)
-        o = torch.einsum("bhi,dhi->bhd", zh[bi, t, hi], self.wo[l])
+        o = self._head_out(l, zh[bi, t, hi])
         vals = torch.cat([self.top["h_val"][l, :H], v.T], 1)  # [H, K + B]
         keep = vals.topk(TOP, dim=1).indices
         for k, new in (("h_val", v.T), ("h_doc", self.ctx["doc"][None, :].expand(H, -1)), ("h_pos", t.T.to(torch.int16)),
                        ("h_src", src.T.to(torch.int16))):
             self.top[k][l, :H] = torch.cat([self.top[k][l, :H], new], 1).gather(1, keep)
-        cand = torch.cat([self.top["h_out"][l, :H], o.transpose(0, 1).half()], 1)
+        cand = torch.cat([self.top["h_out"][l, :H], o.half()], 1)
         self.top["h_out"][l, :H] = cand.gather(1, keep[..., None].expand(-1, -1, self.d))
         qv, kv = self.ctx["qv"], self.ctx["kv"]  # [B, T] float
         af = a.to(torch.float32, copy=True)
@@ -777,7 +812,7 @@ class Collector:
         gate's factor and the attention pattern (a DeltaNet's: ``delta``)."""
         n1 = anatomy.module(layer, p.n1)
         if n1 is not None:
-            hs = [n1.register_forward_pre_hook(lambda m, x, l=l: self.input_norm(l, x[0], arch.norm_eps(m)))]
+            hs = [n1.register_forward_pre_hook(lambda m, x, l=l: self.input_norm(l, x[0], norm_eps(m)))]
         else:  # the heads read the residual itself (OLMo 2 and 3): no input norm's scaling
             hs = [layer.register_forward_pre_hook(lambda m, x, kw: self.no_input_norm(x[0] if x else kw["hidden_states"]),
                                                   with_kwargs=True)]
@@ -814,7 +849,7 @@ class Collector:
         else:
             for side, norm in (("q", at.q_norm), ("k", at.k_norm)) + ((("v", at.v_norm),) if hasattr(at, "v_norm") else ()):
                 hs.append(norm.register_forward_hook(
-                    lambda m, x, out, l=l, side=side: self.qk_norm(l, side, x[0], out, arch.norm_eps(m))))
+                    lambda m, x, out, l=l, side=side: self.qk_norm(l, side, x[0], out, norm_eps(m))))
         hs.append(at.register_forward_hook(lambda m, x, out, l=l: self.attention(l, out[1], out[0])))
         return hs
 
@@ -891,7 +926,7 @@ def collect(args, docs: list) -> dict[str, dict]:
     ``{site: saved}`` when done."""
     device = args.device
     tok = tokenizer()
-    L = arch.text_config(MODEL).num_hidden_layers
+    L = registry.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
     sites = args.site.split(",")
     for s in sites:
@@ -916,27 +951,32 @@ def collect(args, docs: list) -> dict[str, dict]:
     for site in sites:
         layers, path, heads = specs[site]
         if path.exists():
-            saved = torch.load(path, weights_only=False, map_location="cpu")
+            saved = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
             sm = saved.get("meta", {})
             same_layers = (sm.get("unit_layers") == layers) if site != "mlp" else (
                 (sm.get("layers") == [lo, hi]) if (lo, hi) != (0, L - 1) else ("layers" not in sm))
             if saved.get("stage") == "done" and sm.get("docs") == len(rows) and sm.get("model") == MODEL and sm.get("seq_len") == SEQ and same_layers:
                 done_saved[site] = saved
                 continue
-            if sm.get("attention") in ("eager", arch.EAGER_FP32):
+            if sm.get("attention") in ("eager", registry.EAGER_FP32):
                 need_eager = True
+            del saved
         pending.append(site)
     if not pending:
         return done_saved
     dev_util.enable_tf32(device)
     any_heads = any(specs[s][2] for s in pending)
-    lm, model = arch.load_model(MODEL, device, eager=any_heads or need_eager)  # eager when collecting heads or resuming eager state
+    lm, model = registry.load_model(MODEL, device, eager=any_heads or need_eager)  # eager when collecting heads or resuming eager state
     base_meta = {"model": MODEL, "slices": list(SLICES), "docs": len(rows), "seq_len": SEQ,
                  "neuron_from": NEURON_FROM, "head_from": HEAD_FROM, "edges": EDGES.tolist(), "top_docs": TOP,
                  "batch_docs": args.batch_docs, "dtype": str(lm.dtype).removeprefix("torch."),
                  "attention": lm.config._attn_implementation}
+    del lm
+    gc.collect()
+    dev_util.empty_cache(device)
     lengths_list = [len(r) for r in rows]
     plan = plan_batches(slice_of, lengths_list, args.batch_docs)
+    pending_budget = 2**30 // max(1, len(pending))
     cols, metas, paths, next_batches = {}, {}, {}, {}
     for site in pending:
         layers, path, heads = specs[site]
@@ -945,10 +985,11 @@ def collect(args, docs: list) -> dict[str, dict]:
             meta |= {"site": site, "unit_layers": layers}
         elif (lo, hi) != (0, L - 1):
             meta["layers"] = [lo, hi]
-        col = Collector(model, len(SLICES), device, layers, heads, site)
+        col = Collector(model, len(SLICES), device, layers, heads, site,
+                        batch_docs=args.batch_docs, pending_budget=pending_budget)
         nb = 0
         if path.exists():
-            saved = torch.load(path, weights_only=False, map_location="cpu")
+            saved = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
             if saved["meta"] != meta:
                 raise SystemExit(f"{path} was collected with {saved['meta']}, not {meta}")
             col.load(saved["state"])
@@ -1003,7 +1044,7 @@ def collect(args, docs: list) -> dict[str, dict]:
         done += sum(lengths_list[idx] for idx in idxs)
         last = bi + 1 == len(plan)
         do_flush = last or bi % FLUSH == FLUSH - 1 or plan[min(bi + 1, len(plan) - 1)][0] != sl
-        do_save = last or time.monotonic() - saved_at > 60 * args.save_minutes
+        do_save = (not last) and (time.monotonic() - saved_at > 60 * args.save_minutes)
         for s in active:
             if bi >= next_batches[s]:
                 next_batches[s] = bi + 1
@@ -1021,7 +1062,7 @@ def collect(args, docs: list) -> dict[str, dict]:
 
     # Every kept token alone: the first position (shared across all active sites).
     vocab_ids = kept() if args.docs is None else kept()[:1024]  # a smoke test's: a few
-    pre = arch.bos(tok)  # Gemma's documents open with <bos>: the token comes after it
+    pre = registry.bos(tok)  # Gemma's documents open with <bos>: the token comes after it
     with_pre = lambda x: torch.cat([torch.tensor(pre, dtype=x.dtype, device=x.device).expand(len(x), -1), x], 1)  # noqa: E731
     max_f = max(cols[s].f for s in active)
     first_batch = min(2048, max(256, 2**24 // max(max_f, 1))) if dev_util.is_accel(device) else 256
@@ -1034,7 +1075,7 @@ def collect(args, docs: list) -> dict[str, dict]:
     with torch.inference_mode():
         for s in active:
             cols[s].ctx.update(chat=True)
-        run(input_ids=with_pre(torch.tensor([[arch.chat_open(MODEL, tok)]], device=device)))
+        run(input_ids=with_pre(torch.tensor([[registry.chat_open(MODEL, tok)]], device=device)))
         for s in active:
             cols[s].ctx["chat"] = False
         for i in range(0, len(vocab_ids), first_batch):
@@ -1075,22 +1116,22 @@ def collect(args, docs: list) -> dict[str, dict]:
                 if n1 is not None:
                     rs_hooks.append(n1.register_forward_pre_hook(
                         lambda mod, a, i_l=i_l: rs_in[i_l].append(
-                            arch.centre(a[0][:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
+                            geometry.centre(a[0][:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
                 else:
                     rs_hooks.append(lay.register_forward_pre_hook(
                         lambda mod, a, kw, i_l=i_l: rs_in[i_l].append(
-                            arch.centre((a[0] if a else kw["hidden_states"])[:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu()),
+                            geometry.centre((a[0] if a else kw["hidden_states"])[:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu()),
                         with_kwargs=True))
-                rs_hooks.append(arch.mid_point(lay).register_forward_pre_hook(
+                rs_hooks.append(projections.mid_point(lay).register_forward_pre_hook(
                     lambda mod, a, i_l=i_l: rs_mid[i_l].append(
-                        arch.centre(a[0][:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
+                        geometry.centre(a[0][:, 1:][rs_val[0]].float(), MODEL).pow(2).mean(-1).sqrt().cpu())))
                 rs_hooks.append(lay.mlp.register_forward_hook(
                     lambda mod, a, o, i_l=i_l: (lambda sc: rs_ms[i_l].append(sc[:, 1:][rs_val[0]].cpu()) if sc is not None else None)(
-                        arch.mlp_scale(model.layers[i_l], o))))
+                        projections.mlp_scale(model.layers[i_l], o))))
                 if p_l.post1 is not None:
                     rs_hooks.append(anatomy.module(lay, p_l.mixer).register_forward_hook(
                         lambda mod, a, o, i_l=i_l: (lambda sc: rs_as[i_l].append(sc[:, 1:][rs_val[0]].cpu()) if sc is not None else None)(
-                            arch.attn_scale(model.layers[i_l], o[0] if isinstance(o, tuple) else o))))
+                            projections.attn_scale(model.layers[i_l], o[0] if isinstance(o, tuple) else o))))
                 if is_bar:
                     if getattr(lay, "attn_router", None) is not None:
                         rs_hooks.append(lay.attn_router.register_forward_hook(
@@ -1110,7 +1151,7 @@ def collect(args, docs: list) -> dict[str, dict]:
                 torch.stack([torch.cat(x).median() for x in rs_mid]),
                 torch.stack([torch.cat(x).median() for x in rs_in]),
                 torch.stack([torch.cat(x).median() if x else torch.tensor(1.0) for x in rs_ms]),
-                torch.tensor([arch.layer_scale(lay) for lay in model.layers]),
+                torch.tensor([projections.layer_scale(lay) for lay in model.layers]),
                 torch.stack([torch.cat(x).median() if x else torch.tensor(1.0) for x in rs_as]),
             )
             bar_stats = None
@@ -1127,7 +1168,7 @@ def collect(args, docs: list) -> dict[str, dict]:
                     cols[s].extra["residual_stats"] = res_stats
                     if bar_stats is not None:
                         cols[s].extra["bar_stats"] = bar_stats
-    inv_freq = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
+    inv_freq = geometry.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
     for h in hooks + stop:
         h.remove()
     for s in active:
@@ -1215,7 +1256,7 @@ def neuron_tables(saved: dict, workers: int = 1) -> None:
     L = len(neuron_layers(saved))
     t0 = time.perf_counter()
     widths = [(f, own.numpy()) for f, own in (_layer_own(saved, i) for i in range(L))]
-    _SAVED["ng"] = ngrams.mine_pass(saved, list(range(L)), widths, arch.text_config(MODEL).vocab_size)
+    _SAVED["ng"] = ngrams.mine_pass(saved, list(range(L)), widths, registry.text_config(MODEL).vocab_size)
     print(f"{time.strftime('%H:%M:%S')} mined multi-token triggers across {L} layers in {time.perf_counter() - t0:.1f}s", flush=True)
     _SAVED["s"] = saved
     try:
@@ -1260,7 +1301,7 @@ def _neuron_layer(li: int) -> None:
     cols = neuron_keys(layer, f, site=site) if site != "qk" else {}
     # where a gate's pre-activation below zero turns the activation's sign: SiLU's negative lobe (an MLP's, a DeltaNet's
     # silu(z)); gated attention's σ and Sprout DeltaNet's sigmoid have none
-    g_lay = arch.layout(MODEL)[layer]
+    g_lay = geometry.layout(MODEL)[layer]
     ov_ungated = site == "ov" and (not g_lay.gated or "gate" not in top)
     lobed = site == "mlp" or (site == "ov" and g_lay.deltanet and g_lay.gate_act != "sigmoid")
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in SLICES],

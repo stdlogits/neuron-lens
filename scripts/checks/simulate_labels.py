@@ -29,7 +29,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.models import registry
 from neuron_lens.data.catalog import (
     HELD_OUT,
     MODEL,
@@ -44,7 +44,7 @@ spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve()
 labels = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(labels)
 
-NAME = arch.stem(MODEL)
+NAME = registry.stem(MODEL)
 OUT = DATA / "simulate" / NAME
 POOL = 2000  # random documents the weak and random excerpts come from
 WIN = 64  # tokens an excerpt shows (Bills's length)
@@ -102,7 +102,7 @@ def excerpts(args) -> None:
     run = sorted(set(pool) | {d for t in tops.values() for d, _, _ in t})
     cols = {l: [p for p in poles if pole_key(p)[0] == l] for l in sorted({pole_key(p)[0] for p in poles})}
     dev = torch.device(args.device)
-    _, stack = arch.load_model(MODEL, args.device, eager=False)
+    _, stack = registry.load_model(MODEL, args.device, eager=False)
     stack.layers = stack.layers[:max(cols) + 1]
     got = {}
     for l, ps in cols.items():

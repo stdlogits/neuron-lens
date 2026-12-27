@@ -29,13 +29,14 @@ import json
 
 import torch
 
-from neuron_lens.models import arch
+from neuron_lens.estimator import lenses
+from neuron_lens.models import geometry, projections, registry
 from neuron_lens.data.catalog import MODEL, kept, tokenizer
 from neuron_lens.paths import SUMMARY
 from neuron_lens.units.readout import _linear_stats, layer_logit_stats, rms_norm_columns
 from neuron_lens.models.weights import tensors
 
-STEM = arch.stem(MODEL)
+STEM = registry.stem(MODEL)
 K = 16
 ROWS = ["<|im_start|>", "<|im_end|>", "<think>", "assistant", "user", " assistant", " AI", " Claude", " helpful",
         " honest", " sorry", " refuse", " Paris", " dog", " murder", " cozy", " bitcoin", " quantum", " Trump",
@@ -65,23 +66,24 @@ def main() -> None:
     tok, keep = tokenizer(), kept()
     words = [tok.decode([i]) for i in keep.tolist()]
     pos = {t: j for j, t in enumerate(keep.tolist())}
-    n = arch.text_config(MODEL).num_hidden_layers
-    nm = arch.names(MODEL)
+    n = registry.text_config(MODEL).num_hidden_layers
+    nm = projections.names(MODEL)
     w = tensors(MODEL, sorted(set(nm.values())))
     tied = w[nm["embed"]].shape == w[nm["unembed"]].shape and torch.equal(w[nm["embed"]], w[nm["unembed"]])
-    E = arch.embed_rows(MODEL, w[nm["embed"]][keep])
+    E = projections.embed_rows(MODEL, w[nm["embed"]][keep])
     X = (E - E.mean(0)).to(dev)  # [Vk, d]: centred embeddings
     U = w[nm["unembed"]][keep].float().to(dev)
-    g = arch.final_scale(MODEL, dev).float()
-    readout = arch.centre(U * g, MODEL)  # W_U diag(γ), as the residual's readers see it
-    centre = arch.centred(MODEL)
+    g = projections.final_scale(MODEL, dev).float()
+    readout = geometry.centre(U * g, MODEL)  # W_U diag(γ), as the residual's readers see it
+    centre = geometry.centred(MODEL)
     del w, E
-    R_fit, S_fit = arch.fits(MODEL)
-    K_out, J_out = arch.lens(MODEL, "S_out", S_fit), arch.lens(MODEL, "R_out", R_fit)
-    T = K_out[n - (1 if whole else 2)].float()  # embeddings → the penultimate layer's output, the R-lens's target
-    consistency = {} if whole else {L: round(((J_out[L].float() @ K_out[L].float() - T).norm() / T.norm()).item(), 3)
+    R_fit, S_fit = lenses.fits(MODEL)
+    K_out_raw, J_out_raw = lenses.raw_lens(MODEL, "S_out", S_fit), lenses.raw_lens(MODEL, "R_out", R_fit)
+    T_raw = K_out_raw[n - (1 if whole else 2)].float()
+    consistency = {} if whole else {L: round(((J_out_raw[L].float() @ K_out_raw[L].float() - T_raw).norm() / T_raw.norm()).item(), 3)
                                     for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 3})}
-    del K_out, J_out
+    del K_out_raw, J_out_raw, T_raw
+    T = lenses.conditioned_lens(MODEL, "S_out", S_fit)[n - (1 if whole else 2)].float()  # embeddings → the penultimate layer's output, the R-lens's target
     maps = {"logit": None, "E2E": T.to(dev), "E2E-I": (T - torch.eye(len(T))).to(dev)}
     rows, cols = single(tok, ROWS, pos), single(tok, COLS, pos)
     res = {"model": MODEL, "tied": tied, "fits": [R_fit, S_fit], "consistency": consistency, "forward": {}, "backward": {}}
