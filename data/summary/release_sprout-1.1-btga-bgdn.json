@@ -1,0 +1,13 @@
+{
+ "model": "stdlogits/sprout-1.1-btga-bgdn",
+ "dir": "sprout-1.1-btga-bgdn",
+ "layers": 16,
+ "d_model": 1536,
+ "mlp_neurons": 6656,
+ "heads": 16,
+ "total_heads": 224,
+ "held": {
+  "lenses": false,
+  "catalog": false
+ }
+}

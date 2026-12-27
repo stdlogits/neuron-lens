@@ -218,7 +218,11 @@ class Collector:
         self.L, self.f, self.H, self.hd, self.d, self.dev = L, f, H, hd, d, device
         self.dn = d if any(not hasattr(lay, "linear_attn") and getattr(attention(lay), "q_norm", None) is None
                            for lay in model.layers) else 0  # no q/k norms: the scores read the input norm's true derivative
-        C = max((m.linear_attn.conv_dim for m in model.layers if hasattr(m, "linear_attn")), default=0)
+        C = max(
+            [m.linear_attn.conv_dim for m in model.layers if hasattr(m, "linear_attn")]
+            + [(g.q_heads + g.kv_heads) * g.head_dim for g in self.geo if g.qk_silu],
+            default=0,
+        )
         self.spec = buffers(L, len(layers), f, self.E, self.I, H, kvh, hd, V, self.dn, C)
         if not heads:
             self.spec = {k: v for k, v in self.spec.items() if k in NEURON_BUFFERS}
@@ -592,6 +596,8 @@ class Collector:
             pair_valid = qv[:, None, :, None] * kv[:, None, None, :]
             self.seg["a_sign"][l, :hv] += (p.A * pair_valid).sum((0, 2, 3))
             qh = (p.q0 * rq_k["q"][..., None]).transpose(1, 2)
+            if getattr(la, "qk_bilinear", None) is not None:
+                qh = torch.matmul(qh, la.qk_bilinear.float())
             kh = (p.k0 * rq_k["k"][..., None]).transpose(1, 2)
             qk_s = (qh @ kh.mT).sign().repeat_interleave(hv // hk, 1)
             self.seg["qk_sign"][l, :hv] += (qk_s * p.A.abs() * pair_valid).sum((0, 2, 3))
@@ -721,16 +727,37 @@ class Collector:
         return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_pre_hook(run, with_kwargs=True)
 
     def kq_hook(self, l: int, layer):
-        """The K or Q neurons' activations from the key or query norm's output (pre-RoPE), each side in its own basis
-        (``kq_neurons.basis``), a layer narrower than the grid padded with zeros (no gate)."""
+        """The K or Q neurons' activations: for softmax layers, from the key or query norm's output (pre-RoPE) in its
+        basis (``kq_neurons.basis``); for bilinear GDN layers, directly from causal conv + SiLU + L2 norm."""
+        pad = self.f - kq_neurons.width(MODEL, self.site, l)
+        if self.geo[l].deltanet:
+            def run_dn(m, args, kwargs):
+                if self.mode not in ("main", "first"):
+                    return
+                x = kwargs.get("hidden_states", args[0] if args else None)
+                a = kq_neurons.bgdn_side_acts(m, x, self.site)
+                a = torch.nn.functional.pad(a, (0, pad)) if pad else a
+                self.neuron(l, a)
+            return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_pre_hook(run_dn, with_kwargs=True)
         at = attention(layer)
+        if kq_neurons.natural(MODEL, l):
+            hd = self.geo[l].kd
+            mod, extract = kq_neurons.side_hook_target(at, self.site, hd)
+
+            def run_nat(m, x, out):
+                if self.mode not in ("main", "first"):
+                    return
+                z = extract(out)
+                a = z.reshape(z.shape[0], z.shape[1], -1).float()
+                a = torch.nn.functional.pad(a, (0, pad)) if pad else a
+                self.neuron(l, a)
+            return mod.register_forward_hook(run_nat)
         b = kq_neurons.basis(MODEL, l, self.dev)[self.site]
         nh, hd = b["W"].shape[:2]
         live_m = b["live"].view(nh, hd).to(self.dev, torch.float32)
         W_live = b["W"] * live_m[:, :, None]
         Wt = W_live.mT.contiguous()  # [H, hd, hd]
         bias = (-torch.einsum("hcd,hd->hc", W_live, b["mu"])).reshape(1, 1, -1)  # [1, 1, H*hd]
-        pad = self.f - kq_neurons.width(MODEL, self.site, l)
         mod, extract = kq_neurons.side_hook_target(at, self.site, hd)
 
         def run(m, x, out):
@@ -765,6 +792,20 @@ class Collector:
             g = self.geo[l]
             hs.append(ov_neurons.gate_module(layer, g).register_forward_hook(
                 lambda m, x, out, l=l, g=g: self.out_gate(l, ov_neurons.gate_of(out, g))))
+        if self.geo[l].qk_silu:
+            g = self.geo[l]
+            nq, nk = g.q_heads * g.head_dim, g.kv_heads * g.head_dim
+
+            def _qk_sig_q(m, x, out, l=l, nq=nq):
+                if self.mode == "main":
+                    self.seg["sig"][l, :nq] += (torch.sigmoid(out.float()) * self.ctx["qv"][..., None]).sum((0, 1))
+
+            def _qk_sig_k(m, x, out, l=l, nq=nq, nk=nk):
+                if self.mode == "main":
+                    self.seg["sig"][l, nq:nq + nk] += (torch.sigmoid(out.float()) * self.ctx["kv"][..., None]).sum((0, 1))
+
+            hs.append(at.q_proj.register_forward_hook(_qk_sig_q))
+            hs.append(at.k_proj.register_forward_hook(_qk_sig_k))
         if hasattr(at, "query_key_value"):  # no q/k norms (fused QKV: GPT-NeoX)
             hs.append(at.query_key_value.register_forward_hook(lambda m, x, out, l=l: self.query(l, out, fused=True)))
         elif getattr(at, "q_norm", None) is None:  # no q/k norms (separate q_proj: Daughter)
@@ -1022,6 +1063,9 @@ def collect(args, docs: list) -> dict[str, dict]:
             for s in active:
                 cols[s].mode = "skip"
             rs_mid, rs_in, rs_ms, rs_as = ([[] for _ in range(L)] for _ in range(4))
+            is_bar = hasattr(model, "readout_router")
+            bar_rwa = [[] for _ in range(L)] if is_bar else None
+            bar_rwm = [[] for _ in range(L)] if is_bar else None
             rs_val = [None]
             rs_hooks = []
             for i_l, lay in enumerate(model.layers):
@@ -1046,6 +1090,13 @@ def collect(args, docs: list) -> dict[str, dict]:
                     rs_hooks.append(anatomy.module(lay, p_l.mixer).register_forward_hook(
                         lambda mod, a, o, i_l=i_l: (lambda sc: rs_as[i_l].append(sc[:, 1:][rs_val[0]].cpu()) if sc is not None else None)(
                             arch.attn_scale(model.layers[i_l], o[0] if isinstance(o, tuple) else o))))
+                if is_bar:
+                    if getattr(lay, "attn_router", None) is not None:
+                        rs_hooks.append(lay.attn_router.register_forward_hook(
+                            lambda mod, a, o, i_l=i_l: bar_rwa[i_l].append(o[1].permute(1, 2, 0)[:, 1:][rs_val[0]].float().cpu())))
+                    if getattr(lay, "mlp_router", None) is not None:
+                        rs_hooks.append(lay.mlp_router.register_forward_hook(
+                            lambda mod, a, o, i_l=i_l: bar_rwm[i_l].append(o[1].permute(1, 2, 0)[:, 1:][rs_val[0]].float().cpu())))
             picked_rs = rows[::max(1, len(rows) // 64)][:64]
             for s0 in range(0, len(picked_rs), 16):
                 ids_r, mask_r = corpus.batch([torch.tensor(r, dtype=torch.long) for r in picked_rs[s0:s0 + 16]])
@@ -1061,9 +1112,20 @@ def collect(args, docs: list) -> dict[str, dict]:
                 torch.tensor([arch.layer_scale(lay) for lay in model.layers]),
                 torch.stack([torch.cat(x).median() if x else torch.tensor(1.0) for x in rs_as]),
             )
+            bar_stats = None
+            if is_bar:
+                bar_stats = {
+                    "rbs": int(model.config.routing_block_size),
+                    "attn_gains": [float(lay.attn_gain()) for lay in model.layers],
+                    "mlp_gains": [float(lay.mlp_gain()) for lay in model.layers],
+                    "rw_a": [None if not bar_rwa[i_l] else torch.cat(bar_rwa[i_l]).mean(0).tolist() for i_l in range(L)],
+                    "rw_m": [None if not bar_rwm[i_l] else torch.cat(bar_rwm[i_l]).mean(0).tolist() for i_l in range(L)],
+                }
             for s in active:
                 if specs[s][2]:
                     cols[s].extra["residual_stats"] = res_stats
+                    if bar_stats is not None:
+                        cols[s].extra["bar_stats"] = bar_stats
     inv_freq = arch.inv_freq(model, MODEL)  # RoPE's angle per position (per layer type), for 08_reads
     for h in hooks + stop:
         h.remove()
@@ -1195,8 +1257,9 @@ def _neuron_layer(li: int) -> None:
     std = (st["sumsq"][:, li][..., own].sum(0) / n - mean.pow(2)).clamp_min(0).sqrt()
     cols = neuron_keys(layer, f, site=site) if site != "qk" else {}
     # where a gate's pre-activation below zero turns the activation's sign: SiLU's negative lobe (an MLP's, a DeltaNet's
-    # silu(z)); gated attention's σ has none
-    lobed = site == "mlp" or (site == "ov" and arch.layout(MODEL)[layer].deltanet)
+    # silu(z)); gated attention's σ and Sprout DeltaNet's sigmoid have none
+    g_lay = arch.layout(MODEL)[layer]
+    lobed = site == "mlp" or (site == "ov" and g_lay.deltanet and g_lay.gate_act != "sigmoid")
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in SLICES],
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts",
                            "cur_mode", "next_mode")

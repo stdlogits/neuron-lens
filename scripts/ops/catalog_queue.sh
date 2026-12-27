@@ -128,7 +128,7 @@ inputs() {  # inputs <model>: its chat slice (act_corpus.py; a provenance record
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <layers> <hidden> <family>"
+props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <family>"
     python - "$1" <<'EOF'
 import sys
 from neuron_lens.models import anatomy, arch
@@ -139,8 +139,17 @@ n = len(geo)
 d = arch.text_config(m).hidden_size
 ungated_attn = int(any(not g.gated and not g.deltanet for g in geo))
 print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(ov_neurons.layers(m))),
-      ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))), n, d, arch.family(m))
+      ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))),
+      int(bool(kq_neurons.fitted_layers(m))), n, d, arch.family(m))
 EOF
+}
+dl_model() {  # dl_model <model>: download weights (native .pt snapshot for Sprout 1.1, HF repo otherwise)
+    local m="$1"
+    if [[ "$m" == stdlogits/sprout-1.1-* ]]; then
+        python -c "import sys; from neuron_lens.models.sprout import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$m"
+    else
+        hf download "$m" "${SKIP[@]}" > /dev/null
+    fi
 }
 groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b each
     local n="$1" q="$2" a out=()
@@ -149,7 +158,7 @@ groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b e
 }
 prefetch() {  # prefetch <spec>: weights and (when not FRESH) released tables, in the background
     local m="${1%%:*}"
-    { hf download "$m" "${SKIP[@]}" > /dev/null 2>&1; [ "$FRESH" = 1 ] || fetch "$m" > /dev/null 2>&1; inputs "$m"; } &
+    { dl_model "$m" > /dev/null 2>&1; [ "$FRESH" = 1 ] || fetch "$m" > /dev/null 2>&1; inputs "$m"; } &
 }
 gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn't ours to share
     [ -n "${GPU_FREE-}" ] || [ "${SKIP_GPU_FREE:-0}" = 1 ] && return 0
@@ -187,7 +196,7 @@ drop_model_artifacts() {  # drop_model_artifacts <model> <stem> <had_fit> <had_b
     if [ "$had_basis" = 1 ] && { [ "$UPLOAD" != 1 ] || [ -e "logs/upload_kq_basis_$s.done" ]; }; then
         rm -f "data/fits/kq_basis_$s.pt" "data/fits/ov_basis_$s.pt"
     fi
-    if hf cache rm -y "model/$m" > /dev/null 2>&1; then
+    if [[ "$m" != stdlogits/sprout-1.1-* ]] && hf cache rm -y "model/$m" > /dev/null 2>&1; then
         echo "$(date '+%F %T') dropped $m from the cache"
     fi
 }
@@ -206,7 +215,7 @@ for i in "${!specs[@]}"; do
         echo "$(date '+%F %T') skipping $m (already uploaded)"
         continue
     fi
-    hf download "$m" "${SKIP[@]}" > /dev/null || { echo "$(date '+%F %T') FAILED download $m"; failed=1; continue; }
+    dl_model "$m" || { echo "$(date '+%F %T') FAILED download $m"; failed=1; continue; }
     if [ "$FRESH" = 1 ]; then
         released=""
     else
@@ -214,7 +223,7 @@ for i in "${!specs[@]}"; do
     fi
     inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; failed=1; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
-    read -r sparse gated ungated_attn qk kq n d fam <<< "$(props "$m")"
+    read -r sparse gated ungated_attn qk kq kq_fit n d fam <<< "$(props "$m")"
     CUR_FAM="$fam"
     gpu_free
     had_fit=0
@@ -312,12 +321,14 @@ for i in "${!specs[@]}"; do
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=kq takes a released catalog with softmax attention"; continue; }
         basis_sides=()
         basis_lenses=()
-        [ "$kq" = 1 ] && { basis_sides+=(k q); basis_lenses+=(kq); }
+        [ "$kq_fit" = 1 ] && { basis_sides+=(k q); basis_lenses+=(kq); }
         [ "$ungated_attn" = 1 ] && { basis_sides+=(ov); basis_lenses+=(ov); }
-        sides_csv="$(IFS=,; echo "${basis_sides[*]}")"
-        lenses_csv="$(IFS=,; echo "${basis_lenses[*]}")"
-        run "kq_basis_$s" "$m" python scripts/pipeline/fit_bases.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || { failed=1; continue; }
-        up "kq_basis_$s" "$m" --lenses "$lenses_csv"
+        if [ "${#basis_sides[@]}" -gt 0 ]; then
+            sides_csv="$(IFS=,; echo "${basis_sides[*]}")"
+            lenses_csv="$(IFS=,; echo "${basis_lenses[*]}")"
+            run "kq_basis_$s" "$m" python scripts/pipeline/fit_bases.py --sides "$sides_csv" --batch-docs "$ACTS_BATCH" || { failed=1; continue; }
+            up "kq_basis_$s" "$m" --lenses "$lenses_csv"
+        fi
         sites_list=()
         [ "$kq" = 1 ] && sites_list+=(k q)
         [ "$ungated_attn" = 1 ] && sites_list+=(ov)
@@ -359,7 +370,7 @@ for i in "${!specs[@]}"; do
     had_basis=0
     basis_sides=()
     basis_lenses=()
-    [ "$kq" = 1 ] && { basis_sides+=(k q); basis_lenses+=(kq); }
+    [ "$kq_fit" = 1 ] && { basis_sides+=(k q); basis_lenses+=(kq); }
     [ "$ungated_attn" = 1 ] && { basis_sides+=(ov); basis_lenses+=(ov); }
     if [ "${#basis_sides[@]}" -gt 0 ]; then
         had_basis=1

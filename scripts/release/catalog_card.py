@@ -71,7 +71,11 @@ def tables_table(fam: str, f: dict) -> str:
     elif any(config_rows(x, "ov-neurons-acts") for x in f.values()):
         extra.append("`ov-neurons-<table>`: synthetic OV neurons in ICA bases fitted on each head's outputs (`ov-basis.pt`)")
     if any(config_rows(x, "k-neurons-acts") for x in f.values()):
-        extra.append("`k-neurons-<table>`, `q-neurons-<table>`: synthetic K and Q neurons in ICA bases fitted per side (`kq-basis.pt`)")
+        from neuron_lens.units import kq as kq_neurons
+        if any(kq_neurons.fitted_layers(m) for m in f):
+            extra.append("`k-neurons-<table>`, `q-neurons-<table>`: synthetic K and Q neurons in ICA bases fitted per side (`kq-basis.pt`)")
+        else:
+            extra.append("`k-neurons-<table>`, `q-neurons-<table>`: natural per-channel K and Q neurons (no ICA basis needed)")
     if sparse(f):
         extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
                      "head's own, and `experts-shared` (below)")
@@ -154,7 +158,12 @@ def conventions_text(fam: str, f: dict) -> str:
                                   "width `W`, pole `n` of layer `L` as `L · 2W + n` (`+ W` for its `−` pole), while each "
                                   "layer's tables list the units it has. Its residual starts at the embedding norm's output, "
                                   "and each sublayer is normed on its input and its output. With no chat template, its chat "
-                                  "slice is plain `User:` / `Assistant:` turns."}.get(fam, ""))
+                                  "slice is plain `User:` / `Assistant:` turns.",
+                       "sprout-1.1": " Both variants use Block Attention Residuals (BAR, cell size 4) with learned per-layer "
+                                     "branch gains and a final readout router; `sprout-1.1-btga-bgdn` adds per-head bilinear "
+                                     "QK matrices `B_h` on every layer, giving natural `k_neurons` and `q_neurons` on all 16 "
+                                     "layers, while `sprout-1.1-tga` has natural `k_neurons`/`q_neurons` on its 4 TGA layers "
+                                     "and `qk_neurons` on its 12 DeltaNet layers. Neither variant needs ICA bases."}.get(fam, ""))
     if fam == "gemma-4":
         out.append("- **Gemma 4.** An MLP neuron's write is what reaches the residual, `s · γ_post ⊙ W_down[:, n]` (its MLP output "
                    "passes a post-feedforward RMSNorm, whose scale the lenses hold constant, and the layer's output is scaled "
@@ -808,19 +817,18 @@ The lenses are {repo_link(lrepo)} at revision `{lens_rev}`. Code, methods and fi
 ## The lenses
 
 - The **R-lens** reads what a vector makes the model say: `softmax(W_U · norm(J_L x))`, with `J_L` the averaged
-  Jacobian from layer `L` to the penultimate layer's output, read with the model's final norm and unembedding (§30){' and its softcap, `30 · tanh(x / 30)`' if gemma else ''}.
+  Jacobian from layer `L` to {"the readout router's output" if fam == 'sprout-1.1' else "the final layer's output" if fam == 'daughter' else "the penultimate layer's output"}, read with the model's final norm and unembedding{' (§30)' if fam not in ('sprout-1.1', 'daughter') else ''}{' and its softcap, `30 · tanh(x / 30)`' if gemma else ''}.
 - The **S-lens** reads which input tokens put a vector there: token `v` scores `c · K_L (W_E[v] − mean(W_E))`, with
   `K_L` the averaged Jacobian from the embeddings to layer `L`.
 
-Each is fitted at two points of every layer: `out`, the layer's output, and `mid`, its MLP input (after attention).
-`out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs.{' Gemma 4\'s image and audio lenses are fitted the same way on images and sounds.' if media else ''}
+{"Because Sprout 1.1 uses Block Attention Residuals (BAR), the R-lens records four sites per layer (`out`, `mid`, `in`, `attn`) and the S-lens two (`mid`, `out`)." if fam == 'sprout-1.1' else "Each is fitted at two points of every layer: `out`, the layer's output, and `mid`, its MLP input (after attention). `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs."}{" Gemma 4's image and audio lenses are fitted the same way on images and sounds." if media else ""}
 
 | what | where it is | R-lens read | S-lens read |
 |---|---|---|---|
-| an MLP neuron's write | layer `L`'s output | `write_R` | `write_S` |
-| an MLP neuron's read direction `â ± b̂` | layer `L`'s MLP input | `read_R` | `read_S` |
-| what a head reads | layer `L − 1`'s output | a late query (`qk_self_R`) | the token's footprint (keys and values of `ov_*`, `qk_*`) |
-| what a head writes | layer `L`'s MLP input | `ov_R` | `ov_S` |{chr(10) + '| an OV neuron\'s value and gate rows | layer `L − 1`\'s output | `value_R`, `gate_R` | `value_S`, `gate_S` |' + chr(10) + '| an OV neuron\'s write | layer `L`\'s MLP input | `write_R` | `write_S` |' if fam in DELTANET else ''}
+| an MLP neuron's write | {"layer `L`'s cell accumulator after the MLP" if fam == 'sprout-1.1' else "layer `L`'s output"} | `write_R` | `write_S` |
+| an MLP neuron's read direction `â ± b̂` | {"layer `L`'s `mlp_router` output" if fam == 'sprout-1.1' else "layer `L`'s MLP input"} | `read_R` | `read_S` |
+| what a head reads | {"layer `L`'s `attn_router` output" if fam == 'sprout-1.1' else "layer `L − 1`'s output"} | a late query (`qk_self_R`) | the token's footprint (keys and values of `ov_*`, `qk_*`) |
+| what a head writes | {"layer `L`'s cell accumulator after the mixer" if fam == 'sprout-1.1' else "layer `L`'s MLP input"} | `ov_R` | `ov_S` |{chr(10) + f"| an OV neuron's value and gate rows | {'layer `L`' + chr(39) + 's `attn_router` output' if fam == 'sprout-1.1' else 'layer `L − 1`' + chr(39) + 's output'} | `value_R`, `gate_R` | `value_S`, `gate_S` |" + chr(10) + f"| an OV neuron's write | {'layer `L`' + chr(39) + 's cell accumulator after the mixer' if fam == 'sprout-1.1' else 'layer `L`' + chr(39) + 's MLP input'} | `write_R` | `write_S` |" if fam in DELTANET else ''}
 
 ## Which read to use where
 

@@ -11,3 +11,4 @@ _hub.HF_HUB_DISABLE_XET = os.environ["HF_HUB_DISABLE_XET"].upper() in _hub.ENV_V
 
 from neuron_lens.models import daughter as _daughter  # noqa: E402,F401  (registers Daughter with transformers' Auto classes)
 from neuron_lens.models import olmicro as _olmicro  # noqa: E402,F401  (registers Olmicro with transformers' Auto classes)
+from neuron_lens.models import sprout as _sprout  # noqa: E402,F401  (registers Sprout 1.1 with transformers' Auto classes)

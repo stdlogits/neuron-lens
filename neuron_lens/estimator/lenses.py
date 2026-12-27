@@ -85,7 +85,9 @@ def load_lens(spec: str, model_id: str) -> dict | None:
         if "#" in spec:
             raise ValueError("a released R-lens holds no halves: fit it (02_fit.py) for a split-half comparison")
         from neuron_lens.models.arch import homes, stem
-        f = "r-lens/mid.pt" if spec.endswith("@mid") else "r-lens/lens.pt"
+        _, _, suf = spec.partition("@")
+        f = {"": "r-lens/lens.pt", "out": "r-lens/lens.pt", "mid": "r-lens/mid.pt",
+             "in": "r-lens/in.pt", "attn": "r-lens/attn.pt"}[suf]
         return torch.load(hf_hub_download(homes(model_id)[0], f"{stem(model_id)}/{f}"), map_location="cpu",
                           weights_only=True, mmap=True)["J"]
     if spec == "J":
@@ -138,7 +140,7 @@ def means(acc: Accumulator, meta: dict, target: str, half: int | None = None) ->
     below an S-lens's later source (``--source``) the embeddings. A whole fit is its mean."""
     J = acc.mean(target, half)
     eye = torch.eye(J.shape[1], J.shape[2])
-    want = meta["model_layers"] - (target == "out") if meta["lens"] == "R" else len(J)
+    want = meta["model_layers"] - (target == "out" and not meta.get("bar", False)) if meta["lens"] == "R" else len(J)
     if len(J) < want:
         J = torch.cat([J, eye.expand(want - len(J), -1, -1)])
     J[:meta.get("source", 0)] = eye

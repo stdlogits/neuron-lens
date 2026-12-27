@@ -42,8 +42,9 @@ for p in sorted(glob.glob("data/summary/release_*.json")):
     dm = int(d.get("d_model") or 2048)
     mlp = int(d.get("mlp_neurons") or 0)
     is_moe = "a3b" in m.lower() or "experts" in d
+    is_sprout = "sprout" in m.lower()
     is_hybrid = any(x in m.lower() for x in ("qwen3.5", "hybrid", "olmicro"))
-    cost = L * (dm * dm + (3 * dm * mlp) // 4) * (1.8 if is_hybrid else 1.0)
+    cost = L * (dm * dm + (3 * dm * mlp) // 4) * (2.6 if is_sprout else 1.8 if is_hybrid else 1.0)
     score = (1 if is_moe else 0, cost)
     ml = m.lower()
     if "35b-a3b" in ml or "30b-a3b" in ml:
@@ -154,7 +155,11 @@ prefetch_loop() {
         local m="${nxt%%:*}"
         if [ "$m" != "$last" ]; then
             last="$m"
-            hf download "$m" "${SKIP[@]}" > /dev/null 2>&1 || true
+            if [[ "$m" == stdlogits/sprout-1.1-* ]]; then
+                python -c "import sys; from neuron_lens.models.sprout import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$m" > /dev/null 2>&1 || true
+            else
+                hf download "$m" "${SKIP[@]}" > /dev/null 2>&1 || true
+            fi
         else
             sleep 5
         fi

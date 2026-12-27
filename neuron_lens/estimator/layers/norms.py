@@ -29,6 +29,15 @@ class Norm(NamedTuple):
     c: bool
 
 
+class RouterMap(NamedTuple):
+    """A Block Attention Residual (BAR) router's exact linearization map at valid positions:
+    softmax weights ``w`` ``[N, S_n]``, stacked source values ``vals`` ``[N, S_n, d]``, and key-norm
+    logit derivatives ``u`` ``[N, S_n, d]`` = ``ρ q − (ρ³ (q·v)/d) v`` (all fp32)."""
+    w: torch.Tensor
+    vals: torch.Tensor
+    u: torch.Tensor
+
+
 class Attention(NamedTuple):
     """A softmax-attention mixer's map. Optional parts are ``None`` where the layer lacks them."""
     wq: torch.Tensor | None  # [Hq·hd, d]; [Hq·2hd, d] with an output gate (per head the query rows, then the gate's,
@@ -65,6 +74,9 @@ class Attention(NamedTuple):
     gu: torch.Tensor | None = None  # [N, Hq·hd]: the output gate's radial direction (gated attention)
     key_shift: int = 0  # first key_shift dims of each key come from position t − 1 (Daughter)
     p_valid: torch.Tensor | None = None  # [Hk, g·N, N] contiguous slice p[..., s0:s0+N]
+    q_silu_d: torch.Tensor | None = None  # [N, Hq, hd] fp32: σ(q_pre) for TGA/bTGA Q SiLU identity rule
+    k_silu_d: torch.Tensor | None = None  # [N, Hk, hd] fp32: σ(k_pre) for TGA/bTGA K SiLU identity rule
+    B: torch.Tensor | None = None  # [Hq, hd, hd] fp32: per-head bilinear routing matrix B_h (bTGA)
 
 
 class DeltaNet(NamedTuple):
@@ -103,6 +115,9 @@ class DeltaNet(NamedTuple):
     rx: torch.Tensor | None = None  # [N, d]: the input norm's (centred) input (the scores' norm for a and b)
     bu: torch.Tensor | None = None  # [N, Hv]: w_b (a x̂ r), the radial part subtracted from w_b x_n
     au: torch.Tensor | None = None  # [N, Hv]: w_a (a x̂ r), the radial part subtracted from w_a x_n
+    B: torch.Tensor | None = None  # [Hk, dk, dk] fp32: per-head bilinear routing matrix B_h (bGDN)
+    zu: torch.Tensor | None = None  # [N, Hv, dv] fp32: w_z (a x̂ r), radial part for sigmoid output gate
+    gate_sigmoid: bool = False  # True for Sprout's sigmoid output gate (true product rule + _scores_norm)
 
 
 class MoE(NamedTuple):
@@ -160,9 +175,75 @@ class Layer(NamedTuple):
     s: torch.Tensor | None  # []: the layer scalar
     parallel: bool  # both sublayers read the layer's input (GPT-NeoX)
     fp8: bool = False  # unbiased stochastic-rounded FP8 on Hopper+ GPUs (use_fast_accum=False)
+    r_attn: RouterMap | None = None  # BAR router feeding mixer input (None at L0 or non-BAR)
+    r_mlp: RouterMap | None = None  # BAR router feeding MLP input (None for non-BAR)
+    opens: bool = False  # BAR: layer opens a new cell partial
+    closes: bool = False  # BAR: layer closes its cell partial into the bank
+    attn_gain: float = 1.0  # BAR: branch_scale * attn_scale
+    mlp_gain: float = 1.0  # BAR: branch_scale * mlp_scale
+    r_readout: RouterMap | None = None  # BAR: final readout_router map (attached to maps[-1])
 
 
 # ------------------------------------------------------------------------------------ primal
+
+
+def _route_primal(router, srcs: list[torch.Tensor], S: int) -> tuple[torch.Tensor, RouterMap | None]:
+    """Primal Block Attention Residual (BAR) router + exact linearization map at valid positions ``S:``."""
+    if router is None:
+        return srcs[0], None
+    vals = torch.stack(srcs, dim=0).float()  # [S_n, T, d]
+    q = router.query.float()
+    b = router.bias.float()
+    dots = (vals * q).sum(dim=-1)  # [S_n, T]
+    inv_r = torch.rsqrt(vals.square().mean(dim=-1) + router.eps)
+    w = (dots * inv_r + b[:, None]).softmax(dim=0)  # [S_n, T]
+    out = (w.unsqueeze(-1) * vals).sum(dim=0)  # [T, d]
+    vs, ds, ir, ws = vals[:, S:], dots[:, S:], inv_r[:, S:], w[:, S:]
+    u = ir.unsqueeze(-1) * q - ((ir.pow(3) * ds) / vs.shape[-1]).unsqueeze(-1) * vs
+    return out, RouterMap(w=ws.T.contiguous(), vals=vs.transpose(0, 1).contiguous(), u=u.transpose(0, 1).contiguous())
+
+
+def _router_jvp(rmap: RouterMap | None, dv_list: list[torch.Tensor]) -> torch.Tensor:
+    """Exact forward derivative through a BAR router over ``dv_list`` (each ``[b, N, d]``), without stacking a 4D copy."""
+    if rmap is None or len(dv_list) == 1:
+        return dv_list[0].float()
+    w, vals, u = rmap.w, rmap.vals, rmap.u
+    out = w[:, 0][None, :, None] * dv_list[0].float()
+    dls = [(dv_list[0].float() * u[:, 0][None]).sum(dim=-1)]
+    for s in range(1, len(dv_list)):
+        t = dv_list[s].float()
+        out = out + w[:, s][None, :, None] * t
+        dls.append((t * u[:, s][None]).sum(dim=-1))
+    wdl = w[:, 0][None] * dls[0]
+    for s in range(1, len(dv_list)):
+        wdl = wdl + w[:, s][None] * dls[s]
+    for s in range(len(dv_list)):
+        out = out + (w[:, s][None] * (dls[s] - wdl)).unsqueeze(-1) * vals[:, s][None]
+    return out
+
+
+def _router_vjp(rmap: RouterMap | None, g: torch.Tensor, dst_list: list[torch.Tensor],
+                sl: slice | None = None) -> None:
+    """Exact reverse derivative through a BAR router, accumulating into ``dst_list[s][sl]`` (each ``[B_all, N, d]``)."""
+    gf = g.float()
+    if rmap is None:
+        if sl is None:
+            dst_list[0] = (dst_list[0].float() + gf).to(dst_list[0].dtype)
+        else:
+            dst_list[0][sl] = (dst_list[0][sl].float() + gf).to(dst_list[0].dtype)
+        return
+    w, vals, u = rmap.w, rmap.vals, rmap.u
+    gws = [(gf * vals[:, s][None]).sum(dim=-1) for s in range(w.shape[1])]
+    wgw = w[:, 0][None] * gws[0]
+    for s in range(1, w.shape[1]):
+        wgw = wgw + w[:, s][None] * gws[s]
+    for s in range(w.shape[1]):
+        coeff = w[:, s][None] * (gws[s] - wgw)
+        delta = w[:, s][None, :, None] * gf + coeff.unsqueeze(-1) * u[:, s][None]
+        if sl is None:
+            dst_list[s] = (dst_list[s].float() + delta).to(dst_list[s].dtype)
+        else:
+            dst_list[s][sl] = (dst_list[s][sl].float() + delta).to(dst_list[s].dtype)
 
 def _normed(norm, x: torch.Tensor):
     """A norm as HF runs it (fp32, centred for a LayerNorm, scaled by ``norm_weight``, shifted by a
@@ -227,11 +308,13 @@ def _f32(x: torch.Tensor, lin) -> torch.Tensor:
 
 
 def _qk_normed(norm, t: torch.Tensor):
-    """A query or key norm over ``t`` (``[T, H, hd]``): per head (Qwen3, Gemma 4) or over the whole projection (OLMo:
-    one rsqrt a position across its heads); ``(normed t, rsqrt, t as the map keeps it)``, ``t`` flat for the latter."""
+    """A query or key norm over ``t`` (``[T, H, hd]``): per head (Qwen3, Gemma 4, Sprout 2D/weightless) or over the
+    whole projection (OLMo: 1D weight of size ``H·hd``, one rsqrt a position across its heads); ``(normed t, rsqrt, t
+    as the map keeps it)``, ``t`` flat for the latter."""
     if norm is None:
         return t, None, t
-    if t.shape[-2] > 1 and norm_weight(norm).numel() == t.shape[-2] * t.shape[-1]:
+    w = norm_weight(norm)
+    if w is not None and w.ndim == 1 and t.shape[-2] > 1 and w.numel() == t.shape[-2] * t.shape[-1]:
         y, r = _normed(norm, t.flatten(-2))
         return y.view_as(t), r, t.flatten(-2)
     y, r = _normed(norm, t)

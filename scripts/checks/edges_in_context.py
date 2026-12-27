@@ -196,8 +196,15 @@ class Model:
                 coss = [c_b @ (self.flow.layer_write(l, dev) / norms[l]) for l in range(M)]
             cos = torch.cat(coss, 1) * sign
         size = self.act_top[:M] * torch.stack(norms).repeat(1, P)  # [M, P·f]
-        gain = torch.stack([self.mlp_scale[l] * self.flow.scalars[l:M].prod() for l in range(M)])  # [M], as 16_edges.py
-        push = cos * size.flatten()[pid] * gain[pid.div(P * f, rounding_mode="floor")]
+        if self.flow.bar:
+            w_m = cap["rw_m", M]  # [B, n_src]
+            slots = torch.tensor([self.flow.bar_slot(l) for l in range(M)], device=dev)
+            gain = w_m[:, slots] * (self.mlp_scale[:M] * self.flow.mlp_gains[:M])[None, :]  # [B, M]
+            l_of = pid.div(P * f, rounding_mode="floor")  # [B, M·f]
+            push = cos * size.flatten()[pid] * gain.gather(1, l_of)
+        else:
+            gain = torch.stack([self.mlp_scale[l] * self.flow.scalars[l:M].prod() for l in range(M)])  # [M], as 16_edges.py
+            push = cos * size.flatten()[pid] * gain[pid.div(P * f, rounding_mode="floor")]
         return {"emb": emb, "heads": heads, "mlp": mlp, "const": got["const"], "acts": acts, "pid": pid, "cos": cos,
                 "push": push, "g": g, "a": a}
 

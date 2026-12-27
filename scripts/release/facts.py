@@ -13,13 +13,14 @@ from neuron_lens.estimator.rules import HALF_RULE_BETA
 from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator
 
 REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x release's names (stubs); each model's home
-FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter")  # arch.FAMILIES in the stub cards' order
+FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter", "sprout-1.1")  # arch.FAMILIES in the stub cards' order
 QWEN3 = ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B-Base", "Qwen/Qwen3-4B",
          "Qwen/Qwen3-4B-Base", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B-Base", "Qwen/Qwen3-14B", "Qwen/Qwen3-14B-Base", "Qwen/Qwen3-32B",
          "Qwen/Qwen3-30B-A3B")
 PYTHIA = tuple(f"EleutherAI/pythia-{s}" for s in ("14m", "70m", "160m", "410m", "1b", "1.4b", "2.8b", "6.9b", "12b"))
 OLMICRO = tuple(f"allenai/olmicro-{s}-base" for s in ("275m", "450m", "810m", "1.4b", "2.7b"))
 DAUGHTER = ("Sauers/daughter-eim1",)
+SPROUT = ("stdlogits/sprout-1.1-btga-bgdn", "stdlogits/sprout-1.1-tga")
 # Each family's models in its cards' order; a card covers those with a release record.
 FAMILY_MODELS = {
     "qwen3": QWEN3,
@@ -33,6 +34,7 @@ FAMILY_MODELS = {
     "olmicro": OLMICRO,
     "pythia": PYTHIA,
     "daughter": DAUGHTER,
+    "sprout-1.1": SPROUT,
 }
 # Models still being run whose family is already public: its cards name them as landing until they have a record.
 COMING: dict[str, tuple[str, ...]] = {}
@@ -41,9 +43,10 @@ LEAD = {"qwen3": ("Qwen/Qwen3-8B",), "qwen3.5": ("Qwen/Qwen3.5-2B",), "gemma-4":
         "olmo-3": ("allenai/Olmo-3-1025-7B",), "olmo-hybrid": ("allenai/Olmo-Hybrid-7B",),
         "olmicro": ("allenai/olmicro-2.7b-base", "allenai/olmicro-1.4b-base"),
         "pythia": ("EleutherAI/pythia-6.9b", "EleutherAI/pythia-2.8b"),
-        "daughter": DAUGHTER}
+        "daughter": DAUGHTER,
+        "sprout-1.1": SPROUT}
 TITLE = {"qwen3": "Qwen3", "qwen3.5": "Qwen3.5", "gemma-4": "Gemma 4 12B", "olmo-3": "OLMo 3 7B", "olmo-hybrid": "Olmo Hybrid 7B",
-         "olmicro": "Olmicro", "pythia": "Pythia", "daughter": "Daughter (EIM1)"}
+         "olmicro": "Olmicro", "pythia": "Pythia", "daughter": "Daughter (EIM1)", "sprout-1.1": "Sprout 1.1"}
 ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released dense bases up to 14B), and its mixture of experts",
          "qwen3.5": "Qwen's Qwen3.5 family, hybrids of Gated DeltaNet and gated softmax attention, post-trained and base",
          "gemma-4": "Google's Gemma 4 12B, instruction-tuned and base, which also takes images and sound",
@@ -54,15 +57,17 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
                     "parameters, base models",
          "pythia": "EleutherAI's Pythia suite (GPT-NeoX models, every size trained on one data order)",
          "daughter": "Daughter (EIM1), the 639K-parameter character-level Chinese poetry transformer trained by the EIM1 agents "
-                     "(2 layers, 2 shifted-key attention heads and 128 ReLU neurons a layer, frozen 128-feature descriptors, and an output copy head)"}
+                     "(2 layers, 2 shifted-key attention heads and 128 ReLU neurons a layer, frozen 128-feature descriptors, and an output copy head)",
+         "sprout-1.1": "Standard Logits' Sprout 1.1 pair (bTGA+bGDN and TGA+GDN), 16-layer Block Attention Residual (BAR) "
+                       "hybrids interleaving 3 Gated DeltaNet layers with 1 Token-Gated Attention layer"}
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
-              "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU"}
+              "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU", "sprout-1.1": "SiLU"}
 LABELLER = {"daughter": "Gemini 4 Neon"}
 
 
 def labeller(fam: str) -> str:
     return LABELLER.get(fam, "Claude Haiku 5.5")
-DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
+DELTANET = ("qwen3.5", "olmo-hybrid", "olmicro", "sprout-1.1")  # Gated DeltaNet hybrids: their gated mixers' channels are OV neurons
 PARTS = ("lenses", "r", "s", "cov", "kq", "ov", "catalog")
 MEDIA = {"image": "coco", "audio": "esc50"}  # Gemma 4's media lenses and the corpus each is fitted on
 MEDIA_WHAT = {"image": ("COCO 2014 validation images", "image"), "audio": ("ESC-50 clips", "sound")}
@@ -199,6 +204,8 @@ def name(m: str) -> str:
 
 
 def model_link(m: str) -> str:
+    if arch.is_sprout(m):
+        return f"[`{name(m)}`](https://huggingface.co/stdlogits/sprout-1.1/tree/main/{arch.stem(m)})"
     return f"[`{name(m)}`](https://huggingface.co/{m})"
 
 
@@ -298,9 +305,12 @@ def config_rows(x: dict, config: str) -> int | None:
     return next((rows for c, _, _, rows in x.get("configs", []) if c == f"{x['dir']}-{config}"), None)
 
 
-def whole_r(t: dict, layers: int) -> bool:
+def whole_r(t: dict, layers: int, model: str | None = None) -> bool:
     """A record of the R-lens through the whole model (fitted before the penultimate R-lens, §30): its target the last
-    layer's output, or not recorded."""
+    layer's output, or not recorded. Returns False for BAR and Daughter models, whose R-lens of record ends at the
+    final readout by design."""
+    if model is not None and (arch.is_bar(model) or arch.is_daughter(model)):
+        return False
     return "R" in t and t.get("R_target") != layers - 2 and not t.get("R_carried")
 
 
@@ -330,13 +340,15 @@ def steer_whole(model: str, j: dict) -> bool:
     """Whether the steering check measured an R-lens through the whole model rather than the penultimate one (§30): by
     where its lens ends (``ends``, which ``checks/causal_lens.py`` records), else by its key (2.x's ``hub``) and the
     model's lens record."""
+    if arch.is_bar(model) or arch.is_daughter(model):
+        return False
     steer, layers = j["targets"]["steer 1x"], arch.text_config(model).num_hidden_layers
     key = "record" if "record" in steer else next(k for k in steer if k not in ("logit", "J"))
     if key in j.get("ends", {}):
         return j["ends"][key] != layers - 2
     path = SUMMARY / f"release_{arch.stem(model)}.json"
     lens = json.loads(path.read_text()).get("lenses", {}).get("text", {}) if path.exists() else {}
-    return key != "record" or whole_r(lens, layers)
+    return key != "record" or whole_r(lens, layers, model)
 
 
 def steer_edge(model: str) -> str:

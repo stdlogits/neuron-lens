@@ -159,9 +159,19 @@ class Sources:
             slices_M.append((M, pos0, pos0 + len(r_gpu), r_gpu, non_n))
             pos0 += len(r_gpu)
         has_scalars = bool((self.flow.scalars[:max_M] != 1.0).any())
-        if has_scalars:
+        is_bar = self.flow.bar
+        if has_scalars or is_bar:
             all_M = torch.cat([torch.full((b - a,), M, dtype=torch.long, device=dev) for M, a, b, _, _ in slices_M])
-            sc_cum = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
+            sc_cum = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)]) if has_scalars else None
+        rw_m_all = None
+        if is_bar:
+            U_rw = cap["emb"].shape[0]
+            max_src = max((cap["rw_m", mv].shape[-1] for mv in range(self.L) if ("rw_m", mv) in cap), default=1)
+            rw_m_all = torch.ones(self.L, U_rw, max_src, device=dev)
+            for mv in range(self.L):
+                if ("rw_m", mv) in cap:
+                    rw_m = cap["rw_m", mv]
+                    rw_m_all[mv, :, :rw_m.shape[-1]] = rw_m
         nsum = torch.zeros(N_tot, device=dev)
         drv_abs = torch.full((N_tot, RANK), -1.0, device=dev)
         drv_val = torch.zeros(N_tot, RANK, device=dev)
@@ -203,7 +213,11 @@ class Sources:
                 a_s = a_all[u_s]
                 if ms_l is not None:
                     rn = rn * ms_l[u_s][:, None]
-                if has_scalars:
+                if is_bar:
+                    slot = self.flow.bar_slot(l)
+                    bg = rw_m_all[all_M[s:e], u_s, slot] * self.flow.mlp_gains[l]
+                    rn = rn * bg[:, None]
+                elif has_scalars:
                     rn = rn * (sc_cum[all_M[s:e]] / sc_cum[l])[:, None]
                 contrib = rn * a_s
                 nsum[s:e] += contrib.sum(1)
@@ -255,9 +269,19 @@ class Sources:
             slices_M.append((M, pos0, pos0 + len(r_gpu), r_gpu, non_n))
             pos0 += len(r_gpu)
         has_scalars = bool((self.flow.scalars[:max_M] != 1.0).any())
-        if has_scalars:
+        is_bar = self.flow.bar
+        if has_scalars or is_bar:
             all_M = torch.cat([torch.full((b - a,), M, dtype=torch.long, device=dev) for M, a, b, _, _ in slices_M])
-            sc_cum = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
+            sc_cum = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)]) if has_scalars else None
+        rw_m_all = None
+        if is_bar:
+            U_rw = cap["emb"].shape[0]
+            max_src = max((cap["rw_m", mv].shape[-1] for mv in range(self.L) if ("rw_m", mv) in cap), default=1)
+            rw_m_all = torch.ones(self.L, U_rw, max_src, device=dev)
+            for mv in range(self.L):
+                if ("rw_m", mv) in cap:
+                    rw_m = cap["rw_m", mv]
+                    rw_m_all[mv, :, :rw_m.shape[-1]] = rw_m
         nsum = torch.zeros(N_tot, device=dev)
         drv_abs = torch.full((N_tot, RANK), -1.0, device=dev)
         drv_val = torch.zeros(N_tot, RANK, device=dev)
@@ -290,7 +314,12 @@ class Sources:
                     dots = dots * ms[:, None, None]
                     if sh_dots is not None:
                         sh_dots = sh_dots * ms[:, None]
-                if has_scalars:
+                if is_bar:
+                    bg = rw_m_all[all_M[s:e], u, self.flow.bar_slot(l)] * self.flow.mlp_gains[l]
+                    dots = dots * bg[:, None, None]
+                    if sh_dots is not None:
+                        sh_dots = sh_dots * bg[:, None]
+                elif has_scalars:
                     sc = sc_cum[all_M[s:e]] / sc_cum[l]
                     dots = dots * sc[:, None, None]
                     if sh_dots is not None:

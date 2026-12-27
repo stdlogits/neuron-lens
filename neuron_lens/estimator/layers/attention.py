@@ -43,10 +43,18 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
     ks = getattr(at, "key_shift_dims", 0)
     if ks:
         k = torch.cat((F.pad(k[:-1, :, :ks], (0, 0, 0, 0, 1, 0)), k[:, :, ks:]), -1)
+    q_silu_d = k_silu_d = None
+    if getattr(at, "qk_silu", False):
+        q_silu_d, k_silu_d = torch.sigmoid(q[S:]), torch.sigmoid(k[S:])
+        q, k = F.silu(q), F.silu(k)
     qn_, kn_, vn_ = (getattr(at, n, None) for n in ("q_norm", "k_norm", "v_norm"))
     qn, rq, q = _qk_normed(qn_, q)
     kn, rk, k = _qk_normed(kn_, k)
     vn, rv = (v, None) if vn_ is None else _normed(vn_, v)
+    B_p = getattr(at, "qk_bilinear", None)
+    B_f = None if B_p is None else B_p.float()
+    if B_f is not None:
+        qn = torch.einsum("thk,hke->the", qn, B_f)
     cos, sin = cos.float(), sin.float()
     qr = _rope(qn, cos, sin).transpose(0, 1).reshape(hk, g, T, hd)
     kt, vt = _rope(kn, cos, sin).transpose(0, 1), vn.transpose(0, 1)  # [Hk, T, hd]
@@ -61,20 +69,24 @@ def _attention(at, x, cos, sin, mask, S: int, exact: bool):
     sg = torch.sigmoid(gate) if gated else None
     out = _f32(o if sg is None else o * sg, wo)
     part = lambda t: None if t is None else t[S:]
+    _nw = lambda norm: None if norm is None else (
+        torch.ones(hd, device=x.device) if norm_weight(norm) is None else norm_weight(norm).float()
+    )
     m = Attention(wq=wq, wk=None if fused is not None else at.k_proj.weight,
                   wv=None if wv is None else wv.weight, wqkv=None if fused is None else fused.weight,
                   wo=wo.weight,
                   q=None if rq is None else q[S:].float(), rq=part(rq),
-                  wqn=None if qn_ is None else norm_weight(qn_).float(),
+                  wqn=_nw(qn_),
                   k=None if rk is None else k[S:].float(), rk=part(rk),
-                  wkn=None if kn_ is None else norm_weight(kn_).float(),
+                  wkn=_nw(kn_),
                   v=None if rv is None else v[S:].float(), rv=part(rv),
                   cos=cos[S:].float(), sin=sin[S:].float(),
                   qr=qr[:, :, S:].reshape(hk, -1, hd).to(dt), kr=pad(kt).to(dt), vn=pad(vt).to(dt),
                   kc=kc.to(dt), vc=vc.to(dt), p=p[:, :, S:].reshape(hk, -1, tp).to(dt),
                   o=None if sg is None else o[S:], sg=part(sg),
                   dsg=None if sg is None else sg[S:] * (1 - sg[S:]), scale=float(at.scaling), s0=S,
-                  key_shift=ks, p_valid=p[:, :, S:, S:T].reshape(hk, -1, T - S).to(dt).contiguous())
+                  key_shift=ks, p_valid=p[:, :, S:, S:T].reshape(hk, -1, T - S).to(dt).contiguous(),
+                  q_silu_d=q_silu_d, k_silu_d=k_silu_d, B=B_f)
     return out, m
 
 
@@ -154,9 +166,15 @@ def _attn_jvp(m: Attention, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
             dgate = dgate - c * m.gu
     if m.key_shift:
         dk = torch.cat((F.pad(dk[:, :-1, :, :m.key_shift], (0, 0, 0, 0, 1, 0)), dk[:, :, :, m.key_shift:]), -1)
+    if m.q_silu_d is not None:
+        dq = dq * m.q_silu_d
     if m.wqn is not None:
         dq = _qk_jvp(dq, m.q, m.rq, m.wqn)
+    if m.B is not None:
+        dq = torch.einsum("bnhk,hke->bnhe", dq, m.B)
     dq = _rope(dq, m.cos, m.sin).to(dt).view(b, N, hk, g, hd).permute(2, 0, 3, 1, 4).reshape(hk, b * gn, hd)
+    if m.k_silu_d is not None:
+        dk = dk * m.k_silu_d
     if m.wkn is not None:
         dk = _qk_jvp(dk, m.k, m.rk, m.wkn)
     dk = _rope(dk, m.cos, m.sin)
@@ -207,11 +225,17 @@ def _attn_vjp(m: Attention, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     go_t = go.view(hk, b, gn, hd).transpose(1, 2).reshape(hk, gn, b * hd)
     gv = torch.bmm(pv.mT, go_t).view(hk, N, b, hd).permute(2, 1, 0, 3).float()
     gq = _rope(gq.float(), m.cos, -m.sin)
+    if m.B is not None:
+        gq = torch.einsum("bnhe,hke->bnhk", gq, m.B)
     if m.wqn is not None:
         gq = _qk_vjp(gq, m.q, m.rq, m.wqn)
+    if m.q_silu_d is not None:
+        gq = gq * m.q_silu_d
     gk = _rope(gk.float(), m.cos, -m.sin)
     if m.wkn is not None:
         gk = _qk_vjp(gk, m.k, m.rk, m.wkn)
+    if m.k_silu_d is not None:
+        gk = gk * m.k_silu_d
     if m.key_shift:
         gk = torch.cat((F.pad(gk[:, 1:, :, :m.key_shift], (0, 0, 0, 0, 0, 1)), gk[:, :, :, m.key_shift:]), -1)
     if m.rv is not None:

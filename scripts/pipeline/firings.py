@@ -463,7 +463,7 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
     del src
     rd = readout(args.device)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     for l in layers:
         t0 = time.perf_counter()
@@ -472,7 +472,7 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         m = {k: v[fired].to(args.device) for k, v in acc.means(l).items()}
         cols = neuron_keys(l, ov_neurons.width(MODEL, l), site="ov")
         cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
-        read_means(cols, "before", m["before"], fired, J_out[l - 1] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
+        read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
         read_means(cols, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
         read_means(cols, "pred", m["pred"], fired, None, None, rd)
         write(cols, neuron_table("firings", l, site="ov"))
@@ -505,9 +505,13 @@ class KQMatcher:
                                  "share": torch.full(val.shape, float("nan"), device=self.dev),
                                  "self": torch.full(val.shape, float("nan"), device=self.dev)}
 
-    def match_state(self, l: int, prep: kq_neurons.State, lens: torch.Tensor, bi: torch.Tensor, t: torch.Tensor,
+    def match_state(self, l: int, prep, lens: torch.Tensor, bi: torch.Tensor, t: torch.Tensor,
                     j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int) -> None:
-        """Process all K and Q firings of layer ``l`` in this batch from ``prep`` (``kq_neurons.attend``)."""
+        """Process all K and Q firings of layer ``l`` in this batch from ``prep`` (``kq_neurons.attend`` or
+        ``kq_neurons.attend_bgdn``)."""
+        if isinstance(prep, kq_neurons.DeltaKQState):
+            self._match_bgdn(l, prep, lens, bi, t, j, rk, off_q, nw_k, nw_q)
+            return
         p, K, Q, Kbar = prep.p, prep.K, prep.Q, prep.Kbar
         B, n, G, hd = K.shape
         H, rep = Q.shape[2], prep.rep
@@ -603,6 +607,114 @@ class KQMatcher:
                 fo = p[bi_s, ho, t_s] * lam_own * (K[bi_s, :, g, c] - Kbar[bi_s, t_s, g, c][:, None])
                 den = fo.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0).clamp_min(0).sum(1)
                 own = torch.where(is_prev, torch.zeros_like(own), own)
+            o = self.out[site, l]
+            o["pos"][r_s, rk_s] = mpos.int()
+            o["head"][r_s, rk_s] = mhead.to(torch.int16)
+            o["partner"][r_s, rk_s] = partner.int()
+            o["partner_pole"][r_s, rk_s] = partner_pole.to(torch.int8)
+            o["partner_share"][r_s, rk_s] = partner_share.float()
+            o["share"][r_s, rk_s] = share.float()
+            o["self"][r_s, rk_s] = share_of(own.clamp_min(0), den).float()
+
+    def _match_bgdn(self, l: int, prep: kq_neurons.DeltaKQState, lens: torch.Tensor, bi: torch.Tensor, t: torch.Tensor,
+                    j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int) -> None:
+        """Exact Q↔K matching for a bilinear GDN layer (``kq_neurons.DeltaKQState``)."""
+        un = prep.un
+        B, n, Hk, dk = prep.K.shape
+        rep, dv = prep.rep, un.u.shape[-1]
+        dev = prep.K.device
+        ar = torch.arange(n, device=dev)
+        share_of = lambda x, den: torch.where(den > 0, x / den, float("nan"))  # noqa: E731
+        is_q = j >= off_q
+        for site, sel in (("q", is_q), ("k", ~is_q)):
+            if not sel.any():
+                continue
+            bi_s, t_s, rk_s = bi[sel], t[sel], rk[sel].long()
+            j_s = (j[sel] - off_q) if site == "q" else j[sel]
+            nw = nw_q if site == "q" else nw_k
+            f = Hk * dk
+            unit = j_s % nw
+            r_s = (j_s // nw) * f + unit
+            h, c = unit // dk, unit % dk
+            vs = h[:, None] * rep + torch.arange(rep, device=dev)  # [F, rep]
+            b2 = bi_s[:, None]
+            G = un.gc[b2, vs]  # [F, rep, n]
+            if site == "q":
+                late = ar[None] > t_s[:, None]
+                gam = (G.gather(2, t_s[:, None, None].expand(-1, rep, 1)) - G).masked_fill(late[:, None], float("-inf")).exp()
+                q_val = prep.Q[bi_s, t_s, h, c]  # [F]
+                alpha = q_val[:, None] * torch.einsum("fj,frj->fr", prep.M[h, c], prep.K[bi_s, :, h])  # [F, n]
+                w = gam * alpha[:, None, :]  # [F, rep, n]
+                g_t = un.gate[b2, t_s[:, None], vs]  # [F, rep, dv]
+                # F-chunked batched einsum capped at ~64 MB: zero GPU→CPU syncs and bounded peak VRAM.
+                F_s = len(bi_s)
+                chunk = max(1, (16 * 2**20) // max(1, rep * n * dv))
+                part = torch.empty(F_s, rep, dv, device=dev)
+                y_r = torch.empty(F_s, rep, n, device=dev)
+                for s0 in range(0, F_s, chunk):
+                    s1 = min(s0 + chunk, F_s)
+                    u_sel = un.u[b2[s0:s1], vs[s0:s1]]  # [c, rep, n, dv]
+                    p_c = torch.einsum("fvr,fvrd->fvd", w[s0:s1], u_sel) * g_t[s0:s1]
+                    part[s0:s1] = p_c
+                    y_r[s0:s1] = torch.einsum("fvrd,fvd->fvr", u_sel, g_t[s0:s1] * p_c)
+                pnorm2 = part.pow(2).sum((1, 2)).clamp_min(1e-30)
+                terms = (w * y_r).sum(1) / pnorm2[:, None]  # [F, n]
+                terms = terms.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0)
+                den = terms.clamp_min(0).sum(1)
+                own = terms.gather(1, t_s[:, None])[:, 0]
+                best, s = terms.masked_fill((ar[None] >= t_s[:, None]) | (ar[None] == 0), -torch.inf).max(1)
+                ok = best > 0
+                mpos = torch.where(ok, s, -1)
+                mhead = torch.full_like(s, -1)
+                share = torch.where(ok, share_of(best, den), float("nan"))
+                s_c = s.clamp_min(0)
+                # Split winning writer s exactly across K neurons j via M[h, c, j] * K[s, h, j]
+                a_s = alpha.gather(1, s_c[:, None])[:, 0]
+                sgn_a = torch.where(a_s >= 0, 1.0, -1.0)
+                parts = sgn_a[:, None] * q_val[:, None] * prep.M[h, c] * prep.K[bi_s, s_c, h]  # [F, dk]
+                pv, pj = parts.max(1)
+                partner = torch.where(ok, h * dk + pj, -1)
+                pk_val = prep.K[bi_s, s_c, h, pj]
+                partner_pole = torch.where(ok, torch.where(pk_val >= 0, 1, -1), 0)
+                partner_share = torch.where(ok, share_of(pv, a_s.abs()), float("nan"))
+            else:
+                ar_drop = (ar[None] < t_s[:, None]) | (ar[None] >= lens[bi_s][:, None])
+                ahead = (G - G.gather(2, t_s[:, None, None].expand(-1, rep, 1))).masked_fill(ar_drop[:, None], float("-inf")).exp()
+                qr_c = prep.q_rot[bi_s, :, h, c]  # [F, n]
+                w = ahead * qr_c[:, None, :]  # [F, rep, n]
+                u_t = un.u[b2, vs, t_s[:, None]]  # [F, rep, dv]
+                k_val = prep.K[bi_s, t_s, h, c]  # [F]
+                # ||u_t ⊙ gate_u|| = sqrt((u_t^2) · (gate_u^2)) via F-chunked batched einsum (~64 MB cap, 0 syncs).
+                F_s = len(bi_s)
+                gate2_t = un.gate.pow(2).transpose(1, 2)  # [B, Hv, n, dv]
+                u_t2 = u_t.pow(2)
+                chunk = max(1, (16 * 2**20) // max(1, rep * n * dv))
+                ug_norm = torch.empty(F_s, rep, n, device=dev)
+                for s0 in range(0, F_s, chunk):
+                    s1 = min(s0 + chunk, F_s)
+                    g2_sel = gate2_t[b2[s0:s1], vs[s0:s1]]  # [c, rep, n, dv]
+                    ug_norm[s0:s1] = torch.einsum("fvd,fvnd->fvn", u_t2[s0:s1], g2_sel).clamp_min(0).sqrt()
+                terms_v = (w * k_val[:, None, None]).abs() * ug_norm  # [F, rep, n]
+                terms_v = terms_v.masked_fill(ar_drop[:, None], 0.0)
+                den = terms_v.sum((1, 2))
+                own = terms_v.gather(2, t_s[:, None, None].expand(-1, rep, 1)).sum(1)[:, 0]
+                later = (ar[None] <= t_s[:, None]) | (ar[None] >= lens[bi_s][:, None])
+                best, at_ = terms_v.masked_fill(later[:, None], -torch.inf).flatten(1).max(1)
+                hi_, tq = at_ // n, at_ % n
+                hq = vs.gather(1, hi_[:, None])[:, 0]
+                ok = best > 0
+                mpos, mhead = torch.where(ok, tq, -1), torch.where(ok, hq, -1)
+                share = torch.where(ok, share_of(best, den), float("nan"))
+                tq_c = tq.clamp_min(0)
+                qr_tq = qr_c.gather(1, tq_c[:, None])[:, 0]
+                sgn_q = torch.where(qr_tq >= 0, 1.0, -1.0)
+                # Split q_rot[tq, h, c] = Σ_i Q_i(tq) * M[h, i, c] across Q neurons i
+                parts = sgn_q[:, None] * prep.Q[bi_s, tq_c, h] * prep.M[h, :, c]  # [F, dk]
+                pv, pi = parts.max(1)
+                partner = torch.where(ok, h * dk + pi, -1)
+                pq_val = prep.Q[bi_s, tq_c, h, pi]
+                partner_pole = torch.where(ok, torch.where(pq_val >= 0, 1, -1), 0)
+                partner_share = torch.where(ok, share_of(pv, qr_tq.abs()), float("nan"))
             o = self.out[site, l]
             o["pos"][r_s, rk_s] = mpos.int()
             o["head"][r_s, rk_s] = mhead.to(torch.int16)
@@ -716,7 +828,7 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
                       f"driven_mlp {list(zip(t['driven_mlp_layer'][r].as_py()[:3], t['driven_mlp_neuron'][r].as_py()[:3], [round(x, 3) for x in t['driven_mlp_share'][r].as_py()[:3]]))}")
         return
     rd = readout(args.device)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     for site in "kq":
         acc = means[site]
         for l in layers:
@@ -726,7 +838,7 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
             f = kq_neurons.width(MODEL, site, l)
             cols = neuron_keys(l, f, site=site)
             cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
-            read_means(cols, "before", m["before"], fired, J_out[l - 1] if l > 0 else None,
+            read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None,
                        K_out[l - 1] if l > 0 else None, rd)
             read_means(cols, "pred", m["pred"], fired, None, None, rd)
             write(cols, neuron_table("firings", l, site=site))
@@ -812,7 +924,7 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     for M in sorted(summary):
         print(f"L{M}: {summary[M]}", flush=True)
     rd = readout(dev)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     for l in layers:  # the sources, with each side's write over the firings the cards show
         n = src.count[l * 4 * QW:(l + 1) * 4 * QW]
@@ -836,7 +948,7 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         fired, sfired = cnt > 0, scnt > 0
         m = {k: v[sfired if k == "src" else fired].to(dev) for k, v in means.items()}
         rows = {"n_firings": pa.array(cnt.to(torch.int16).numpy())}
-        before = (J_out[l - 1], K_out[l - 1]) if l > 0 else (None, None)
+        before = (J_in[l], K_out[l - 1]) if l > 0 else (None, None)
         read_means(rows, "before", m["before"], fired, *before, rd)
         read_means(rows, "src", m["src"], sfired, *before, rd)
         read_means(rows, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
@@ -896,10 +1008,10 @@ def head_firings_table(acc: HeadAccumulator, dev, *, shared=None) -> None:
     """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses."""
     geo = arch.layout(MODEL)
     if shared is not None:
-        rd, J_out, K_out, J_w, K_w = shared
+        rd, J_in, K_out, J_w, K_w = shared
     else:
         rd = readout(dev)
-        J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+        J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
         J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     out = []
     t0 = time.perf_counter()
@@ -913,7 +1025,7 @@ def head_firings_table(acc: HeadAccumulator, dev, *, shared=None) -> None:
                 "head": pa.array(list(range(Hl)), pa.int16()),
                 "kv_head": pa.array([h // group for h in range(Hl)], pa.int16()),
                 "n_firings": pa.array(cnt.to(torch.int16).numpy())}
-        before = (J_out[l - 1], K_out[l - 1]) if l > 0 else (None, None)
+        before = (J_in[l], K_out[l - 1]) if l > 0 else (None, None)
         read_means(cols, "before", means["before"][fired].to(dev), fired, *before, rd)
         read_means(cols, "src", means["src"][sfired].to(dev), sfired, *before, rd)
         read_means(cols, "attn", means["attn"][fired].to(dev), fired, J_w[l], K_w[l], rd)
@@ -1136,7 +1248,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
 
     # Write tables for each active part using shared readout/lenses
     rd = None if args.docs is not None else readout(dev)
-    J_out = None if args.docs is not None else arch.lens(MODEL, "R_out", R_FIT)
+    J_in = None if args.docs is not None else arch.attn_in_lens(MODEL, "R", R_FIT)
     K_out = None if args.docs is not None else arch.lens(MODEL, "S_out", S_FIT)
     J_w = None if args.docs is not None else arch.head_write_lens(MODEL, "R", R_FIT)
     K_w = None if args.docs is not None else arch.head_write_lens(MODEL, "S", S_FIT)
@@ -1147,7 +1259,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
         worst = {c: max(s[c]["err"] for s in summary.values()) for c in ("v", "q", "k")}
         print("heads largest error per channel:", worst, flush=True)
         if args.docs is None:
-            head_firings_table(hacc, dev, shared=(rd, J_out, K_out, J_w, K_w))
+            head_firings_table(hacc, dev, shared=(rd, J_in, K_out, J_w, K_w))
             write_heads(hsrc.table(), head_table("sources"))
             (SUMMARY / f"head_sources_{STEM}.json").write_text(json.dumps(summary))
         else:
@@ -1176,7 +1288,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                 m = {k: v[fired].to(dev) for k, v in oacc.means(l).items()}
                 cols = neuron_keys(l, ov_neurons.width(MODEL, l), site="ov")
                 cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
-                read_means(cols, "before", m["before"], fired, J_out[l - 1] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
+                read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
                 read_means(cols, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
                 read_means(cols, "pred", m["pred"], fired, None, None, rd)
                 write(cols, neuron_table("firings", l, site="ov"))
@@ -1206,7 +1318,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                 fired, sfired = cnt > 0, scnt > 0
                 m = {k: v[sfired if k == "src" else fired].to(dev) for k, v in means.items()}
                 rows = {"n_firings": pa.array(cnt.to(torch.int16).numpy())}
-                before = (J_out[l - 1], K_out[l - 1]) if l > 0 else (None, None)
+                before = (J_in[l], K_out[l - 1]) if l > 0 else (None, None)
                 read_means(rows, "before", m["before"], fired, *before, rd)
                 read_means(rows, "src", m["src"], sfired, *before, rd)
                 read_means(rows, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
@@ -1235,7 +1347,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                     f = kq_neurons.width(MODEL, site, l)
                     cols = neuron_keys(l, f, site=site)
                     cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
-                    read_means(cols, "before", m["before"], fired, J_out[l - 1] if l > 0 else None,
+                    read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None,
                                K_out[l - 1] if l > 0 else None, rd)
                     read_means(cols, "pred", m["pred"], fired, None, None, rd)
                     write(cols, neuron_table("firings", l, site=site))

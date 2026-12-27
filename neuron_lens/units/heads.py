@@ -137,6 +137,11 @@ def operators(model_id: str, lay, st: dict | None, extra: dict | None, dev) -> d
     else:
         Q = Wq
         K = Wk.repeat_interleave(Hl // kvh, dim=0)
+    if qk.get("B") is not None:
+        B_h = qk["B"].to(dev)
+        if B_h.shape[0] != Hl:
+            B_h = B_h.repeat_interleave(Hl // B_h.shape[0], dim=0)
+        K = torch.einsum("hij,hjd->hid", B_h, K)
     Ks = metric.whiten_cov(K, s2_in)
     Qs = metric.whiten_cov(Q, s2_in)
     R_q = _sym_sqrt(Ks @ Ks.mT) @ Q
@@ -166,6 +171,11 @@ def weights(model_id: str, lay, st: dict, dev) -> dict:
         out["Wq"] = out["Wq"] * qk_sgn.repeat_interleave(kd)[:, None]
         a_sgn = torch.where(st["a_sign"][lay.index, :H].to(dev) < 0, -1.0, 1.0)
         out["Wo"] = out["Wo"] * a_sgn.repeat_interleave(hd)
+    elif (lay.qk_silu and "sig" in st and lay.index < st["sig"].shape[0]
+          and st["sig"].shape[1] >= (H + kvh) * kd and float(st["sig"][lay.index, :(H + kvh) * kd].abs().sum()) > 0):
+        sig = st["sig"][lay.index].float().to(dev)
+        sq, sk = sig[:H * kd] / n_q, sig[H * kd:H * kd + kvh * kd] / n_k
+        out["Wq"], out["Wk"] = out["Wq"] * sq[:, None], out["Wk"] * sk[:, None]
     if lay.gated:
         out["Wo"] = out["Wo"] * (st["og"][lay.index, :H, :hd].float().to(dev) / n_q).flatten()
     return out

@@ -233,6 +233,78 @@ def cos_floor(p2: torch.Tensor | float, q2: torch.Tensor | float, d: int, sigmas
     return floor if at is None else floor.to(at)
 
 
+_BAR_STATS_CACHE: list[dict | None] = []
+
+
+def _bar_stats(dev) -> dict | None:
+    """Mean BAR routing weights and branch gains (for BAR models), cached from ``acts.pt`` or ``edges_<model>.json``."""
+    if not arch.is_bar(MODEL):
+        return None
+    if _BAR_STATS_CACHE:
+        return _BAR_STATS_CACHE[0]
+    p = SUMMARY / f"edges_{STEM}.json"
+    if p.exists():
+        d = json.loads(p.read_text())
+        if "bar_stats" in d and d["bar_stats"] is not None:
+            _BAR_STATS_CACHE.append(d["bar_stats"])
+            return d["bar_stats"]
+    if acts_path().exists():
+        saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
+        bs = saved.get("state", {}).get("extra", {}).get("bar_stats")
+        if bs is not None:
+            _BAR_STATS_CACHE.append(bs)
+            return bs
+    # Fallback: measure directly over RMS_DOCS documents
+    lm, stack = arch.load_model(MODEL, dev, eager=False)
+    L = len(stack.layers)
+    bar_rwa, bar_rwm = [[] for _ in range(L)], [[] for _ in range(L)]
+    valid = [None]
+    hooks = []
+    for i_l, lay in enumerate(stack.layers):
+        if getattr(lay, "attn_router", None) is not None:
+            hooks.append(lay.attn_router.register_forward_hook(
+                lambda mod, a, o, i_l=i_l: bar_rwa[i_l].append(o[1].permute(1, 2, 0)[:, 1:][valid[0]].float().cpu())))
+        if getattr(lay, "mlp_router", None) is not None:
+            hooks.append(lay.mlp_router.register_forward_hook(
+                lambda mod, a, o, i_l=i_l: bar_rwm[i_l].append(o[1].permute(1, 2, 0)[:, 1:][valid[0]].float().cpu())))
+    docs = documents()
+    picked = docs[::max(1, len(docs) // RMS_DOCS)][:RMS_DOCS]
+    with torch.inference_mode():
+        for s0 in range(0, len(picked), 16):
+            ids, mask = corpus.batch(picked[s0:s0 + 16])
+            ids, mask = ids.to(dev), mask.to(dev)
+            valid[0] = mask[:, 1:].bool()
+            stack(input_ids=ids, attention_mask=mask)
+    for h in hooks:
+        h.remove()
+    bs = {
+        "rbs": int(stack.config.routing_block_size),
+        "attn_gains": [float(lay.attn_gain()) for lay in stack.layers],
+        "mlp_gains": [float(lay.mlp_gain()) for lay in stack.layers],
+        "rw_a": [None if not bar_rwa[i_l] else torch.cat(bar_rwa[i_l]).mean(0).tolist() for i_l in range(L)],
+        "rw_m": [None if not bar_rwm[i_l] else torch.cat(bar_rwm[i_l]).mean(0).tolist() for i_l in range(L)],
+    }
+    del lm, stack
+    _BAR_STATS_CACHE.append(bs)
+    return bs
+
+
+def _path_gain(src_l: int, src_kind: str, dst_m: int, dst_kind: str,
+               mlp_scale: torch.Tensor, scalars: torch.Tensor, attn_scale: torch.Tensor,
+               bar: dict | None) -> float:
+    """Inter-layer path gain from source ``(src_l, 'mlp'|'attn')`` to destination ``(dst_m, 'mid'|'in')``."""
+    if bar is not None:
+        rw = bar["rw_m"][dst_m] if dst_kind == "mid" else bar["rw_a"][dst_m]
+        slot = 1 + (src_l // bar["rbs"])
+        w = 1.0 if rw is None else float(rw[slot])
+        if src_kind == "mlp":
+            return float(mlp_scale[src_l].item()) * float(bar["mlp_gains"][src_l]) * w
+        return float(attn_scale[src_l].item()) * float(bar["attn_gains"][src_l]) * w
+    if src_kind == "mlp":
+        return float((mlp_scale[src_l] * scalars[src_l + 1:dst_m].prod()).item())
+    return float((attn_scale[src_l] * scalars[src_l:dst_m].prod()).item())
+
+
 def load_stats(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``residual_stats`` from ``edges_<model>.json`` when saved there (``--site ov|qk|experts`` after ``mlp``), else
     computed once from the model."""
@@ -276,7 +348,8 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
     ``layer · P·f + row`` (rows in table order), scores ``|push|`` or −1 below the floor. And the null,
     ``[L, 2, P·f]``: each pole's largest |cos| with the layer before's writes, and with them rotated at random."""
     dev_util.enable_tf32(dev)
-    rms, _rms_in, mlp_scale, scalars, _attn_scale = residual_stats(dev) if stats is None else stats
+    rms, _rms_in, mlp_scale, scalars, attn_scale = residual_stats(dev) if stats is None else stats
+    bar = _bar_stats(dev)
     L = len(rms)
     tile = _tile(dev)
     first = poles(0, dev)
@@ -304,7 +377,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
         for l in range(m):
             w, norm = unit(units[l][0].to(dev), s2)
             size = units[l][1].to(dev) * torch.cat([norm] * P)
-            gain = (mlp_scale[l] * scalars[l + 1:m].prod()).item(), rms[m].item()
+            gain = _path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar), rms[m].item()
             out_l = to(outs[l], dev)
             near = torch.full((2, P * f), -torch.inf, device=dev)
             for c0 in range(0, f, cb):
@@ -322,19 +395,21 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
                 top_out = c_ok.T.contiguous().topk(min(k, c.shape[0]), dim=1).indices  # [c1-c0, k]
                 c_out = c.T.gather(1, top_out)  # [c1-c0, k]
                 ok_out = c_out.abs() >= floor
+                g_sgn = -1.0 if g_scale < 0 else 1.0
+                g_abs = abs(g_scale)
                 for p_idx, sgn in enumerate(SIGNS):
                     cols_p = torch.arange(c0, c1, device=dev) + p_idx * f
                     sz_p = size[cols_p]  # [c1-c0]
-                    # In-edges for this pole sign (contiguous dim=1; gate on sz_p > 0 so dead poles never fill slots)
-                    sc_in = torch.where(ok & (sz_p > 0), ac * (sz_p * g_scale), -1.0)
+                    # In-edges for this pole sign: fold sign(g_scale) into cos so cos and push always match in sign
+                    sc_in = torch.where(ok & (sz_p > 0) & (g_abs > 0), ac * (sz_p * g_abs), -1.0)
                     top_in = sc_in.topk(min(k, sc_in.shape[1]), dim=1).indices
-                    c_in = sgn * c.gather(1, top_in)
-                    p_in = c_in * (sz_p[top_in] * g_scale)
+                    c_in = (sgn * g_sgn) * c.gather(1, top_in)
+                    p_in = c_in * (sz_p[top_in] * g_abs)
                     in_m = merge(in_m, (sc_in.gather(1, top_in), l * P * f + cols_p[top_in], p_in, c_in), k)
                     # Out-edges for this pole sign
-                    cos_p = sgn * c_out
-                    push_p = cos_p * (sz_p[:, None] * g_scale)
-                    sc_out = torch.where(ok_out & (sz_p[:, None] > 0), push_p.abs(), -1.0)
+                    cos_p = (sgn * g_sgn) * c_out
+                    push_p = cos_p * (sz_p[:, None] * g_abs)
+                    sc_out = torch.where(ok_out & (sz_p[:, None] > 0) & (g_abs > 0), push_p.abs(), -1.0)
                     new = merge(tuple(t[cols_p] for t in out_l), (sc_out, m * P * f + top_out, push_p, cos_p), k)
                     for t, v in zip(out_l, new):
                         t[cols_p] = v
@@ -366,7 +441,8 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
     """Direct weight edges involving attention heads: ``attn -> MLP``, ``MLP -> attn`` and ``attn -> attn``,
     using gauge-invariant effective head operators (``neuron_lens.heads.operators``) and Haar tail-matched floors."""
     dev_util.enable_tf32(dev)
-    rms_mid, rms_in, mlp_scale, scalars, _attn_scale = stats
+    rms_mid, rms_in, mlp_scale, scalars, attn_scale = stats
+    bar = _bar_stats(dev)
     geo = arch.layout(MODEL)
     L, H = len(geo), arch.max_heads(MODEL)
     par = int(arch.parallel(MODEL))
@@ -407,7 +483,7 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
             cos = num / unorm[None, :]
             fl = cos_floor(p2, 1.0, d, SIGMAS)[None, :]
             a_t = _head_write_lengths(ops, s2, h_out, out_top, geo, l)
-            gain = scalars[l:m].prod().item()
+            gain = abs(_path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar))
             push = cos * a_t[None, :] * gain / rms_mid[m].item()
             score = torch.where((cos >= fl) & (push > 0), push, -1.0)
             h_ids = l * H + torch.arange(Hl, device=dev)
@@ -449,7 +525,7 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
             wnorm = metric.vec_norm(w_l.T, s2).squeeze(1).clamp_min(1e-30)
             w_u = w_l / wnorm[None, :]
             size = act_l * torch.cat([wnorm] * P)  # [P·f]
-            gain_n = (mlp_scale[l] * scalars[l + 1:m].prod()).item()
+            gain_n = abs(_path_gain(l, "mlp", m, "in", mlp_scale, scalars, attn_scale, bar))
             for c in CHANNELS:
                 R_flat, r, rnorm, q2, fl = recvs[m][c]
                 cos_n = (R_flat @ w_u).view(Hm, r, f).norm(dim=1) / rnorm[:, None]  # [Hm, f]
@@ -480,7 +556,7 @@ def compute_head_edges(k: int, dev, stats: tuple) -> dict:
             h_rows_m = m * H + torch.arange(Hm, device=dev)
             unorm, p2 = _factor_stats(src, s2)
             a_t = _head_write_lengths(ops, s2, h_out, out_top, geo, l)
-            gain_h = scalars[l:m].prod().item()
+            gain_h = abs(_path_gain(l, "attn", m, "in", mlp_scale, scalars, attn_scale, bar))
             for c in CHANNELS:
                 R_flat, r, rnorm, q2, _ = recvs[m][c]
                 num = (R_flat @ src_flat).view(Hm, r, Hl, hd1).pow(2).sum((1, 3)).sqrt()  # [Hm, Hl]
@@ -551,18 +627,20 @@ def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tupl
         topo = c_ok.T.contiguous().topk(min(k, T), dim=1).indices  # [c1 - c0, min(k, T)]
         c_out = c.T.gather(1, topo)
         ok_out = c_out.abs() >= floor
+        g_sgn = -1.0 if gain < 0 else 1.0
+        g_abs = abs(gain)
         for p_idx, sgn in enumerate(signs):
             rows = torch.arange(c0, c1, device=c.device) + p_idx * n
-            sz = act[rows] * norm[c0:c1] * gain
-            sc_in = torch.where(ok & (sz > 0), ac * sz, -1.0)
+            sz_abs = act[rows] * norm[c0:c1] * g_abs
+            sc_in = torch.where(ok & (sz_abs > 0), ac * sz_abs, -1.0)
             top = sc_in.topk(min(k, c1 - c0), dim=1).indices
-            c_in = sgn * c.gather(1, top)
-            p_in = c_in * sz[top]
+            c_in = (sgn * g_sgn) * c.gather(1, top)
+            p_in = c_in * sz_abs[top]
             ids = src0 + p_idx * stride + c0 + top
             lists_in = merge(lists_in, (sc_in.gather(1, top), ids, p_in, c_in), k)
-            cos_p = sgn * c_out
-            push_p = cos_p * sz[:, None]
-            sc_out = torch.where(ok_out & (sz[:, None] > 0), push_p.abs(), -1.0)
+            cos_p = (sgn * g_sgn) * c_out
+            push_p = cos_p * sz_abs[:, None]
+            sc_out = torch.where(ok_out & (sz_abs[:, None] > 0), push_p.abs(), -1.0)
             new = merge(tuple(t[rows.to(t.device)].to(c.device) for t in outs),
                         (sc_out, tgt0 + topo, push_p, cos_p), k)
             for t, v in zip(outs, new):
@@ -575,6 +653,7 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
     layer the MLP poles' new ones."""
     dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars, attn_scale = stats
+    bar = _bar_stats(dev)
     L, A = len(rms_mid), ov_neurons.layers(MODEL)
     par = int(arch.parallel(MODEL))
     n = ov_neurons.width(MODEL)  # the grid's: ids layer · 2n + row as targets' (+ poles, then −), layer · n + unit
@@ -597,7 +676,7 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
         # OV neurons of layer l <= m - par into layer m's MLP poles (a serial mixer writes before the MLP reads)
         lists = to(n_in_ov[m], dev)
         for l in (l for l in A if l <= m - par):
-            gain = (attn_scale[l] * scalars[l:m].prod() / rms_mid[m]).item()  # a mixer's write passes post1 and layer scalars
+            gain = _path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar) / rms_mid[m].item()
             lists, a_out[l] = pair(read_m, units[l][0], units[l][1], (1, -1), s2_mid, gain, lists, a_out[l],
                                    l * na, m * P * f, k, n)
         n_in_ov[m] = to(lists, store)
@@ -607,7 +686,7 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
             s2 = units[t][3]
             norm = metric.vec_norm(w_m.T, s2).squeeze(1)
             pre = (w_m / norm.clamp_min(1e-30), norm)
-            gain = (mlp_scale[m] * scalars[m + 1:t].prod() / rms_in[t]).item()
+            gain = _path_gain(m, "mlp", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
             for c in chs:
                 if c in units[t][2]:
                     a_in[c][t], outs[c] = pair(units[t][2][c], w_m, act_m, SIGNS, s2, gain, a_in[c][t], outs[c],
@@ -621,7 +700,7 @@ def compute_ov_edges(k: int, dev, stats: tuple) -> dict:
                 s2 = units[t][3]
                 norm = metric.vec_norm(units[m][0].T, s2).squeeze(1)
                 pre = (units[m][0] / norm.clamp_min(1e-30), norm)
-                gain = (attn_scale[m] * scalars[m:t].prod() / rms_in[t]).item()
+                gain = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
                 for c in chs:
                     if c in units[t][2]:
                         a_in_ov[c][t], a_out_ov[c][m] = pair(units[t][2][c], units[m][0], units[m][1], (1, -1),
@@ -706,6 +785,7 @@ def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
     per target layer the readers' lists, per layer the MLP poles' new ones, per gated layer the OV neurons'."""
     dev_util.enable_tf32(dev)
     rms_mid, rms_in, mlp_scale, scalars, attn_scale = stats
+    bar = _bar_stats(dev)
     qk = kind == "qk"
     L, Q, A = len(rms_mid), (qk_neurons if qk else kq_neurons).layers(MODEL), ov_neurons.layers(MODEL)
     width = lambda s, t=None: qk_neurons.width(MODEL, t) if qk else kq_neurons.width(MODEL, s, t)  # noqa: E731
@@ -728,7 +808,7 @@ def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
             s2 = units[t][1]
             norm = metric.vec_norm(w_m.T, s2).squeeze(1)
             pre = (w_m / norm.clamp_min(1e-30), norm)
-            gain = (mlp_scale[m] * scalars[m + 1:t].prod() / rms_in[t]).item()
+            gain = _path_gain(m, "mlp", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
             for s in "kq":
                 q_in[s][t], outs[s] = pair(units[t][0][s], w_m, act_m, SIGNS, s2, gain, q_in[s][t], outs[s],
                                            m * P * f, t * grid[s], k, pre=pre)
@@ -740,7 +820,7 @@ def compute_read_edges(kind: str, k: int, dev, stats: tuple) -> dict:
                 s2 = units[t][1]
                 norm = metric.vec_norm(ov[m][0].T, s2).squeeze(1)
                 pre = (ov[m][0] / norm.clamp_min(1e-30), norm)
-                gain = (attn_scale[m] * scalars[m:t].prod() / rms_in[t]).item()
+                gain = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
                 for s in "kq":
                     q_in_ov[s][t], a_out[s][m] = pair(units[t][0][s], ov[m][0], ov[m][1], (1, -1), s2,
                                                       gain, q_in_ov[s][t], a_out[s][m], m * 2 * na, t * grid[s], k, na, pre=pre)
@@ -1191,7 +1271,7 @@ def head_summary(he: dict) -> dict:
 
 def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, prev: torch.Tensor, k: int, d: int,
             he: dict | None = None, rms_in: torch.Tensor | None = None, scalars: torch.Tensor | None = None,
-            attn_scale: torch.Tensor | None = None) -> None:
+            attn_scale: torch.Tensor | None = None, bar_stats: dict | None = None) -> None:
     L, f = len(ins), ins[0][0].shape[0] // P
     lines = [f"direct weight edges, {MODEL}: top {k} in and out per pole by |push| among |cos| >= {SIGMAS}/sqrt(d) "
              f"= {SIGMAS / d ** 0.5:.3f}; residual RMS at the MLP input "
@@ -1240,6 +1320,7 @@ def summary(ins: list, outs: list, rms: torch.Tensor, mlp_scale: torch.Tensor, p
         **({"rms_in": rms_in.tolist()} if rms_in is not None else {}),
         **({"scalars": scalars.tolist()} if scalars is not None else {}),
         **({"attn_scale": attn_scale.tolist()} if attn_scale is not None else {}),
+        **({"bar_stats": bar_stats} if bar_stats is not None else {}),
         "bands": table, **({"heads": hs} if hs is not None else {}),
     }))
 
@@ -1280,7 +1361,7 @@ def main() -> None:
                 head_columns(hcols, f"{c}_out_head", he["h_out_head"][c], H)
             write_heads(hcols, head_table("edges"))
             summary(ins, outs, rms, mlp_scale, prev, TOP, mlp_writes(MODEL, 0).shape[0], he,
-                    rms_in=stats[1], scalars=stats[3], attn_scale=stats[4])
+                    rms_in=stats[1], scalars=stats[3], attn_scale=stats[4], bar_stats=_bar_stats(args.device))
             del ins, outs, he, prev
         elif site == "ov":
             ov_tables(compute_ov_edges(TOP, args.device, stats))

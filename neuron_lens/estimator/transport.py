@@ -47,6 +47,7 @@ from neuron_lens import device as dev_util
 
 SKIP_FIRST = 16  # Drowse's attention-sink cut; Drowse loads only lenses fitted with it
 TARGETS = {"R": ("out", "mid"), "S": ("mid", "out")}
+BAR_TARGETS = {"R": ("out", "mid", "in", "attn"), "S": ("mid", "out")}
 DIM_BATCH = 256
 
 
@@ -315,6 +316,349 @@ def _r_dn_par_step(m, G, Gm, rw, fp8_w=None, seed=None):
     return _r_mix_par_step(m, G, Gm, rw, fp8_w, seed)
 
 
+def _r_mix_branch(m, G, fp8_w=None, seed=None):
+    from neuron_lens.estimator.layers import mix_vjp
+    return mix_vjp(m, G.float(), fp8_w, seed).to(G.dtype)
+
+
+def _r_dn_branch(m, G, fp8_w=None, seed=None):
+    return _r_mix_branch(m, G, fp8_w, seed)
+
+
+def _s_mlp_branch(c, Xc):
+    from neuron_lens.estimator.layers import mlp_chunk_jvp
+    return mlp_chunk_jvp(c, Xc).to(Xc.dtype)
+
+
+def _s_mlp_bmm_branch(c, M, Xc):
+    from neuron_lens.estimator.layers import mlp_bmm_jvp
+    return mlp_bmm_jvp(c, M, Xc).to(Xc.dtype)
+
+
+def _r_mlp_branch(c, Gc):
+    from neuron_lens.estimator.layers import mlp_chunk_vjp
+    return mlp_chunk_vjp(c, Gc).to(Gc.dtype)
+
+
+def _r_mlp_bmm_branch(c, M, Gc):
+    from neuron_lens.estimator.layers import mlp_bmm_vjp
+    return mlp_bmm_vjp(c, M, Gc).to(Gc.dtype)
+
+
+def _bar_router_jvp_step(rmap, *srcs):
+    from neuron_lens.estimator.layers import _router_jvp
+    return _router_jvp(rmap, list(srcs)).to(srcs[0].dtype)
+
+
+def _bar_router_jvp_sum_step(rmap, rw, *srcs):
+    from neuron_lens.estimator.layers import _router_jvp
+    out = _router_jvp(rmap, list(srcs))
+    return out.to(srcs[0].dtype), (out * rw[None, :, None]).sum(1)
+
+
+def _bar_reduce_rows(x, rw):
+    return (x.float() * rw[None, :, None]).sum(1)
+
+
+def _bar_router_vjp_step(rmap, g, *dsts):
+    """In-place reverse derivative through a BAR router into ``dsts`` = slots ``1..n_total-1`` (slot 0, ``e_tok``,
+    is never read after ``_r_lens_bar`` returns, while still participating in ``wgw``)."""
+    gf = g.float()
+    w, vals, u = rmap.w, rmap.vals, rmap.u
+    n_total = len(dsts) + 1
+    gws = [(gf * vals[:, s][None]).sum(dim=-1) for s in range(n_total)]
+    wgw = w[:, 0][None] * gws[0]
+    for s in range(1, n_total):
+        wgw = wgw + w[:, s][None] * gws[s]
+    for s in range(1, n_total):
+        coeff = w[:, s][None] * (gws[s] - wgw)
+        delta = w[:, s][None, :, None] * gf + coeff.unsqueeze(-1) * u[:, s][None]
+        d_s = dsts[s - 1]
+        d_s.copy_((d_s.float() + delta).to(d_s.dtype))
+    return None
+
+
+def _s_bar_mix_open(m, x, gain, fp8_w=None, seed=None):
+    from neuron_lens.estimator.layers import mix_jvp
+    return (mix_jvp(m, x.float(), fp8_w, seed) * gain).to(x.dtype)
+
+
+def _s_bar_mix_add(m, x, partial, gain, fp8_w=None, seed=None):
+    from neuron_lens.estimator.layers import mix_jvp
+    return (partial.float() + mix_jvp(m, x.float(), fp8_w, seed) * gain).to(x.dtype)
+
+
+def _s_bar_dn_open(m, x, gain, fp8_w=None, seed=None):
+    return _s_bar_mix_open(m, x, gain, fp8_w, seed)
+
+
+def _s_bar_dn_add(m, x, partial, gain, fp8_w=None, seed=None):
+    return _s_bar_mix_add(m, x, partial, gain, fp8_w, seed)
+
+
+def _s_bar_mlp_add(c, Xc, partial_c, gain):
+    from neuron_lens.estimator.layers import mlp_chunk_jvp
+    return (partial_c.float() + mlp_chunk_jvp(c, Xc) * gain).to(Xc.dtype)
+
+
+def _s_bar_mlp_bmm_add(c, M, Xc, partial_c, gain):
+    from neuron_lens.estimator.layers import mlp_bmm_jvp
+    return (partial_c.float() + mlp_bmm_jvp(c, M, Xc) * gain).to(Xc.dtype)
+
+
+def _r_bar_mlp_step(c, Gc, gain, rw):
+    from neuron_lens.estimator.layers import mlp_chunk_vjp
+    gm = mlp_chunk_vjp(c, Gc.float() * gain)
+    return gm.to(Gc.dtype), (gm * rw[None, :, None]).sum(1)
+
+
+def _r_bar_mlp_bmm_step(c, M, Gc, gain, rw):
+    from neuron_lens.estimator.layers import mlp_bmm_vjp
+    gm = mlp_bmm_vjp(c, M, Gc.float() * gain)
+    return gm.to(Gc.dtype), (gm * rw[None, :, None]).sum(1)
+
+
+def _r_bar_mix_step(m, G, gain, rw, fp8_w=None, seed=None):
+    from neuron_lens.estimator.layers import mix_vjp
+    ga = mix_vjp(m, G.float() * gain, fp8_w, seed)
+    return ga.to(G.dtype), (ga * rw[None, :, None]).sum(1)
+
+
+def _r_bar_dn_step(m, G, gain, rw, fp8_w=None, seed=None):
+    return _r_bar_mix_step(m, G, gain, rw, fp8_w, seed)
+
+
+def _s_lens_bar(model, maps: list, acc: Accumulator, half: int, *, dim_batch: int,
+                basis: torch.Tensor | None, source_rows: torch.Tensor | None,
+                target_rows: torch.Tensor | None, source: int, consume: bool,
+                m_cache: dict | None) -> None:
+    """Block Attention Residual (BAR) S-lens sweep: carries the cell bank of tangents through
+    ``attn_router``, mixer, ``mlp_router``, MLP, and ``readout_router``. Records ``S_mid[l]`` at
+    ``x_m[l]`` and ``S_out[l]`` at ``x_a[l+1]`` (``top`` at ``l = L - 1``)."""
+    from neuron_lens.estimator import layers
+    if source != 0:
+        raise ValueError("BAR S-lens requires source=0")
+    N, d, dev = _rows(maps)
+    kinds = {t for t, _ in acc.sums}
+    k = d if basis is None else basis.shape[0]
+    src = None if source_rows is None else source_rows.to(dev).float()[None, :, None]
+    w_doc = float(N) if target_rows is None else float(target_rows.sum().item())
+    rw = torch.ones(N, device=dev) if target_rows is None else target_rows.to(dev).float()
+    tdt = _tangent_dtype(maps)
+    blocks = _blocks(k, dim_batch, N)
+    X0 = _seed(k, N, d, 0, dev, tdt) if basis is None else basis.to(dev, tdt)[:, None].expand(k, N, d).contiguous()
+    if src is not None:
+        X0.mul_(src.to(tdt))
+    bank: list[torch.Tensor] = [X0]
+    partial: torch.Tensor | None = None
+    fp8 = bool(getattr(model, "_fp8", False))
+    r_jvp = _step(_bar_router_jvp_step, dev)
+    r_jvp_sum = _step(_bar_router_jvp_sum_step, dev)
+    mix_at_open = _step(_s_bar_mix_open, dev)
+    mix_at_add = _step(_s_bar_mix_add, dev)
+    mix_dn_open = _step(_s_bar_dn_open, dev)
+    mix_dn_add = _step(_s_bar_dn_add, dev)
+    mlp_add = _step(_s_bar_mlp_bmm_add if fp8 else _s_bar_mlp_add, dev)
+    dequant = _step(_dequant_fp8, dev) if fp8 else None
+    seed = _fp8_seed(model, dev) if fp8 else None
+    buf = torch.empty(k, N, d, device=dev, dtype=tdt)
+    L = len(maps)
+    for layer, m in enumerate(maps):
+        layers.resident(model, layer)
+        if layer + 1 < L:
+            layers.prefetch(model, layer + 1)
+        if layer == 0:
+            x_attn = bank[0]
+        else:
+            attn_srcs = bank if m.opens else [*bank, partial]
+            want_out = "out" in kinds
+            est = torch.empty(k, d, device=dev) if want_out else None
+            for start, b in blocks:
+                sl = slice(start, start + b)
+                if want_out:
+                    buf[sl], est[start:start + b] = r_jvp_sum(m.r_attn, rw, *(t[sl] for t in attn_srcs))
+                else:
+                    buf[sl] = r_jvp(m.r_attn, *(t[sl] for t in attn_srcs))
+            if want_out:
+                s = acc.sums[("out", half)]
+                s[layer - 1] += est.mT.to(s.device)
+            x_attn = buf
+        mix8 = layers.quantize_mix_fp8(m, seed, vjp=False) if fp8 else None
+        is_dn = isinstance(m.mix, layers.DeltaNet)
+        if m.opens:
+            partial = torch.empty(k, N, d, device=dev, dtype=tdt)
+            mix_fn = mix_dn_open if is_dn else mix_at_open
+            for start, b in blocks:
+                sl = slice(start, start + b)
+                partial[sl] = mix_fn(m, x_attn[sl], m.attn_gain, mix8, seed) if fp8 else mix_fn(m, x_attn[sl], m.attn_gain)
+        else:
+            mix_fn = mix_dn_add if is_dn else mix_at_add
+            for start, b in blocks:
+                sl = slice(start, start + b)
+                partial[sl] = (mix_fn(m, x_attn[sl], partial[sl], m.attn_gain, mix8, seed)
+                               if fp8 else mix_fn(m, x_attn[sl], partial[sl], m.attn_gain))
+        mlp_srcs = [*bank, partial]
+        want_mid = "mid" in kinds
+        est_mid = torch.empty(k, d, device=dev) if want_mid else None
+        for start, b in blocks:
+            sl = slice(start, start + b)
+            if want_mid:
+                buf[sl], est_mid[start:start + b] = r_jvp_sum(m.r_mlp, rw, *(t[sl] for t in mlp_srcs))
+            else:
+                buf[sl] = r_jvp(m.r_mlp, *(t[sl] for t in mlp_srcs))
+        if want_mid:
+            s = acc.sums[("mid", half)]
+            s[layer] += est_mid.mT.to(s.device)
+        cached_m = None if m_cache is None else m_cache.pop(layer, None)
+        chunk = _mlp_chunk(d, m.mlp.wg.shape[0], fp8, dev)
+        if fp8 and cached_m is None:
+            wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed, scale=layers._fp8_scale(m.mlp.wd))
+            w_max = (_fp8_rmax(m.mlp.wg), None if m.mlp.wu is None else _fp8_rmax(m.mlp.wu))
+        else:
+            wd8 = w_max = None
+        for ci, r0 in enumerate(range(0, N, chunk)):
+            r1 = min(r0 + chunk, N)
+            sub = layers.slice_mlp(m, r0, r1)
+            if fp8:
+                if cached_m is not None:
+                    M8, sM = cached_m[ci]
+                    M = dequant(M8, sM, m.mlp.wd.dtype)
+                else:
+                    M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
+                partial[:, r0:r1, :] = mlp_add(sub, M, buf[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain)
+            else:
+                partial[:, r0:r1, :] = mlp_add(sub, buf[:, r0:r1, :], partial[:, r0:r1, :], m.mlp_gain)
+        if m.closes:
+            bank.append(partial)
+            partial = None
+        if consume and layer < L - 1:
+            maps[layer] = None
+    if "out" in kinds:
+        final_srcs = bank if partial is None else [*bank, partial]
+        r_ro = maps[-1].r_readout
+        est = torch.empty(k, d, device=dev)
+        for start, b in blocks:
+            sl = slice(start, start + b)
+            _, est[start:start + b] = r_jvp_sum(r_ro, rw, *(t[sl] for t in final_srcs))
+        s = acc.sums[("out", half)]
+        s[L - 1] += est.mT.to(s.device)
+    if consume:
+        maps[-1] = None
+    acc.n_docs[half] += 1
+    acc.weights[half] += w_doc
+
+
+def _r_lens_bar(model, maps: list, acc: Accumulator, half: int, *, dim_batch: int,
+                seed_rows: torch.Tensor | None, read_rows: torch.Tensor | None,
+                consume: bool, m_cache: dict | None) -> None:
+    """Block Attention Residual (BAR) R-lens sweep: pulls cotangents from ``readout_router`` output
+    ``top`` down through all ``L`` layers, recording ``out`` (cell accumulator after MLP), ``mid`` (MLP input),
+    ``attn`` (cell accumulator after mixer), and ``in`` (mixer input)."""
+    from neuron_lens.estimator import layers
+    N, d, dev = _rows(maps)
+    L = len(maps)
+    kinds = {t for t, _ in acc.sums}
+    seeds = None if seed_rows is None else seed_rows.to(dev).float()[None, :, None]
+    w_doc = float(N) if read_rows is None else float(read_rows.sum().item())
+    rw = torch.ones(N, device=dev) if read_rows is None else read_rows.to(dev).float()
+    tdt = _tangent_dtype(maps)
+    blocks = _blocks(d, dim_batch, N)
+    G_top = _seed(d, N, d, 0, dev, tdt)
+    if seeds is not None:
+        G_top.mul_(seeds.to(tdt))
+    r_ro = maps[-1].r_readout
+    n_final = r_ro.w.shape[1]
+    # Slot 0 (e_tok) is never read after _r_lens_bar returns, so allocate only slots 1..n_final-1.
+    d_final = [torch.zeros(d, N, d, device=dev, dtype=tdt) for _ in range(n_final - 1)]
+    r_vjp = _step(_bar_router_vjp_step, dev)
+    r_red = _step(_bar_reduce_rows, dev)
+    for start, b in blocks:
+        sl = slice(start, start + b)
+        r_vjp(r_ro, G_top[sl], *(t[sl] for t in d_final))
+    del G_top
+    if maps[-1].closes:
+        d_bank, d_partial = d_final, None
+    else:
+        d_bank, d_partial = d_final[:-1], d_final[-1]
+    fp8 = bool(getattr(model, "_fp8", False))
+    mlp_step = _step(_r_bar_mlp_bmm_step if fp8 else _r_bar_mlp_step, dev)
+    mix_at = _step(_r_bar_mix_step, dev)
+    mix_dn = _step(_r_bar_dn_step, dev)
+    seed = _fp8_seed(model, dev) if fp8 else None
+    buf = torch.empty(d, N, d, device=dev, dtype=tdt)
+    for layer in range(L - 1, -1, -1):
+        layers.resident(model, layer)
+        if layer > 0:
+            layers.prefetch(model, layer - 1)
+        m = maps[layer]
+        if m.closes:
+            d_partial = d_bank.pop()
+        if "out" in kinds:
+            s = acc.sums[("out", half)]
+            if layer < s.shape[0]:
+                est = torch.empty(d, d, device=dev)
+                for start, b in blocks:
+                    est[start:start + b] = r_red(d_partial[start:start + b], rw)
+                s[layer] += est.to(s.device)
+        cache_this = (m_cache is not None) and fp8 and _can_cache_m(dev, N * d * d)
+        m_chunks = [] if cache_this else None
+        chunk = _mlp_chunk(d, m.mlp.wg.shape[0], fp8, dev)
+        wd8 = layers.kernels.sr_fp8(m.mlp.wd, seed, scale=layers._fp8_scale(m.mlp.wd)) if fp8 else None
+        w_max = ((_fp8_rmax(m.mlp.wg), None if m.mlp.wu is None else _fp8_rmax(m.mlp.wu)) if fp8 else None)
+        mid_acc = torch.zeros(d, d, device=dev) if "mid" in kinds else None
+        for r0 in range(0, N, chunk):
+            r1 = min(r0 + chunk, N)
+            sub = layers.slice_mlp(m, r0, r1)
+            if fp8:
+                M = layers.contract_chunk_fp8(sub, seed, wd8, w_max)
+                if m_chunks is not None:
+                    m_chunks.append(layers.kernels.sr_fp8(M, seed))
+                gm, est = mlp_step(sub, M, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
+            else:
+                gm, est = mlp_step(sub, d_partial[:, r0:r1, :], m.mlp_gain, rw[r0:r1])
+            buf[:, r0:r1, :] = gm
+            if mid_acc is not None:
+                mid_acc += est
+        if mid_acc is not None:
+            s = acc.sums[("mid", half)]
+            s[layer] += mid_acc.to(s.device)
+        mlp_dst = [*d_bank, d_partial]
+        for start, b in blocks:
+            sl = slice(start, start + b)
+            r_vjp(m.r_mlp, buf[sl], *(t[sl] for t in mlp_dst))
+        if "attn" in kinds:
+            s = acc.sums[("attn", half)]
+            est = torch.empty(d, d, device=dev)
+            for start, b in blocks:
+                est[start:start + b] = r_red(d_partial[start:start + b], rw)
+            s[layer] += est.to(s.device)
+        need_mix = ("in" in kinds) or (layer > 0)
+        if need_mix:
+            mix8 = layers.quantize_mix_fp8(m, seed, vjp=True) if fp8 else None
+            mix_fn = mix_dn if isinstance(m.mix, layers.DeltaNet) else mix_at
+            in_acc = torch.empty(d, d, device=dev) if "in" in kinds else None
+            attn_dst = d_bank if m.opens else [*d_bank, d_partial]
+            for start, b in blocks:
+                sl = slice(start, start + b)
+                ga, est_in = (mix_fn(m, d_partial[sl], m.attn_gain, rw, mix8, seed)
+                              if fp8 else mix_fn(m, d_partial[sl], m.attn_gain, rw))
+                if in_acc is not None:
+                    in_acc[start:start + b] = est_in
+                if layer > 0 and attn_dst:
+                    r_vjp(m.r_attn, ga, *(t[sl] for t in attn_dst))
+            if in_acc is not None:
+                s = acc.sums[("in", half)]
+                s[layer] += in_acc.to(s.device)
+        if m.opens:
+            d_partial = None
+        if m_chunks is not None:
+            m_cache[layer] = m_chunks
+        if consume:
+            maps[layer] = None
+    acc.n_docs[half] += 1
+    acc.weights[half] += w_doc
+
+
 def _s_moe_step(m, Xb, rw):
     from neuron_lens.estimator.layers import moe_jvp_layer
     dt = Xb.dtype
@@ -377,6 +721,12 @@ def s_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     from neuron_lens.estimator import layers
     if maps is None:
         maps = layers.linearize(model, ids, **linearize_kw)
+    if maps[0].r_mlp is not None:
+        if maps[-1].r_readout is None:
+            raise ValueError("BAR S-lens requires the full stack (maps[-1].r_readout is missing)")
+        _s_lens_bar(model, maps, acc, half, dim_batch=dim_batch, basis=basis, source_rows=source_rows,
+                    target_rows=target_rows, source=source, consume=consume, m_cache=m_cache)
+        return
     N, d, dev = _rows(maps)
     kinds = {t for t, _ in acc.sums}
     k = d if basis is None else basis.shape[0]
@@ -535,6 +885,12 @@ def r_lens_doc(model, ids: torch.Tensor, acc: Accumulator, half: int, *,
     from neuron_lens.estimator import layers
     if maps is None:
         maps = layers.linearize(model, ids, **linearize_kw)
+    if maps[0].r_mlp is not None:
+        if maps[-1].r_readout is None:
+            raise ValueError("BAR R-lens requires the full stack (maps[-1].r_readout is missing)")
+        _r_lens_bar(model, maps, acc, half, dim_batch=dim_batch, seed_rows=seed_rows,
+                    read_rows=read_rows, consume=consume, m_cache=m_cache)
+        return
     N, d, dev = _rows(maps)
     kinds = {t for t, _ in acc.sums}
     last = 0 if "mid" in kinds else 1  # layer 0's map matters only for its mid
@@ -716,6 +1072,8 @@ def input_reads_doc(model, ids: torch.Tensor, covectors: torch.Tensor, layers: l
     ``linearize`` (Gemma 4: ``embeds``, ``block``)."""
     linearize, _, vjp = _maps(model)
     maps = linearize(model, ids, **linearize_kw)
+    if maps[0].r_mlp is not None:
+        raise NotImplementedError("input_reads_doc does not support BAR models")
     N, d, dev = _rows(maps)
     vjp = _step(vjp, dev)
     c = covectors.to(dev, torch.float32)
@@ -730,9 +1088,10 @@ def input_reads_doc(model, ids: torch.Tensor, covectors: torch.Tensor, layers: l
     return G.sum(1) if source_rows is None else G[:, source_rows.to(dev)].sum(1)
 
 
-def target_layers(lens: str, target: str, n: int) -> int:
-    """Layers a target holds: the R-lens's ``out`` stops below the last layer, its target."""
-    return n - 1 if (lens, target) == ("R", "out") else n
+def target_layers(lens: str, target: str, n: int, *, bar: bool = False) -> int:
+    """Layers a target holds: the R-lens's ``out`` stops below the last layer, its target (except on BAR models,
+    where ``readout_router`` reads every cell including the last layer's MLP output)."""
+    return n - 1 if ((lens, target) == ("R", "out") and not bar) else n
 
 
 def lens_doc(lens: str, *args, **kwargs) -> None:

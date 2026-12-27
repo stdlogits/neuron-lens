@@ -107,7 +107,13 @@ def token_order() -> torch.Tensor:
 
 def repeat(cache, n: int) -> None:
     """The prefix's cache for each of ``n`` tokens, document-major: HF's ``batch_repeat_interleave``, which a linear
-    attention layer's states (a DeltaNet's: its convolution's and its memory's) lack."""
+    attention layer's states (a DeltaNet's: its convolution's and its memory's) and ``SproutCache`` lack."""
+    if not hasattr(cache, "layers") and hasattr(cache, "key_cache"):
+        for states in (cache.key_cache, cache.value_cache, cache.conv_states, cache.recurrent_states):
+            for i, s in enumerate(states):
+                if s is not None:
+                    states[i] = s.repeat_interleave(n, 0)
+        return
     for layer in cache.layers:
         if hasattr(layer, "recurrent_states"):
             for i in range(layer.number_of_states):
@@ -121,6 +127,10 @@ def repeat(cache, n: int) -> None:
 def snapshot_cache(cache, prefix) -> list:
     """Save pre-expanded prefix KV references and unexpanded ``[D, ...]`` DeltaNet prefix states so full
     batches reuse one cache without ``copy.deepcopy``, ``repeat_interleave``, or full-batch clones."""
+    if not hasattr(cache, "layers") and hasattr(cache, "key_cache"):
+        cache.readonly = True
+        return [("sprout", list(cache.key_cache), list(cache.value_cache),
+                 list(prefix.conv_states), list(prefix.recurrent_states), int(prefix._seen))]
     snap = []
     for layer, pre in zip(cache.layers, prefix.layers):
         if hasattr(layer, "recurrent_states"):
@@ -137,6 +147,22 @@ def snapshot_cache(cache, prefix) -> list:
 
 def restore_cache(cache, snap: list, batch: int) -> None:
     """Reset ``cache`` back to its pre-expanded prefix state, restoring DeltaNet states in place."""
+    if snap and snap[0][0] == "sprout":
+        _, kc, vc, cs, rs, seen = snap[0]
+        cache._seen = seen
+        if cache.readonly:
+            return
+        cache.key_cache[:] = kc
+        cache.value_cache[:] = vc
+        for states, pre_list in ((cache.conv_states, cs), (cache.recurrent_states, rs)):
+            for i, src in enumerate(pre_list):
+                if src is None:
+                    states[i] = None
+                elif states[i] is not None and states[i].is_contiguous() and states[i].shape[0] == src.shape[0] * batch:
+                    states[i].view(src.shape[0], batch, *src.shape[1:]).copy_(src.unsqueeze(1))
+                else:
+                    states[i] = src.repeat_interleave(batch, 0)
+        return
     for layer, entry in zip(cache.layers, snap):
         if entry[0] == "rec":
             for i, (c, r) in enumerate(zip(entry[1], entry[2])):
@@ -328,6 +354,7 @@ def main() -> None:
 
     prefix_dn = {}  # a DeltaNet layer's cached prefix state over the D documents
     prefix_q = {}  # ... and where the prefix leaves its memory and convolution, for the QK neurons
+    prefix_bgdn_kq = {}  # ... and the prefix conv tail for bilinear GDN K/Q neurons
 
     def qk_hook(l: int):
         def hook(m, a, kw):
@@ -341,7 +368,27 @@ def main() -> None:
             drivers(l, pole_drivers(act.unflatten(0, (D, -1))), "qk")
         return hook
 
+    def bgdn_kq_hook(l: int):
+        def hook(m, a, kw):
+            x = a[0] if a else kw["hidden_states"]
+            K_c = m.conv_kernel_size
+            if cur.get("prefix"):
+                prefix_bgdn_kq[l] = (m.k_proj(x)[:, -(K_c - 1):].contiguous(), m.q_proj(x)[:, -(K_c - 1):].contiguous())
+                return
+            tk, tq = prefix_bgdn_kq[l]
+            ak = kq_neurons.bgdn_side_acts(m, x, "k", conv_tail=tk)
+            aq = kq_neurons.bgdn_side_acts(m, x, "q", conv_tail=tq)
+            drivers(l, pole_drivers(ak.unflatten(0, (D, -1))), "k")
+            drivers(l, pole_drivers(aq.unflatten(0, (D, -1))), "q")
+        return hook
+
     def kq_hook(l: int, side: str, hd: int, extract):
+        if kq_neurons.natural(MODEL, l):
+            def hook(m, x, out):
+                z = extract(out)
+                a = z.reshape(z.shape[0], z.shape[1], -1).float()
+                drivers(l, pole_drivers(a.unflatten(0, (D, -1))), side)
+            return hook
         b = kq_neurons.basis(MODEL, l, dev)[side]
         nh = b["W"].shape[0]
         live_m = b["live"].view(nh, hd).to(dev, torch.float32)
@@ -374,6 +421,8 @@ def main() -> None:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_hook(delta_hook(l), with_kwargs=True)
             if l in ql:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(qk_hook(l), with_kwargs=True)
+            if l in kl and geo[l].deltanet:
+                anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(bgdn_kq_hook(l), with_kwargs=True)
         cur["prefix"] = True
         prefix = model(input_ids=docs[:, :AT], use_cache=True).past_key_values
         cur["prefix"] = False
@@ -389,7 +438,7 @@ def main() -> None:
                 anatomy.module(m, p.out).register_forward_pre_hook(out_hook(l))
             if heads and not p.deltanet:
                 attention(m).register_forward_hook(attention_hook(l))
-            if l in kl:
+            if l in kl and not geo[l].deltanet:
                 at = attention(m)
                 hd_l = geo[l].head_dim
                 for side in ("k", "q"):

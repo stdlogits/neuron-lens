@@ -15,9 +15,9 @@ def lens_models_table(f: dict) -> str:
         t = x.get("lenses", {}).get("text", {})
         r = ", ".join(t[k] for k in ("R", "R_mid") if k in t) or "–"
         s = ", ".join(t[k] for k in ("S_mid", "S_out") if k in t) or t.get("S", "–")
-        rows.append(f"| {model_link(m)} | `{x['dir']}/` | {x['layers']}, {x['d_model']:,} | {r}{' †' if whole_r(t, x['layers']) else ''} | {s} | "
+        rows.append(f"| {model_link(m)} | `{x['dir']}/` | {x['layers']}, {x['d_model']:,} | {r}{' †' if whole_r(t, x['layers'], m) else ''} | {s} | "
                     f"{x.get('scale', {}).get('split', '–')} |")
-    dagger = any(whole_r(x.get("lenses", {}).get("text", {}), x["layers"]) for x in f.values())
+    dagger = any(whole_r(x.get("lenses", {}).get("text", {}), x["layers"], m) for m, x in f.items())
     return ("| model | folder | layers, d | R-lens (from outputs, from MLP inputs) | S-lens (to MLP inputs, to outputs) | scale |\n"
             "|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n"
             + ("\n† A split-half recorded for the R-lens through the whole model; this release's R-lens ends at the "
@@ -34,7 +34,15 @@ def lens_files_table(fam: str, f: dict) -> str:
             "| `<folder>/s-lens/out.pt` | S, `K[L]` | token embeddings → layer `L`'s output |",
             "| `<folder>/cov.pt` | the residual's full covariance, `in`, `mid` | `Cov(x / rms)` at every norm's "
             "input: `in[L]` layer `L`'s input (`in[n]` the final norm's), `mid[L]` its MLP input, `[d, d]` each |"]
-    if any((FITS / f"kq_basis_{arch.stem(m)}.pt").exists() or config_rows(x, "k-neurons-reads") for m, x in f.items()):
+    if fam == "sprout-1.1":
+        rows[2] = ("| `<folder>/r-lens/lens.pt` | R, `J[L]` | layer `L`'s cell accumulator after the MLP → the "
+                   "readout router's output, `[d, d]` (all `n` layers) |")
+        rows[3] = "| `<folder>/r-lens/mid.pt` | R, `J[L]` | layer `L`'s MLP input (post-`mlp_router`) → the readout router's output |"
+        rows.insert(4, "| `<folder>/r-lens/in.pt` | R, `J[L]` | layer `L`'s mixer input (post-`attn_router`) → the readout router's output |")
+        rows.insert(5, "| `<folder>/r-lens/attn.pt` | R, `J[L]` | layer `L`'s cell accumulator after the mixer → the readout router's output |")
+    from neuron_lens.units import kq as kq_neurons
+    if any(kq_neurons.fitted_layers(m) and ((FITS / f"kq_basis_{arch.stem(m)}.pt").exists() or config_rows(x, "k-neurons-reads"))
+           for m, x in f.items()):
         rows.append("| `<folder>/kq-basis.pt` | synthetic K and Q ICA bases | per-head whitening and `logcosh` FastICA "
                     "bases (`k`, `q`) fitted on key and query activations (block-diagonal across shifted/unshifted "
                     "halves where keys are shifted), with split-half stability, kurtosis and skew |")
@@ -64,6 +72,14 @@ def reads_table(fam: str) -> str:
             "| what an attention head reads: a late query (what the position is about to say) | layer `L − 1`'s output | "
             "`r-lens/lens.pt` | |",
             "| what an attention head writes | layer `L`'s MLP input | `r-lens/mid.pt` | `s-lens/mid.pt` |"]
+    if fam == "sprout-1.1":
+        return "\n".join([
+            "| to read | at | R-lens | S-lens |", "|---|---|---|---|",
+            "| an MLP neuron's write | layer `L`'s cell accumulator after the MLP | `r-lens/lens.pt` | `s-lens/out.pt` |",
+            "| an MLP neuron's read direction (gate and up rows) | layer `L`'s MLP input (`mlp_router` output) | `r-lens/mid.pt` | `s-lens/mid.pt` |",
+            "| what a head, OV neuron, K/Q or QK neuron reads | layer `L`'s mixer input (`attn_router` output) | `r-lens/in.pt` | `s-lens/out.pt` (`L − 1`) |",
+            "| what a head or OV neuron writes | layer `L`'s cell accumulator after the mixer | `r-lens/attn.pt` | `s-lens/mid.pt` |",
+        ])
     if fam in DELTANET:
         rows += ["| an OV neuron's value and gate rows (what its channel carries, when it opens) | layer `L − 1`'s "
                  "output | `r-lens/lens.pt` | `s-lens/out.pt` |",
@@ -107,7 +123,14 @@ def rules_text(fam: str) -> str:
                          "convolution takes the activation rule, and DeltaNet's `norm(o) · silu(z)` takes β_o = 0.5 on "
                          "`norm(o)` and β_z = 1.0 on `silu(z)`."),
              "pythia": " Attention and RoPE keep their true derivative, with queries and keys reading the input norm's true derivative.",
-             "daughter": " Attention (with shifted half-keys, fixed causal positional biases, no RoPE and no q/k norms) keeps its true derivative, with queries and keys reading the input norm's true derivative."}.get(fam, " Attention, the q/k norms and RoPE keep their true derivative.")
+             "daughter": " Attention (with shifted half-keys, fixed causal positional biases, no RoPE and no q/k norms) keeps its true derivative, with queries and keys reading the input norm's true derivative.",
+             "sprout-1.1": (" Block Attention Residual (BAR) routers keep their true derivative (key RMSNorm and softmax). "
+                            "NoPE Token-Gated Attention (`SiLU` on Q and K, per-head `q_norm`, weightless `k_norm`, sigmoid output gate, "
+                            "and per-head bilinear `B_h` in bTGA) applies the activation rule to Q/K SiLU and keeps the true derivative "
+                            "on norms, `B_h`, attention and `o · σ(gate)`. Gated DeltaNet (sigmoid output gate, and per-head bilinear `B_h` "
+                            "in bGDN) applies the activation rule to post-conv SiLU and keeps the true derivative on L2 norms, `B_h`, "
+                            "the delta recurrence, `o_norm` and `o_norm(o) · σ(g)`. Un-normed controls (`attn_gate`, `a`, `b`, `g_proj`) "
+                            "read their input norm's true derivative.")}.get(fam, " Attention, the q/k norms and RoPE keep their true derivative.")
     return (f"- **The rules:** {norms}; {mlp}.{extra} Under the rules each layer is a fixed linear map per document, and the "
             "R-lens's backward map is exactly the transpose of the S-lens's forward one.")
 
@@ -115,6 +138,10 @@ def rules_text(fam: str) -> str:
 def read_r_text(fam: str) -> str:
     final = {"pythia": "the final LayerNorm and its weight", "olmo-3": "the final RMSNorm and its weight"}.get(fam, "the final RMSNorm and its weight")
     cap = " (for Gemma 4, the logits then pass its softcap, `30 · tanh(x / 30)`)" if fam == "gemma-4" else ""
+    if fam == "sprout-1.1":
+        return (f"- **R-lens read** of a vector `h` at layer `L`: `softmax(W_U · norm(J_L h))`, with `norm` {final}: "
+                "the model's own readout applied at the `readout_router`'s output (which reads every BAR cell, including "
+                "the last layer's).")
     return (f"- **R-lens read** of a vector `h` at layer `L`: `softmax(W_U · norm(J_L h))`, with `norm` {final}{cap}: the "
             "model's own readout, applied at the penultimate layer's output, where the R-lens ends; from there on the read "
             "is the logit lens. Through the whole model the lens would be this one followed by the last block's averaged map, "
@@ -231,6 +258,21 @@ lens maps push tangents through it as through softmax attention's pattern. Its v
   layers' twice as many as the attention layers'.
 - **Base models only,** with no BOS token; AI2's training checkpoints are not fitted here.
 """
+    if fam == "sprout-1.1":
+        return """## Block Attention Residuals (BAR), bTGA and bGDN
+
+Sprout 1.1 is a pair of 16-layer, 1536-wide Block Attention Residual (BAR) hybrids (cell size 4, 12 Gated DeltaNet
+layers interleaved 3:1 with 4 NoPE Token-Gated Attention layers, trained with `QK-SiLU` and sigmoid output gates):
+
+- **`sprout-1.1-btga-bgdn`:** bilinear QK (`qᵀ B_h k`) on every layer (both bTGA and bGDN), decoupling keys and queries
+  into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside natural **OV** neurons.
+- **`sprout-1.1-tga`:** unsplit TGA (natural **K** and **Q** neurons on the 4 softmax layers) paired with standard
+  Gated DeltaNet (natural **QK** neurons on the 12 DeltaNet layers).
+- **BAR routing:** each sublayer reads a learned softmax mixture over prior cell summaries and writes into its cell's
+  accumulator via learned `attn_gain` / `mlp_gain`; a final `readout_router` produces the residual entering the final
+  norm. Accordingly, the R-lens ends at the readout router's output (`L = 16`) and records four sites per layer:
+  `out` (MLP write), `mid` (MLP input), `attn` (mixer write) and `in` (mixer input).
+"""
     return ""
 
 
@@ -255,9 +297,10 @@ def which_lens_text(fam: str, f: dict) -> str:
     if fam == "qwen3":
         out.append("\n![Which reads name the exact drivers](figures/11_drivers.png)\n")
     where = "" if fam in ("qwen3", "gemma-4") else " (measured on Qwen3-8B and Gemma 4 12B)"
+    q_lens = "`r-lens/in.pt` at `L`" if fam == "sprout-1.1" else "`r-lens/lens.pt` at `L − 1`"
     out.append(f"- **Attention heads{where}:** read a head's keys and values with the S-lens (at real firings it beats the "
                "R-lens input in every band, for both circuits), and its output with the S-lens early and the R-lens later. "
-               "Late, a head's query reads what its position is about to say: with `r-lens/lens.pt` at `L − 1` as the query "
+               f"Late, a head's query reads what its position is about to say: with {q_lens} as the query "
                "against S-lens keys, QK's diagonal finds the heads that look up earlier copies of the coming token, copy "
                "suppressors among them (§10, §15).")
     if fam == "qwen3":
@@ -294,8 +337,8 @@ def lens_card(fam: str, f: dict, date: str) -> str:
                     f"(or the first {' or '.join(map(str, fixed_t))} tokens of each)")
         doc_wt = "Stratified fits weigh documents by their valid positions; fixed-length fits weigh documents equally."
     else:
-        len_desc = f"the first {' or '.join(map(str, t_max))} tokens of each"
-        doc_wt = "Documents weigh equally."
+        len_desc = f"the first {' or '.join(map(str, t_max))} tokens of each" if t_max else "stratified 128/256/384-token windows"
+        doc_wt = "Documents weigh equally." if t_max else "Documents weigh by their valid positions."
     lead = next((m for m in LEAD[fam] if m in f), next(iter(f)))
     x = f[lead]
     mid = x["layers"] // 2
@@ -326,7 +369,7 @@ def lens_card(fam: str, f: dict, date: str) -> str:
     media_lic = (", and the media lenses on [COCO 2014](https://cocodataset.org) images (CC BY 4.0, Flickr terms for the "
                  "images) and [ESC-50](https://github.com/karolpiczak/ESC-50) (CC BY-NC 3.0)") if gemma else ""
     corpus = t0.get("corpus", "mlfoundations/dclm-baseline-1.0")
-    base_models = "\n".join(f"- {m}" for m in f)
+    base_models = "\n".join(f"- {m}" for m in dict.fromkeys("stdlogits/sprout-1.1" if arch.is_sprout(m) else m for m in f))
     return f"""---
 license: mit
 base_model:
@@ -343,7 +386,7 @@ tags:
 # R-lens and S-lens for {TITLE[fam]}
 
 Linear lenses that turn a vector inside a model into a ranking over tokens, for {ABOUT[fam]}: {listing(map(model_link, f))},
-fitted with one estimator on the same {' or '.join(f'{n:,}' for n in docs) or 'web'} {'generated Chinese poems' if fam == 'daughter' else 'web documents'}:
+fitted with one estimator on the same {(' or '.join(f'{n:,}' for n in docs) + ' ') if docs else ''}{'generated Chinese poems' if fam == 'daughter' else 'web documents'}:
 
 - the **R-lens** reads what a residual-stream vector at layer `L` makes the model say, after the later layers have
   acted on it (read with the model's final norm and unembedding `W_U`);
@@ -366,8 +409,7 @@ Each model's folder holds the files below. Split-half differences by layer (the 
 {lens_files_table(fam, f)}
 
 Each file is a dict of fp32 matrices by layer, `[d, d]` for a model of width `d` and `n` layers ({x['d_model'] ** 2 * 4 / 1e6:,.0f} MB
-a layer for {name(lead)}, {size:.1f} GB a file). The "MLP input" is the residual after the layer's attention, where the MLP
-reads. `lens.pt` follows [`camilablank/workspace-lenses`](https://huggingface.co/camilablank/workspace-lenses)' layout
+a layer for {name(lead)}, {size:.1f} GB a file). {'The "MLP input" is the `mlp_router` output entering the MLP.' if fam == 'sprout-1.1' else 'The "MLP input" is the residual after the layer\'s attention, where the MLP reads.'} `lens.pt` follows [`camilablank/workspace-lenses`](https://huggingface.co/camilablank/workspace-lenses)' layout
 (`J`, `n_prompts`, `source_layers`, `d_model`, `provenance`); the S-lens files hold `K` and `layers` in its place.
 `provenance` records the corpus, the rules and the split-half difference by layer.
 
@@ -392,7 +434,7 @@ Both average a Jacobian of the residual stream over the corpus, summed over posi
 [RelP](https://arxiv.org/abs/2508.21258)'s propagation rules instead of the true gradient:
 
 ```
-J_L = mean_t Σ_{{t' ≥ t}} ∂h_{{n−2}}(t') / ∂h_L(t)     R-lens, reverse mode, to the penultimate layer's output
+{'J_L = mean_t Σ_{t\' ≥ t} ∂h_readout(t\') / ∂h_L(t)     R-lens, reverse mode, to the readout router\'s output' if fam == 'sprout-1.1' else 'J_L = mean_t Σ_{t\' ≥ t} ∂h_{n−1}(t\') / ∂h_L(t)     R-lens, reverse mode, to the final layer\'s output' if fam == 'daughter' else 'J_L = mean_t Σ_{t\' ≥ t} ∂h_{n−2}(t\') / ∂h_L(t)     R-lens, reverse mode, to the penultimate layer\'s output'}
 K_L = mean_t Σ_{{s ≤ t}}  ∂h_L(t) / ∂e(s)              S-lens, forward mode
 ```
 
@@ -404,7 +446,7 @@ K_L = mean_t Σ_{{s ≤ t}}  ∂h_L(t) / ∂e(s)              S-lens, forward mo
 
 ## Fitting
 
-- **Text:** {'1,000 128-character Chinese poems generated by [`Sauers/daughter-eim1`](https://huggingface.co/Sauers/daughter-eim1) (`data/corpus/daughter.jsonl`, reproducible seeds)' if fam == 'daughter' else f"the first {' or '.join(f'{n:,}' for n in docs)} rows of [`{corpus}`](https://huggingface.co/datasets/{corpus}) (revision `{t0.get('revision', '–')}`), {len_desc}."}{media_fit}
+- **Text:** {'1,000 128-character Chinese poems generated by [`Sauers/daughter-eim1`](https://huggingface.co/Sauers/daughter-eim1) (`data/corpus/daughter.jsonl`, reproducible seeds)' if fam == 'daughter' else f"the first {' or '.join(f'{n:,}' for n in docs) or '512'} rows of [`{corpus}`](https://huggingface.co/datasets/{corpus}) (revision `{t0.get('revision', '–')}`), {len_desc}."}{media_fit}
 - Seeds at every position from {SKIP_FIRST} to `T − 2`{' (for media, at the slots)' if gemma else ''}: the attention-sink positions and the
   last are left out. {doc_wt}
 - {'fp32 (639K params) with fp32 sums' if fam == 'daughter' else f"bf16{' (Pythia: fp16)' if fam == 'pythia' else ''} on one H100 with fp32 sums"}, by hand-written layer maps tested
@@ -428,7 +470,7 @@ import torch
 from huggingface_hub import hf_hub_download
 
 r = torch.load(hf_hub_download("{lrepo}", "{x['dir']}/r-lens/lens.pt"), weights_only=True)
-J = r["J"][{mid}]           # [{x['d_model']}, {x['d_model']}]: layer {mid}'s output -> the penultimate layer's output
+J = r["J"][{mid}]           # [{x['d_model']}, {x['d_model']}]: layer {mid}'s output -> {'the readout router\'s output' if fam == 'sprout-1.1' else 'the final layer\'s output' if fam == 'daughter' else 'the penultimate layer\'s output'}
 s = torch.load(hf_hub_download("{lrepo}", "{x['dir']}/s-lens/mid.pt"), weights_only=True)
 K = s["K"][{mid}]           # token embeddings -> layer {mid}'s MLP input
 cov = torch.load(hf_hub_download("{lrepo}", "{x['dir']}/cov.pt"), weights_only=True)

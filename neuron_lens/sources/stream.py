@@ -107,6 +107,10 @@ class Stream:
         self.ov_cols = torch.cat([starts[l] + torch.arange(heads[l].shape[1]) for l in ov_layers] or none).to(dev)
         self.ov_ids = torch.cat([l * 2 * W + torch.arange(heads[l].shape[1]) for l in ov_layers] or none).to(dev)
         self.scalars = torch.tensor([arch.layer_scale(lay) for lay in self.layers], device=dev)
+        self.bar = hasattr(stack, "readout_router")
+        self.rbs = int(getattr(stack.config, "routing_block_size", 0)) if self.bar else 0
+        self.attn_gains = torch.tensor([float(lay.attn_gain()) for lay in self.layers], device=dev) if self.bar else None
+        self.mlp_gains = torch.tensor([float(lay.mlp_gain()) for lay in self.layers], device=dev) if self.bar else None
         # the residual's constant (its writes' biases + fitted OV basis means) entering each layer, and each MLP's input
         ab = [_bias(anatomy.module(lay, anatomy.parts(lay).out), d, dev) + ov_mu_bias.get(l, 0) for l, lay in enumerate(self.layers)]
         cin = [torch.zeros(d, device=dev)]
@@ -114,6 +118,10 @@ class Stream:
             cin.append((cin[-1] + ab[l] + _bias(_down(lay), d, dev)) * self.scalars[l])
         self.bias_in = torch.stack(cin)  # [L + 1, d]
         self.bias_mid = torch.stack([cin[l] + (0 if self.parallel else ab[l]) for l in range(len(self.layers))])
+
+    def bar_slot(self, l: int) -> int:
+        """BAR router source slot index for sublayer writes from layer ``l`` (slot 0 is ``emb``)."""
+        return 1 + (l // self.rbs)
 
     def ov_top(self, pos: torch.Tensor, neg: torch.Tensor, C: int, k: int = RANK) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Per row, the ``k`` OV neuron poles with the largest parts: ``(ids, parts)`` ``[N, k]``, from ``pos``, ``neg``
@@ -150,6 +158,13 @@ class Stream:
         out = [self.input.register_forward_hook(lambda mod, a, o: cap.__setitem__("emb", at(o).float()))]
         end = len(self.layers) if upto is None else upto + 1
         for l, lay in enumerate(self.layers[:end]):
+            if self.bar:
+                if getattr(lay, "attn_router", None) is not None and not need_x:
+                    out.append(lay.attn_router.register_forward_hook(
+                        lambda mod, a, o, l=l: cap.__setitem__(("rw_a", l), at(o[1].permute(1, 2, 0)).float())))
+                if getattr(lay, "mlp_router", None) is not None and need_x:
+                    out.append(lay.mlp_router.register_forward_hook(
+                        lambda mod, a, o, l=l: cap.__setitem__(("rw_m", l), at(o[1].permute(1, 2, 0)).float())))
             if l < end - 1 or need_x or upto is None:
                 out.append(anatomy.module(lay, anatomy.parts(lay).out).register_forward_pre_hook(
                     store_ov(l) if l in self.ov_bases else store(("z", l))))
@@ -234,23 +249,29 @@ class Stream:
         ``[N]``, the read's own), ``heads`` ``[N, nh·H]`` and ``ov`` (``ov_pick``), with ``r_eff``."""
         nh = M + (not self.parallel)  # the layers whose heads write the MLP's input
         end = self.head_end[nh - 1] if nh else 0
+        w_m = cap["rw_m", M][u] if self.bar else None
 
         def reaching(key: str, scale: str, l: int) -> torch.Tensor:
             v = cap[key, l][u]
-            sc = self.scalars[l:M].prod()
-            if sc != 1.0:
-                v = v * sc
+            if self.bar:
+                g = self.attn_gains[l] if key == "z" else self.mlp_gains[l]
+                v = v * (w_m[:, self.bar_slot(l)] * g)[:, None]
+            else:
+                sc = self.scalars[l:M].prod()
+                if sc != 1.0:
+                    v = v * sc
             return v * cap[scale, l][u][:, None] if (scale, l) in cap else v
 
         z = torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else r_eff[:, :0]
-        emb_v = cap["emb"][u] * self.scalars[:M].prod()
+        emb_v = cap["emb"][u] * (w_m[:, 0:1] if self.bar else self.scalars[:M].prod())
         each = (r_eff @ self.all_heads[:, :end]) * z
         heads = torch.zeros(len(r_eff), nh * self.n_heads, device=r_eff.device).index_add_(1, self.head_of[:end], each)
         pick = self.ov_pick(end)
         const = r_eff @ self.bias_mid[M] + own
         for l, mu_v in self.ov_mu_post1.items():
             if l < nh:
-                const = const + (r_eff @ mu_v) * cap["attn", l][u] * self.scalars[l:M].prod()
+                sc = w_m[:, self.bar_slot(l)] * self.attn_gains[l] if self.bar else self.scalars[l:M].prod()
+                const = const + (r_eff @ mu_v) * cap["attn", l][u] * sc
         return {"r_eff": r_eff, "emb": (r_eff * emb_v).sum(-1), "const": const, "heads": heads,
                 "ov": pick(each, z) if pick else None}
 
@@ -293,16 +314,21 @@ class Stream:
             ru = None if ru is None else ru - ru.mean(-1, keepdim=True)
         nh = M + (not self.parallel)  # the layers whose heads write the MLP's input
         end = self.head_end[nh - 1] if nh else 0
+        w_m = cap["rw_m", M][u] if self.bar else None
 
         def reaching(key: str, scale: str, l: int) -> torch.Tensor:
             v = cap[key, l][u]
-            sc = self.scalars[l:M].prod()
-            if sc != 1.0:
-                v = v * sc
+            if self.bar:
+                g = self.attn_gains[l] if key == "z" else self.mlp_gains[l]
+                v = v * (w_m[:, self.bar_slot(l)] * g)[:, None]
+            else:
+                sc = self.scalars[l:M].prod()
+                if sc != 1.0:
+                    v = v * sc
             return v * cap[scale, l][u][:, None] if (scale, l) in cap else v
         if not M:
             acts = x[:, :0]
-        elif acts_raw is not None and all(("mlp", l) not in cap for l in range(M)) and (self.scalars[:M] == 1.0).all():
+        elif (not self.bar) and acts_raw is not None and all(("mlp", l) not in cap for l in range(M)) and (self.scalars[:M] == 1.0).all():
             acts = acts_raw
         else:
             acts = torch.cat([reaching("a", "mlp", l) for l in range(M)], 1)
@@ -311,8 +337,9 @@ class Stream:
             bias_m = bias_m[None].expand(len(u), -1).clone()
             for l, mu_v in self.ov_mu_post1.items():
                 if l < nh:
-                    bias_m.addcmul_(cap["attn", l][u][:, None], mu_v[None], value=self.scalars[l:M].prod().item())
-        return split(rg, ru, x, inv, cap["emb"][u] * self.scalars[:M].prod(),
+                    sc = w_m[:, self.bar_slot(l)] * self.attn_gains[l] if self.bar else self.scalars[l:M].prod()
+                    bias_m.addcmul_((cap["attn", l][u] * sc)[:, None], mu_v[None])
+        return split(rg, ru, x, inv, cap["emb"][u] * (w_m[:, 0:1] if self.bar else self.scalars[:M].prod()),
                      torch.cat([reaching("z", "attn", l) for l in range(nh)], 1) if nh else x[:, :0],
                      acts,
                      lambda r: self.neuron_reads(r, M), self.all_heads[:, :end],

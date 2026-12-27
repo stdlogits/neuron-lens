@@ -167,20 +167,26 @@ class HeadSources:
         margin = (k[s] - k[1:].mean(0)) * m.scale
         size = (q * margin).sum()
         mq = layers._rope(margin, m.cos[t, 0], -m.sin[t, 0])  # the margin as a read of the query, before RoPE
+        if m.B is not None:
+            mq = torch.einsum("de,e->d", m.B[h], mq)
         wq, rq = _per_head(m.wqn, m.rq, h, t, hd)
+        if m.q_silu_d is not None:
+            wq = wq * m.q_silu_d[t, h]
         Q = back(Wq, mq * wq)[None] * rq * inv[t, 0] / size
         keys = torch.arange(1, t + 1, device=dev)
         weight = torch.full((t,), -1.0 / t, device=dev)
         weight[s - 1] += 1
         qk = layers._rope(q.expand(t, -1), m.cos[keys, 0], -m.sin[keys, 0])  # the query as a read of each key, before RoPE
         wk, rk = _per_head(m.wkn, m.rk, kv, keys, hd)
+        if m.k_silu_d is not None:
+            wk = wk * m.k_silu_d[keys, kv]
         if m.key_shift:
             ks = m.key_shift
             K = torch.zeros(t + 1, Wk.shape[1], device=dev)
             w_cur = (weight * rk * inv[keys, 0] * m.scale / size)[:, None]
             w_prev = (weight * rk * inv[keys - 1, 0] * m.scale / size)[:, None]
-            wk_prev = wk if isinstance(wk, float) else wk[:ks]
-            wk_cur = wk if isinstance(wk, float) else wk[ks:]
+            wk_prev = wk if isinstance(wk, float) else wk[..., :ks]
+            wk_cur = wk if isinstance(wk, float) else wk[..., ks:]
             K[1:] += back(Wk[ks:], qk[:, ks:] * wk_cur) * w_cur
             K[:-1] += back(Wk[:ks], qk[:, :ks] * wk_prev) * w_prev
             k_pos = torch.arange(t + 1, device=dev)
@@ -217,14 +223,29 @@ class HeadSources:
         neurons in the pole their activation's sign gives, the OV neurons' largest (``Stream.ov_top``, or ``None``)
         and the residual's constant (its writes' biases)."""
         s = self.flow.scalars
-        e = (R * cap["emb"][pos]).sum() * s[:M].prod()
+        is_bar = self.flow.bar
+        w_a = cap["rw_a", M][pos] if (is_bar and M > 0) else None
+        if is_bar:
+            e = (R * (cap["emb"][pos] if M == 0 else cap["emb"][pos] * w_a[:, 0:1])).sum()
+        else:
+            e = (R * cap["emb"][pos]).sum() * s[:M].prod()
         b = (R * self.flow.bias_in[M]).sum()
         for l, mu_v in self.flow.ov_mu_post1.items():
             if l < M:
-                b = b + ((R @ mu_v) * cap["attn", l][pos]).sum() * s[l:M].prod()
+                sc = w_a[:, self.flow.bar_slot(l)] * self.flow.attn_gains[l] if is_bar else s[l:M].prod()
+                b = b + ((R @ mu_v) * cap["attn", l][pos] * sc).sum()
         if not M:
             return e, torch.zeros(0, device=self.dev), torch.zeros(0, device=self.dev), None, b
-        reach = lambda key, scale, l: cap[key, l][pos] * s[l:M].prod() * (cap[scale, l][pos][:, None] if (scale, l) in cap else 1)
+
+        def reach(key: str, scale: str, l: int) -> torch.Tensor:
+            v = cap[key, l][pos]
+            if is_bar:
+                g = self.flow.attn_gains[l] if key == "z" else self.flow.mlp_gains[l]
+                v = v * (w_a[:, self.flow.bar_slot(l)] * g)[:, None]
+            else:
+                v = v * s[l:M].prod()
+            return v * cap[scale, l][pos][:, None] if (scale, l) in cap else v
+
         z = torch.cat([reach("z", "attn", l) for l in range(M)], 1)
         C = self.flow.head_end[M - 1]
         each = (R @ self.flow.all_heads[:, :C]) * z

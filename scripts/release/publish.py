@@ -117,6 +117,7 @@ from scripts.release.cards import (  # noqa: E402
 # ---------------------------------------------------------------- building a model's files
 
 LENS_FILES = {"r": ("r-lens/lens.pt", "r-lens/mid.pt"), "s": ("s-lens/mid.pt", "s-lens/out.pt")}
+BAR_R_FILES = ("r-lens/in.pt", "r-lens/attn.pt")
 
 
 class _Bare(pickle.Unpickler):
@@ -152,8 +153,14 @@ def side_facts(fs, root: str, side: str) -> dict:
     if side == "s":
         return {"S_docs": p["n_prompts"], "S_mid": spread(p["split_half"]), "S_out": spread(q["split_half"])}
     repo, rev = p["dataset_id"].split("@")
+    extra = {}
+    for k, f in (("R_in", "r-lens/in.pt"), ("R_attn", "r-lens/attn.pt")):
+        h = header(fs, f"{root}/{f}")
+        if h and h.get("provenance"):
+            extra[k] = spread(h["provenance"]["split_half"])
     return ({"R_docs": p["n_prompts"], "R": spread(p["split_half"]), "R_mid": spread(q["split_half"]), "corpus": repo,
              "revision": rev, "rows_sha": p["rows_sha256"][:16], "t_max": p["t_max"]}
+            | extra
             | ({"seq_lens": p["seq_lens"]} if p.get("seq_lens") else {})
             | ({"R_target": p["target_layer"]} if "target_layer" in p else {}))
 
@@ -169,10 +176,11 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
     in ``data/fits/``; ``sides`` selects ``r``, ``s`` or both. With ``carry_media=False``, media modalities without
     local fits are skipped rather than downloaded from the Hub. Return what the card says about them."""
     stem, n_layers = arch.stem(model), arch.text_config(model).num_hidden_layers
+    is_bar = arch.is_bar(model)
     last = n_layers - 1
     facts = {}
     for sub, corpus in [("", arch.lens_corpus(model))] + ([(f"{m}/", c) for m, c in MEDIA.items()] if arch.is_gemma4(model) else []):
-        r_layers = n_layers if arch.is_daughter(model) and (FITS / f"r-{stem}-L{n_layers}-{corpus}.pt").exists() else n_layers - 1
+        r_layers = n_layers if (arch.is_daughter(model) or is_bar) and (FITS / f"r-{stem}-L{n_layers}-{corpus}.pt").exists() else n_layers - 1
         fit = {"r": FITS / f"r-{stem}-L{r_layers}-{corpus}.pt", "s": FITS / f"s-{stem}-L{n_layers}-{corpus}.pt"}
         if sub and not carry_media and not any(fit[side].exists() for side in sides):
             continue
@@ -180,21 +188,24 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
         info = {}
         d = None
         for side in sides:  # a lens not fitted here goes out as its home holds it (``carry``)
-            if not fit[side].exists() and carry(model, [sub + f for f in LENS_FILES[side]], out):
+            want_files = LENS_FILES[side] + (BAR_R_FILES if side == "r" and is_bar else ())
+            if not fit[side].exists() and carry(model, [sub + f for f in want_files], out):
                 info |= side_facts(LocalFileSystem(), str(out / sub), side) or {f"{side.upper()}_carried": True}
         if "r" in sides and fit["r"].exists():
             r = torch.load(fit["r"], weights_only=False, map_location="cpu", mmap=True)
             r_acc = Accumulator.from_state(r["state"])
-            target = r["meta"]["layers"] - 1  # the penultimate layer's output
+            target = r["meta"]["layers"] - 1  # the penultimate layer's output (or final readout on Daughter/BAR)
             (out / sub / "r-lens").mkdir(parents=True, exist_ok=True)
-            J = means(r_acc, r["meta"], "out")  # [layers - 1, d, d]: sources 0 .. n-2, the identity from the target on
+            J = means(r_acc, r["meta"], "out")  # [layers - 1, d, d] (or [layers, d, d] on BAR)
             d = J.shape[-1]
-            jac = {layer: J[layer].clone() for layer in range(J.shape[0])} | {last: torch.eye(d)}
+            jac = {layer: J[layer].clone() for layer in range(J.shape[0])}
+            if last not in jac:
+                jac[last] = torch.eye(d)
             prov = provenance(r["meta"], r_acc, "out", target_layer=target)
             torch.save({"J": jac, "n_prompts": sum(r_acc.n_docs), "source_layers": sorted(jac), "d_model": d}
                        | ({"provenance": prov} if prov else {}), out / sub / "r-lens" / "lens.pt")
             del J, jac
-            J = means(r_acc, r["meta"], "mid")  # [layers, d, d]: each layer's MLP input (the last one's the identity)
+            J = means(r_acc, r["meta"], "mid")  # [layers, d, d]: each layer's MLP input
             prov = provenance(r["meta"], r_acc, "mid", target_layer=target)
             torch.save({"J": {layer: J[layer].clone() for layer in range(J.shape[0])}, "n_prompts": sum(r_acc.n_docs),
                         "source_layers": list(range(J.shape[0])), "d_model": d} | ({"provenance": prov} if prov else {}),
@@ -202,6 +213,15 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
             del J
             info |= {"R_docs": sum(r_acc.n_docs), "R": spread(r_acc.split_half("out")), "R_mid": spread(r_acc.split_half("mid")),
                      "R_target": target}
+            for extra_t in ("in", "attn"):
+                if (extra_t, 0) in r_acc.sums:
+                    Je = means(r_acc, r["meta"], extra_t)
+                    pe = provenance(r["meta"], r_acc, extra_t, target_layer=target)
+                    torch.save({"J": {layer: Je[layer].clone() for layer in range(Je.shape[0])},
+                                "n_prompts": sum(r_acc.n_docs), "source_layers": list(range(Je.shape[0])), "d_model": d}
+                               | ({"provenance": pe} if pe else {}), out / sub / "r-lens" / f"{extra_t}.pt")
+                    del Je
+                    info[f"R_{extra_t}"] = spread(r_acc.split_half(extra_t))
             if sub == "":
                 corpus_rec = json.loads((CORPUS_DIR / r["meta"]["corpus"].replace(".jsonl", ".provenance.json")).read_text())
                 info |= {"corpus": corpus_rec.get("repo", f"{model} (generated poems)"),
@@ -673,6 +693,8 @@ def main() -> None:
     if sent:  # what this run sends, its home holds once it is done
         f[MODEL]["held"] = f[MODEL].get("held", {}) | dict.fromkeys(sent, True)
     f_lens, f_cat = on_card(f, "lenses"), on_card(f, "catalog")
+    if not f_lens:
+        f_lens = f
     with_catalog = any("configs" in x for x in f_cat.values())
 
     # The family's cards, and the figures they show, for both repos.

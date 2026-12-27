@@ -324,7 +324,7 @@ def ov(dev) -> tuple[list[str], dict]:
     """The OV neurons' tests, by gated layer (bands over those layers)."""
     kidx = kept_index()
     unembed, gamma, emb = vocab(dev)
-    J_out, K_out = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_in_all, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
     J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     flat, start = flat_tokens()
     g = torch.Generator().manual_seed(0)
@@ -365,7 +365,8 @@ def ov(dev) -> tuple[list[str], dict]:
             stats |= {"value_S_looked": mean_z(signed(sv, val_sign), emb, k_look, ok_look, perm),
                       "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm, cap=CAP)}
         if layer:  # the read rows as vectors in the metric through the R-lens from the attention's input
-            J, G = J_out[layer - 1].to(dev), metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2)
+            J = J_in_all[layer].to(dev)
+            G = metric.read_metric(MODEL, J, s2)
             rv = rms_norm_columns(transport(metric.to_vector(u["value"], G).T, J), gamma, centre=CENTRE).T
             stats["value_R"] = mean_z(signed(rv, val_sign), unembed, k_sum, k_sum >= 0, perm, cap=CAP)
             if u["gate"] is not None:

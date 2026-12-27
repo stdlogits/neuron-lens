@@ -59,6 +59,7 @@ from neuron_lens.data.corpus import LENS_SEQ_LENS, lens_docs, rows_sha256
 from neuron_lens.estimator.layers import offload
 from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
 from neuron_lens.estimator.transport import (
+    BAR_TARGETS,
     DIM_BATCH,
     SKIP_FIRST,
     TARGETS,
@@ -189,7 +190,11 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
             acc_device = "cpu" if (mem and (used + cov_bytes) > int(mem * 0.72)) else device
         else:
             n_max = max(args.seq_lens) - 1 - SKIP_FIRST
-            par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
+            if args.is_bar:
+                rbs = int(getattr(model.config, "routing_block_size", 4))
+                par_mult = (n + rbs - 1) // rbs + 3
+            else:
+                par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
             t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
             work_bytes = par_mult * d * n_max * d * t_bytes + (8 << 30)
             acc_bytes = 2 * len(args.targets) * n * d * d * 4
@@ -217,7 +222,7 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
             "seq_lens": list(args.seq_lens) if (args.modality == "text" and len(args.seq_lens) > 1) else None,
             "dim_batch": args.dim_batch,
             "targets": list(args.targets), "source": args.source, "shard": [args.shard, args.n_shards],
-            "dtype": str(eff_dtype).removeprefix("torch.")}
+            "dtype": str(eff_dtype).removeprefix("torch."), **({"bar": True} if args.is_bar else {})}
     if path.exists():
         saved = torch.load(path, weights_only=False, map_location="cpu")
         loose = ("docs", "rows_sha256", "dim_batch")  # dim_batch changes speed, not the estimate
@@ -230,7 +235,7 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
     elif args.lens == "cov":
         acc, next_doc = metric.Sums(n, d, device=acc_device), 0
     else:
-        layers = {t: target_layers(args.lens, t, n) for t in args.targets}
+        layers = {t: target_layers(args.lens, t, n, bar=args.is_bar) for t in args.targets}
         acc, next_doc = Accumulator(layers, d, device=acc_device, d_in=None if basis is None else len(basis)), 0
 
     def save():
@@ -302,10 +307,15 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     mem = dev_util.total_memory(device) or 0
     used = torch.cuda.memory_allocated(device) if torch.device(device).type == "cuda" else 0
     n_max = max(args.seq_lens) - 1 - SKIP_FIRST
-    par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
+    if args.is_bar:
+        rbs = int(getattr(model.config, "routing_block_size", 4))
+        par_mult = (n + rbs - 1) // rbs + 3
+    else:
+        par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
     t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
     work_bytes = par_mult * d * n_max * d * t_bytes + (8 << 30)
-    acc_size = lambda ln: (2 * (2 * n + 1) if ln == "cov" else 4 * (r_layers if ln == "R" else n)) * d * d * 4
+    target_map = BAR_TARGETS if args.is_bar else TARGETS
+    acc_size = lambda ln: (2 * (2 * n + 1) if ln == "cov" else 2 * len(target_map[ln]) * (r_layers if ln == "R" else n)) * d * d * 4
     total_acc_bytes = sum(acc_size(ln) for ln in args.lenses)
     cov_bytes = acc_size("cov")
     cov_preflight = (
@@ -322,7 +332,8 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
                 "seq_lens": list(args.seq_lens) if len(args.seq_lens) > 1 else None,
                 "dim_batch": args.dim_batch, "targets": list(targets),
                 "source": args.source if lens_name == "S" else 0,
-                "shard": [args.shard, args.n_shards], "dtype": str(eff_dtype).removeprefix("torch.")}
+                "shard": [args.shard, args.n_shards], "dtype": str(eff_dtype).removeprefix("torch."),
+                **({"bar": True} if args.is_bar else {})}
 
     if cov_preflight:
         cpath = out_path(args, lens="cov", n_layers=n)
@@ -379,7 +390,7 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     jobs = {}
     for lens_name in rem_lenses:
         nl = r_layers if lens_name == "R" else n
-        targets = TARGETS.get(lens_name, ("in", "mid"))
+        targets = target_map.get(lens_name, ("in", "mid"))
         path = out_path(args, lens=lens_name, n_layers=nl)
         path.parent.mkdir(parents=True, exist_ok=True)
         meta = make_meta(lens_name, nl, targets)
@@ -394,7 +405,7 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
         elif lens_name == "cov":
             acc, next_doc = metric.Sums(nl, d, device=adev), 0
         else:
-            layers_map = {t: target_layers(lens_name, t, nl) for t in targets}
+            layers_map = {t: target_layers(lens_name, t, nl, bar=args.is_bar) for t in targets}
             acc, next_doc = Accumulator(layers_map, d, device=adev), 0
         jobs[lens_name] = {"path": path, "meta": meta, "acc": acc, "next_doc": next_doc, "targets": targets}
 
@@ -493,7 +504,10 @@ def main() -> None:
     if "cov" in lenses and args.modality != "text":
         raise SystemExit("the covariance is the text lenses': a pole's read direction is one for every modality")
     from neuron_lens.models.arch import lens_corpus
-    args.targets = tuple(args.targets.split(",")) if args.targets else TARGETS.get(lenses[0], ("in", "mid"))
+    cfg = AutoConfig.from_pretrained(args.model, revision=args.revision)
+    args.is_bar = bool(getattr(cfg.get_text_config(), "routing_block_size", 0))
+    target_map = BAR_TARGETS if args.is_bar else TARGETS
+    args.targets = tuple(args.targets.split(",")) if args.targets else target_map.get(lenses[0], ("in", "mid"))
     args.corpus = args.corpus or {"text": f"{lens_corpus(args.model)}.jsonl", "image": "coco", "audio": "esc50"}[args.modality]
     # Held-out tests (checks/rule_diag.py, on clips without silent frames) favour RelP for every
     # modality: on audio, true derivatives read worse (0.64 against 0.81 at L0-L11) and their
@@ -502,15 +516,16 @@ def main() -> None:
     if args.rules != "relp" and args.modality == "text":
         raise SystemExit("text fits use the RelP rules")
     args.shard, args.n_shards = (int(x) for x in args.shard.split("/"))
-    cfg = AutoConfig.from_pretrained(args.model, revision=args.revision)
     args.default_seq_lens = default_seq_lens(args.modality, cfg)
     args.seq_lens = parse_seq_lens(args.seq_len, args.default_seq_lens)
     model_layers = cfg.get_text_config().num_hidden_layers
-    args.r_layers = args.layers if args.layers is not None else model_layers - 1
+    if args.is_bar and args.layers is not None and args.layers != model_layers:
+        raise SystemExit(f"BAR models require all {model_layers} layers (got --layers {args.layers})")
+    args.r_layers = args.layers if args.layers is not None else (model_layers if args.is_bar else model_layers - 1)
     if not joint:
         args.lens = lenses[0]
-        if args.layers is None and args.lens == "R":  # the R-lens of record ends at the penultimate layer's output
-            args.layers = model_layers - 1
+        if args.layers is None and args.lens == "R":  # penultimate unless BAR (readout_router reads every cell)
+            args.layers = model_layers if args.is_bar else model_layers - 1
     elif "R" in lenses:
         args.layers = None  # joint pass with R loads full stack; R uses the first r_layers of maps
     if args.detach:

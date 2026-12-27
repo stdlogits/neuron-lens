@@ -159,8 +159,8 @@ def _check_norm(norm, p) -> None:
             raise ValueError("LayerNorms over the last dim, with a scale, are the ones the rules know")
         return
     w = norm_weight(norm)
-    dim = w.shape[0] if w is not None else 8
-    x = torch.randn(2, dim, device=p.device, dtype=p.dtype)
+    shape = (2, 8) if w is None else ((2, *w.shape) if w.ndim >= 2 else (2, w.shape[0]))
+    x = torch.randn(*shape, device=p.device, dtype=p.dtype)
     with torch.no_grad():
         y = norm(x).float()
         xf = x.float()
@@ -203,8 +203,44 @@ def _silu_id(x: torch.Tensor) -> torch.Tensor:
 
 
 def _hf(module, name: str):
-    """A helper function from the module's own modeling file (its RoPE, attention, delta rule)."""
-    return getattr(sys.modules[type(module).__module__], name)
+    """A helper function from the module's own modeling file (its RoPE, attention, delta rule), or ``None``."""
+    return getattr(sys.modules[type(module).__module__], name, None)
+
+
+def _eager_attn_inline(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attention_mask, scaling: float):
+    """Fallback eager attention (fp32 scores/softmax) for custom modules without HF's ``eager_attention_forward``."""
+    g = q.shape[1] // k.shape[1]
+    if g > 1:
+        k, v = k.repeat_interleave(g, 1), v.repeat_interleave(g, 1)
+    scores = torch.matmul(q.float(), k.float().transpose(2, 3)) * scaling
+    T, kv_len = q.shape[2], k.shape[2]
+    if attention_mask is not None:
+        m = attention_mask[:, :, :, :kv_len]
+        scores = scores.masked_fill(~m, float("-inf")) if m.dtype == torch.bool else scores + m.float()
+    elif T > 1:
+        q_pos = torch.arange(kv_len - T, kv_len, device=scores.device)[:, None]
+        k_pos = torch.arange(kv_len, device=scores.device)[None]
+        scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+    w = torch.softmax(scores, dim=-1)
+    return torch.matmul(w, v.float()).to(q.dtype).transpose(1, 2).contiguous(), w
+
+
+def _delta_rule_inline(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+                       scale: float) -> torch.Tensor:
+    """Autograd-differentiable fp32 gated delta recurrence for custom DeltaNet modules (Sprout bGDN/GDN)."""
+    qf = q.float() * scale
+    kf, vf, gf, bf = k.float(), v.float(), g.float(), beta.float()
+    B, T, Hv, dk = qf.shape
+    dv = vf.shape[-1]
+    state = qf.new_zeros(B, Hv, dk, dv)
+    outs = []
+    for t in range(T):
+        state = state * gf[:, t].exp()[:, :, None, None]
+        k_t, v_t, q_t = kf[:, t], vf[:, t], qf[:, t]
+        res = v_t - torch.einsum("bhkv,bhk->bhv", state, k_t)
+        state = state + torch.einsum("bhk,bhv->bhkv", bf[:, t, :, None] * k_t, res)
+        outs.append(torch.einsum("bhk,bhkv->bhv", q_t, state))
+    return torch.stack(outs, dim=1)
 
 
 def _scores_norm(self, x: torch.Tensor) -> torch.Tensor:
@@ -229,8 +265,9 @@ def _proj_scores(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_values=None, **kwargs):
-    """Gated attention with q/k norms, RoPE where the layer has it (Olmicro's has none), true product rule on its
-    gate, and the input norm's true derivative feeding the gate (``_scores_norm``)."""
+    """Gated attention with optional SiLU Q/K (TGA), q/k norms (per-head, weightless, or whole-projection), optional
+    per-head bilinear routing ``qk_bilinear`` (bTGA), RoPE where the layer has it, true product rule on its gate, and
+    the input norm's true derivative feeding the gate (``_scores_norm``)."""
     apply_rotary_pos_emb, eager_attention_forward = _hf(self, "apply_rotary_pos_emb"), _hf(self, "eager_attention_forward")
     shape = hidden_states.shape[:-1]
     scores_in = self._scores_norm._scores_in if hasattr(self, "_scores_norm") else hidden_states
@@ -239,21 +276,37 @@ def _gated_attn(self, hidden_states, position_embeddings=None, attention_mask=No
     k_in = scores_in if kn is None else hidden_states
     if gate_in_q(self):
         q = self.q_proj(q_in).view(*shape, -1, self.head_dim * 2)[..., :self.head_dim]
-        gate = self.q_proj(scores_in).view(*shape, -1, self.head_dim * 2)[..., self.head_dim:]
+        gate = self.q_proj(scores_in).view(*shape, -1, self.head_dim * 2)[..., self.head_dim:].reshape(*shape, -1)
     else:
         q, gate = self.q_proj(q_in), gate_proj(self)(scores_in)
+    k = self.k_proj(k_in)
+    if getattr(self, "qk_silu", False):
+        q, k = _silu_id(q.float()).to(q.dtype), _silu_id(k.float()).to(k.dtype)
     heads = (*shape, -1, self.head_dim)
-    normed = lambda norm, x: (x.reshape(heads) if norm is None else
-                              norm(x.reshape(heads)) if norm.weight.numel() == self.head_dim  # noqa: E731
-                              else norm(x.reshape(*shape, -1)).view(heads))  # per head, or over the whole projection
-    q = normed(qn, q).transpose(1, 2)
-    k = normed(kn, self.k_proj(k_in)).transpose(1, 2)
+
+    def normed(norm, x):
+        if norm is None:
+            return x.reshape(heads)
+        w = getattr(norm, "weight", None)
+        if w is None or w.ndim >= 2 or w.numel() == self.head_dim:
+            return norm(x.reshape(heads))
+        return norm(x.reshape(*shape, -1)).view(heads)
+
+    q = normed(qn, q)
+    k = normed(kn, k)
+    B_mat = getattr(self, "qk_bilinear", None)
+    if B_mat is not None:
+        q = torch.einsum("bthd,hde->bthe", q.float(), B_mat.float()).to(q.dtype)
+    q, k = q.transpose(1, 2), k.transpose(1, 2)
     v = self.v_proj(hidden_states).view(heads).transpose(1, 2)
-    if position_embeddings is not None:
+    if position_embeddings is not None and apply_rotary_pos_emb is not None:
         q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
-    o, _ = eager_attention_forward(self, q, k, v, attention_mask, scaling=self.scaling)
+    if eager_attention_forward is not None:
+        o, _ = eager_attention_forward(self, q, k, v, attention_mask, scaling=self.scaling)
+    else:
+        o, _ = _eager_attn_inline(q, k, v, attention_mask, self.scaling)
     o = o.reshape(*shape, -1)
-    return self.o_proj(o * torch.sigmoid(gate.reshape(*shape, -1))), None
+    return self.o_proj(o * torch.sigmoid(gate.float()).to(o.dtype)), None
 
 
 class DeltaParts(NamedTuple):
@@ -264,17 +317,35 @@ class DeltaParts(NamedTuple):
     out: torch.Tensor  # [d, Hv·dv]
     norm: torch.nn.Module  # the gated output norm
     beta: float  # 2 where β may reach 2 (Olmo Hybrid's ``allow_neg_eigval``: the delta rule's eigenvalues go negative)
+    gate_act: str = "silu"  # "silu" (Qwen3.5/Olmo/Olmicro) or "sigmoid" (Sprout)
+    B: torch.Tensor | None = None  # [Hk, dk, dk]: optional bilinear QK routing matrix (Sprout bGDN)
 
 
 def delta_parts(la) -> DeltaParts:
     """A Gated DeltaNet's weights: Qwen3.5's fused ``in_proj_qkv`` and ``in_proj_z``, ``in_proj_b``, ``in_proj_a``, or Olmo
-    Hybrid's separate ``q_proj``, ``k_proj``, ``v_proj`` (stacked) and ``g_proj``, ``b_proj``, ``a_proj``."""
+    Hybrid's / Sprout's separate ``q_proj``, ``k_proj``, ``v_proj`` (stacked, cached per weight ptr/dtype) and
+    ``g_proj``, ``b_proj``, ``a_proj``."""
+    ga, B = getattr(la, "gate_act", "silu"), getattr(la, "qk_bilinear", None)
     if hasattr(la, "in_proj_qkv"):
         return DeltaParts(la.in_proj_qkv.weight, la.in_proj_z.weight, la.in_proj_b.weight, la.in_proj_a.weight,
-                          la.out_proj.weight, la.norm, 1.0)
-    return DeltaParts(torch.cat((la.q_proj.weight, la.k_proj.weight, la.v_proj.weight)), la.g_proj.weight,
-                      la.b_proj.weight, la.a_proj.weight, la.o_proj.weight, la.o_norm,
-                      2.0 if getattr(la, "allow_neg_eigval", False) else 1.0)
+                          la.out_proj.weight, la.norm, 1.0, ga, B)
+    qw, kw, vw = la.q_proj.weight, la.k_proj.weight, la.v_proj.weight
+    skip_cache = (getattr(la, "_no_qkv_cache", False) or qw.device.type == "meta"
+                  or any(w.is_inference() for w in (qw, kw, vw))
+                  or (torch.is_grad_enabled() and any(w.requires_grad for w in (qw, kw, vw))))
+    if skip_cache:
+        qkv = torch.cat((qw, kw, vw))
+    else:
+        key = (qw.data_ptr(), kw.data_ptr(), vw.data_ptr(), qw._version, kw._version, vw._version, qw.dtype, qw.device)
+        cached = getattr(la, "_qkv_cat_cache", None)
+        if cached is None or cached[0] != key:
+            with torch.inference_mode(False), torch.no_grad():
+                qkv = torch.cat((qw, kw, vw))
+            la._qkv_cat_cache = (key, qkv)
+        else:
+            qkv = cached[1]
+    return DeltaParts(qkv, la.g_proj.weight, la.b_proj.weight, la.a_proj.weight, la.o_proj.weight, la.o_norm,
+                      2.0 if getattr(la, "allow_neg_eigval", False) else 1.0, ga, B)
 
 
 def _delta(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
@@ -288,18 +359,32 @@ def _delta(self, hidden_states, cache_params=None, attention_mask=None, **kwargs
     q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
     q, k = q.reshape(B, T, -1, self.head_k_dim), k.reshape(B, T, -1, self.head_k_dim)
     v = v.reshape(B, T, -1, self.head_v_dim)
-    z = F.linear(hidden_states, w.z).reshape(B, T, -1, self.head_v_dim)
     scores_in = self._scores_norm._scores_in if hasattr(self, "_scores_norm") else hidden_states
+    z = F.linear(scores_in if w.gate_act == "sigmoid" else hidden_states, w.z).reshape(B, T, -1, self.head_v_dim)
     beta = w.beta * F.linear(scores_in, w.b).sigmoid()
     g = -self.A_log.float().exp() * F.softplus(F.linear(scores_in, w.a).float() + self.dt_bias)
     rep = self.num_v_heads // self.num_k_heads
-    q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
-    o, _ = torch_chunk_gated_delta_rule(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
+    if w.B is not None or torch_chunk_gated_delta_rule is None:
+        q = q.float() * torch.rsqrt(q.float().pow(2).sum(-1, keepdim=True) + 1e-6)
+        k = k.float() * torch.rsqrt(k.float().pow(2).sum(-1, keepdim=True) + 1e-6)
+        if w.B is not None:
+            q = torch.einsum("bthd,hde->bthe", q, w.B.float())
+        q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
+        if torch_chunk_gated_delta_rule is not None:
+            o, _ = torch_chunk_gated_delta_rule(q, k, v.float(), g=g, beta=beta, use_qk_l2norm_in_kernel=False)
+        else:
+            o = _delta_rule_inline(q, k, v, g, beta, self.head_k_dim ** -0.5)
+    else:
+        q, k = q.repeat_interleave(rep, dim=2), k.repeat_interleave(rep, dim=2)
+        o, _ = torch_chunk_gated_delta_rule(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
     o = o.float()
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon)
     on = w.norm.weight.float() * o * r
-    sz = _silu_id(z.float())
-    y = (on * sz).detach() + HALF_RULE_BETA * (on - on.detach()) * sz.detach() + on.detach() * (sz - sz.detach())
+    if w.gate_act == "sigmoid":
+        y = on * torch.sigmoid(z.float())
+    else:
+        sz = _silu_id(z.float())
+        y = (on * sz).detach() + HALF_RULE_BETA * (on - on.detach()) * sz.detach() + on.detach() * (sz - sz.detach())
     return F.linear(y.reshape(B, T, -1).to(hidden_states.dtype), w.out)
 
 

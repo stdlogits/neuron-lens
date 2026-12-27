@@ -41,7 +41,7 @@ def main() -> None:
     dev_util.enable_tf32(dev)
     keep, U, g, emb_h = load_readout(MODEL, dev)
     n = arch.text_config(MODEL).num_hidden_layers
-    target = n - 1 if arch.is_daughter(MODEL) else n - 2  # penultimate output (Daughter's R-lens ends at the final output)
+    target = n - 1 if (arch.is_daughter(MODEL) or arch.is_bar(MODEL)) else n - 2  # penultimate output (Daughter & BAR R-lenses end at final output)
     T = arch.lens(MODEL, "S_out", arch.fits(MODEL)[1])[target].float().to(dev)
     TX = T @ emb_h.float().T  # [d, V]
     r = layer_reads(TX, U, g, None, signs=(1,), k=TOP, kz=TOP, softcap=softcap(MODEL),

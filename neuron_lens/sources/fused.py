@@ -330,12 +330,13 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
         layers_hd = set(b_hd[3].unique_consecutive().tolist()) if b_hd is not None else set()
         ov_state = _new_ov_state() if b_ov is not None else None
         qk_state = _new_ov_state() if b_qk is not None else None
-        kq_R, kq_Wp, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr = [], [], [], [], [], [], [], []
+        kq_R, kq_Pos_s, kq_Wt_s, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr = [], [], [], [], [], [], [], [], []
         doc_caps: dict[int, dict] = {}
 
         for m in sorted(layers_ov | layers_qk | layers_kq | layers_hd):
             lay = flow.layers[m]
             is_dn = geo[m].deltanet
+            is_bgdn = is_dn and geo[m].bilinear
             has_ov_m = m in layers_ov
             has_qk_m = m in layers_qk
             has_kq_m = m in layers_kq
@@ -349,11 +350,12 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                 prep = None
                 bs_u: list[int] = []
                 if is_dn:
-                    bs_u = sorted(set(bs_ov) | set(bs_qk))
+                    bs_u = sorted(set(bs_ov) | set(bs_qk) | (set(bs_kq) if is_bgdn else set()))
                     if bs_u:
                         bs_ut = torch.tensor(bs_u, device=dev)
                         xn = layers._normed(_input_norm(lay), cap["y", m][bs_ut])[0]
-                        prep = qk_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer), xn)
+                        la = anatomy.module(lay, anatomy.parts(lay).mixer)
+                        prep = kq_neurons.attend_bgdn(la, xn) if is_bgdn else qk_neurons.unrolled(la, xn)
                 elif has_kq_m or ov_needs_kq:
                     bs_u = sorted(set(bs_kq) | (set(bs_ov) if ov_needs_kq else set()))
                     if bs_u:
@@ -397,7 +399,12 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                         rr, wp, oo, wt = ksrc.doc_reads(m, prep, bi_s, fr_k[idx] % per_k, ft_k[idx], y_b, inv_b)
                         ksrc.look(m, prep, bi_s, fr_k[idx], ft_k[idx], lens=lens_t[bs_ut])
                         kq_R.append(rr)
-                        kq_Wp.append(wp)
+                        if isinstance(wp, tuple):
+                            kq_Pos_s.append(wp[0])
+                            kq_Wt_s.append(wp[1])
+                        else:
+                            kq_Pos_s.append(ft_k[idx][:, None])
+                            kq_Wt_s.append(wp[:, None])
                         kq_own.append(oo)
                         kq_wts.append(wt)
                         kq_Ms.append(torch.full_like(idx, m))
@@ -443,12 +450,16 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
             ksrc = kq["src"]
             ksrc.flush()
             if kq_R:
-                R_t, Wp_t, own_t, wts_t, Ms_t, Db_t, Pos_t, Fr_t = (
-                    torch.cat(x) for x in (kq_R, kq_Wp, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr)
+                max_k = max(p.shape[1] for p in kq_Pos_s)
+                if any(p.shape[1] < max_k for p in kq_Pos_s):
+                    kq_Pos_s = [p if p.shape[1] == max_k else torch.cat([p, p[:, :1].expand(-1, max_k - p.shape[1])], 1) for p in kq_Pos_s]
+                    kq_Wt_s = [w if w.shape[1] == max_k else torch.nn.functional.pad(w, (0, max_k - w.shape[1])) for w in kq_Wt_s]
+                R_t, Pos_st, Wt_st, own_t, wts_t, Ms_t, Db_t, Pos_t, Fr_t = (
+                    torch.cat(x) for x in (kq_R, kq_Pos_s, kq_Wt_s, kq_own, kq_wts, kq_Ms, kq_Db, kq_Pos, kq_Fr)
                 )
                 Fs = len(Ms_t)
                 s = ksrc.split_rows(cap, Ms_t, R_t, Db_t, (Ms_t, Db_t, Pos_t),
-                                    sparse=(torch.arange(Fs, device=dev), Pos_t[:, None], Wp_t[:, None]))
+                                    sparse=(torch.arange(Fs, device=dev), Pos_st, Wt_st))
                 total = s["emb"] + s["const"] + own_t + s["heads"].sum(1) + s["mlp"]
                 rows_c, Mc = Fr_t.cpu(), Ms_t.cpu()
                 wts_c, err_c = wts_t.cpu(), (total - wts_t).abs().cpu()

@@ -53,6 +53,9 @@ class Fp32Cast:
     def exit(self, i: int) -> None:
         if self.active != i:
             return
+        la = getattr(self.stack.layers[i], "linear_attn", None)
+        if la is not None and hasattr(la, "_qkv_cat_cache"):
+            delattr(la, "_qkv_cat_cache")
         for t, orig in self.saved[i]:
             t.data = orig
         self.active = self.only = None

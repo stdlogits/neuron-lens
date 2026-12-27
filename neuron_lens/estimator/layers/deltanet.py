@@ -78,8 +78,10 @@ def _delta_primal(la, x, S):
     beta = w.beta * sb
     g = -la.A_log.float().exp() * F.softplus(a + la.dt_bias.float())
     (qn, rq0), (kn, rk0) = _l2(q0), _l2(k0)
+    B_f = None if w.B is None else w.B.float()
+    q_use = qn if B_f is None else torch.einsum("thk,hke->the", qn, B_f)
     rep = hv // hk
-    qh = (qn * dk ** -0.5).repeat_interleave(rep, 1).transpose(0, 1)  # [Hv, T, dk]
+    qh = (q_use * dk ** -0.5).repeat_interleave(rep, 1).transpose(0, 1)  # [Hv, T, dk]
     kh = kn.repeat_interleave(rep, 1).transpose(0, 1)
     vh, beta, g = v.transpose(0, 1), beta.T, g.T  # [Hv, T, dv], [Hv, T]
     gc = g.cumsum(-1)
@@ -91,7 +93,16 @@ def _delta_primal(la, x, S):
     o = W @ u  # [Hv, T, dv]
     o_t = o.transpose(0, 1)
     on, ao = _gated_norm(w.norm, o_t)
-    y = (on * F.silu(z)).reshape(T, -1).to(dt)
+    gate_sig = w.gate_act == "sigmoid"
+    if gate_sig:
+        sz = torch.sigmoid(z)
+        y = (on * sz).reshape(T, -1).to(dt)
+        zo = (ao[S:] * w.norm.weight.float() * sz[S:]).contiguous()
+        zg = (on[S:] * sz[S:] * (1.0 - sz[S:])).contiguous()
+    else:
+        y = (on * F.silu(z)).reshape(T, -1).to(dt)
+        zo = (HALF_RULE_BETA * ao[S:] * w.norm.weight.float() * F.silu(z[S:])).contiguous()
+        zg = (on[S:] * torch.sigmoid(z[S:])).contiguous()
     out = F.linear(y, w.out)
     tp = -(-T // CHUNK) * CHUNK
     pad = lambda t: F.pad(t, (0, 0, 0, tp - T)).contiguous()  # (rows first, as the kernels read them)
@@ -104,21 +115,21 @@ def _delta_primal(la, x, S):
               **_chunks(gp, pad(qh), pad(kh), pad(u), bp),
               db=(w.beta * sb * (1 - sb))[S:], dga=-la.A_log.float().exp() * torch.sigmoid(a + la.dt_bias.float())[S:],
               oh=(o_t[S:] * ao[S:]).contiguous(),
-              zo=(HALF_RULE_BETA * ao[S:] * w.norm.weight.float() * F.silu(z[S:])).contiguous(),
-              zg=(on[S:] * torch.sigmoid(z[S:])).contiguous(), s0=S)
+              zo=zo, zg=zg, s0=S, B=B_f, gate_sigmoid=gate_sig)
     return out, m
 
 
 def _delta_scores_norm(m: DeltaNet, norm, h: torch.Tensor, r: torch.Tensor, S: int) -> DeltaNet:
-    """The scores' input norm for DeltaNet's un-normed mixing controls (``w_a``, ``w_b``): as ``_scores_norm``,
-    their tangents lose ``W u (x · dx / d)`` with ``u = a x r²``."""
+    """The scores' input norm for DeltaNet's un-normed mixing controls (``w_a``, ``w_b``, and ``w_z`` when
+    ``gate_sigmoid``): as ``_scores_norm``, their tangents lose ``W u (x · dx / d)`` with ``u = a x r²``."""
     w = norm_weight(norm)
     x = h[S:].float()
     if is_centred(norm):
         x = x - x.mean(-1, keepdim=True)
     rr = r[S:].float()
     u = (1 if w is None else w.float()) * x * rr
-    return m._replace(rx=x * rr.square(), bu=F.linear(u, m.w_b.float()), au=F.linear(u, m.w_a.float()))
+    zu = F.linear(u, m.w_z.float()).view(len(x), m.u.shape[0], m.u.shape[-1]) if m.gate_sigmoid else None
+    return m._replace(rx=x * rr.square(), bu=F.linear(u, m.w_b.float()), au=F.linear(u, m.w_a.float()), zu=zu)
 
 
 class DeltaPattern(NamedTuple):
@@ -149,7 +160,10 @@ def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True, need_u: bool =
     q0, k0 = q0.view(B, T, hk, dk), k0.view(B, T, hk, dk)
     beta = (w.beta * torch.sigmoid(F.linear(x, w.b).float())).transpose(1, 2)  # [B, Hv, T]
     gc = (-la.A_log.float().exp() * F.softplus(F.linear(x, w.a).float() + la.dt_bias.float())).transpose(1, 2).cumsum(-1)
-    qh = (_l2(q0)[0] * dk ** -0.5).transpose(1, 2)  # [B, Hk, T, dk]
+    qn = _l2(q0)[0]
+    if w.B is not None:
+        qn = torch.einsum("bthk,hke->bthe", qn, w.B.float())
+    qh = (qn * dk ** -0.5).transpose(1, 2)  # [B, Hk, T, dk]
     kh = _l2(k0)[0].transpose(1, 2)
     qk, kk = qh @ kh.mT, kh @ kh.mT  # [B, Hk, T, T]
     if kernels is not None and x.is_cuda:
@@ -170,7 +184,8 @@ def delta_pattern(la, x: torch.Tensor, *, need_gate: bool = True, need_u: bool =
     o = (A @ vh).transpose(1, 2)  # [B, T, Hv, dv]
     r = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + w.norm.variance_epsilon)
     z = F.linear(x, w.z).float().view(B, T, hv, dv)
-    return DeltaPattern(A, c, q0, k0, w.norm.weight.float() * r * F.silu(z), *u)
+    g_act = torch.sigmoid(z) if w.gate_act == "sigmoid" else F.silu(z)
+    return DeltaPattern(A, c, q0, k0, w.norm.weight.float() * r * g_act, *u)
 
 
 def _decays(gc):
@@ -246,7 +261,10 @@ def delta_pattern_suffix_key(la, pre: dict, x_suf: torch.Tensor) -> torch.Tensor
     mixed_s = F.linear(x_suf, pre["w_qk"])  # [DB, S, 2·kd]
     c_s = _conv_eager(mixed_s, wc_qk, pre["conv_tail"])
     q0_s, k0_s = F.silu(c_s).split([la.key_dim, la.key_dim], -1)
-    qh_s = (_l2(q0_s.view(DB, S, hk, dk))[0] * dk ** -0.5).transpose(1, 2)  # [DB, Hk, S, dk]
+    qn_s = _l2(q0_s.view(DB, S, hk, dk))[0]
+    if w.B is not None:
+        qn_s = torch.einsum("bthk,hke->bthe", qn_s, w.B.float())
+    qh_s = (qn_s * dk ** -0.5).transpose(1, 2)  # [DB, Hk, S, dk]
     kh_s = _l2(k0_s.view(DB, S, hk, dk))[0].transpose(1, 2)
     beta_s = (w.beta * torch.sigmoid(F.linear(x_suf, w.b).float())).transpose(1, 2)  # [DB, Hv, S]
     g_s = (-la.A_log.float().exp() * F.softplus(F.linear(x_suf, w.a).float() + la.dt_bias.float())).transpose(1, 2)
@@ -406,15 +424,20 @@ def _delta_jvp(m: DeltaNet, xn: torch.Tensor, fp8_w: dict | None = None, seed: t
         dq0, dk0, dvv = dc.split([hk * dk, hk * dk, hv * dv], -1)
         dq = _l2_jvp(dq0.view(b, N, hk, dk), m.q0, m.rq0) * dk ** -0.5
         dkk = _l2_jvp(dk0.view(b, N, hk, dk), m.k0, m.rk0)
+    if m.B is not None:
+        dq = torch.einsum("bnhk,hke->bnhe", dq, m.B).contiguous()
     lb = F.linear(xn, m.w_b).float()
     la = F.linear(xn, m.w_a).float()
+    zf = z.float().view(b, N, hv, dv)
     if c is not None:
         lb, la = lb - c * m.bu, la - c * m.au
+        if m.zu is not None:
+            zf = zf - c[..., None] * m.zu
     db = m.db * lb  # [b, N, Hv]
     dg = (m.dga * la).cumsum(1)
     do = (kernels.delta_jvp if cuda else _delta_core_jvp)(m, dq, dkk, dvv.view(b, N, hv, dv), db, dg)
     do = do - (m.oh * do).mean(-1, keepdim=True) * m.oh  # o_norm's true derivative
-    dy = do * m.zo + z.view(b, N, hv, dv) * m.zg  # the output norm and gate
+    dy = do * m.zo + zf * m.zg  # the output norm and gate
     return _lin(dy.reshape(b, N, -1).to(dt), m.w_out, None if fp8_w is None else fp8_w["w_out"], seed).float()
 
 
@@ -428,15 +451,22 @@ def _delta_vjp(m: DeltaNet, G: torch.Tensor, fp8_w: dict | None = None, seed: to
     hk, dk = m.q0.shape[1:]
     w8 = (lambda name: None if fp8_w is None else fp8_w[name])
     gy = _lin(G.to(dt), m.w_out.T, w8("w_out_t"), seed).view(b, N, hv, dv)
-    gx = _lin((gy * m.zg).reshape(b, N, -1).to(dt), m.w_z.T, w8("w_z_t"), seed).float()
+    gz = gy * m.zg
+    gx = _lin(gz.reshape(b, N, -1).to(dt), m.w_z.T, w8("w_z_t"), seed).float()
     go = gy * m.zo
     go = go - (m.oh * go).mean(-1, keepdim=True) * m.oh  # o_norm's true derivative
     cuda = kernels is not None and G.is_cuda and kernels.supports(dk, dv)
     gdq, gdk, gdv, gbeta, gdgc = (kernels.delta_vjp if cuda else _delta_core_vjp)(m, go)
+    if m.B is not None:
+        gdq = torch.einsum("bnhre,hke->bnhrk", gdq.unflatten(2, (hk, hv // hk)), m.B).flatten(2, 3).contiguous()
     gdg = gdgc.flip(1).cumsum(1).flip(1)
     gb, ga = gbeta * m.db, gdg * m.dga
     gx = gx + (gb.to(dt) @ m.w_b + ga.to(dt) @ m.w_a).float()
-    e = None if m.rx is None else -((gb * m.bu).sum(-1) + (ga * m.au).sum(-1))[..., None]  # [b, N, 1]
+    e = None
+    if m.rx is not None:
+        e = -((gb * m.bu).sum(-1) + (ga * m.au).sum(-1))[..., None]  # [b, N, 1]
+        if m.zu is not None:
+            e = e - (gz * m.zu).sum((-2, -1))[..., None]
     if cuda:  # the L2 norms and the convolution in one kernel
         gx = gx + _lin(kernels.delta_conv_out(m, gdq, gdk, gdv, dt), m.w_qkv.T, w8("w_qkv_t"), seed).float()
     else:

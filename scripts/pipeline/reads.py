@@ -225,14 +225,16 @@ def _lens(kind: str, fit: str) -> torch.Tensor:
 
 
 def _head_write_lens(side: str, fit: str) -> torch.Tensor:
-    if not arch.parallel(MODEL):
-        return _lens(f"{side}_mid", fit)
-    out = _lens(f"{side}_out", fit)
-    if side != "R":
-        return out
-    key = ("hw_R", fit)
+    key = (f"hw_{side}", fit)
     if key not in _LENS_CACHE:
-        _LENS_CACHE[key] = torch.cat([out, torch.eye(out.shape[-1])[None]])
+        _LENS_CACHE[key] = arch.head_write_lens(MODEL, side, fit)
+    return _LENS_CACHE[key]
+
+
+def _attn_in_lens(side: str, fit: str) -> torch.Tensor:
+    key = (f"ai_{side}", fit)
+    if key not in _LENS_CACHE:
+        _LENS_CACHE[key] = arch.attn_in_lens(MODEL, side, fit)
     return _LENS_CACHE[key]
 
 
@@ -341,7 +343,7 @@ def ov_reads(layers: list[int], dev) -> None:
     points: reads at its input (layer ``L − 1``'s output), the write at the MLP's input (``arch.head_write_lens``)."""
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, null, emb = readout(dev)
-    J_out, K_out = _lens("R_out", R_FIT), _lens("S_out", S_FIT)
+    J_in_all, K_out = _attn_in_lens("R", R_FIT), _lens("S_out", S_FIT)
     J_w, K_w = _head_write_lens("R", R_FIT), _head_write_lens("S", S_FIT)
     signs = (1, -1)
     all_ov = ov_neurons.layers(MODEL)
@@ -390,7 +392,7 @@ def ov_reads(layers: list[int], dev) -> None:
         for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
             put_live(cols, name, keep[torch.cat([st[kind, x][0] for x in signs])], torch.cat([st[kind, x][1] for x in signs]), dead_w)
         # the read rows: per-pole signed value and gate (ov_signs accounts for DeltaNet A-sign, SiLU(v), and silu(z) neg_lobe)
-        J_in = J_out[layer - 1].to(dev) if layer else None
+        J_in = J_in_all[layer].to(dev) if layer else None
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         G = metric.read_metric(MODEL, J_in, s2) if layer else None
         read_sides = (("value", u["value"], val_sign),) + ((("gate", u["gate"], gate_sign),) if u["gate"] is not None else ())
@@ -448,21 +450,22 @@ def qk_reads(layers: list[int], dev) -> None:
     mixer's input (layer ``L − 1``'s output), as an OV neuron's value row."""
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev, with_null=False)
-    J_out, K_out = _lens("R_out", R_FIT), _lens("S_out", S_FIT)
+    J_in_all, K_out = _attn_in_lens("R", R_FIT), _lens("S_out", S_FIT)
     signs = (1, -1)
     for layer in layers:
         t0 = time.perf_counter()
         r = qk_neurons.read_rows(MODEL, layer, dev)
         f, s2 = r["k"].shape[0], metric.s2(MODEL, "in", layer, dev)
         cols = neuron_keys(layer, f, site="qk")
+        J_in = J_in_all[layer].to(dev) if layer else None
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the mixer's input (L0: the embeddings)
-        G = metric.read_metric(MODEL, J_out[layer - 1].to(dev), s2) if layer else None
+        G = metric.read_metric(MODEL, J_in, s2) if layer else None
         for side in "kq":
             c = r[side]
             dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]  # a zero row (taps summing to zero)
             name = f"{side}_read"
             if layer:
-                rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_out[layer - 1].to(dev), signs=signs, k=TOP,
+                rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_in, signs=signs, k=TOP,
                                  kz=TOP, softcap=CAP, centre=CENTRE)
                 put_live(cols, f"{name}_R", keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs), dead)
                 put_live(cols, f"{name}_R_z", keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs), dead)
@@ -516,7 +519,7 @@ def kq_reads(layers: list[int], dev) -> None:
     heads reading it (their mean ``β``, signed by the pole)."""
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev, with_null=False)
-    J_out, K_out = _lens("R_out", R_FIT), _lens("S_out", S_FIT)
+    J_in_all, K_out = _attn_in_lens("R", R_FIT), _lens("S_out", S_FIT)
     st_off = extra_inv = None
     if ACTS.exists():
         saved = torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True)
@@ -527,7 +530,7 @@ def kq_reads(layers: list[int], dev) -> None:
         r = kq_neurons.read_rows(MODEL, layer, dev)
         s2 = metric.s2(MODEL, "in", layer, dev)
         geo = arch.layout(MODEL)[layer]
-        hd, rep = geo.head_dim, geo.q_heads // geo.kv_heads
+        hd, rep = geo.kd, geo.q_heads // geo.kv_heads
         inv = arch.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
         Rbar = None
         if inv is not None and st_off is not None:
@@ -539,11 +542,13 @@ def kq_reads(layers: list[int], dev) -> None:
         b_lay = kq_neurons.basis(MODEL, layer)
         live = {x: b_lay[x]["live"] for x in "kq"}
         # M as one block matrix, Q neurons by K neurons, zero where a query head doesn't read a key-value head
-        big = torch.zeros(geo.q_heads * hd, geo.kv_heads * hd)
-        for h in range(geo.q_heads):
+        qh = geo.kv_heads if geo.deltanet else geo.q_heads
+        rep = qh // geo.kv_heads
+        big = torch.zeros(qh * hd, geo.kv_heads * hd)
+        for h in range(qh):
             g = h // rep
             big[h * hd:(h + 1) * hd, g * hd:(g + 1) * hd] = M[h].float()
-        J_in = J_out[layer - 1].to(dev) if layer else None
+        J_in = J_in_all[layer].to(dev) if layer else None
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         G = metric.read_metric(MODEL, J_in, s2) if layer else None
         for side in "kq":
@@ -630,7 +635,7 @@ def heads(dev) -> None:
     E = (E - E.mean(0)).to(dev)
     Wu = arch.centre(head[nm["unembed"]][keep].float() * arch.final_scale(MODEL), MODEL).to(dev)  # the readout, W_U diag(γ) (P)
     del head
-    K_out, J_out = _lens("S_out", S_FIT), _lens("R_out", R_FIT)
+    K_out, J_in_all = _lens("S_out", S_FIT), _attn_in_lens("R", R_FIT)
     K_w, J_w = _head_write_lens("S", S_FIT), _head_write_lens("R", R_FIT)  # where the heads write
     saved = torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True)
     st, extra = saved["state"]["total"], saved["state"]["extra"]
@@ -690,6 +695,11 @@ def heads(dev) -> None:
             Rbar = rope_mean(off, inv.to(dev), kd, attn_scale=arch.layer_rope_attn_scale(MODEL, layer))
         Kv = torch.einsum("gij,vgj->vgi", Ak, (Xu @ Wk.T).view(V, kvh, kd)).repeat_interleave(Hl // kvh, dim=1)
         Kr = torch.einsum("hij,vhj->vhi", Rbar, Kv)  # [V, H, hd]: R̄ K
+        if qk.get("B") is not None:
+            B_h = qk["B"].to(dev)
+            if B_h.shape[0] != Hl:
+                B_h = B_h.repeat_interleave(Hl // B_h.shape[0], dim=0)
+            Kr = torch.einsum("hij,vhj->vhi", B_h, Kr)
         del Kv
         Qv = torch.einsum("hij,vhj->vhi", Aq, query(Xu).view(V, Hl, kd))
         q_mean = (st["q"][layer, :Hl, :kd] / n_q).float().to(dev)
@@ -699,7 +709,7 @@ def heads(dev) -> None:
         z["qk_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
         z["qk_self_S"][layer, :Hl] = own_token_z(Kr, Qv).T.half().cpu()
         del Qv
-        Jl = J_out[layer - 1].to(dev) if layer else None
+        Jl = J_in_all[layer].to(dev) if layer else None
         G_in = metric.read_metric(MODEL, Jl, metric.s2(MODEL, "in", layer, dev)) if layer else None
         if layer:  # the query the position's R-lens direction (what it says: a read row through the R-lens, as a vector
             # through the lens's polar factor in the metric, as read_R), the key its footprint

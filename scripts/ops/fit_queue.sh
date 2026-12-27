@@ -102,7 +102,11 @@ fetch() {  # fetch <spec>: the model's weights at its revision
     local head="${1%%:*}" model rev=main
     model="${head%%@*}"
     [ "$head" != "$model" ] && rev="${head#*@}"
-    hf download "$model" --revision "$rev" "${SKIP[@]}" > /dev/null
+    if [[ "$model" == stdlogits/sprout-1.1-* ]]; then
+        python -c "import sys; from neuron_lens.models.sprout import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$model"
+    else
+        hf download "$model" --revision "$rev" "${SKIP[@]}" > /dev/null
+    fi
 }
 failed=0
 fetch_pid=
@@ -169,7 +173,7 @@ EOF
             next_head="${specs[$((i + 1))]%%:*}"
             next_model="${next_head%%@*}"
         fi
-        if [ "$model" != "$next_model" ] && [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
+        if [[ "$model" != stdlogits/sprout-1.1-* ]] && [ "$model" != "$next_model" ] && [ "$gb" -gt "$DROP_GB" ] && hf cache rm -y "model/$model" > /dev/null; then
             echo "$(date '+%F %T') dropped $model from the cache"
         fi
     fi

@@ -26,6 +26,7 @@ when present, else from the Hub: the R-lens of record and the S-lens from the mo
 import dataclasses
 import functools
 import json
+import math
 import os
 from dataclasses import dataclass
 
@@ -53,6 +54,9 @@ class Layer:
     key_dim: int = 0  # the queries' and keys' size, where it differs from head_dim (a DeltaNet's)
     gated: bool = False  # an elementwise gate multiplies each head's output (Qwen3.5's attention; a DeltaNet's silu(z))
     gate_own: bool = False  # a gated attention's gate has its own projection (Olmicro's attn_gate), not q_proj's rows
+    qk_silu: bool = False  # SiLU applied to Q and K before RMSNorm (Sprout TGA / bTGA)
+    bilinear: bool = False  # per-head bilinear QK routing matrix B_h on normalized Q (Sprout bTGA / bGDN)
+    gate_act: str = "silu"  # DeltaNet output gate activation ("silu" or Sprout's "sigmoid")
 
     @property
     def kd(self) -> int:
@@ -68,7 +72,7 @@ def stem(model_id: str) -> str:
     return model_id.split("/")[-1].lower()
 
 
-FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter")  # the release's repos, one per family
+FAMILIES = ("qwen3.5", "qwen3", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "sprout-1.1", "daughter")  # the release's repos, one per family
 REPO, DATASET = "stdlogits/rs-lenses", "stdlogits/neuron-lens"  # the release's names: a family's repos add "-<family>";
 # these two, the 2.x release's names, are cards pointing to them (12_release.py --stubs). The 2.x release is no longer
 # hosted: each repo keeps only its current release.
@@ -110,6 +114,18 @@ def is_neox(model_id: str) -> bool:
 def is_daughter(model_id: str) -> bool:
     """Daughter (EIM1): 2-layer character-level Chinese poetry transformer with shifted half-keys, ReLU MLP and copy head."""
     return text_config(model_id).model_type == "daughter"
+
+
+@functools.cache
+def is_sprout(model_id: str) -> bool:
+    """Sprout 1.1: BAR-routed bTGA/bGDN (or TGA/GDN) hybrid interpretability models."""
+    return text_config(model_id).model_type == "sprout"
+
+
+@functools.cache
+def is_bar(model_id: str) -> bool:
+    """Whether the model uses Block Attention Residuals (BAR) instead of a single flat residual stream."""
+    return bool(getattr(text_config(model_id), "routing_block_size", 0))
 
 
 def lens_corpus(model_id: str) -> str:
@@ -160,7 +176,9 @@ def layout(model_id: str) -> list[Layer]:
         kind, prefix = types[i] if types else "attention", f"{pre}layers.{i}."
         if p.deltanet:
             out.append(Layer(mix.num_v_heads, mix.num_k_heads, mix.head_v_dim, False, kind, prefix, i, deltanet=True,
-                             key_dim=mix.head_k_dim, gated=True))
+                             key_dim=mix.head_k_dim, gated=True,
+                             bilinear=getattr(mix, "qk_bilinear", None) is not None,
+                             gate_act=getattr(mix, "gate_act", "silu")))
             continue
         hd = getattr(mix, "head_dim", None) or mix.head_size
         fused = getattr(mix, "query_key_value", None)
@@ -171,7 +189,8 @@ def layout(model_id: str) -> list[Layer]:
         own = gate_proj(mix) is not None
         hq = mix.q_proj.out_features // (hd * (2 if is_gated(mix) and not own else 1))  # Qwen3.5's q_proj: the gate's rows too
         out.append(Layer(hq, mix.k_proj.out_features // hd, hd, getattr(mix, "v_proj", None) is None, kind, prefix, i,
-                         gated=is_gated(mix), gate_own=own))
+                         gated=is_gated(mix), gate_own=own, qk_silu=bool(getattr(mix, "qk_silu", False)),
+                         bilinear=getattr(mix, "qk_bilinear", None) is not None))
     return out
 
 
@@ -300,6 +319,24 @@ def ov(model_id: str, lay: Layer, dev="cpu") -> tuple[torch.Tensor, torch.Tensor
     return centre(_scaled_rows(Wv, g1), model_id), centre(Wo, model_id, 0)
 
 
+def qk_bilinear(model_id: str, lay: Layer, dev="cpu") -> torch.Tensor | None:
+    """Per-head bilinear routing matrix ``B_h`` ``[H, kd, kd]`` in fp32 (Sprout bTGA/bGDN), or ``None``."""
+    if not lay.bilinear:
+        return None
+    p = anatomy.layer_parts(model_id, lay.index)
+    return _weights(model_id, lay, {"B": (f"{p.mixer}.qk_bilinear", "")}, dev)["B"]
+
+
+def branch_gain(model_id: str, layer: int, kind: str) -> float:
+    """BAR branch scalar gain (``sqrt(2/L) * {attn,mlp}_scale`` for Sprout; ``1.0`` elsewhere)."""
+    if not is_bar(model_id):
+        return 1.0
+    L = text_config(model_id).num_hidden_layers
+    name = anatomy.weight_name(model_id, layer, f"{kind}_scale", "")
+    s = float(tensors(model_id, [name])[name].float().item())
+    return math.sqrt(2.0 / L) * s
+
+
 def qk(model_id: str, lay: Layer, dev="cpu") -> dict:
     """``Wq``, ``Wk`` ``[H·hd, d]`` (times ``γ_in``, ``centre``d; a gated ``q_proj``'s query rows alone), the q/k norm
     scales per head, ``q_norm`` ``[Hq, hd]`` and ``k_norm`` ``[Hkv, hd]`` (``None`` without q/k norms), and the width
@@ -310,26 +347,33 @@ def qk(model_id: str, lay: Layer, dev="cpu") -> dict:
     the queries' scale ``dk^-½``."""
     p = anatomy.layer_parts(model_id, lay.index)
     g1 = norm_scale(model_id, lay, p.n1, dev)
+    B = qk_bilinear(model_id, lay, dev)
     if lay.deltanet:
         w, kd = _delta_rows(model_id, lay, dev), lay.kd
         Wq = w["q"].view(lay.kv_heads, kd, -1).repeat_interleave(lay.q_heads // lay.kv_heads, 0).flatten(0, 1)
-        return {"Wq": _scaled_rows(Wq, g1), "Wk": _scaled_rows(w["k"], g1), "bq": None,
+        return {"Wq": _scaled_rows(Wq, g1), "Wk": _scaled_rows(w["k"], g1), "bq": None, "B": B,
                 "q_norm": torch.full((lay.q_heads, kd), kd ** -0.5, device=dev), "k_norm": torch.ones(lay.kv_heads, kd, device=dev),
                 "q_width": 1, "k_width": 1}
     if p.mixer == "attention":
         w = _qkv(model_id, lay, dev)
         return {"Wq": centre(_scaled_rows(w["Wq"], g1), model_id), "Wk": centre(_scaled_rows(w["Wk"], g1), model_id),
-                "q_norm": None, "k_norm": None, "q_width": None, "k_width": None, "bq": w["bq"]}
+                "q_norm": None, "k_norm": None, "q_width": None, "k_width": None, "bq": w["bq"], "B": None}
     w = _weights(model_id, lay, {"q": (f"{p.mixer}.q_proj", "weight"), "k": (f"{p.mixer}.k_proj", "weight")}, dev)
     Wq, hd = w["q"], lay.head_dim
     if Wq.shape[0] == 2 * lay.q_heads * hd:  # Qwen3.5's gated attention: per head the query rows, then the gate's
         Wq = Wq.view(lay.q_heads, 2 * hd, -1)[:, :hd].reshape(-1, Wq.shape[-1])
-    out = {"Wq": _scaled_rows(Wq, g1), "Wk": _scaled_rows(w["k"], g1), "bq": None}
+    out = {"Wq": _scaled_rows(Wq, g1), "Wk": _scaled_rows(w["k"], g1), "bq": None, "B": B}
     for side, heads in (("q", lay.q_heads), ("k", lay.kv_heads)):
         mod = anatomy.module(anatomy.skeleton(model_id)[1].layers[lay.index], f"{p.mixer}.{side}_norm")
-        g = None if mod is None else norm_scale(model_id, lay, f"{p.mixer}.{side}_norm", dev)
-        out[f"{side}_norm"] = None if g is None else (g.view(heads, hd) if g.numel() == heads * hd else g.expand(heads, hd))
-        out[f"{side}_width"] = None if g is None else g.numel()
+        if mod is None:
+            out[f"{side}_norm"] = out[f"{side}_width"] = None
+        elif getattr(mod, "weight", None) is None:  # weightless per-head RMSNorm (Sprout k_norm)
+            out[f"{side}_norm"] = torch.ones(heads, hd, device=dev)
+            out[f"{side}_width"] = hd
+        else:
+            g = norm_scale(model_id, lay, f"{p.mixer}.{side}_norm", dev)
+            out[f"{side}_norm"] = g.view(heads, hd) if g.numel() == heads * hd else g.expand(heads, hd)
+            out[f"{side}_width"] = hd if g.ndim == 2 else g.numel()
     return out
 
 
@@ -377,13 +421,15 @@ def lens_means(model_id: str, r_fit: str | None = None, s_fit: str | None = None
             out |= {k: means(acc, metas[0], k[2:]) for k in want}
             del acc
     from huggingface_hub import hf_hub_download
-    files = {"K_out": "s-lens/out.pt", "K_mid": "s-lens/mid.pt", "J_out": "r-lens/lens.pt", "J_mid": "r-lens/mid.pt"}
+    files = {"K_out": "s-lens/out.pt", "K_mid": "s-lens/mid.pt", "J_out": "r-lens/lens.pt", "J_mid": "r-lens/mid.pt",
+             "J_in": "r-lens/in.pt", "J_attn": "r-lens/attn.pt"}
     n = text_config(model_id).num_hidden_layers
     for k in (k for k in parts if k not in out):
         x = torch.load(hf_hub_download(homes(model_id)[0], f"{stem(model_id)}/{sub}{files[k]}"),
                        weights_only=True, map_location="cpu", mmap=True)
         m = x["K" if k.startswith("K") else "J"]
-        out[k] = torch.stack([m[l].float() for l in range(n - 1 if k == "J_out" else n)])
+        cnt = n if (k != "J_out" or is_bar(model_id) or is_daughter(model_id)) else n - 1
+        out[k] = torch.stack([m[l].float() for l in range(min(cnt, len(m)))])
         if "basis" in x:
             out["basis"] = x["basis"].float()
     return out
@@ -494,12 +540,26 @@ def _scale(norm, x: torch.Tensor) -> torch.Tensor | None:
 
 
 def head_write_lens(model_id: str, side: str, fit: str | None) -> torch.Tensor:
-    """Per layer, the lens (``side`` ``R`` or ``S``) at the point the layer's heads write: its MLP input (``mid``), or in
-    a parallel block its output (``out``, the R-lens's last one the identity: the last layer's output is its target)."""
+    """Per layer, the lens (``side`` ``R`` or ``S``) at the point the layer's heads write: for BAR models, ``R_attn``
+    (where the attention branch enters the cell partial) on the R-side and ``S_mid`` on the S-side; for a parallel
+    block, ``out``; otherwise ``mid``."""
+    if is_bar(model_id) and side == "R":
+        return lens(model_id, "R_attn", fit)
     if not parallel(model_id):
         return lens(model_id, f"{side}_mid", fit)
     out = lens(model_id, f"{side}_out", fit)
     return torch.cat([out, torch.eye(out.shape[-1])[None]]) if side == "R" else out
+
+
+def attn_in_lens(model_id: str, side: str, fit: str | None) -> torch.Tensor:
+    """Per layer, the lens at the mixer's input: for BAR models' R-lens, ``R_in[l]`` (``attn_router`` output);
+    else ``{side}_out[l - 1]`` for ``l > 0`` (index ``l`` returns the lens at layer ``l``'s mixer input when ``l > 0``,
+    or identity at ``l = 0``)."""
+    if is_bar(model_id) and side == "R":
+        return lens(model_id, "R_in", fit)
+    out = lens(model_id, f"{side}_out", fit)
+    eye = torch.eye(out.shape[-1], dtype=out.dtype)[None]
+    return torch.cat([eye, out[:text_config(model_id).num_hidden_layers - 1]])
 
 
 def head_write(layer) -> torch.Tensor:
@@ -616,9 +676,10 @@ def cap(model_id: str, logits: torch.Tensor) -> torch.Tensor:
 
 
 def lens(model_id: str, kind: str, fit: str | None):
-    """A lens mean by layer, indexable by layer: ``kind`` ``R_out``, ``R_mid``, ``S_out`` or
+    """A lens mean by layer, indexable by layer: ``kind`` ``R_out``, ``R_mid``, ``R_in``, ``R_attn``, ``S_out`` or
     ``S_mid``, from the fit ``data/fits/<fit>.pt`` or, for ``home``/``None``, the Hub's lens of record (``lens_means``)."""
-    lens_kind = {"R_out": "J_out", "R_mid": "J_mid", "S_out": "K_out", "S_mid": "K_mid"}[kind]
+    lens_kind = {"R_out": "J_out", "R_mid": "J_mid", "R_in": "J_in", "R_attn": "J_attn",
+                 "S_out": "K_out", "S_mid": "K_mid"}[kind]
     if fit and fit != "home":
         from neuron_lens.estimator.lenses import load_fits, means
         metas, acc = load_fits([FITS / f"{fit}.pt"], kind[0], model_id)
@@ -628,15 +689,15 @@ def lens(model_id: str, kind: str, fit: str | None):
 
 def fits(model_id: str) -> tuple[str, str]:
     """``(R fit, S fit)`` of record: each lens's DCLM fit file in ``data/fits/`` (``02_fit.py``; the R-lens's ends at
-    the penultimate layer, ``L<n−1>``), else, where it is not on this machine, the lens of record on the Hub (``home``:
-    ``lens_means``), each lens on its own (a box that refits one lens reads the other from the Hub).
-    ``NEURON_LENS_FITS`` (``<R fit>,<S fit>``, either ``home`` or a fit's stem) sets them instead, to
-    run a stage with other lenses."""
+    the penultimate layer, ``L<n−1>``, or ``L<n>`` for BAR models whose readout router reads every cell), else, where
+    it is not on this machine, the lens of record on the Hub (``home``: ``lens_means``), each lens on its own (a box
+    that refits one lens reads the other from the Hub). ``NEURON_LENS_FITS`` (``<R fit>,<S fit>``, either ``home`` or
+    a fit's stem) sets them instead, to run a stage with other lenses."""
     if os.environ.get("NEURON_LENS_FITS"):
         return tuple(os.environ["NEURON_LENS_FITS"].split(","))
     n = text_config(model_id).num_hidden_layers
     corp = lens_corpus(model_id)
-    r_layers = n if is_daughter(model_id) and (FITS / f"r-{stem(model_id)}-L{n}-{corp}.pt").exists() else n - 1
+    r_layers = n if (is_bar(model_id) or (is_daughter(model_id) and (FITS / f"r-{stem(model_id)}-L{n}-{corp}.pt").exists())) else n - 1
     names = (f"r-{stem(model_id)}-L{r_layers}-{corp}", f"s-{stem(model_id)}-L{n}-{corp}")
     return tuple(x if (FITS / f"{x}.pt").exists() else "home" for x in names)
 

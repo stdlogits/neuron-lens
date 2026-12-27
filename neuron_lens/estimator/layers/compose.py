@@ -10,7 +10,7 @@ from neuron_lens.estimator.layers.attention import _attention, _attn_jvp, _attn_
 from neuron_lens.estimator.layers.deltanet import _delta_jvp, _delta_primal, _delta_scores_norm, _delta_vjp
 from neuron_lens.estimator.layers.mlp import _dense, _mlp_jvp, _mlp_vjp, _moe, _moe_jvp, _moe_scores_norm, _moe_vjp
 from neuron_lens.estimator.layers.norms import (
-    Attention, DeltaNet, Layer, MoE, _dtype, _nj, _norm_map, _normed, _nt, _scaled,
+    Attention, DeltaNet, Layer, MoE, _dtype, _nj, _norm_map, _normed, _nt, _route_primal, _scaled,
     attention, check_layer, is_centred, kernels,
 )
 
@@ -82,6 +82,10 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
             raise ValueError(f"the bidirectional block starts before position {S}")
         both = F.pad(b[:, None] & b[None, :], (0, tp - T))
     maps = []
+    is_bar = hasattr(model, "readout_router")
+    rbs = getattr(model.config, "routing_block_size", 0) if is_bar else 0
+    bank = [h] if is_bar else None
+    partial = None
     for i, layer in enumerate(model.layers):
         resident(model, i)
         if i + 1 < len(model.layers):
@@ -89,23 +93,33 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
         p = anatomy.parts(layer)
         n1, post1, n2, post2 = (anatomy.module(layer, n) for n in (p.n1, p.post1, p.n2, p.post2))
         parallel = p.parallel
+        r_attn = r_mlp = None
+        opens = closes = False
+        a_gain = m_gain = 1.0
+        if is_bar:
+            opens = (i % rbs) == 0
+            closes = ((i + 1) % rbs) == 0
+            attn_srcs = bank if opens else [*bank, partial]
+            h_a, r_attn = _route_primal(layer.attn_router, attn_srcs, S)
+        else:
+            h_a = h
         if cov_acc is not None:
-            cov_acc.add("in", i, h[S:], half, n1 is not None and is_centred(n1))
-        x, r1 = _normed(n1, h)
+            cov_acc.add("in", i, h_a[S:], half, n1 is not None and is_centred(n1))
+        x, r1 = _normed(n1, h_a)
         if p.deltanet:
             if exact:
                 raise ValueError("true derivatives are not written out for DeltaNet")
             a, mix = _delta_primal(layer.linear_attn, x.to(dt), S)
             if n1 is not None:
-                mix = _delta_scores_norm(mix, n1, h, r1, S)
+                mix = _delta_scores_norm(mix, n1, h_a, r1, S)
         else:
             at = attention(layer)
             key = types[i] if by_type else None
             if key not in tables:
                 if rot is None:  # rotating no dims (``_rope``)
-                    c_ = s_ = h.new_ones(1, T, 0)
+                    c_ = s_ = h_a.new_ones(1, T, 0)
                 else:
-                    c_, s_ = rot(h[None], pos, key) if by_type else rot(h[None], pos)
+                    c_, s_ = rot(h_a[None], pos, key) if by_type else rot(h_a[None], pos)
                 tables[key] = (c_[0, :, None], s_[0, :, None])  # [T, 1, rd]
             window = getattr(at, "sliding_window", None)
             mask = causal
@@ -115,11 +129,17 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
                 mask = mask.masked_fill(s_idx <= t_idx - window, float("-inf"))
             a, mix = _attention(at, x, *tables[key], mask, S, exact)
             if (mix.wqn is None or mix.sg is not None) and n1 is not None and not exact:
-                mix = _scores_norm(mix, n1, h, r1, S)
+                mix = _scores_norm(mix, n1, h_a, r1, S)
         a_in = a = a.float()
         if post1 is not None:
             a, rp1 = _normed(post1, a_in)
-        h_mid = h if parallel else h + a  # the residual the MLP reads
+        if is_bar:
+            a_gain = layer.attn_gain().float().detach()
+            a_scaled = a * a_gain
+            partial = a_scaled if opens else (partial + a_scaled)
+            h_mid, r_mlp = _route_primal(layer.mlp_router, [*bank, partial], S)
+        else:
+            h_mid = h if parallel else h + a  # the residual the MLP reads
         if cov_acc is not None:
             cov_acc.add("mid", i, h_mid[S:], half, n2 is not None and is_centred(n2))
         x2, r2 = _normed(n2, h_mid)
@@ -134,20 +154,34 @@ def _run(model, ids: torch.Tensor, embeds=None, block=None, first=None, rules: s
         z_in = z
         if post2 is not None:
             z, rp2 = _normed(post2, z_in)
-        h_out = h_mid + z.float()
-        if parallel:
-            h_out = h_out + a
         scalar = anatomy.module(layer, p.scalar)
-        if scalar is not None:
-            h_out = h_out * scalar
+        if is_bar:
+            m_gain = layer.mlp_gain().float().detach()
+            partial = partial + z.float() * m_gain
+            if closes:
+                bank.append(partial)
+                partial = None
+            h_out = h_mid
+        else:
+            h_out = h_mid + z.float()
+            if parallel:
+                h_out = h_out + a
+            if scalar is not None:
+                h_out = h_out * scalar
         maps.append(Layer(
-            n1=_norm_map(n1, h, r1, S, exact), mix=mix,
+            n1=_norm_map(n1, h_a, r1, S, exact), mix=mix,
             post1=None if post1 is None else _norm_map(post1, a_in, rp1, S, exact),
             n2=_norm_map(n2, h_mid, r2, S, exact), mlp=mlp,
             post2=None if post2 is None else _norm_map(post2, z_in, rp2, S, exact),
             s=None if scalar is None else scalar.float().reshape(()), parallel=parallel,
-            fp8=bool(getattr(model, "_fp8", False))))
+            fp8=bool(getattr(model, "_fp8", False)),
+            r_attn=r_attn, r_mlp=r_mlp, opens=opens, closes=closes,
+            attn_gain=a_gain, mlp_gain=m_gain))
         h = h_out
+    if is_bar:
+        final_srcs = bank if partial is None else [*bank, partial]
+        h, r_readout = _route_primal(model.readout_router, final_srcs, S)
+        maps[-1] = maps[-1]._replace(r_readout=r_readout)
     if cov_acc is not None:
         from neuron_lens.estimator.rules import final_norm
         fn = final_norm(model)
@@ -242,6 +276,9 @@ def resident(model, i: int) -> None:
     if o is None or i < o.keep or o.on == i:
         return
     if o.on is not None:
+        la = getattr(model.layers[o.on], "linear_attn", None)
+        if la is not None and hasattr(la, "_qkv_cat_cache"):
+            delattr(la, "_qkv_cat_cache")
         for t, h in o.host[o.on]:
             t.data = h
     if o.prefetched == i:

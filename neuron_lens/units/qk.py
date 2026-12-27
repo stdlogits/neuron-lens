@@ -54,8 +54,8 @@ from neuron_lens.estimator.rules import delta_parts
 
 
 def layers(model_id: str) -> list[int]:
-    """The layers with QK neurons: the Gated DeltaNet layers."""
-    return [l for l, g in enumerate(arch.layout(model_id)) if g.deltanet]
+    """The layers with QK neurons: unsplit Gated DeltaNet layers (bilinear GDN layers use separate K and Q neurons)."""
+    return [l for l, g in enumerate(arch.layout(model_id)) if g.deltanet and not g.bilinear]
 
 
 @functools.cache
@@ -65,8 +65,9 @@ def width(model_id: str, layer: int | None = None) -> int:
     ``−`` pole, as ``ov_neurons.width``'s grid; rows with sides (``rows``) are ``layer · 4W + pole · 2W + side · W + n``."""
     geo = arch.layout(model_id)
     if layer is not None:
-        return geo[layer].kv_heads * geo[layer].kd if geo[layer].deltanet else 0
-    return max((g.kv_heads * g.kd for g in geo if g.deltanet), default=0)
+        g = geo[layer]
+        return g.kv_heads * g.kd if (g.deltanet and not g.bilinear) else 0
+    return max((g.kv_heads * g.kd for g in geo if g.deltanet and not g.bilinear), default=0)
 
 
 def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -112,22 +113,32 @@ class Unrolled(NamedTuple):
     """A DeltaNet mixer's parts over a batch of documents, fp32 (``unrolled``)."""
     A: torch.Tensor  # [B, Hv, T, T]: o_t = Σ_s A_ts v_s
     c: torch.Tensor  # [B, T, 2·C + Hv·dv]: the convolution's output before its SiLU (queries, keys, values)
-    q: torch.Tensor  # [B, T, C]: q̂, unit and scaled by d_k^−½
+    q: torch.Tensor  # [B, T, C]: q̂ (routed through B_h when bilinear) scaled by d_k^−½
     k: torch.Tensor  # [B, T, C]: k̂, unit
     u: torch.Tensor  # [B, Hv, T, dv]: the pseudo-values
     gc: torch.Tensor  # [B, Hv, T]: the cumulative log decay
-    gate: torch.Tensor  # [B, T, Hv, dv]: the output norm's weight and rsqrt times silu(z)
+    gate: torch.Tensor  # [B, T, Hv, dv]: the output norm's weight and rsqrt times gate activation
     rep: int  # value heads a key head
     dk: int
+    q_raw: torch.Tensor | None = None  # [B, T, Hk, dk]: unrouted unit q̂ before B_h (bGDN)
+    rq: torch.Tensor | None = None  # [B, T, Hk, 1]: query L2 norm rsqrt
+    rk: torch.Tensor | None = None  # [B, T, Hk, 1]: key L2 norm rsqrt
+    B: torch.Tensor | None = None  # [Hk, dk, dk]: bilinear routing matrix (bGDN)
 
 
 def unrolled(la, x: torch.Tensor) -> Unrolled:
     """A DeltaNet mixer ``la``'s parts over documents ``x`` ``[B, T, d]`` (the mixer's input), all positions at once."""
     d = _layers.delta_pattern(la, x, need_u=True)
-    B, T, dk = x.shape[0], x.shape[1], la.head_k_dim
-    q = (_layers._l2(d.q0)[0] * dk ** -0.5).reshape(B, T, -1)
-    k = _layers._l2(d.k0)[0].reshape(B, T, -1)
-    return Unrolled(d.A, d.c, q, k, d.u, d.gc, d.gate, la.num_v_heads // la.num_k_heads, dk)
+    B_sz, T, dk = x.shape[0], x.shape[1], la.head_k_dim
+    qn, rq = _layers._l2(d.q0)
+    kn, rk = _layers._l2(d.k0)
+    B_mat = getattr(la, "qk_bilinear", None)
+    B_f = None if B_mat is None else B_mat.float()
+    q_use = qn if B_f is None else torch.einsum("bthk,hke->bthe", qn, B_f)
+    q = (q_use * dk ** -0.5).reshape(B_sz, T, -1)
+    k = kn.reshape(B_sz, T, -1)
+    return Unrolled(d.A, d.c, q, k, d.u, d.gc, d.gate, la.num_v_heads // la.num_k_heads, dk,
+                    q_raw=qn if B_f is not None else None, rq=rq, rk=rk, B=B_f)
 
 
 def _docs(b: int | torch.Tensor, t: torch.Tensor) -> tuple[torch.Tensor, list]:
@@ -274,12 +285,15 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
             head = torch.cat([t0, mt], -1)
         c = F.conv1d(head, cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
     a = F.silu(c)
-    q = _layers._l2(a[..., :C].reshape(B, T, hk, dk))[0] * dk ** -0.5
+    qn = _layers._l2(a[..., :C].reshape(B, T, hk, dk))[0]
+    q_use = qn if w.B is None else torch.einsum("bthk,hke->bthe", qn, w.B.float())
+    q = q_use * dk ** -0.5
     k = _layers._l2(a[..., C:2 * C].reshape(B, T, hk, dk))[0]
     v = a[..., 2 * C:].reshape(B, T, hv, dv)
     beta = w.beta * F.linear(x, w.b.float()).sigmoid()  # [B, T, Hv]
     g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a.float()) + la.dt_bias.float())
-    gate = w.norm.weight.float() * F.silu(F.linear(x, w.z.float()).reshape(B, T, hv, dv))
+    z_pre = F.linear(x, w.z.float()).reshape(B, T, hv, dv)
+    gate = w.norm.weight.float() * (torch.sigmoid(z_pre) if w.gate_act == "sigmoid" else F.silu(z_pre))
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
     if x.is_cuda and _layers.kernels is not None:
         rule = _layers.kernels.delta_sides

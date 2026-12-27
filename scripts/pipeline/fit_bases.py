@@ -48,7 +48,7 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
     """Every softmax layer's keys/queries (after their norms when present, else projections; pre-RoPE) and/or ungated
     attention outputs ``o`` (pre-``o_proj``), ``{(side, layer): [N, heads, hd]}`` (the model's half dtype, CPU), at
     positions 1 on of every ``stride``-th document, and each position's document parity ``[N]``."""
-    layers = kq_neurons.layers(MODEL) if any(s in ("k", "q") for s in sides) else []
+    layers = kq_neurons.fitted_layers(MODEL) if any(s in ("k", "q") for s in sides) else []
     ov_layers = [l for l, g in enumerate(arch.layout(MODEL)) if not g.gated and not g.deltanet] if "ov" in sides else []
     if only_layers is not None:
         layers = [l for l in layers if l in only_layers]
@@ -124,7 +124,7 @@ def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
 def _layer_groups(sides: list[str], n_pos: int, ram_gb: float) -> list[set[int]]:
     """Partition target layers into groups whose captured half-dtype CPU buffers stay within ``ram_gb`` GiB."""
     geo = arch.layout(MODEL)
-    kq_l = set(kq_neurons.layers(MODEL)) if any(s in ("k", "q") for s in sides) else set()
+    kq_l = set(kq_neurons.fitted_layers(MODEL)) if any(s in ("k", "q") for s in sides) else set()
     ov_l = {l for l, g in enumerate(geo) if not g.gated and not g.deltanet} if "ov" in sides else set()
     all_layers = sorted(kq_l | ov_l)
     if not all_layers:
