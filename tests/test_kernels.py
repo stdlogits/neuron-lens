@@ -167,7 +167,7 @@ def test_moe_combine_matches_reference():
     inv = torch.randperm(N * k, device="cuda").view(N, k)
     w = torch.rand(N, k, device="cuda").softmax(-1)
     y = torch.randn(N * k, b, d, device="cuda").to(torch.bfloat16)
-    m = layers.MoE(*[None] * len(layers.MoE._fields))._replace(inv=inv, slot_w=w)
+    m = layers.MoE(*[None] * len(layers.MoE._fields))._replace(inv=inv, slot_w=w, w_gu=y)
     want = (y[inv] * w[..., None, None]).sum(1).transpose(0, 1)
     assert rel(kernels.moe_combine(inv, w, y), want) < 1e-6
     assert rel(_combine(m, y), want) < 1e-6

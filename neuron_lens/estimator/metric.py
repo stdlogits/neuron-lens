@@ -164,7 +164,7 @@ def norm_weight(model_id: str, point: str, layer: int) -> torch.Tensor:
 
 @functools.lru_cache(maxsize=128)
 def _build_factors(model_id: str, point: str, layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return from_cov(covs(model_id)[point][layer], norm_weight(model_id, point, layer))
+    return from_cov(covs(model_id)[point][layer], norm_weight(model_id, point, layer), device=_dev.default())
 
 
 def s2(model_id: str, point: str, layer: int, dev="cpu") -> torch.Tensor:
@@ -190,7 +190,7 @@ def readout_gram(model_id: str) -> torch.Tensor:
     dev = _dev.default()
     g = arch.final_scale(model_id)
     return _readout_gram(U, kept=kept(model_id), final_norm_weight=g, centred=arch.centred(model_id),
-                         device=_dev.f64_device(dev)).cpu()
+                         device=dev).cpu()
 
 
 def read_metric(model_id: str, J: torch.Tensor, s2: torch.Tensor) -> torch.Tensor:

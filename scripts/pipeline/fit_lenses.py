@@ -52,7 +52,7 @@ import zlib
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from relp.adapters import decoder_stack
+from relp.adapters import decoder_stack, from_module
 from relp.layers import offload
 from rslens.transport import (
     BAR_TARGETS,
@@ -239,9 +239,9 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
         acc, next_doc = Accumulator(layers, d, device=acc_device, d_in=None if basis is None else len(basis)), 0
 
     def save():
-        st = acc.state()
-        state = {**st, "sums": {k: v.cpu() for k, v in st["sums"].items()},
-                 **({} if basis is None else {"basis": basis})}
+        state = acc.state(device="cpu")
+        if basis is not None:
+            state = {**state, "basis": basis}
         atomic_save({"meta": meta, "state": state, "next_doc": next_doc}, path)
 
     mine = [i for i in range(next_doc, len(rows)) if i % args.n_shards == args.shard]
@@ -273,12 +273,14 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
             metric.scale_docs(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
                               batch_docs=scale_batch, on_batch=on_batch)
     else:
+        use_fp8 = dtype == "fp8"
+        sweep_target = from_module(model) if (docs is None and args.offload is None) else model
         for count, i in enumerate(mine, 1):
             t0 = time.perf_counter()
             if docs is None:
                 (r_lens_doc if args.lens == "R" else s_lens_doc)(
-                    model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
-                    **({"source": args.source} if args.source else {}),
+                    sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                    fp8=use_fp8, **({"source": args.source} if args.source else {}),
                 )
                 length = len(rows[i])
             else:
@@ -357,9 +359,7 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
             metric.scale_docs(model, [rows[i] for i in cmine], [i % 2 for i in cmine], cacc, SKIP_FIRST,
                               batch_docs=scale_batch)
             cnext = cmine[-1] + 1
-            st = cacc.state()
-            atomic_save({"meta": cmeta, "state": {**st, "sums": {k: v.cpu() for k, v in st["sums"].items()}},
-                         "next_doc": cnext}, cpath)
+            atomic_save({"meta": cmeta, "state": cacc.state(device="cpu"), "next_doc": cnext}, cpath)
             print(f"{time.strftime('%H:%M:%S')} [cov] {args.model.split('/')[-1].lower()} {len(cmine)} docs "
                   f"in {time.perf_counter() - t0:.1f}s (batched preflight)", flush=True)
         for target in ("in", "mid"):
@@ -414,10 +414,10 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     def save_all(touched: set[str]):
         for name in touched:
             j = jobs[name]
-            st = j["acc"].state()
-            state = {**st, "sums": {k: v.cpu() for k, v in st["sums"].items()}}
-            atomic_save({"meta": j["meta"], "state": state, "next_doc": j["next_doc"]}, j["path"])
+            atomic_save({"meta": j["meta"], "state": j["acc"].state(device="cpu"), "next_doc": j["next_doc"]}, j["path"])
 
+    use_fp8 = dtype == "fp8"
+    sweep_target = model if args.offload is not None else from_module(model)
     start_doc = min(j["next_doc"] for j in jobs.values())
     mine = [i for i in range(start_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
@@ -429,11 +429,11 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
             continue
         t0 = time.perf_counter()
         joint_doc(
-            model, torch.tensor(rows[i]), i % 2,
+            sweep_target, torch.tensor(rows[i]), i % 2,
             acc_r=jobs["R"]["acc"] if "R" in need else None,
             acc_s=jobs["S"]["acc"] if "S" in need else None,
             acc_cov=jobs["cov"]["acc"] if "cov" in need else None,
-            r_layers=r_layers, dim_batch=args.dim_batch, source=args.source,
+            r_layers=r_layers, dim_batch=args.dim_batch, source=args.source, fp8=use_fp8,
         )
         dev_util.synchronize(device)
         for name in need:

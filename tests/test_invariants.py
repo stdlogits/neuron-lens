@@ -342,6 +342,39 @@ def test_full_covariance_metric_invariants():
     assert torch.allclose(S_r, R @ S_1 @ R.T, atol=1e-4)
 
 
+def test_metric_build_factors_forwards_default_device(monkeypatch):
+    """_build_factors passes device=_dev.default() to rslens.metric.from_cov and returns CPU FP32 factors."""
+    from neuron_lens.estimator import metric
+
+    d = 8
+    g = torch.Generator().manual_seed(71)
+    A = torch.randn((d, d), generator=g)
+    cov_mat = (A @ A.T) / d + 0.1 * torch.eye(d)
+    gamma = torch.ones(d)
+    seen_devices = []
+    real_from_cov = metric.from_cov
+
+    def _spy_from_cov(cov, gam, *, floor_frac=metric.COV_FLOOR, device=None):
+        seen_devices.append(device)
+        return real_from_cov(cov, gam, floor_frac=floor_frac, device=device)
+
+    metric._build_factors.cache_clear()
+    try:
+        monkeypatch.setattr(metric, "covs", lambda _mid: {"in": cov_mat.unsqueeze(0), "mid": cov_mat.unsqueeze(0)})
+        monkeypatch.setattr(metric, "norm_weight", lambda _mid, _pt, _lay: gamma)
+        monkeypatch.setattr(metric, "from_cov", _spy_from_cov)
+        monkeypatch.setattr(metric._dev, "default", lambda: "cpu")
+
+        S, L, L_inv = metric._build_factors("fake/model", "in", 0)
+        assert seen_devices == ["cpu"]
+        assert S.device.type == "cpu" and S.dtype == torch.float32
+        assert L.device.type == "cpu" and L.dtype == torch.float32
+        assert L_inv.device.type == "cpu" and L_inv.dtype == torch.float32
+        assert getattr(S, "_metric_pack", None) is not None
+    finally:
+        metric._build_factors.cache_clear()
+
+
 def test_ngrams_exact_corpus_counts_and_dedup():
     import numpy as np
     from neuron_lens.data import ngrams
