@@ -57,13 +57,13 @@ source .venv/bin/activate
 $UV pip install --quiet ${TORCH_ARGS:---torch-backend auto} -e '.[media]' ninja setuptools wheel
 # The fla extra: HF's forward passes through Gated DeltaNet (Qwen3.5's catalog stages) take flash-linear-attention's
 # kernels and causal-conv1d's convolution when they are installed, torch's slower paths otherwise (the fits run
-# neuron_lens/estimator/kernels/cuda.py either way). causal-conv1d compiles against the torch above, so it builds unisolated, with nvcc.
-# Prefer a9lim/flash-linear-attention (patches) when git credentials reach it, else fall back to upstream PyPI.
+# relp/kernels/cuda.py either way). causal-conv1d compiles against the torch above, so it builds unisolated, with nvcc.
+# Prefer stdlogits/flash-linear-attention (patches) when git credentials reach it, else fall back to upstream PyPI.
 FLA_REF="${FLA_REF:-patches}"
 FLA_PKG=""
 for _url in ${FLA_REPO:+"$FLA_REPO"} \
-    "https://github.com/a9lim/flash-linear-attention.git" \
-    "ssh://git@github.com/a9lim/flash-linear-attention.git"; do
+    "https://github.com/stdlogits/flash-linear-attention.git" \
+    "ssh://git@github.com/stdlogits/flash-linear-attention.git"; do
     if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}" \
         git ls-remote --exit-code "$_url" "refs/heads/$FLA_REF" > /dev/null 2>&1; then
         FLA_PKG="git+${_url}@${FLA_REF}"
