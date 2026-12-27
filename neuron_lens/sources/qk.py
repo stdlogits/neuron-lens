@@ -8,8 +8,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 
+from relp.adapters import probe_norm_offset
+from relp.rules import attention, delta_parts, norm_weight
+
 from neuron_lens.data import corpus, graph
-from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
@@ -20,13 +22,13 @@ from neuron_lens.data.catalog import (
     fixed,
     neuron_table,
 )
-from neuron_lens.estimator.rules import attention, norm_weight
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.heads import HeadSources
 from neuron_lens.sources.ov import OVSources
 from neuron_lens.sources.stream import (
     RANK,
     _input_norm,
+    _normed,
     mean_top,
     mixer_parts,
     split,
@@ -78,7 +80,7 @@ class QKSources(OVSources):
     def prepare(self, m: int, bs: list[int], cap: dict):
         lay = self.flow.layers[m]
         return qk_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer),
-                                      layers._normed(_input_norm(lay), cap["y", m][bs])[0])
+                                      _normed(_input_norm(lay), cap["y", m][bs])[0])
 
     def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
         """The batch's documents at once (a document at a time, the per-document launches were most of the pass's time):
@@ -107,7 +109,7 @@ class QKSources(OVSources):
         pos_c = pos_k.clamp_min(0)
         # Causal conv transpose of a delta at t: tap lag d = 0..K-1 reads t - d with weight cw[:, K - 1 - d].
         wt_k = (sv[:, None] * cw.flip(-1) * ok) * inv[bi[:, None], pos_c, 0] / (sv * c)[:, None]
-        r = layers.delta_parts(mix).qkv[col].float() * gamma
+        r = delta_parts(mix).qkv[col].float() * gamma
         r = r - r.mean(-1, keepdim=True) if self.flow.centred else r
         one = torch.ones(F_, device=self.dev)
         return {"x": (r, (pos_c, wt_k), torch.zeros(F_, device=self.dev), one)}
@@ -283,7 +285,7 @@ class KQSources(OVSources):
             rms = torch.where(q, prep.rq[bi, t, h, 0], prep.rk[bi, t, h, 0])
             sg = torch.where(pre < 0, -1.0, 1.0)
             wt_k = (sv[:, None] * cw.flip(-1) * ok) * inv[bi[:, None], pos_c, 0] * (rms * sg)[:, None]
-            r = layers.delta_parts(mix).qkv[col].float() * gamma
+            r = delta_parts(mix).qkv[col].float() * gamma
             r = r - r.mean(-1, keepdim=True) if self.flow.centred else r
             return r, (pos_c, wt_k), torch.zeros(F_, device=self.dev), pre.abs()
         if m not in self.read:
@@ -458,6 +460,8 @@ class KQSources(OVSources):
         for l in self.layers:
             lay = self.flow.layers[l]
             ln = _input_norm(lay)
+            if ln is not None:
+                probe_norm_offset(ln)
             hooks.append(ln.register_forward_pre_hook(lambda mod, a, l=l: cap.__setitem__(("y", l), a[0].float())) if ln is not None
                          else lay.register_forward_pre_hook(lambda mod, a, kw, l=l: cap.__setitem__(
                              ("y", l), (a[0] if a else kw["hidden_states"]).float()), with_kwargs=True))
@@ -525,7 +529,7 @@ class KQSources(OVSources):
                 lay = self.flow.layers[m]
                 with fp32_layer(self.stack, m, mixer_parts(lay)):
                     y_b = cap["y", m][bs]
-                    xn = layers._normed(_input_norm(lay), y_b)[0]
+                    xn = _normed(_input_norm(lay), y_b)[0]
                     if geo[m].deltanet:
                         prep = kq_neurons.attend_bgdn(anatomy.module(lay, anatomy.parts(lay).mixer), xn)
                     else:

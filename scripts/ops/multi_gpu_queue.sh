@@ -156,7 +156,7 @@ prefetch_loop() {
         if [ "$m" != "$last" ]; then
             last="$m"
             if [[ "$m" == stdlogits/sprout-1.1-* ]]; then
-                python -c "import sys; from neuron_lens.models.sprout import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$m" > /dev/null 2>&1 || true
+                python -c "import sys; from sprout.hf import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$m" > /dev/null 2>&1 || true
             else
                 hf download "$m" "${SKIP[@]}" > /dev/null 2>&1 || true
             fi

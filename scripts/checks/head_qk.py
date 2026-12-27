@@ -54,7 +54,7 @@ from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, head_table, k
 from neuron_lens.units.heads import norm_derivative, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.data.stats import centered_ranks
-from neuron_lens.estimator.transport import SKIP_FIRST
+from rslens.transport import SKIP_FIRST
 from neuron_lens.models.weights import tensors
 
 STEM = arch.stem(MODEL)

@@ -10,8 +10,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from relp import layers
+from relp.layers.deltanet import _conv_t
+from relp.rules import attention, delta_parts, gate_proj, norm_weight
+
 from neuron_lens.data import corpus, graph
-from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
@@ -25,7 +28,6 @@ from neuron_lens.data.catalog import (
     round_tf32,
     tokenizer,
 )
-from neuron_lens.estimator.rules import attention, gate_proj, norm_weight
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.heads import HeadSources
 from neuron_lens.sources.stream import (
@@ -33,6 +35,8 @@ from neuron_lens.sources.stream import (
     RANK_WITH,
     ROWS,
     _input_norm,
+    _normed,
+    attention_map,
     mean_top,
     mixer_parts,
     split,
@@ -125,7 +129,7 @@ class OVSources(HeadSources):
         g = arch.layout(MODEL)[m]
         if g.deltanet:
             la = anatomy.module(lay, anatomy.parts(lay).mixer)
-            xn = layers._normed(_input_norm(lay), cap["y", m][bs])[0]
+            xn = _normed(_input_norm(lay), cap["y", m][bs])[0]
             return kq_neurons.attend_bgdn(la, xn) if g.bilinear else qk_neurons.unrolled(la, xn)
         return self.attend(m, bs, cap) if m in self.kq_layers else None
 
@@ -135,7 +139,7 @@ class OVSources(HeadSources):
             self.bases[m] = kq_neurons.basis(MODEL, m, self.dev)
         lay = self.flow.layers[m]
         ov_b = self.flow.ov_bases.get(m)
-        xn = layers._normed(_input_norm(lay), cap["y", m][bs])[0]
+        xn = _normed(_input_norm(lay), cap["y", m][bs])[0]
         cos, sin = kq_neurons.rope_tables(self.stack, m, xn)
         return kq_neurons.attend(attention(lay), xn, self.bases[m], ov_basis=ov_b, cos=cos, sin=sin)
 
@@ -249,7 +253,7 @@ class OVSources(HeadSources):
         if g.deltanet:
             dv = g.head_dim
             if pattern is None:
-                d = layers.delta_pattern(mix, layers._normed(ln, y)[0][None], need_gate=False)
+                d = layers.delta_pattern(mix, _normed(ln, y)[0][None], need_gate=False)
                 A_all, c_all = d.A[0], d.c[0]
             else:
                 A_all, c_all = pattern
@@ -264,8 +268,8 @@ class OVSources(HeadSources):
             score[:, 0] = torch.where(t > 0, -torch.inf, score[:, 0])
             s_dom = score.argmax(1, keepdim=True)
             v_pos = (v_sig.gather(1, s_dom)[:, 0] > 0).float()
-            coef = layers._conv_t((A * sv).T[None], mix.conv1d.weight.squeeze(1)[col].float())[0].T
-            parts = layers.delta_parts(mix)
+            coef = _conv_t((A * sv).T[None], mix.conv1d.weight.squeeze(1)[col].float())[0].T
+            parts = delta_parts(mix)
             r_v, w_v, own_v = back(parts.qkv[col]), coef * inv[:, 0] / o[:, None], zero
             r_g, own_g = back(parts.z[n]), zero
         else:
@@ -288,8 +292,8 @@ class OVSources(HeadSources):
                     o = o_all[t, h, ch]
                     rv = 1.0 if rv_all is None else rv_all[:T, :, 0][:, kv].T
                 else:
-                    xn = layers._normed(ln, y)[0]
-                    m = layers.attention_map(self.stack, M, xn)
+                    xn = _normed(ln, y)[0]
+                    m = attention_map(self.stack, M, xn)
                     p = m.p[kv, h % grp * T + t, :T]
                     o_raw = torch.einsum("ft,tfd->fd", p, m.vn[kv, :T].permute(1, 0, 2))
                     o = (w_row * (o_raw - bov["mu"][h])).sum(-1)
@@ -314,12 +318,13 @@ class OVSources(HeadSources):
                 Wv = v_mod.weight[kv * hd + ch]
                 Wg = at.q_proj.weight[(2 * h + 1) * hd + ch] if gp is None else gp.weight[h * hd + ch]
             else:
-                xn = layers._normed(ln, y)[0]
-                m = layers.attention_map(self.stack, M, xn)
+                xn = _normed(ln, y)[0]
+                m = attention_map(self.stack, M, xn)
                 p = m.p[kv, h % grp * T + t, :T]  # [F, T]
                 o = (p * m.vn[kv[:, None], torch.arange(T, device=self.dev)[None], ch[:, None]]).sum(1)
                 rv = 1.0 if m.rv is None else m.rv[:T, :, 0][:, kv].T
-                Wv, Wg = (m.wk if m.wv is None else m.wv)[kv * hd + ch], m.wq[(2 * h + 1) * hd + ch]
+                Wv = (m.wk if m.wv is None else m.wv)[kv * hd + ch]
+                Wg = m.wq[(2 * h + 1) * hd + ch] if m.gate_in_q else m.w_gate[h * hd + ch]
             r_v, w_v, own_v = back(Wv), p * rv * inv[:, 0] / o[:, None], own(v_mod, kv * hd + ch, Wv) / o
             r_g, own_g = back(Wg), (own(at.q_proj, (2 * h + 1) * hd + ch, Wg) if gp is None else own(gp, h * hd + ch, Wg))
         pre = (r_g * y[t]).sum(-1) * inv[t, 0] + own_g  # the gate's pre-activation

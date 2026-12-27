@@ -33,8 +33,9 @@ from media_reads import MODEL, audio_reads, pixel_reads  # noqa: E402
 from neuron_lens import device as dev_util  # noqa: E402
 from neuron_lens.data.media import multimodal_embeds  # noqa: E402
 from neuron_lens.paths import DATA  # noqa: E402
-from neuron_lens.estimator.rules import _norm, relp_rules  # noqa: E402
-from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack, input_reads_doc  # noqa: E402
+from relp.adapters import decoder_stack  # noqa: E402
+from relp.rules import norm_patch as _norm, relp_rules  # noqa: E402
+from rslens.transport import SKIP_FIRST, input_reads_doc  # noqa: E402
 
 OUT = DATA / "summary" / "gemma4_media"
 

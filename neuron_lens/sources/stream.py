@@ -1,13 +1,18 @@
 """Residual-stream decomposition core: ``Stream``, ``split``, ``Held`` and ranking/column helpers."""
+import inspect
 from collections.abc import Callable
 
 import pyarrow.parquet as pq
 import torch
+from relp import layers as _relp_layers
+from relp.adapters import attention_to_spec, norm_to_spec
+from relp.layers.attention import _attention_primal
+from relp.layers.norms import _normed_spec
+from relp.rules import attention as _attention_mod, is_centred, mlp_act, norm_eps, norm_weight
 
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import ov as ov_neurons
 from neuron_lens.data.catalog import MODEL, TOP, neuron_table
-from neuron_lens.estimator.rules import is_centred, mlp_act, norm_eps, norm_weight
 
 RANK = 256  # candidates kept per firing for driven-by
 RANK_WITH = 1024  # ... and for fires-with, where a source shared by several firings needs to survive each
@@ -26,6 +31,32 @@ def _down(lay):
 def _input_norm(lay):
     """The heads' input norm, or ``None`` where they read the residual itself (OLMo 2 and 3)."""
     return anatomy.module(lay, anatomy.parts(lay).n1)
+
+
+def _normed(norm, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Apply an optional norm module in fp32 using ``relp``'s norm spec."""
+    return _normed_spec(norm_to_spec(norm), x, torch.float32)
+
+
+def attention_map(model, i: int, x: torch.Tensor) -> _relp_layers.Attention:
+    """Layer ``i``'s attention over a whole document, ``x`` ``[T, d]`` its normalized input, every position a
+    query: for reading what a head did at one position (``HeadSources``)."""
+    T, dev, at = x.shape[0], x.device, _attention_mod(model.layers[i])
+    spec = attention_to_spec(at, config=getattr(model, "config", None))
+    tp = -(-T // 8) * 8
+    mask = torch.full((T, tp), float("-inf"), device=dev).triu(1)
+    if spec.sliding_window is not None:
+        mask = mask.masked_fill(
+            torch.arange(tp, device=dev)[None] <= torch.arange(T, device=dev)[:, None] - spec.sliding_window,
+            float("-inf"),
+        )
+    rot = getattr(model, "rotary_emb", None)
+    if rot is None:
+        c = s = x.new_ones(1, T, 0)
+    else:
+        typed = "layer_type" in inspect.signature(rot.forward).parameters
+        c, s = rot(x[None], torch.arange(T, device=dev)[None], *((model.config.layer_types[i],) if typed else ()))
+    return _attention_primal(spec, x.unsqueeze(0), c[0, :, None], s[0, :, None], mask[None, None], 0, False)[1]
 
 
 def mixer_parts(lay) -> tuple:

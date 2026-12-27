@@ -5,8 +5,8 @@ input, so ``mid`` is the layer's input)."""
 import torch
 from transformers import GPTNeoXConfig, GPTNeoXModel
 
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from relp.rules import relp_rules
+from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
 
 D, N_LAYERS = 32, 3
 
@@ -73,7 +73,7 @@ def test_estimates_match_brute_force():
     """The hand-written maps against autograd through the model under the RelP rules."""
     model = tiny_model()
     ids = torch.randint(0, 50, (SKIP_FIRST + 7,))  # keys padded to a multiple of 8 (Tp)
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)

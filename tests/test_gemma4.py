@@ -8,8 +8,8 @@ import torch
 gemma = pytest.importorskip("transformers.models.gemma4_unified.modeling_gemma4_unified")
 from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
 
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from relp.rules import relp_rules
+from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
 
 D, N_LAYERS, V = 16, 4, 50
 TYPES = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
@@ -66,7 +66,7 @@ def test_estimates_match_brute_force():
     model = tiny_model()
     assert model.layers[1].self_attn.v_proj is None and model.layers[0].self_attn.v_proj is not None
     ids = torch.randint(0, V, (SKIP_FIRST + 8,))  # keys padded to a multiple of 8 (Tp)
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)

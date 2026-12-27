@@ -48,7 +48,7 @@ from neuron_lens.estimator.lenses import load_fits, means
 from neuron_lens.units.mlp import directions, softcap
 from neuron_lens.paths import CORPUS_DIR, FITS, SUMMARY
 from neuron_lens.units.readout import layer_reads, load as load_readout, s_tops
-from neuron_lens.estimator.transport import SKIP_FIRST
+from rslens.transport import SKIP_FIRST
 
 STEM = arch.stem(MODEL)
 HOME = {"R_out": "r-lens/lens.pt", "R_mid": "r-lens/mid.pt", "S_out": "s-lens/out.pt", "S_mid": "s-lens/mid.pt"}

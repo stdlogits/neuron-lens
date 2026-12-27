@@ -29,7 +29,7 @@ from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.estimator.transport import decoder_stack
+from relp.adapters import decoder_stack
 
 SEQ, SKIP, BATCH, WRITERS = 512, 4, 8, 3
 

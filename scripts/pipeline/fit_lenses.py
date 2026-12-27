@@ -52,25 +52,25 @@ import zlib
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from neuron_lens import device as dev_util
-from neuron_lens.estimator import metric
-from neuron_lens.models.arch import half_dtype
-from neuron_lens.data.corpus import LENS_SEQ_LENS, lens_docs, rows_sha256
-from neuron_lens.estimator.layers import offload
-from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
-from neuron_lens.estimator.transport import (
+from relp.adapters import decoder_stack
+from relp.layers import offload
+from rslens.transport import (
     BAR_TARGETS,
     DIM_BATCH,
     SKIP_FIRST,
     TARGETS,
     Accumulator,
-    decoder_stack,
-    lens_doc,
+    joint_doc,
     r_lens_doc,
-    rs_lens_doc,
     s_lens_doc,
     target_layers,
 )
+
+from neuron_lens import device as dev_util
+from neuron_lens.estimator import metric
+from neuron_lens.models.arch import half_dtype
+from neuron_lens.data.corpus import LENS_SEQ_LENS, lens_docs, rows_sha256
+from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
 
 
 def default_seq_lens(modality: str, config) -> tuple[int, ...]:
@@ -250,7 +250,7 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
         t0 = time.perf_counter()
         if args.offload is not None:
             for count, i in enumerate(mine, 1):
-                rs_lens_doc(model, torch.tensor(rows[i]), i % 2, acc_cov=acc)
+                joint_doc(model, torch.tensor(rows[i]), i % 2, acc_cov=acc)
                 dev_util.synchronize(device)
                 next_doc = i + 1
                 if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
@@ -276,8 +276,10 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
         for count, i in enumerate(mine, 1):
             t0 = time.perf_counter()
             if docs is None:
-                lens_doc(args.lens, model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
-                         **({"source": args.source} if args.source else {}))
+                (r_lens_doc if args.lens == "R" else s_lens_doc)(
+                    model, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                    **({"source": args.source} if args.source else {}),
+                )
                 length = len(rows[i])
             else:
                 length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
@@ -426,7 +428,7 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
         if not need:
             continue
         t0 = time.perf_counter()
-        rs_lens_doc(
+        joint_doc(
             model, torch.tensor(rows[i]), i % 2,
             acc_r=jobs["R"]["acc"] if "R" in need else None,
             acc_s=jobs["S"]["acc"] if "S" in need else None,
@@ -466,8 +468,8 @@ def main() -> None:
                          "the S-lens without its first N blocks (fit name -from<N>)")
     ap.add_argument("--corpus", default=None,
                     help="text: a JSONL in data/corpus/ (default dclm.jsonl); image: coco; audio: esc50 or mix")
-    ap.add_argument("--rules", default=None, choices=("relp", "true"),
-                    help="derivative rules (default relp; true keeps every derivative exact)")
+    ap.add_argument("--rules", default=None, choices=("relp", "standard"),
+                    help="derivative rules (default relp; standard keeps every derivative exact)")
     ap.add_argument("--modality", default="text", choices=("text", "image", "audio"),
                     help="image or audio: documents of one input each (neuron_lens.media), seeds and reads at its "
                          "slots, the S-lens seeded in the subspace the embedder reaches")

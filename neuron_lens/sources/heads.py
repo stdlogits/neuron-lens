@@ -7,8 +7,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from relp import layers
+from relp.adapters import probe_norm_offset
+from relp.layers.deltanet import _conv_t
+from relp.layers.norms import _rope
+from relp.rules import attention, delta_parts, norm_eps, norm_weight
+
 from neuron_lens.data import corpus, graph
-from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.data.catalog import (
     MODEL,
@@ -18,7 +23,6 @@ from neuron_lens.data.catalog import (
     head_table,
 )
 from neuron_lens.data.firings import firing_plan
-from neuron_lens.estimator.rules import attention, norm_eps, norm_weight
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.stream import (
     CHANNELS,
@@ -27,8 +31,10 @@ from neuron_lens.sources.stream import (
     RANK_WITH,
     Stream,
     _input_norm,
+    _normed,
     _per_head,
     acts_column,
+    attention_map,
     fires_with,
     mean_top,
     mixer_parts,
@@ -107,6 +113,10 @@ class HeadSources:
             if want is not None and l not in want:
                 continue
             ln = _input_norm(lay)
+            if ln is not None:
+                # Prime relp's cached norm-offset probe before attaching a pre-hook to ``ln``,
+                # otherwise the first later ``norm_weight(ln)`` call runs ``ln(probe)`` and fires this hook.
+                probe_norm_offset(ln)
             hooks.append(ln.register_forward_pre_hook(lambda mod, a, l=l: cap.__setitem__(("y", l), at(a[0]).float())) if ln is not None
                          else lay.register_forward_pre_hook(lambda mod, a, kw, l=l: cap.__setitem__(
                              ("y", l), at(a[0] if a else kw["hidden_states"]).float()), with_kwargs=True))
@@ -148,7 +158,7 @@ class HeadSources:
             bq, bk, bv = (None, None, None) if B is None else B.float().view(-1, 3, hd)[[h, kv, kv], [0, 1, 2]]
         else:
             rows = lambda W, i: W[i * hd:(i + 1) * hd]
-            Wq = m.wq[2 * h * hd:(2 * h + 1) * hd] if m.sg is not None else rows(m.wq, h)  # gated: the query rows, then the gate's
+            Wq = m.wq[2 * h * hd:(2 * h + 1) * hd] if m.gate_in_q else rows(m.wq, h)  # gated: the query rows, then the gate's
             Wk, Wv = rows(m.wk, kv), rows(m.wk if m.wv is None else m.wv, kv)
             bias = lambda mod, i: None if mod is None or mod.bias is None else rows(mod.bias.float(), i)
             bq, bk, bv = bias(at.q_proj, h), bias(at.k_proj, kv), bias(getattr(at, "v_proj", None) or at.k_proj, kv)
@@ -162,7 +172,7 @@ class HeadSources:
         s = p[1:].argmax() + 1  # the most attended key past the sink
         margin = (k[s] - k[1:].mean(0)) * m.scale
         size = (q * margin).sum()
-        mq = layers._rope(margin, m.cos[t, 0], -m.sin[t, 0])  # the margin as a read of the query, before RoPE
+        mq = _rope(margin, m.cos[t, 0], -m.sin[t, 0])  # the margin as a read of the query, before RoPE
         if m.B is not None:
             mq = torch.einsum("de,e->d", m.B[h], mq)
         wq, rq = _per_head(m.wqn, m.rq, h, t, hd)
@@ -172,7 +182,7 @@ class HeadSources:
         keys = torch.arange(1, t + 1, device=dev)
         weight = torch.full((t,), -1.0 / t, device=dev)
         weight[s - 1] += 1
-        qk = layers._rope(q.expand(t, -1), m.cos[keys, 0], -m.sin[keys, 0])  # the query as a read of each key, before RoPE
+        qk = _rope(q.expand(t, -1), m.cos[keys, 0], -m.sin[keys, 0])  # the query as a read of each key, before RoPE
         wk, rk = _per_head(m.wkn, m.rk, kv, keys, hd)
         if m.k_silu_d is not None:
             wk = wk * m.k_silu_d[keys, kv]
@@ -210,8 +220,8 @@ class HeadSources:
         v = sv * d.c[0, :t + 1, cols]
         o = w @ (d.A[0, h, t, :t + 1] @ v)
         c = w.T @ o / o.pow(2).sum()
-        coef = layers._conv_t((d.A[0, h, t, :t + 1, None] * sv)[None], la.conv1d.weight.squeeze(1)[cols].float())[0]
-        R = (coef * c) @ layers.delta_parts(la).qkv[cols].float() * gamma * inv[:t + 1]
+        coef = _conv_t((d.A[0, h, t, :t + 1, None] * sv)[None], la.conv1d.weight.squeeze(1)[cols].float())[0]
+        R = (coef * c) @ delta_parts(la).qkv[cols].float() * gamma * inv[:t + 1]
         return {"v": (R, torch.arange(t + 1, device=self.dev), torch.zeros((), device=self.dev))}
 
     def split(self, cap: dict, M: int, R: torch.Tensor, pos: torch.Tensor) -> tuple:
@@ -383,9 +393,9 @@ class HeadSources:
                         cap_b = doc_caps[b]
                         y = cap_b["y", M]
                         inv = self.input_scale(y, M)
-                        lay, xn = flow.layers[M], layers._normed(_input_norm(flow.layers[M]), y)[0]
+                        lay, xn = flow.layers[M], _normed(_input_norm(flow.layers[M]), y)[0]
                         mix = (layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn[None])
-                               if anatomy.parts(lay).deltanet else layers.attention_map(self.stack, M, xn))
+                               if anatomy.parts(lay).deltanet else attention_map(self.stack, M, xn))
                         for t, r in b_items:
                             self.firing(cap_b, mix, M, r, t, inv)
         for x in hooks:

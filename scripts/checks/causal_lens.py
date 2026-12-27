@@ -58,7 +58,7 @@ from neuron_lens.data.catalog import MODEL, column, documents, kept, neuron_tabl
 from neuron_lens.data.corpus import act_file, act_slices, lens_docs
 from neuron_lens.data.known import EXTERNAL, KNOWN
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
-from neuron_lens.estimator.rules import norm_weight
+from relp.rules import norm_weight
 from neuron_lens.data.stats import pearson
 
 SKIP_FIRST = 16
@@ -161,7 +161,7 @@ def measure(args) -> None:
     tok = AutoTokenizer.from_pretrained(args.model)
     lm = AutoModelForCausalLM.from_pretrained(args.model, dtype=arch.half_dtype(AutoConfig.from_pretrained(args.model)))
     lm = lm.to(device).eval().requires_grad_(False)
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
     model, lm_head = decoder_stack(lm), lm.get_output_embeddings()
     NP = len(SIGNS)
     L, f = len(model.layers), experts.stack_width(model)  # a sparse layer's experts' neurons, then its shared expert's

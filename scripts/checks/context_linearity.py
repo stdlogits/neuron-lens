@@ -112,7 +112,7 @@ class Reads:
 
 @torch.inference_mode()
 def measure(args) -> None:
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
 
     dev, dtype = args.device, DTYPES[args.dtype]
     torch.backends.cuda.matmul.allow_tf32 = True

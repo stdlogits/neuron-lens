@@ -495,14 +495,14 @@ class KQMatcher:
                     M_row = kq_neurons.pair_row(prep, h, c, t_s, s_c)  # [F, hd]
                     parts = q_val[:, None] * M_row * (K[bi_s, s_c, g] - Kbar[bi_s, t_s, g])
                 else:
-                    from neuron_lens.estimator import layers as _est_layers
+                    from relp.layers.norms import _rope
                     F_n = len(s_c)
                     parts = torch.empty((F_n, hd), device=K.device, dtype=K.dtype)
                     f_chunk = max(1, (16 * 2**20) // max(1, n * hd))
                     for f0 in range(0, F_n, f_chunk):
                         f1 = min(f0 + f_chunk, F_n)
-                        b_rot = _est_layers._rope(prep.b["q"]["A"][h[f0:f1], :, c[f0:f1]], prep.cos[t_s[f0:f1]], prep.sin[t_s[f0:f1]])
-                        b_at_u = _est_layers._rope(b_rot[:, None, :].expand(-1, n, -1), prep.cos[None], -prep.sin[None])
+                        b_rot = _rope(prep.b["q"]["A"][h[f0:f1], :, c[f0:f1]], prep.cos[t_s[f0:f1]], prep.sin[t_s[f0:f1]])
+                        b_at_u = _rope(b_rot[:, None, :].expand(-1, n, -1), prep.cos[None], -prep.sin[None])
                         M_all = prep.scale * torch.einsum("fud,fdj->fuj", b_at_u, prep.b["k"]["A"][g[f0:f1]])
                         MK = M_all * K[bi_s[f0:f1], :, g[f0:f1]]
                         vk = valid_k[f0:f1]

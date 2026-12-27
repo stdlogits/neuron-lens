@@ -10,7 +10,7 @@ read from the 128-dimensional factors.
 """
 import torch
 
-from neuron_lens.estimator.layers import _rotate_half
+from relp.layers import _rotate_half
 
 
 def own_token_z(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:

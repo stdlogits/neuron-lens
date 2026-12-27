@@ -37,12 +37,13 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 
+from relp.adapters import decoder_stack
+
 from neuron_lens import device as dev_util
 from neuron_lens.data.catalog import TOP
 from neuron_lens.data.media import processed, slot_token
 from neuron_lens.data.media_sets import SHORT, audio_collection, image_collection
 from neuron_lens.paths import DATA
-from neuron_lens.estimator.transport import decoder_stack
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 

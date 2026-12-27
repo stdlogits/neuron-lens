@@ -5,11 +5,11 @@ output gate has its own projection, and embeddings that enter the residual throu
 the norm's output (``anatomy.embed``)."""
 import torch
 
-from neuron_lens.estimator import layers
+from relp.rules import relp_rules
+from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
+
 from neuron_lens.models import anatomy
 from neuron_lens.models.olmicro import OlmicroConfig, OlmicroModel
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, V = 16, 50
 TYPES = ["linear_attention", "linear_attention", "full_attention", "linear_attention"]
@@ -75,11 +75,11 @@ def mlp_out(block, x):
 def test_estimates_match_brute_force(monkeypatch):
     """Chunks of 5 split DeltaNet's positions into several, with padding. The residual's input is the embedding norm's
     output, as the model computes it."""
-    from neuron_lens.estimator.layers import deltanet as _dn
+    from relp.layers import deltanet as _dn
     monkeypatch.setattr(_dn, "CHUNK", 5)
     model = tiny_model()
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)

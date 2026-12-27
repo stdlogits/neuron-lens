@@ -35,7 +35,7 @@ from transformers import AutoConfig
 
 from neuron_lens.models import anatomy
 from neuron_lens.paths import DATA, FITS, SUMMARY
-from neuron_lens.estimator.rules import ZERO_CENTRED, gate_proj, is_centred, is_gated, norm_eps
+from relp.rules import ZERO_CENTRED, gate_proj, is_centred, is_gated, norm_eps
 from neuron_lens.models.weights import tensors
 
 QWEN = "Qwen/Qwen3-8B"
@@ -250,7 +250,7 @@ def norm_scale(model_id: str, lay: Layer, path: str | None, dev="cpu") -> torch.
 
 def final_scale(model_id: str, dev="cpu") -> torch.Tensor:
     """The final norm's scale as it multiplies (``1 + w`` where it is zero-centred, Qwen3.5's), in fp32."""
-    from neuron_lens.estimator.rules import final_norm
+    from relp.adapters import final_norm
     norm = final_norm(anatomy.skeleton(model_id)[1])
     name = names(model_id)["norm"]
     w = tensors(model_id, [name])[name].float().to(dev)
@@ -478,7 +478,7 @@ def load_model(model_id: str, dev: str, eager: bool = True, revision: str | None
     stack; ``revision``, a training checkpoint (Pythia's ``step<N>``)."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
     dt = half_dtype(AutoConfig.from_pretrained(model_id))
     kw = {"attn_implementation": attn_implementation(dt)} if eager else {}
     lm = AutoModelForCausalLM.from_pretrained(model_id, dtype=dt, revision=revision, **kw).to(dev).eval().requires_grad_(False)

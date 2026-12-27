@@ -80,14 +80,15 @@ from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOpera
 from huggingface_hub.errors import EntryNotFoundError, RemoteEntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 from huggingface_hub.utils import filter_repo_objects
 
+from relp.rules import HALF_RULE_BETA
+from rslens.transport import SKIP_FIRST, Accumulator
+
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data import graph, metadata
 from neuron_lens.data.catalog import MODEL, TOP, TYPICAL, catalog_dir, kept
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS, ROOT, SUMMARY
-from neuron_lens.estimator.rules import HALF_RULE_BETA
 from neuron_lens.estimator.lenses import means
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator
 
 
 import sys

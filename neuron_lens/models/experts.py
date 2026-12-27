@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 
 from neuron_lens.models import anatomy
-from neuron_lens.estimator.rules import act_factor
+from relp.rules import act_factor
 
 
 class Routed(NamedTuple):

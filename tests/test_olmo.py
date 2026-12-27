@@ -13,14 +13,12 @@ from transformers import (
     OlmoeModel,
 )
 
-from neuron_lens.estimator import layers
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import (
+from relp.rules import relp_rules
+from rslens.transport import (
     SKIP_FIRST,
     Accumulator,
     r_lens_doc,
     s_lens_doc,
-    valid_positions,
 )
 
 hybrid = pytest.importorskip("transformers.models.olmo_hybrid.modeling_olmo_hybrid")
@@ -111,11 +109,11 @@ def mlp_out(block, x):
 @pytest.mark.parametrize("kind", ["olmo3", "olmoe", "hybrid"])
 def test_estimates_match_brute_force(kind, monkeypatch):
     """Chunks of 5 split Olmo Hybrid's positions into several, with padding: DeltaNet's products cross chunks."""
-    from neuron_lens.estimator.layers import deltanet as _dn
+    from relp.layers import deltanet as _dn
     monkeypatch.setattr(_dn, "CHUNK", 5)
     model = tiny_model(kind)
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)

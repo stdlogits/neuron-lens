@@ -18,13 +18,14 @@ import time
 
 import torch
 
+from relp.rules import attention
+
 from neuron_lens import device as dev_util
 from neuron_lens.data import corpus, metadata
 from neuron_lens.models import anatomy, arch
 from neuron_lens.units import basis as basis_io, kq as kq_neurons, ov as ov_neurons
 from neuron_lens.data.catalog import MODEL, acts_path, catalog_dir, documents, tokenizer
 from neuron_lens.paths import ROOT
-from neuron_lens.estimator.rules import attention
 
 SUMMARY = ROOT / "data" / "summary"
 

@@ -161,7 +161,7 @@ EOF
 dl_model() {  # dl_model <model>: download weights (native .pt snapshot for Sprout 1.1, HF repo otherwise)
     local m="$1"
     if [[ "$m" == stdlogits/sprout-1.1-* ]]; then
-        python -c "import sys; from neuron_lens.models.sprout import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$m"
+        python -c "import sys; from sprout.hf import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$m"
     else
         hf download "$m" "${SKIP[@]}" > /dev/null
     fi

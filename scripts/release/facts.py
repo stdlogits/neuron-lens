@@ -6,12 +6,13 @@ import re
 import time
 from pathlib import Path
 
+from relp.rules import HALF_RULE_BETA
+from rslens.transport import SKIP_FIRST, Accumulator
+
 from neuron_lens.models import arch
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import TOP, TYPICAL
 from neuron_lens.paths import CORPUS_DIR, FITS, ROOT, SUMMARY
-from neuron_lens.estimator.rules import HALF_RULE_BETA
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator
 
 REPO, DATASET, homes = arch.REPO, arch.DATASET, arch.homes  # the 2.x release's names (stubs); each model's home
 FAMILIES = ("qwen3", "qwen3.5", "gemma-4", "olmo-3", "olmo-hybrid", "olmicro", "pythia", "daughter", "sprout-1.1")  # arch.FAMILIES in the stub cards' order

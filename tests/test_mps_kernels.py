@@ -7,8 +7,10 @@ import torch
 if not torch.backends.mps.is_available():
     pytest.skip("the MPS kernels run on Apple Silicon MPS", allow_module_level=True)
 
-from neuron_lens.estimator import layers, transport
-from neuron_lens.estimator.kernels import mps as mps_kernels
+from relp import layers
+from relp.kernels import mps as mps_kernels
+from rslens import transport
+
 from neuron_lens.units import qk as qk_neurons
 
 if not mps_kernels.available():
@@ -132,16 +134,12 @@ def test_mps_compiled_transport_matches_eager():
                       num_attention_heads=4, num_key_value_heads=2, head_dim=32)
     stack = Qwen3ForCausalLM(cfg).model.to("mps", dtype=torch.bfloat16).eval().requires_grad_(False)
     ids = torch.randint(0, 64, (48,))
-    orig = transport._step
     for lens in ("R", "S"):
         targets = {"out": 1, "mid": 2} if lens == "R" else {"mid": 2, "out": 2}
+        fn = transport.r_lens_doc if lens == "R" else transport.s_lens_doc
         acc_c = transport.Accumulator(targets, 128, device="mps")
-        transport.lens_doc(lens, stack, ids, acc_c, 0, dim_batch=64)
-        transport._step = lambda step, device: step
-        try:
-            acc_e = transport.Accumulator(targets, 128, device="mps")
-            transport.lens_doc(lens, stack, ids, acc_e, 0, dim_batch=64)
-        finally:
-            transport._step = orig
+        fn(stack, ids, acc_c, 0, dim_batch=64, compile_steps=True)
+        acc_e = transport.Accumulator(targets, 128, device="mps")
+        fn(stack, ids, acc_e, 0, dim_batch=64, compile_steps=False)
         for k in targets:
             assert rel(acc_c.sums[(k, 0)], acc_e.sums[(k, 0)]) < 5e-3, (lens, k)

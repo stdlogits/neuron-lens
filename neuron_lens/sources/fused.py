@@ -9,15 +9,16 @@ import time
 
 import torch
 
+from relp import layers
+from relp.rules import attention
+
 from neuron_lens.data import corpus
-from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import kq as kq_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import MODEL, N_CONTEXTS
-from neuron_lens.estimator.rules import attention
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.heads import _DocPicked
-from neuron_lens.sources.stream import _input_norm, mixer_parts
+from neuron_lens.sources.stream import _input_norm, _normed, attention_map, mixer_parts
 
 
 def _slice_plan(plan: dict, ds: torch.Tensor, dev) -> tuple | None:
@@ -353,7 +354,7 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                     bs_u = sorted(set(bs_ov) | set(bs_qk) | (set(bs_kq) if is_bgdn else set()))
                     if bs_u:
                         bs_ut = torch.tensor(bs_u, device=dev)
-                        xn = layers._normed(_input_norm(lay), cap["y", m][bs_ut])[0]
+                        xn = _normed(_input_norm(lay), cap["y", m][bs_ut])[0]
                         la = anatomy.module(lay, anatomy.parts(lay).mixer)
                         prep = kq_neurons.attend_bgdn(la, xn) if is_bgdn else qk_neurons.unrolled(la, xn)
                 elif has_kq_m or ov_needs_kq:
@@ -362,7 +363,7 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                         if m not in kq_bases:
                             kq_bases[m] = kq_neurons.basis(MODEL, m, dev)
                         bs_ut = torch.tensor(bs_u, device=dev)
-                        xn = layers._normed(_input_norm(lay), cap["y", m][bs_ut])[0]
+                        xn = _normed(_input_norm(lay), cap["y", m][bs_ut])[0]
                         cos, sin = kq_neurons.rope_tables(stack, m, xn)
                         prep = kq_neurons.attend(
                             attention(lay), xn, kq_bases[m], need_ov=(ov_needs_kq or has_kq_m),
@@ -426,9 +427,9 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                         Lb = lens_list[b_i]
                         y = cap["y", m][b_i, :Lb]
                         inv = hsrc.input_scale(y, m)
-                        xn = layers._normed(_input_norm(lay), y)[0]
+                        xn = _normed(_input_norm(lay), y)[0]
                         mix = (layers.delta_pattern(anatomy.module(lay, anatomy.parts(lay).mixer), xn[None])
-                               if is_dn else layers.attention_map(stack, m, xn))
+                               if is_dn else attention_map(stack, m, xn))
                         for t_i, r_i in b_items:
                             hsrc.firing(cap_b, mix, m, r_i, t_i, inv)
             cap.pop(("y", m), None)

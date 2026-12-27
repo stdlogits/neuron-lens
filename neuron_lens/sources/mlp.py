@@ -5,7 +5,6 @@ import pyarrow.parquet as pq
 import torch
 
 from neuron_lens.data import graph
-from neuron_lens.estimator import layers
 from neuron_lens.models import arch, experts
 from neuron_lens.data.catalog import (
     MODEL,

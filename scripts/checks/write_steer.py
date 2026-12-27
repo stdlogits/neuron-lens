@@ -34,7 +34,8 @@ from media_reads import MODEL  # noqa: E402
 from neuron_lens import device as dev_util  # noqa: E402
 from neuron_lens.data.corpus import lens_docs  # noqa: E402
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS  # noqa: E402
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, decoder_stack  # noqa: E402
+from relp.adapters import decoder_stack  # noqa: E402
+from rslens.transport import SKIP_FIRST, Accumulator  # noqa: E402
 
 OUT = DATA / "summary" / "gemma4_media"
 

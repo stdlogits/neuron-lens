@@ -23,24 +23,25 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
 ## Layout
 
 - `neuron_lens/`, the package (plus top-level `device.py` for shared CUDA/MPS/CPU device selection, cache clearing,
-  sync, fp64 fallback and memory sizing, and `paths.py` for paths, `atomic_save` and `detach`):
-  - `estimator/`: `transport.py` (both lenses and joint `cov,R,S`), `layers/` (`norms.py`, `attention.py`,
-    `deltanet.py`, `mlp.py`, `compose.py`: every model's decoder layers as RelP linear maps and their transposes,
-    composed from components), `rules.py` (the same rules as autograd patches: the tests' reference), `metric.py` (the
-    residual's full-covariance metric), `lenses.py` (fits, released lenses, lens specs for the checks), and `kernels/`
-    (`cuda.py` Triton kernels on CUDA, `mps.py` Metal shaders on Apple Silicon MPS via `torch.mps.compile_shader`, both
-    with `layers/` as their reference);
-  - `models/`: `anatomy.py` (a layer's norms, mixer and MLP by attribute path), `arch.py` (geometry, weight names, fits
-    of record), `plans.py` (reading plans and depth bands, re-exported in `arch.py`), `experts.py` (sparse MLPs),
-    `weights.py` (named tensors without loading the model), `olmicro.py` (Olmicro's modelling, rebuilt for current
-    transformers and registered on import), `daughter.py` and `daughter_reads.py` (the daughter architecture);
+  sync, fp64 fallback and memory sizing, and `paths.py` for paths, `atomic_save` and `detach`). RelP derivative rules,
+  linearized layer maps, and CUDA/MPS kernels come from `relp`; R/S Jacobian transport, pure-tensor residual metrics,
+  and batched FastICA come from `rslens`; Sprout 1.1's HF modeling comes from `sprout-lm[hf]` (registered with
+  `transformers` Auto classes on `import neuron_lens`):
+  - `estimator/`: `metric.py` (Hub/disk covariance loading, residual-covariance collection, and model-bound
+    `readout_gram` / `read_metric` wrappers layered over `rslens.metric`) and `lenses.py` (fits, released lenses, lens
+    specs for the checks, and Drowse export layered over `rslens.transport`);
+  - `models/`: `anatomy.py` (re-exports module-tree anatomy from `relp.adapters` and adds checkpoint-only weight-name
+    resolution via meta skeletons), `arch.py` (geometry, weight names, fits of record), `plans.py` (reading plans and
+    depth bands, re-exported in `arch.py`), `experts.py` (sparse MLPs), `weights.py` (named tensors without loading the
+    model), `olmicro.py` (Olmicro's modelling, rebuilt for current transformers and registered on import), `daughter.py`
+    and `daughter_reads.py` (the daughter architecture);
   - `units/`: `mlp.py` (MLP poles' read and write directions), `ov.py` (a gated or ICA-basis mixer's output channels as
     units), `qk.py` (a Gated DeltaNet's key and query channels as units, the delta rule run exactly and its reads split
-    over writers), `kq.py` (softmax K and Q channels as units with block-split RoPE/NoPE ICA bases), `ica.py` (fastICA
-    and whitening helpers, re-exported in `kq.py`), `heads.py`, `basis.py` (shared fitted-basis persistence for `kq` and
-    `ov`), `readout.py`;
-  - `sources/`: `fp32.py`, `stream.py`, `mlp.py`, `heads.py`, `ov.py`, `qk.py`, `fused.py` (shared single-pass
-    extraction across `heads,ov,qk,kq`), re-exported at `neuron_lens.sources`;
+    over writers), `kq.py` (softmax K and Q channels as units with block-split RoPE/NoPE ICA bases backed by
+    `rslens.ica`), `heads.py`, `basis.py` (shared fitted-basis persistence for `kq` and `ov`), `readout.py`;
+  - `sources/`: `fp32.py`, `stream.py` (residual decomposition core plus `relp`-backed single-layer `attention_map`),
+    `mlp.py`, `heads.py`, `ov.py`, `qk.py`, `fused.py` (shared single-pass extraction across `heads,ov,qk,kq`),
+    re-exported at `neuron_lens.sources`;
   - `data/`: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.data.catalog`
     browses it), `firings.py`, `stats.py`, `ngrams.py`, `known.py`, `media.py`, `media_sets.py`.
 - `scripts/pipeline/`: the pipeline stages — `lens_corpus.py`, `fit_lenses.py`, `act_corpus.py`, `token_counts.py`,
@@ -52,12 +53,12 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   setup and GPU queues. `scripts/prompts/` holds the labellers' prompts and `scripts/fonts/` figure fonts.
 - `scripts/checks/`: analyses, each behind a findings or design section. Most read the released tables, so they run
   from the Hub and the model's weights.
-- `tests/`: the estimators against brute-force Jacobians on tiny random models (a file per family, a case per
-  architecture) and the kernels against their torch references (`test_kernels.py` on CUDA, `test_mps_kernels.py` on MPS). They cover only what a run
-  can't show, silent errors in hand-written derivatives and kernels; what fails loudly or reads wrong gets fixed when
-  it shows up, and a test costs its upkeep, so one earns its place by catching what neither would. On a GPU box with
-  `fla` and `causal-conv1d`, transformers' DeltaNet modelling calls their CUDA kernels on the CPU tests' tensors: run
-  `tests/test_kernels.py` there, the rest where those packages are absent.
+- `tests/`: `rslens` / `relp` integration checks against brute-force Jacobians on tiny random models (a file per family,
+  a case per architecture), invariants (`test_invariants.py`), and the kernels against their torch references
+  (`test_kernels.py` on CUDA, `test_mps_kernels.py` on MPS). They focus on silent errors in hand-written derivatives,
+  kernels, and catalog invariants. On a GPU box with `fla` and `causal-conv1d`, transformers' DeltaNet modelling calls
+  their CUDA kernels on CPU test tensors, so `tests/test_kernels.py` runs on CUDA boxes and the remaining tests where
+  those packages are absent (`pytest --ignore=tests/test_kernels.py`).
 - `data/` is ignored except `data/summary/` (compact results and logs, including `release_<model>.json`, what the cards
   say about each model) and the corpora's provenance files. `data/catalog/<model>/` is laid out as the release:
   `mlp_neurons/<table>/L<layer>.parquet` (a row per pole, + poles first), `heads/<table>.parquet`, key columns in front.
@@ -155,37 +156,39 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
 
 ## Another model
 
-Stages never branch on the model: what differs comes from `models/anatomy.py`, `models/arch.py` and `units/mlp.py`. Only
-`anatomy.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in Qwen3 and the attention
-output's norm in OLMo). Supporting an architecture means composing its layers from `estimator/layers/`'s components, adding a
-component (map, transpose, autograd rule) where one is missing, and a test file of tiny random models; `layers.check`
-refuses what the components don't cover. Every family's lenses take the same 128-token documents (findings §33).
-design.md has a section per family.
+Stages do not branch on the model: what differs comes from `models/anatomy.py` (`relp.adapters`), `models/arch.py`, and
+`units/mlp.py`. Only `relp.adapters.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in
+Qwen3 and the attention output's norm in OLMo). Supporting an architecture involves composing its layers from
+`relp.layers`'s components (extending `relp` when a component is missing) and adding a test file of tiny random models;
+`relp.rules.check_layer` refuses what the components do not cover. Every family's lenses take the same 128-token
+documents (findings §33). `docs/design.md` has a section per family.
 
 ## Conventions
 
-- **One code path.** Superseded options and formats get deleted rather than kept for compatibility.
-- **One format.** A token list is `<name>_ids`, `_val`, `_str`; a list of poles `<name>_layer`, `_neuron`, `_pole`, its
+- **Single code path.** The codebase keeps one current path rather than compatibility shims for superseded options or
+  formats.
+- **Unified table format.** A token list is `<name>_ids`, `_val`, `_str`; a list of poles `<name>_layer`, `_neuron`, `_pole`, its
   name carrying the kind (`driven_mlp`, `driven_ov`, `driven_qk`); short lists pad with −1, NaN and an empty preview.
   Parallel sources get parallel names (R and S reads differ only by `_R` / `_S`), each modality gets a table, and every
   model has the same columns and file names. `catalog.TOP` is the length of every stored ranked list. A unit's ID is
   lower case (`L8 mlp344 +`, `ov<n>`, `qk<n>`), a block's in capitals, named by the weights it owns (`arch.head_id`):
   an attention layer's heads are Q heads (`L20Q17`), a DeltaNet's V heads (`L21V19`) reading QK heads (`L21QK9`), an
   expert is an MLP (`L24MLP17`); `KV` is kept for an attention layer's shared heads, which aren't catalogued.
-- **Estimator changes** pass every file in `tests/`. CI runs them on CPU as a signal, not a gate.
+- **Test coverage.** The test suite in `tests/` verifies estimator parity, MPS/CUDA kernels, and catalog invariants; CI
+  runs the CPU suite as a signal.
 - **Findings section numbers are global and stable,** since docstrings, figure footers and the Hub cards cite them as
-  "findings §N", naming no document; `docs/findings/README.md` maps each number to its document. A new result folds
-  into its section or takes the next free number, in the document it belongs to; a number is never reused, and a
-  section that leaves the repo keeps its row in the index, saying where it went. Findings record what was measured
-  (setup, results with controls, limits), without dates, run costs or earlier versions; compact outputs go in
-  `data/summary/`, figures through `scripts/pipeline/figures.py`.
+  "findings §N", naming no document; `docs/findings/README.md` maps each number to its document. New results fold into
+  their section or take the next free number in the document they belong to, and removed sections keep their row in the
+  index pointing to where they went. Findings record what was measured (setup, results with controls, limits), without
+  dates, run costs or earlier versions; compact outputs live in `data/summary/`, figures through
+  `scripts/pipeline/figures.py`.
 
 ## Running and releasing
 
-- An Apple-silicon Mac runs everything but the lens fits and the GPU passes. Long jobs run detached (`--detach`, under
-  `caffeinate` on macOS), log to `logs/`, save periodically and resume when rerun.
-- One GPU process per GPU. On a shared machine a job you didn't start isn't yours to stop or run beside. Light CPU work
-  can run beside a GPU job; heavy CPU work slows it on unified memory.
+- An Apple-silicon Mac runs everything except the large lens fits and GPU passes. Long jobs run detached (`--detach`,
+  under `caffeinate` on macOS), log to `logs/`, save periodically and resume when rerun.
+- Each GPU job sizes its working set for one full GPU; on shared machines, running two GPU jobs concurrently contends
+  for VRAM, and heavy CPU work competes with GPU passes on unified memory.
 - **A pilot is a sanity check, one a model family.** The labeller's `pilot` checks the prompt and the parse and prices
   the run; the family's other models price from it (`labels.py submit` takes the family's newest), and Olmicro's
   five sizes, priced from two pilots, cost within 1% of the projection. A new family, prompt or card layout is what

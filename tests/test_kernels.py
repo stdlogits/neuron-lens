@@ -6,12 +6,17 @@ import torch
 
 if not torch.cuda.is_available():
     pytest.skip("the kernels run on CUDA", allow_module_level=True)
-kernels = pytest.importorskip("neuron_lens.estimator.kernels.cuda")
+kernels = pytest.importorskip("relp.kernels.cuda")
+if not kernels.available():
+    pytest.skip("Triton CUDA kernels unavailable", allow_module_level=True)
 q35 = pytest.importorskip("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
-from neuron_lens.estimator import layers
-from neuron_lens.estimator.transport import SKIP_FIRST
+from relp import layers
+from relp.layers.compose import _run as _run_layers
+from relp.layers.deltanet import _delta_core_jvp, _delta_core_vjp, _delta_jvp, _delta_vjp
+from relp.layers.mlp import _combine
+from rslens.transport import SKIP_FIRST
 
 
 def delta_map(dk, dv, T):
@@ -29,7 +34,7 @@ def delta_map(dk, dv, T):
         la = model.layers[0].linear_attn
         la.A_log.copy_(torch.empty_like(la.A_log).uniform_(0.02, 0.5).log())
         la.dt_bias.uniform_(-1, 1)
-        maps, _ = layers._run(model.cuda(), torch.randint(0, 50, (T,), device="cuda"))
+        maps, _ = _run_layers(model.cuda(), torch.randint(0, 50, (T,), device="cuda"))
     return maps[0].mix
 
 
@@ -49,8 +54,8 @@ def test_delta_kernels_match_reference(dk, dv, T):
     prec = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
-        want_do = layers._delta_core_jvp(m, dq, dkk, dvv, db, dg)
-        want_g = layers._delta_core_vjp(m, go)
+        want_do = _delta_core_jvp(m, dq, dkk, dvv, db, dg)
+        want_g = _delta_core_vjp(m, go)
     finally:
         torch.set_float32_matmul_precision(prec)
     do = kernels.delta_jvp(m, dq, dkk, dvv, db, dg)
@@ -69,14 +74,14 @@ def test_delta_kernels_match_reference(dk, dv, T):
     # the whole mixer, convolution and norms included, against the torch path
     xn = torch.randn(b, N, m.w_qkv.shape[1] + (m.rx is not None), device="cuda")
     G = torch.randn(b, N, m.w_out.shape[0], device="cuda")
-    from neuron_lens.estimator.layers import deltanet as _dn
-    got = layers._delta_jvp(m, xn), layers._delta_vjp(m, G)
-    _dn.kernels = None
+    got = _delta_jvp(m, xn), _delta_vjp(m, G)
+    orig_avail = kernels.available
+    kernels.available = lambda: False
     try:
         torch.set_float32_matmul_precision("highest")
-        want = layers._delta_jvp(m, xn), layers._delta_vjp(m, G)
+        want = _delta_jvp(m, xn), _delta_vjp(m, G)
     finally:
-        _dn.kernels = kernels
+        kernels.available = orig_avail
         torch.set_float32_matmul_precision(prec)
     assert rel(got[0], want[0]) < 1e-2 and rel(got[1], want[1]) < 1e-2
 
@@ -165,7 +170,7 @@ def test_moe_combine_matches_reference():
     m = layers.MoE(*[None] * len(layers.MoE._fields))._replace(inv=inv, slot_w=w)
     want = (y[inv] * w[..., None, None]).sum(1).transpose(0, 1)
     assert rel(kernels.moe_combine(inv, w, y), want) < 1e-6
-    assert rel(layers._combine(m, y), want) < 1e-6
+    assert rel(_combine(m, y), want) < 1e-6
 
 
 @pytest.mark.parametrize("jvp", [True, False])

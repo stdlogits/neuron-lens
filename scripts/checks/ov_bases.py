@@ -35,18 +35,19 @@ import torch
 from scipy.optimize import linear_sum_assignment
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from relp.adapters import decoder_stack
+from rslens import ica as rslens_ica
+
 from neuron_lens.models import arch
-from neuron_lens.units import kq as kq_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.estimator.transport import decoder_stack
 
 SEQ, SKIP = 512, 4
 
 
 def kurt(Y):
-    return kq_neurons.moments(Y)[0]
+    return rslens_ica.moments(Y)[0]
 
 
 def baselines(X, seed=0):
@@ -56,7 +57,7 @@ def baselines(X, seed=0):
     e, U = e.flip(0), U.flip(1)
     r = int((e > 1e-4 * e[0]).sum())
     Z = Xc @ (U[:, :r] / e[:r].sqrt()[None])
-    return float(kurt(Xc).median()), float(kurt(Z @ kq_neurons._random_rotation(r, seed).T).median())
+    return float(kurt(Xc).median()), float(kurt(Z @ rslens_ica._random_rotation(r, seed).T).median())
 
 
 def live(f):
@@ -137,21 +138,21 @@ def main() -> None:
         rows = []
         for g in range(G):
             hs = range(g * rep, (g + 1) * rep)
-            fv = [kq_neurons.fit(V[p][:, g], seed=p, dev=args.device) for p in (0, 1)]
-            fo = {h: [kq_neurons.fit(O[p][:, h], seed=p, dev=args.device) for p in (0, 1)] for h in hs}
-            fj = kq_neurons.fit(torch.cat([V[0][:, g], *[O[0][:, h] for h in hs]]), seed=0, dev=args.device)
+            fv = [rslens_ica.fit_ica_basis(V[p][:, g], seed=p, device=args.device) for p in (0, 1)]
+            fo = {h: [rslens_ica.fit_ica_basis(O[p][:, h], seed=p, device=args.device) for p in (0, 1)] for h in hs}
+            fj = rslens_ica.fit_ica_basis(torch.cat([V[0][:, g], *[O[0][:, h] for h in hs]]), seed=0, device=args.device)
             v_nat, v_rot = baselines(V[1][:, g])
             row = {"kv_head": g, "v": {"native": v_nat, "rotation": v_rot, "V": on(fv[0], V[1][:, g]),
                                        "O": float(np.mean([on(fo[h][0], V[1][:, g]) for h in hs])),
                                        "joint": on(fj, V[1][:, g])},
-                   "stability_V": float(kq_neurons.best_cos(live(fv[0])[1], live(fv[1])[1]).median()), "heads": []}
+                   "stability_V": float(rslens_ica.best_cos(live(fv[0])[1], live(fv[1])[1]).median()), "heads": []}
             for h in hs:
                 o_nat, o_rot = baselines(O[1][:, h])
                 row["heads"].append({
                     "head": h, "o": {"native": o_nat, "rotation": o_rot, "O": on(fo[h][0], O[1][:, h]),
                                      "V": on(fv[0], O[1][:, h]), "joint": on(fj, O[1][:, h])},
-                    "stability_O": float(kq_neurons.best_cos(live(fo[h][0])[1], live(fo[h][1])[1]).median()),
-                    "cross": float(torch.cat([kq_neurons.best_cos(live(fo[h][p])[1], live(fv[1 - p])[1]) for p in (0, 1)]).median()),
+                    "stability_O": float(rslens_ica.best_cos(live(fo[h][0])[1], live(fo[h][1])[1]).median()),
+                    "cross": float(torch.cat([rslens_ica.best_cos(live(fo[h][p])[1], live(fv[1 - p])[1]) for p in (0, 1)]).median()),
                     "N": n_stats(fo[h][0], fv[0], O[1][:, h], rng)})
             rows.append(row)
         out["layers"][l] = rows

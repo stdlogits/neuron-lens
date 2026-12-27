@@ -30,11 +30,13 @@ def _open_shard(path: str):
 
 def present(repo: str, names: list[str], revision: str | None = None) -> list[str]:
     """The subset of ``names`` present in ``repo``'s safetensors checkpoint."""
-    from neuron_lens.models import daughter, sprout
+    from sprout import hf as sprout_hf
+
+    from neuron_lens.models import daughter
     if daughter.is_daughter_repo(repo, revision):
         have = set(daughter.state_dict(repo, revision))
         return [n for n in names if n in have]
-    if sprout.is_sprout_repo(repo, revision):
+    if sprout_hf.is_sprout_repo(repo, revision):
         from neuron_lens.models import anatomy
         have = anatomy.checkpoint_keys(repo)
         return [n for n in names if n in have]
@@ -48,12 +50,14 @@ def present(repo: str, names: list[str], revision: str | None = None) -> list[st
 def tensors(repo: str, names: list[str], revision: str | None = None) -> dict[str, torch.Tensor]:
     """``{name: tensor}`` in the checkpoint's dtype, fetching shards into the HF cache (or the
     one ``model.safetensors`` of an unsharded checkpoint, as Gemma 4 12B's)."""
-    from neuron_lens.models import daughter, sprout
+    from sprout import hf as sprout_hf
+
+    from neuron_lens.models import daughter
     if daughter.is_daughter_repo(repo, revision):
         sd = daughter.state_dict(repo, revision)
         return {name: sd[name] for name in names}
-    if sprout.is_sprout_repo(repo, revision):
-        sd = sprout.state_dict(repo, revision)
+    if sprout_hf.is_sprout_repo(repo, revision):
+        sd = sprout_hf.state_dict(repo, revision)
         return {name: sd[name] for name in names}
     shard_of = _weight_map(repo, revision)
     by_shard: dict[str, list[str]] = defaultdict(list)

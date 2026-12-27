@@ -111,7 +111,7 @@ def load_fp32_stack(model_id: str, device: str, offload: int | None = None, cast
     weights. Otherwise the whole stack loads directly in fp32."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
 
     dev = torch.device(device)
     if cast is None:

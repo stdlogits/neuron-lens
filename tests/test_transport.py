@@ -4,13 +4,12 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3Model, Qwen3MoeConfig, Qwen3MoeModel
 
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import (
+from relp.rules import relp_rules
+from rslens.transport import (
     SKIP_FIRST,
     Accumulator,
     r_lens_doc,
     s_lens_doc,
-    valid_positions,
 )
 
 D, N_LAYERS = 16, 3
@@ -80,7 +79,7 @@ def test_estimates_match_brute_force(moe):
     """The hand-written maps against autograd through the model under the RelP rules."""
     model = realistic_model(moe)
     ids = torch.randint(0, 50, (SKIP_FIRST + 7,))  # keys padded to a multiple of 8 (Tp)
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
@@ -121,7 +120,7 @@ def test_position_weighted_accumulator_and_stratified_docs(tmp_path):
     # on both the contracted (dense) and uncontracted (MoE) sweeps.
     ids_a = torch.randint(0, 50, (SKIP_FIRST + 5,))   # N = 4 valid positions
     ids_b = torch.randint(0, 50, (SKIP_FIRST + 13,))  # N = 12 valid positions
-    na, nb = len(valid_positions(len(ids_a))), len(valid_positions(len(ids_b)))
+    na, nb = len(torch.arange(SKIP_FIRST, len(ids_a) - 1)), len(torch.arange(SKIP_FIRST, len(ids_b) - 1))
     for moe in (False, True):
         model = realistic_model(moe=moe)
         for fn, targets in ((r_lens_doc, {"out": N_LAYERS - 1, "mid": N_LAYERS}),

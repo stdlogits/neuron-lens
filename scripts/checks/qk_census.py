@@ -50,8 +50,8 @@ from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, SUMMARY
-from neuron_lens.estimator.rules import delta_parts
-from neuron_lens.estimator.transport import decoder_stack
+from relp.adapters import decoder_stack
+from relp.rules import delta_parts
 
 SEQ, SKIP, BATCH = 512, 4, 8
 TOPF, TOPR, MINC, LIFT, ROLL = 32, 64, 8, 0.2, 37

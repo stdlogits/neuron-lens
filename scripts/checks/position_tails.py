@@ -33,12 +33,15 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM
 
-from neuron_lens.estimator import layers, metric
+from relp import layers
+from relp.adapters import decoder_stack
+from rslens.transport import SKIP_FIRST
+
+from neuron_lens.estimator import metric
 from neuron_lens.models import arch
 from neuron_lens.data.catalog import MODEL, tokenizer, write_table
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, ROOT
-from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack
 
 OUT = ROOT / "data" / "exploration" / "robust-mean"
 STEM = arch.stem(MODEL)

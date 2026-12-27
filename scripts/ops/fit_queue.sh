@@ -103,7 +103,7 @@ fetch() {  # fetch <spec>: the model's weights at its revision
     model="${head%%@*}"
     [ "$head" != "$model" ] && rev="${head#*@}"
     if [[ "$model" == stdlogits/sprout-1.1-* ]]; then
-        python -c "import sys; from neuron_lens.models.sprout import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$model"
+        python -c "import sys; from sprout.hf import download_checkpoint, load_tokenizer; download_checkpoint(sys.argv[1]); load_tokenizer(sys.argv[1])" "$model"
     else
         hf download "$model" --revision "$rev" "${SKIP[@]}" > /dev/null
     fi

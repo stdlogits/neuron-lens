@@ -9,9 +9,9 @@ from pathlib import Path
 
 import torch
 from huggingface_hub import hf_hub_download
+from rslens.transport import SKIP_FIRST, Accumulator
 
 from neuron_lens.paths import FITS, LENS_HOMES
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator
 
 NEURONPEDIA_REPO = "neuronpedia/jacobian-lens"
 NEURONPEDIA_FILES = {

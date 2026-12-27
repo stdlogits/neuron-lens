@@ -56,10 +56,12 @@ import time
 import torch
 import torch.nn.functional as F
 
+from relp.layers import delta_pattern_prefix, delta_pattern_suffix_key
+from relp.rules import attention
+
 from neuron_lens import device as dev_util
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
-from neuron_lens.estimator.layers import delta_pattern_prefix, delta_pattern_suffix_key
 from neuron_lens.data.catalog import (
     MODEL,
     TOP,
@@ -77,7 +79,6 @@ from neuron_lens.data.catalog import (
     write_heads,
 )
 from neuron_lens.data.corpus import act_file, act_slices, lens_docs
-from neuron_lens.estimator.rules import attention
 
 SLICES = {"free": 4, "prompted": 2, "dialogue": 2} if arch.is_daughter(MODEL) else {"dclm": 4, "code": 2, "chat": 2}
 SEQ = min(128, getattr(arch.text_config(MODEL), "max_position_embeddings", 128))  # the documents' length: full-length ones are typical text

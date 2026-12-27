@@ -22,19 +22,20 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from neuron_lens import device as dev_util
 from neuron_lens.models.arch import half_dtype
 
-from neuron_lens.data.corpus import lens_docs
-from neuron_lens.estimator.layers import CHUNK, offload
-from neuron_lens.paths import CORPUS_DIR
-from neuron_lens.estimator.rules import attention
-from neuron_lens.estimator.transport import (
+from relp.adapters import decoder_stack
+from relp.layers import CHUNK, offload
+from relp.rules import attention
+from rslens.transport import (
     SKIP_FIRST,
     TARGETS,
     Accumulator,
-    decoder_stack,
     r_lens_doc,
     s_lens_doc,
     target_layers,
 )
+
+from neuron_lens.data.corpus import lens_docs
+from neuron_lens.paths import CORPUS_DIR
 
 
 def sync(device: str) -> None:

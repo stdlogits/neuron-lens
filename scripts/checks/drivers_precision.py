@@ -40,7 +40,7 @@ from transformers import AutoModelForCausalLM
 from neuron_lens.models import arch
 from neuron_lens.data.catalog import MODEL, TOP, neuron_table
 from neuron_lens.paths import DATA, SUMMARY
-from neuron_lens.estimator.transport import decoder_stack
+from relp.adapters import decoder_stack
 
 spec = importlib.util.spec_from_file_location("drivers", Path(__file__).resolve().parents[1] / "pipeline" / "drivers.py")
 drivers = importlib.util.module_from_spec(spec)

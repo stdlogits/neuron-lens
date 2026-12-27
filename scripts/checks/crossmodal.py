@@ -37,7 +37,8 @@ from neuron_lens.models import arch
 from neuron_lens.data.catalog import lobe_signs
 from neuron_lens.units.mlp import poles
 from neuron_lens.paths import DATA, FITS
-from neuron_lens.estimator.transport import Accumulator, decoder_stack
+from relp.adapters import decoder_stack
+from rslens.transport import Accumulator
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
 STEM = arch.stem(MODEL)

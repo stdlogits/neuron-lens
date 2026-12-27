@@ -42,12 +42,19 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 sys.path.insert(0, str(Path(__file__).parent))
 from fit_bench import flops  # noqa: E402
 
-from neuron_lens.estimator import layers, transport
+from relp import layers  # noqa: E402
+from relp.adapters import decoder_stack  # noqa: E402
+from relp.layers.attention import _attn_jvp, _attn_vjp  # noqa: E402
+from relp.layers.deltanet import _delta_jvp, _delta_vjp  # noqa: E402
+from relp.layers.mlp import _mlp_jvp, _mlp_vjp, _moe_jvp, _moe_vjp  # noqa: E402
+from relp.layers.norms import _dtype  # noqa: E402
+from rslens import transport  # noqa: E402
+from rslens.transport import SKIP_FIRST, TARGETS, Accumulator, target_layers  # noqa: E402
+
 from neuron_lens.data.corpus import lens_docs  # noqa: E402
 from neuron_lens.paths import CORPUS_DIR, DATA  # noqa: E402
-from neuron_lens.estimator.transport import SKIP_FIRST, TARGETS, Accumulator, decoder_stack, target_layers  # noqa: E402
 
-_STEP = transport._step
+_COMPILED = True
 
 
 def load(model_id: str, dtype, layers: int | None):
@@ -61,14 +68,17 @@ def load(model_id: str, dtype, layers: int | None):
 
 
 def configure(tf32: bool, compiled: bool) -> None:
+    global _COMPILED
     torch.set_float32_matmul_precision("high" if tf32 else "highest")
-    transport._step = _STEP if compiled else (lambda step, device: step)
+    _COMPILED = compiled
 
 
 def run(model, ids, lens: str, dim_batch: int, acc_device: str) -> Accumulator:
     n, d = len(model.layers), model.config.hidden_size
     acc = Accumulator({t: target_layers(lens, t, n) for t in TARGETS[lens]}, d, device=acc_device)
-    (transport.r_lens_doc if lens == "R" else transport.s_lens_doc)(model, ids, acc, 0, dim_batch=dim_batch)
+    (transport.r_lens_doc if lens == "R" else transport.s_lens_doc)(
+        model, ids, acc, 0, dim_batch=dim_batch, compile_steps=_COMPILED,
+    )
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     return acc
@@ -89,10 +99,10 @@ def parts(model, ids, dim_batch: int, repeat: int = 5) -> None:
     block of directions); ``layer`` is the whole layer step (``layers.jvp``, ``layers.vjp``)."""
     maps = layers.linearize(model, ids)
     N, d, _ = layers.rows(maps)
-    dt = layers._dtype(maps[0])
+    dt = _dtype(maps[0])
     blocks = -(-d // dim_batch)
-    fns = {"Attention": (layers._attn_jvp, layers._attn_vjp), "DeltaNet": (layers._delta_jvp, layers._delta_vjp),
-           "MoE": (layers._moe_jvp, layers._moe_vjp), "DenseMLP": (layers._mlp_jvp, layers._mlp_vjp)}
+    fns = {"Attention": (_attn_jvp, _attn_vjp), "DeltaNet": (_delta_jvp, _delta_vjp),
+           "MoE": (_moe_jvp, _moe_vjp), "DenseMLP": (_mlp_jvp, _mlp_vjp)}
     X = torch.randn(dim_batch, N, d, device="cuda")
 
     def time_ms(f, *a):

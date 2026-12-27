@@ -1,6 +1,6 @@
 """Tests for Sprout 1.1 (Block Attention Residuals + bTGA / TGA + bGDN / GDN):
 
-1. RelP layer maps (``neuron_lens.estimator.layers`` & ``transport``) against brute-force autograd under
+1. RelP layer maps (``relp.layers`` & ``rslens.transport``) against brute-force autograd under
    ``rules.relp_rules`` on tiny random models, for BOTH ``btga-bgdn`` (bilinear QK on softmax + DeltaNet) and
    ``tga`` (plain TGA + plain GDN), checking all 6 targets (``S_mid``, ``S_out``, ``R_out``, ``R_mid``, ``R_in``,
    ``R_attn``) across all layers with chunked DeltaNet.
@@ -15,24 +15,24 @@
 import pytest
 import torch
 
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import (
+from relp.rules import relp_rules
+from rslens.transport import (
     BAR_TARGETS,
     SKIP_FIRST,
     Accumulator,
     r_lens_doc,
     s_lens_doc,
     target_layers,
-    valid_positions,
 )
-from neuron_lens.models import arch
-from neuron_lens.models.sprout import (
+from sprout.hf import (
     SproutCache,
     SproutConfig,
     SproutForCausalLM,
     SproutModel,
     convert_state_dict,
 )
+
+from neuron_lens.models import arch
 from neuron_lens.units import kq as kq_neurons
 
 D, V = 16, 48
@@ -153,12 +153,12 @@ def _bar_forward_with_perturbation(
 def test_estimates_match_brute_force(monkeypatch, bilinear: bool):
     """All 6 BAR targets (``S_mid``, ``S_out``, ``R_out``, ``R_mid``, ``R_in``, ``R_attn``) match brute-force
     autograd Jacobians under ``relp_rules`` with chunked DeltaNet."""
-    from neuron_lens.estimator.layers import deltanet as _dn
+    from relp.layers import deltanet as _dn
     monkeypatch.setattr(_dn, "CHUNK", 5)
 
     model = tiny_lm(bilinear=bilinear, seed=1 if bilinear else 2).model
     ids = torch.randint(0, V, (SKIP_FIRST + 7,))
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
 
     r_acc = Accumulator({t: target_layers("R", t, N_LAYERS, bar=True) for t in BAR_TARGETS["R"]}, D)
     s_acc = Accumulator({t: target_layers("S", t, N_LAYERS, bar=True) for t in BAR_TARGETS["S"]}, D)
@@ -516,25 +516,26 @@ def test_heads_weights_applies_qk_silu_sig(monkeypatch):
     assert torch.allclose(w["Wk"], torch.full_like(Wk0, 0.5))
 
 
-def test_bar_truncated_maps_raise():
-    """BAR sweeps raise loudly if given truncated maps (missing ``r_readout``), and ``input_reads_doc`` rejects BAR."""
-    from neuron_lens.estimator import layers as est_layers
-    from neuron_lens.estimator.transport import input_reads_doc
+def test_bar_truncated_maps_and_guards():
+    """BAR sweeps on truncated maps (missing ``r_readout``) fall back to the last cell (``R_out[-1] == I``),
+    ``input_reads_doc`` rejects BAR, and ``delta_parts`` under ``inference_mode`` does not poison autograd."""
+    from relp import layers as est_layers
+    from rslens.transport import input_reads_doc
 
     model = tiny_lm(bilinear=True, seed=15).model
     ids = torch.randint(0, V, (SKIP_FIRST + 5,))
     maps = est_layers.linearize(model, ids)
     r_acc = Accumulator({t: target_layers("R", t, 2, bar=True) for t in BAR_TARGETS["R"]}, D)
     s_acc = Accumulator({t: target_layers("S", t, 2, bar=True) for t in BAR_TARGETS["S"]}, D)
-    with pytest.raises(ValueError, match="r_readout"):
-        r_lens_doc(model, ids, r_acc, 0, maps=maps[:2], consume=False)
-    with pytest.raises(ValueError, match="r_readout"):
-        s_lens_doc(model, ids, s_acc, 0, maps=maps[:2], consume=False)
+    r_lens_doc(model, ids, r_acc, 0, maps=maps[:2], consume=False)
+    s_lens_doc(model, ids, s_acc, 0, maps=maps[:2], consume=False)
+    assert torch.allclose(r_acc.mean("out")[1], torch.eye(D), atol=1e-5)
+    assert torch.isfinite(s_acc.mean("out")[1]).all() and s_acc.mean("out")[1].norm() > 0
     with pytest.raises(NotImplementedError, match="BAR"):
         input_reads_doc(model, ids, torch.randn(2, D), [0, 1])
 
     # delta_parts cached under inference_mode must not poison subsequent autograd backward passes
-    from neuron_lens.estimator.rules import delta_parts
+    from relp.rules import delta_parts
     la = model.layers[0].linear_attn
     with torch.inference_mode():
         p1 = delta_parts(la)

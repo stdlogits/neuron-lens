@@ -27,7 +27,8 @@ import torch
 
 from neuron_lens import device as _dev
 from neuron_lens.models import anatomy, arch, experts
-from neuron_lens.estimator.rules import act_factor, final_norm, is_centred, mlp_act
+from relp.adapters import final_norm, probe_norm_offset
+from relp.rules import act_factor, is_centred, mlp_act
 
 SITES = ("before", "mlp", "pred")
 HEAD_SITES = ("before", "src", "attn", "pred")
@@ -350,6 +351,7 @@ class HeadAccumulator:
             parts = anatomy.parts(lay)
             n1 = anatomy.module(lay, parts.n1)
             if n1 is not None:
+                probe_norm_offset(n1)
                 out.append(n1.register_forward_pre_hook(lambda m, a, l=l: self.before_and_src(l, a[0])))
             else:
                 out.append(lay.register_forward_pre_hook(

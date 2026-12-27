@@ -42,7 +42,7 @@ MATRICES = (("down", "mlp.down_proj", 0), ("gate", "mlp.gate_proj", 1), ("up", "
 
 def acts(base: str, post: str, docs: int, dev: str, batch: int) -> tuple[dict, list[str]]:
     from transformers import AutoModelForCausalLM
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
     tok = tokenizer(post)
     ids = []
     for name in ("dclm", "zh", "code"):

@@ -25,7 +25,7 @@ from neuron_lens.models import anatomy, arch
 from neuron_lens.units import kq as kq_neurons
 from neuron_lens.data.catalog import MODEL, documents
 from neuron_lens.paths import SUMMARY
-from neuron_lens.estimator.rules import attention
+from relp.rules import attention
 
 
 def capture(docs, device, batch_docs=32):

@@ -94,7 +94,7 @@ class MTP(nn.Module):
 
 
 def arch_stack(lm):
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
     return decoder_stack(lm)
 
 

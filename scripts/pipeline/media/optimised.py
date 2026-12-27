@@ -36,12 +36,13 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoProcessor
 
+from relp.adapters import decoder_stack
+
 from neuron_lens import device as dev_util
 from neuron_lens.models import arch
 from neuron_lens.data.catalog import MODEL, catalog_dir, with_hf_image_metadata, write_table
 from neuron_lens.data.media import images, processed, slot_token, sounds
 from neuron_lens.paths import SUMMARY
-from neuron_lens.estimator.transport import decoder_stack
 
 SLOTS = 64
 EPS = {"image": 0.08, "audio": 0.3}

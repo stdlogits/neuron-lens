@@ -8,9 +8,10 @@
 import torch
 import torch.nn.functional as F
 
+from relp.rules import relp_rules
+from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
+
 from neuron_lens.models.daughter import DaughterConfig, DaughterForCausalLM, DaughterModel
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
 
 D, N_LAYERS = 16, 2
 
@@ -66,7 +67,7 @@ def test_estimates_match_brute_force():
     """Hand-written JVP/VJP in ``layers.py`` against brute-force autograd under ``relp_rules``."""
     model = tiny_model()
     ids = torch.randint(0, 32, (SKIP_FIRST + 9,))
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
@@ -117,15 +118,14 @@ def test_kv_cache_matches_uncached():
 
 def test_head_sources_shift_exact():
     """``HeadSources.reads`` decomposes shifted half-key attention scores to 1.0."""
-    from neuron_lens.estimator import layers as Lmod
-    from neuron_lens.sources import _input_norm
+    from neuron_lens.sources.stream import _input_norm, attention_map
     model = tiny_model()
     ids = torch.randint(0, 32, (24,))
     with torch.no_grad():
         h = model.embed_tokens(ids)
         ln = _input_norm(model.layers[0])
         x = ln(h)
-        m = Lmod.attention_map(model, 0, x)
+        m = attention_map(model, 0, x)
         inv = torch.rsqrt(h.float().pow(2).mean(-1, keepdim=True) + ln.variance_epsilon)
         # Recompute score margin at t=20 for head 0 and check shifted key linear decomposition
         t, h_idx, hd, ks = 20, 0, D, D // 2

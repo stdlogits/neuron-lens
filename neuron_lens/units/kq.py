@@ -150,7 +150,7 @@ def rope_tables(stack, layer: int, x: torch.Tensor) -> tuple[torch.Tensor | None
 def bgdn_side_acts(la, x: torch.Tensor, side: str, conv_tail: torch.Tensor | None = None) -> torch.Tensor:
     """Natural K or Q activations ``[B, T, Hk * dk]`` (fp32) of a bilinear GDN layer ``la`` from its normalized input
     ``x`` ``[B, T, d]`` (causal conv1d + SiLU + per-head L2 norm; optional prefix ``conv_tail`` ``[D, K-1, key_dim]``)."""
-    from neuron_lens.estimator.layers.deltanet import _conv_eager, _l2
+    from relp.layers.deltanet import _conv_eager, _l2
     B, T = x.shape[:2]
     kd = la.key_dim
     proj = la.q_proj if side == "q" else la.k_proj
@@ -163,7 +163,7 @@ def bgdn_side_acts(la, x: torch.Tensor, side: str, conv_tail: torch.Tensor | Non
 def side_hook_target(at, side: str, hd: int):
     """``(module, extract)`` for softmax attention ``at`` and ``side`` (``"k"`` or ``"q"``): the module to hook, and
     ``extract(out) -> [B, T, heads, hd]`` returning pre-RoPE, post-norm keys or queries."""
-    from neuron_lens.estimator.rules import gate_in_q
+    from relp.rules import gate_in_q
     fused = getattr(at, "query_key_value", None)
     if fused is not None:
         slot = 0 if side == "q" else 1
@@ -202,9 +202,35 @@ def head_channel(model_id: str, layer: int, side: str) -> tuple[torch.Tensor, to
     return n // kd, n % kd
 
 
-from neuron_lens.units.ica import (  # noqa: F401
-    _decorrelate, _random_rotation, _whiten_heads, best_cos, fastica, fastica_batched, finish, fit, fit_heads, moments,
+from rslens.ica import (  # noqa: F401
+    _decorrelate,
+    _random_rotation,
+    _whiten_heads,
+    best_cos,
+    fastica,
+    fastica_batched,
+    finish_basis,
+    fit_heads as _rslens_fit_heads,
+    fit_ica_basis,
+    moments,
+    whiten_pca,
 )
+
+
+def fit_heads(X: torch.Tensor, parity: torch.Tensor, rank_tol: float = 1e-4, dev="cpu",
+              split_mask: torch.Tensor | None = None, split_name: str = "rotary", **kwargs) -> list[dict]:
+    """``rslens.ica.fit_heads`` preserving the ``rotary`` component flag even on all-True / all-False masks."""
+    out = _rslens_fit_heads(X, parity, rank_tol=rank_tol, dev=dev, split_mask=split_mask,
+                            split_name=split_name, **kwargs)
+    if split_mask is not None and split_name == "rotary":
+        mask = split_mask.bool().cpu()
+        hd = int(X.shape[2])
+        n_a = int(mask.sum().item())
+        if n_a in (0, hd):
+            flag = torch.full((hd,), n_a == hd, dtype=torch.bool)
+            for h_dict in out:
+                h_dict["rotary"] = flag.clone()
+    return out
 
 
 def basis_path(model_id: str) -> Path:
@@ -270,7 +296,7 @@ def pairs(model_id: str, layer: int, dev="cpu", Rbar: torch.Tensor | None = None
     """``(M, β)``: ``M`` ``[H, kd_q, kd_k]``, each query head's ``scale · B_qᵀ B_bilin R̄ A_k`` against its key-value
     head's patterns (``scale · B_h`` for natural bilinear layers; ``R̄ = I`` for NoPE or on free NoPE coordinates),
     and ``β`` ``[H, kd_k]``, the head's average query's pull on each K neuron (0 for natural layers)."""
-    from neuron_lens.estimator.rules import attention
+    from relp.rules import attention
     geo = arch.layout(model_id)[layer]
     b = basis(model_id, layer, dev)
     scale = geo.kd ** -0.5 if geo.deltanet else float(
@@ -521,9 +547,11 @@ def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | 
     window (Gemma 4, OLMo 3), Daughter's shifted half-keys (``at.key_shift_dims``) and lag-only ``at.pos_bias``. With
     ``ov_basis``, projects ``v`` and ``o`` into the fitted synthetic OV basis so ``q_feeds``, ``k_feeds`` and
     ``ov_drivers`` target the synthetic OV neurons. With ``need_ov=False``, skips ``v``, ``o``, ``sg`` (set to None)."""
-    from neuron_lens.estimator import layers
+    from relp.adapters import norm_to_spec
+    from relp.layers.norms import _normed_spec, _qk_normed_spec, _rope
+    from relp.rules import gate_in_q, gate_proj
+
     from neuron_lens.units import ov as ov_neurons
-    from neuron_lens.estimator.rules import gate_in_q, gate_proj
     B, T, _ = x.shape
     shift = int(getattr(at, "key_shift_dims", 0))
     xf = x.float()
@@ -553,8 +581,8 @@ def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | 
     if getattr(at, "qk_silu", False):
         q_silu_d, k_silu_d = torch.sigmoid(q), torch.sigmoid(k)
         q, k = torch.nn.functional.silu(q), torch.nn.functional.silu(k)
-    qn, rq, _ = layers._qk_normed(getattr(at, "q_norm", None), q)
-    kn, rk, _ = layers._qk_normed(getattr(at, "k_norm", None), k)
+    qn, rq, _ = _qk_normed_spec(norm_to_spec(getattr(at, "q_norm", None)), q, torch.float32)
+    kn, rk, _ = _qk_normed_spec(norm_to_spec(getattr(at, "k_norm", None)), k, torch.float32)
     qn, kn = qn.float(), kn.float()
     k_eff = _shift_keys(kn, shift)
     H, G = qn.shape[2], kn.shape[2]
@@ -566,8 +594,8 @@ def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | 
     if use_rope:
         cos = cos.to(device=x.device, dtype=torch.float32)
         sin = sin.to(device=x.device, dtype=torch.float32)
-        q_rot = layers._rope(q_for_scores, cos[None, :, None], sin[None, :, None])
-        k_rot = layers._rope(k_eff, cos[None, :, None], sin[None, :, None])
+        q_rot = _rope(q_for_scores, cos[None, :, None], sin[None, :, None])
+        k_rot = _rope(k_eff, cos[None, :, None], sin[None, :, None])
     else:
         cos = sin = None
         q_rot, k_rot = q_for_scores, k_eff
@@ -592,7 +620,7 @@ def attend(at, x: torch.Tensor, b: dict, need_ov: bool = True, ov_basis: dict | 
         if vn_mod is None:
             v = v_raw
         else:
-            v, rv = layers._normed(vn_mod, v_raw)
+            v, rv = _normed_spec(norm_to_spec(vn_mod), v_raw, torch.float32)
             v = v.float()
         v_g = v.permute(0, 2, 1, 3).unsqueeze(2)  # [B, G, 1, T, hd]
         o = (p.view(B, G, rep, T, T) @ v_g).permute(0, 3, 1, 2, 4).reshape(B, T, H, hd)
@@ -622,11 +650,11 @@ def kap_at(s: State, bi, t, h, c) -> torch.Tensor:
     ``(bi, t, h, c)`` over every key position ``u`` (for NoPE, precomputed ``s.kap[bi, :, h, c]``)."""
     if s.cos is None:
         return s.kap[bi, :, h, c]
-    from neuron_lens.estimator import layers
+    from relp.layers.norms import _rope
     b_vec = s.b["q"]["A"][h, :, c]  # [F, hd]
     if s.B is not None:
         b_vec = torch.einsum("fd,fde->fe", b_vec, s.B[h])
-    b_rot = layers._rope(b_vec, s.cos[t], s.sin[t])  # [F, hd]
+    b_rot = _rope(b_vec, s.cos[t], s.sin[t])  # [F, hd]
     return s.scale * torch.einsum("fd,fsd->fs", b_rot, s.k_rot[bi, :, h // s.rep])
 
 
@@ -636,9 +664,9 @@ def lam_at(s: State, bi, slot, g, c) -> torch.Tensor:
     if s.cos is None:
         hs = g[:, None] * s.rep + torch.arange(s.rep, device=g.device)
         return s.lam[bi[:, None], :, hs, c[:, None]]
-    from neuron_lens.estimator import layers
+    from relp.layers.norms import _rope
     B, T, H, hd = s.q_rot.shape
-    a_rot = layers._rope(s.b["k"]["A"][g, :, c], s.cos[slot], s.sin[slot])  # [F, hd]
+    a_rot = _rope(s.b["k"]["A"][g, :, c], s.cos[slot], s.sin[slot])  # [F, hd]
     q_g = s.q_rot.view(B, T, H // s.rep, s.rep, hd)[bi, :, g]  # [F, T, rep, hd]
     return s.scale * torch.einsum("fd,furd->fru", a_rot, q_g)
 
@@ -648,9 +676,9 @@ def lam_for_query(s: State, bi, tq, hq, c) -> torch.Tensor:
     ``(hq // rep, c)`` across every key position ``u`` seen by query ``(bi, tq, hq)``."""
     if s.cos is None:
         return s.lam[bi, tq, hq, c][:, None].expand(-1, s.K.shape[1])
-    from neuron_lens.estimator import layers
+    from relp.layers.norms import _rope
     a_vec = s.b["k"]["A"][hq // s.rep, :, c]  # [F, hd]
-    q_unrot = layers._rope(s.q_rot[bi, tq, hq][:, None, :].expand(-1, s.cos.shape[0], -1), s.cos[None], -s.sin[None])  # [F, T, hd]
+    q_unrot = _rope(s.q_rot[bi, tq, hq][:, None, :].expand(-1, s.cos.shape[0], -1), s.cos[None], -s.sin[None])  # [F, T, hd]
     return s.scale * torch.einsum("fd,ftd->ft", a_vec, q_unrot)
 
 
@@ -660,8 +688,8 @@ def pair_row(s: State, h, c, t, key_pos) -> torch.Tensor:
     if s.B is not None:
         b_vec = torch.einsum("fd,fde->fe", b_vec, s.B[h])
     if s.cos is not None:
-        from neuron_lens.estimator import layers
-        b_vec = layers._rope(layers._rope(b_vec, s.cos[t], s.sin[t]), s.cos[key_pos], -s.sin[key_pos])
+        from relp.layers.norms import _rope
+        b_vec = _rope(_rope(b_vec, s.cos[t], s.sin[t]), s.cos[key_pos], -s.sin[key_pos])
     return s.scale * torch.einsum("fd,fdj->fj", b_vec, s.b["k"]["A"][h // s.rep])
 
 
@@ -669,8 +697,8 @@ def pair_col(s: State, hq, g, c, tq, slot) -> torch.Tensor:
     """``[F, hd]``: exact column ``M_{hq, :, c}(tq − slot) = scale · (R_{tq} B_{hq})ᵀ B_h (R_{slot} a_{g,c})``."""
     a_vec = s.b["k"]["A"][g, :, c]  # [F, hd]
     if s.cos is not None:
-        from neuron_lens.estimator import layers
-        a_vec = layers._rope(layers._rope(a_vec, s.cos[slot], s.sin[slot]), s.cos[tq], -s.sin[tq])
+        from relp.layers.norms import _rope
+        a_vec = _rope(_rope(a_vec, s.cos[slot], s.sin[slot]), s.cos[tq], -s.sin[tq])
     if s.B is not None:
         a_vec = torch.einsum("fde,fe->fd", s.B[hq], a_vec)
     return s.scale * torch.einsum("fd,fdi->fi", a_vec, s.b["q"]["A"][hq])
@@ -726,13 +754,13 @@ def ov_drivers(s: State, bi, t, h, ch, *, return_k_mean: bool = False):
                                                      torch.einsum("fs,fsj->fj", w, Kg.clamp_max(0))], 1)
         q_mean = kp.sum((1, 2)) - qp.sum(1)
         return (qp, kp, q_mean, torch.zeros_like(q_mean)) if return_k_mean else (qp, kp, q_mean)
-    from neuron_lens.estimator import layers
-    k_w = layers._rope(torch.einsum("fs,fsd->fd", w, s.k_rot[bi, :, g]), s.cos[t], -s.sin[t])  # [F, hd]
+    from relp.layers.norms import _rope
+    k_w = _rope(torch.einsum("fs,fsd->fd", w, s.k_rot[bi, :, g]), s.cos[t], -s.sin[t])  # [F, hd]
     if s.B is not None:
         k_w = torch.einsum("fde,fe->fd", s.B[h], k_w)
     qp = s.scale * s.Q[bi, t, h] * torch.einsum("fd,fdi->fi", k_w, s.b["q"]["A"][h])
     q_mean = s.scale * (s.b["q"]["mu"][h] * k_w).sum(-1)
-    q_at_s = layers._rope(s.q_rot[bi, t, h][:, None, :].expand(-1, s.cos.shape[0], -1), s.cos[None], -s.sin[None])  # [F, T, hd]
+    q_at_s = _rope(s.q_rot[bi, t, h][:, None, :].expand(-1, s.cos.shape[0], -1), s.cos[None], -s.sin[None])  # [F, T, hd]
     wlam = w[:, :, None] * (s.scale * torch.einsum("ftd,fdj->ftj", q_at_s, s.b["k"]["A"][g]))  # [F, T, hd]
     kp = torch.stack([(wlam * Kg.clamp_min(0)).sum(1), (wlam * Kg.clamp_max(0)).sum(1)], 1)
     if return_k_mean:

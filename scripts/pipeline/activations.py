@@ -106,16 +106,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from relp.kernels import cuda as kernels, mps as mps_kernels
+from relp.layers import delta_pattern
+from relp.rules import attention
+from rslens.transport import SKIP_FIRST
+
 from neuron_lens import device as dev_util
 from neuron_lens.data import corpus, metadata, ngrams
-from neuron_lens.estimator.kernels import mps as mps_kernels
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
-from neuron_lens.estimator.layers import delta_pattern
-try:
-    from neuron_lens.estimator.kernels import cuda as kernels
-except ImportError:
-    kernels = None
 from neuron_lens.data.catalog import (
     CONTEXT_AFTER,
     CONTEXT_BEFORE,
@@ -146,9 +145,7 @@ from neuron_lens.data.catalog import (
 )
 from neuron_lens.data.corpus import act_docs, act_slices
 from neuron_lens.paths import atomic_save, detach
-from neuron_lens.estimator.rules import attention
 from neuron_lens.data.stats import modal_share
-from neuron_lens.estimator.transport import SKIP_FIRST
 
 SLICES = act_slices(MODEL)
 SEQ = min(256, getattr(arch.text_config(MODEL), "max_position_embeddings", 256))
@@ -364,7 +361,7 @@ class Collector:
             return
         m = self.ctx["n_mask"]
         xb = a[m]  # [P, f]
-        if kernels is not None and xb.is_cuda and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        if kernels.available() and xb.is_cuda and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
             kernels.stats_and_hist(xb, self.bins, self.edges, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
         elif xb.is_mps and mps_kernels.available() and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
             mps_kernels.stats_and_hist(xb, self.bins, self.edges, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
@@ -423,7 +420,7 @@ class Collector:
         sh = None if r.shared is None else r.shared.view(B, T, -1)
         if sh is not None:
             sv = sh[m]  # [P, Is]
-            if kernels is not None and sv.is_cuda and sv.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            if kernels.available() and sv.is_cuda and sv.dtype in (torch.bfloat16, torch.float16, torch.float32):
                 scnt = torch.zeros(2, NB, sv.shape[1], dtype=cnt.dtype, device=sv.device)
                 kernels.stats_and_hist(sv, self.bins, self.edges, self.seg["sum"][li, E * I:],
                                        self.seg["sumsq"][li, E * I:], scnt)

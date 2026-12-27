@@ -47,10 +47,12 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from neuron_lens.estimator.kernels import mps as mps_kernels
+from relp import layers as _layers
+from relp.kernels import cuda as cuda_kernels, mps as mps_kernels
+from relp.layers.deltanet import _l2
+from relp.rules import delta_parts
+
 from neuron_lens.models import arch
-from neuron_lens.estimator import layers as _layers
-from neuron_lens.estimator.rules import delta_parts
 
 
 def layers(model_id: str) -> list[int]:
@@ -138,8 +140,8 @@ def unrolled(la, x: torch.Tensor) -> Unrolled:
     """A DeltaNet mixer ``la``'s parts over documents ``x`` ``[B, T, d]`` (the mixer's input), all positions at once."""
     d = _layers.delta_pattern(la, x, need_u=True)
     B_sz, T, dk = x.shape[0], x.shape[1], la.head_k_dim
-    qn, rq = _layers._l2(d.q0)
-    kn, rk = _layers._l2(d.k0)
+    qn, rq = _l2(d.q0)
+    kn, rk = _l2(d.k0)
     B_mat = getattr(la, "qk_bilinear", None)
     B_f = None if B_mat is None else B_mat.float()
     q_use = qn if B_f is None else torch.einsum("bthk,hke->bthe", qn, B_f)
@@ -279,9 +281,9 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
     mixed = F.linear(x, w.qkv.float())  # [B, T, 2C + Hv·dv]
     cw = la.conv1d.weight.float()
     K = cw.shape[-1]
-    if x.is_cuda and _layers.kernels is not None:
+    if x.is_cuda and cuda_kernels.available():
         tail = None if state is None else state[1].float().transpose(1, 2)  # [B or D, K-1, C_all]
-        c = _layers.kernels.causal_conv1d_ntc(mixed, cw.squeeze(1), tail)
+        c = cuda_kernels.causal_conv1d_ntc(mixed, cw.squeeze(1), tail)
     else:
         mt = mixed.transpose(1, 2)
         if state is None:
@@ -293,18 +295,18 @@ def sides(la, x: torch.Tensor, keep: bool = False, state: tuple | None = None, f
             head = torch.cat([t0, mt], -1)
         c = F.conv1d(head, cw, groups=cw.shape[0]).transpose(1, 2)  # [B, T, 2C + Hv·dv]
     a = F.silu(c)
-    qn = _layers._l2(a[..., :C].reshape(B, T, hk, dk))[0]
+    qn = _l2(a[..., :C].reshape(B, T, hk, dk))[0]
     q_use = qn if w.B is None else torch.einsum("bthk,hke->bthe", qn, w.B.float())
     q = q_use * dk ** -0.5
-    k = _layers._l2(a[..., C:2 * C].reshape(B, T, hk, dk))[0]
+    k = _l2(a[..., C:2 * C].reshape(B, T, hk, dk))[0]
     v = a[..., 2 * C:].reshape(B, T, hv, dv)
     beta = w.beta * F.linear(x, w.b.float()).sigmoid()  # [B, T, Hv]
     g = -la.A_log.float().exp() * F.softplus(F.linear(x, w.a.float()) + la.dt_bias.float())
     z_pre = F.linear(x, w.z.float()).reshape(B, T, hv, dv)
     gate = w.norm.weight.float() * (torch.sigmoid(z_pre) if w.gate_act == "sigmoid" else F.silu(z_pre))
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
-    if x.is_cuda and _layers.kernels is not None:
-        rule = _layers.kernels.delta_sides
+    if x.is_cuda and cuda_kernels.available():
+        rule = cuda_kernels.delta_sides
     elif x.is_mps and mps_kernels.available() and mps_kernels.supports_delta_sides(dk, dv):
         rule = mps_kernels.delta_sides
     else:

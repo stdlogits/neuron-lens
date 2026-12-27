@@ -39,7 +39,8 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoProcessor, AutoTo
 
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, DATA
-from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack, input_reads_doc
+from relp.adapters import decoder_stack
+from rslens.transport import SKIP_FIRST, input_reads_doc
 
 MODEL = "google/gemma-4-12B"
 OUT = DATA / "summary" / "gemma4_media"

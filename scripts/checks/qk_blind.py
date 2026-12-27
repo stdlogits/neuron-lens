@@ -58,7 +58,7 @@ from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, DATA, SUMMARY
 from neuron_lens.units.readout import layer_reads, s_tops
-from neuron_lens.estimator.rules import delta_parts
+from relp.rules import delta_parts
 
 OUT = DATA / "blind" / "qk"
 SEQ, SKIP, BATCH, MINC, NCTX, NTOK, NRET, PER_BATCH = 512, 4, 8, 8, 6, 10, 32, 16
@@ -181,7 +181,7 @@ def unit_pass(m, x: torch.Tensor, a: Units, docs: list[int], ids: torch.Tensor, 
 def cards(args) -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    from neuron_lens.estimator.transport import decoder_stack
+    from relp.adapters import decoder_stack
     spec = importlib.util.spec_from_file_location("reads08", Path(__file__).resolve().parents[1] / "pipeline" / "reads.py")
     reads08 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reads08)

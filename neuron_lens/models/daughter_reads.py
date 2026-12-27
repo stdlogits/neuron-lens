@@ -21,13 +21,15 @@ import pyarrow as pa
 import torch
 import torch.nn.functional as F
 
-from neuron_lens.estimator import layers
+from relp import layers
+from relp.layers.compose import _run as _run_layers
+from rslens.transport import SKIP_FIRST
+
 from neuron_lens.models import arch, daughter
 from neuron_lens.units import mlp as mlp_neurons
 from neuron_lens.data.catalog import TOP, catalog_dir, fixed, head_keys, kept, neuron_keys, put, round_tf32, tokenizer, write, write_heads
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, FITS
-from neuron_lens.estimator.transport import SKIP_FIRST
 
 MAX_LAG = 32
 TOP_DESC = 16
@@ -227,9 +229,10 @@ def copy_r_lens_doc(lm: daughter.DaughterForCausalLM, ids: torch.Tensor, acc: Co
     was = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
-        maps, h = layers._run(lm.model, ids, None, None, None, "relp")
+        maps, h = _run_layers(lm.model, ids, rules="relp")
     finally:
         torch.set_float32_matmul_precision(was)
+    h = h[0]
     dev = h.device
     ids_in = ids[:-1].to(dev)
     gh, slices = _output_head_cotangents(lm, h, ids_in, SKIP_FIRST, max_lag=max_lag)

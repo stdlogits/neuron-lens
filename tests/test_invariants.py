@@ -2,9 +2,10 @@
 import pytest
 import torch
 
+from rslens.transport import Accumulator
+
 from neuron_lens.data import firings, stats
 from neuron_lens.units import kq as kq_neurons, qk as qk_neurons, readout
-from neuron_lens.estimator.transport import Accumulator
 
 
 def test_accumulator_weighted_merge_roundtrip():
@@ -81,11 +82,11 @@ def test_whiten_heads_matches_single_head():
     X = torch.randn(N, H, d)
     # Force one head to have rank deficiency
     X[:, 2, -2:] = X[:, 2, :2]
-    got = kq_neurons._whiten_heads(X, 1e-4, "cpu")
+    got = kq_neurons._whiten_heads(X, 1e-4, torch.device("cpu"))
     if torch.backends.mps.is_available():
-        got_mps = kq_neurons._whiten_heads(X.to("mps"), 1e-4, "mps")
-        for (_, s0, _, r0, _), (_, s1, _, r1, _) in zip(got, got_mps):
-            assert r0 == r1 and torch.allclose(s0, s1, atol=1e-5)
+        got_mps = kq_neurons._whiten_heads(X.to("mps"), 1e-4, torch.device("mps"))
+        for g0, g1 in zip(got, got_mps):
+            assert g0.rank == g1.rank and torch.allclose(g0.scale, g1.scale, atol=1e-5)
     for h in range(H):
         Xd = X[:, h].double()
         mu = Xd.mean(0)
@@ -95,11 +96,11 @@ def test_whiten_heads_matches_single_head():
         rank = max(1, int((e > 1e-4 * e[0].clamp_min(1e-30)).sum().item()))
         s = e[:rank].sqrt()
         Z = (Xc @ (U[:, :rank] / s)).float()
-        g_mu, g_s, g_U, g_rank, g_Z = got[h]
-        assert g_rank == rank
-        assert torch.allclose(g_mu, mu, atol=1e-6)
-        assert torch.allclose(g_s, s, atol=1e-6)
-        assert torch.allclose(g_Z.abs(), Z.abs(), atol=1e-5)
+        g_h = got[h]
+        assert g_h.rank == rank
+        assert torch.allclose(g_h.mean, mu, atol=1e-6)
+        assert torch.allclose(g_h.scale, s, atol=1e-6)
+        assert torch.allclose(g_h.Z.abs(), Z.abs(), atol=1e-5)
 
 
 def test_key_writes_and_k_feeds_respect_lens_padding():
@@ -156,7 +157,8 @@ def test_key_writes_and_k_feeds_respect_lens_padding():
 
 
 def test_fp16_mlp_vjp_and_jvp_zero_tangents_stay_finite():
-    from neuron_lens.estimator import layers
+    from relp import layers
+    from relp.layers.mlp import _contract_rows
     d, f, n = 8, 12, 4
     mlp = layers.DenseMLP(
         wg=torch.randn(f, d, dtype=torch.float16),
@@ -165,9 +167,9 @@ def test_fp16_mlp_vjp_and_jvp_zero_tangents_stay_finite():
         cg=torch.randn(n, f, dtype=torch.float16),
         cu=None,
     )
-    chunk = layers.MLPChunk(n2=None, mlp=mlp, post2=None, s=1.0)
+    chunk = layers.MLPChunk(n2=None, mlp=mlp, post2=None, s=None)
     zeros = torch.zeros(d, n, d, dtype=torch.float16)
-    M = layers._contract_rows(mlp, None)
+    M = _contract_rows(mlp, None)
     assert torch.isfinite(layers.mlp_bmm_vjp(chunk, M, zeros)).all()
     assert torch.isfinite(layers.mlp_bmm_jvp(chunk, M, zeros)).all()
     assert torch.isfinite(layers.mlp_chunk_vjp(chunk, zeros)).all()
@@ -462,7 +464,7 @@ def test_kq_rope_exact_attend_feeds_drivers_and_pairs():
         Qwen3_5TextConfig,
         Qwen3_5TextModel,
     )
-    from neuron_lens.estimator import layers as L
+    from relp.layers import norms as L
     from neuron_lens.units import heads as head_ops
 
     def rand_split_basis(n_heads: int, hd: int, mask: torch.Tensor, seed: int):
@@ -641,11 +643,12 @@ def test_kq_rope_exact_attend_feeds_drivers_and_pairs():
 
 
 def test_joint_rs_cov_matches_separate_passes():
-    """Joint ``transport.rs_lens_doc`` (sharing one ``layers.linearize`` for cov + penultimate R + full S)
+    """Joint ``rslens.transport.joint_doc`` (sharing one ``relp.layers.linearize`` for cov + penultimate R + full S)
     matches separate ``metric.scale_docs``, ``r_lens_doc``, and ``s_lens_doc`` to fp32 precision on both
     RMSNorm hybrid (Qwen3.5) and parallel LayerNorm (GPT-NeoX) stacks."""
+    from rslens import transport
     from transformers import GPTNeoXConfig, GPTNeoXModel, Qwen3_5TextConfig, Qwen3_5TextModel
-    from neuron_lens.estimator import metric, transport
+    from neuron_lens.estimator import metric
 
     torch.manual_seed(19)
     models = [
@@ -670,7 +673,7 @@ def test_joint_rs_cov_matches_separate_passes():
         acc_r_j = transport.Accumulator({t: transport.target_layers("R", t, r_n) for t in ("out", "mid")}, d)
         acc_s_j = transport.Accumulator({t: transport.target_layers("S", t, n) for t in ("mid", "out")}, d)
         for i, ids in enumerate(docs):
-            transport.rs_lens_doc(stack, ids, i % 2, acc_r=acc_r_j, acc_s=acc_s_j, acc_cov=cov_j, r_layers=r_n)
+            transport.joint_doc(stack, ids, i % 2, acc_r=acc_r_j, acc_s=acc_s_j, acc_cov=cov_j, r_layers=r_n)
 
         # Separate passes
         cov_s = metric.Sums(n, d)
@@ -869,8 +872,9 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
 def test_dead_head_ica_and_rope_mean_and_sums_merge():
     """Dead (rank-0) heads stay finite with live=False, rope_mean handles zero/NaN offsets and attn_scale,
     and metric.Sums.merge + layer-by-layer split_half match single-accumulator sums exactly."""
+    from rslens import ica
     from neuron_lens.estimator import metric
-    from neuron_lens.units import heads as head_ops, ica
+    from neuron_lens.units import heads as head_ops
 
     # 1. Dead head ICA (all zeros and constant vectors)
     X = torch.zeros(64, 2, 8)

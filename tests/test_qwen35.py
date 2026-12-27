@@ -12,9 +12,9 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
-from neuron_lens.estimator import layers
-from neuron_lens.estimator.rules import relp_rules
-from neuron_lens.estimator.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc, valid_positions
+from relp import layers
+from relp.rules import delta_parts, relp_rules
+from rslens.transport import SKIP_FIRST, Accumulator, r_lens_doc, s_lens_doc
 
 D, V = 16, 50
 TYPES = ["linear_attention", "linear_attention", "full_attention", "linear_attention"]
@@ -79,11 +79,11 @@ def mlp_out(block, x):
 def test_estimates_match_brute_force(moe, monkeypatch):
     """Chunks of 5 split the 24 positions into five, with padding: DeltaNet's products cross
     chunks through their states."""
-    from neuron_lens.estimator.layers import deltanet as _dn
+    from relp.layers import deltanet as _dn
     monkeypatch.setattr(_dn, "CHUNK", 5)
     model = tiny_model(moe=moe)
     ids = torch.randint(0, V, (SKIP_FIRST + 9,))
-    valid = valid_positions(len(ids))
+    valid = torch.arange(SKIP_FIRST, len(ids) - 1)
     r = Accumulator({"out": N_LAYERS - 1, "mid": N_LAYERS}, D)
     r_lens_doc(model, ids, r, 0, dim_batch=7)
     s = Accumulator({"mid": N_LAYERS, "out": N_LAYERS}, D)
@@ -118,7 +118,7 @@ def delta_rebuilds(la, x):
     p = layers.delta_pattern(la, x)
     v = torch.nn.functional.silu(p.c)[..., 2 * la.key_dim:].unflatten(-1, (la.num_v_heads, la.head_v_dim))
     o = (p.A @ v.transpose(1, 2)).transpose(1, 2)
-    return (p.gate * o).flatten(2) @ layers.delta_parts(la).out.T
+    return (p.gate * o).flatten(2) @ delta_parts(la).out.T
 
 
 def test_delta_pattern():
