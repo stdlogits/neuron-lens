@@ -2,20 +2,18 @@
 from collections import defaultdict
 from collections.abc import Callable
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.data import corpus
+from neuron_lens.data import corpus, graph
 from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
-    TOP,
     column,
-    fixed,
-    head_keys,
     head_rows,
     head_table,
 )
@@ -32,10 +30,8 @@ from neuron_lens.sources.stream import (
     _per_head,
     acts_column,
     fires_with,
-    head_list,
     mean_top,
     mixer_parts,
-    pole_list,
 )
 
 
@@ -55,8 +51,8 @@ class _DocPicked:
 
 
 class HeadSources:
-    """The ``heads/sources`` table: what drives each head at its first ``N_CONTEXTS`` top firings, per channel (module docstring).
-    Every document with such a firing goes through the stack alone; ``run``, then ``table`` and ``summary``."""
+    """Source columns folded into ``heads/firings.parquet`` and per-layer ``graph/context_heads_L<l>.parquet``: what
+    drives each head at its first ``N_CONTEXTS`` top firings, per channel. ``run``, then ``table`` and ``summary``."""
 
     channels = CHANNELS
 
@@ -395,42 +391,92 @@ class HeadSources:
         for x in hooks:
             x.remove()
 
-    def table(self) -> dict:
-        delta = torch.tensor([g.deltanet for g in arch.layout(MODEL)]).repeat_interleave(self.H)  # [L·H]: q, k not split
-        return head_keys() | self.columns(list(range(self.L)), lambda c: delta if c != "v" else None)
+    def table(self) -> tuple[dict, dict[int, pa.Table]]:
+        """Non-key scalar source columns (filtered to existing heads, matching ``heads/firings.parquet`` row order)
+        and per-destination-layer canonical ``graph`` tables."""
+        geo = arch.layout(MODEL)
+        delta = torch.tensor([g.deltanet for g in geo]).repeat_interleave(self.H)  # [L·H]: q, k not split
+        grid_cols = self.columns(list(range(self.L)), lambda c: delta if c != "v" else None)
+        ftab = pa.table(grid_cols).filter(pa.array(arch.head_grid(MODEL).flatten().numpy()))
+        cols = {name: ftab.column(name).combine_chunks() for name in ftab.column_names}
+        by_layer: dict[int, pa.Table] = {}
+        for l, g in enumerate(geo):
+            Hl = g.q_heads
+            row_idx = torch.arange(Hl, dtype=torch.long)
+            dst_u = np.arange(Hl, dtype=np.int32)
+            dst_p = np.zeros(Hl, dtype=np.int8)
+            unsplit = (lambda c, dn=g.deltanet: torch.ones(self.L * self.per_layer, dtype=torch.bool) if (dn and c != "v") else None)
+            by_layer[l] = self.graph_for_layer(l, "head", dst_u, dst_p, row_idx, unsplit=unsplit)
+        return cols, by_layer
 
     def columns(self, layers: list[int], unsplit: Callable = lambda c: None) -> dict:
-        """The columns of the rows of ``layers`` (consecutive): per channel the shares and what drives it, and fires-with;
-        ``unsplit(c)``: the rows whose channel ``c`` isn't split (``None``: none)."""
-        L, f, H, W = self.L, self.f, self.H, self.ov_width
+        """Slimmed scalar source columns of the rows of ``layers`` (consecutive): ``n_contexts`` and per-channel
+        aggregate shares (``<c>_{emb,mlp,const,head}_share``). Unit-to-unit lists live in ``graph/``."""
         lo, hi = layers[0] * self.per_layer, (layers[-1] + 1) * self.per_layer
         cnt = self.count[lo:hi]
-        n, silent = cnt.clamp_min(1), cnt == 0
-        cols = {"n_contexts": pa.array(cnt.numpy(), pa.int16())}
-        gather = lambda lists: [x for l in layers for x in lists.get(l, [])]
+        cols = {"n_contexts": pa.array(cnt.to(torch.int16).numpy(), pa.int16())}
         for c in self.channels:
             d = {k: v[lo:hi] for k, v in self.dense[c].items()}
             nc = self.weight[c][lo:hi].clamp_min(1e-12)
             none = torch.zeros(hi - lo, dtype=torch.bool) if unsplit(c) is None else unsplit(c)[lo:hi]
-            share = lambda x, none=none, nc=nc: pa.array(torch.where(none, float("nan"), x / nc).numpy())
+            share = lambda x, none=none, nc=nc: pa.array(torch.where(none, float("nan"), x / nc).numpy(), pa.float32())
             cols[f"{c}_emb_share"], cols[f"{c}_mlp_share"] = share(d["emb"]), share(d["mlp"])
             cols[f"{c}_const_share"] = share(d["const"])
             cols[f"{c}_head_share"] = share(d["heads"].sum(1))
-            head_list(cols, f"{c}_driven", d["heads"] / nc[:, None], H, silent | none)
-            ids, values = mean_top(gather(self.sparse[c]), nc, L * self.P * f, lo)
-            pole_list(cols, f"{c}_driven_mlp", ids, values, "share", f)
+        return cols
+
+    def graph_for_layer(
+        self,
+        layer: int,
+        dst_site: str,
+        dst_units: np.ndarray,
+        dst_poles: np.ndarray,
+        row_idx: torch.Tensor,
+        *,
+        unsplit: Callable = lambda c: None,
+        channel_map: dict[str, str] | None = None,
+        with_channel: str = "self",
+    ) -> pa.Table:
+        """Canonical ``GRAPH_SCHEMA`` table of ``context_driven`` (head, mlp, ov) and ``context_with`` (mlp) edges
+        targeting ``row_idx`` (indices within ``layer``'s grid slice) of ``(dst_site, layer)``."""
+        L, f, H, W, P = self.L, self.f, self.H, self.ov_width, self.P
+        lo, hi = layer * self.per_layer, (layer + 1) * self.per_layer
+        cnt = self.count[lo:hi]
+        n, silent = cnt.clamp_min(1), cnt == 0
+        parts = []
+        for c in self.channels:
+            ch = c if channel_map is None else channel_map.get(c, c)
+            d = {k: v[lo:hi] for k, v in self.dense[c].items()}
+            nc = self.weight[c][lo:hi].clamp_min(1e-12)
+            none = torch.zeros(hi - lo, dtype=torch.bool) if unsplit(c) is None else unsplit(c)[lo:hi]
+            sil_sub = (silent | none)[row_idx]
+            mean_h = (d["heads"] / nc[:, None])[row_idx]
+            parts.append(graph.head_top_to_table(dst_site, layer, dst_units, dst_poles, mean_h, H, sil_sub, channel=ch))
+            ids, vals = mean_top(self.sparse[c].get(layer, []), nc, L * P * f, lo)
+            ids_s, vals_s = ids[row_idx], vals[row_idx]
+            if sil_sub.any():
+                ids_s = ids_s.masked_fill(sil_sub[:, None], -1)
+                vals_s = vals_s.masked_fill(sil_sub[:, None], float("nan"))
+            parts.append(graph.from_pole_in("mlp", dst_site, layer, dst_units, dst_poles, ids_s, vals_s,
+                                            f, P, channel=ch, mechanism="context_driven"))
             if W:
-                ids, values = mean_top(gather(self.ov[c]), nc, L * 2 * W, lo)
-                pole_list(cols, f"{c}_driven_ov", ids, values, "share", W, P=2)
-        wit = gather(self.sparse["with"])
+                ids, vals = mean_top(self.ov[c].get(layer, []), nc, L * 2 * W, lo)
+                ids_s, vals_s = ids[row_idx], vals[row_idx]
+                if sil_sub.any():
+                    ids_s = ids_s.masked_fill(sil_sub[:, None], -1)
+                    vals_s = vals_s.masked_fill(sil_sub[:, None], float("nan"))
+                parts.append(graph.from_pole_in("ov", dst_site, layer, dst_units, dst_poles, ids_s, vals_s,
+                                                W, 2, channel=ch, mechanism="context_driven"))
+        wit = self.sparse["with"].get(layer, [])
         if wit:
             r = torch.cat([x[0].long() for x in wit]) - lo
-            ids, lift, co = fires_with(r, torch.cat([x[1] for x in wit]), n, self.rate.cpu(), self.rate_floor, L * self.P * f, hi - lo)
-        else:
-            ids, lift, co = torch.full((hi - lo, TOP), -1), torch.full((hi - lo, TOP), float("nan")), torch.full((hi - lo, TOP), float("nan"))
-        pole_list(cols, "with_mlp", ids, lift, "lift", f)
-        cols["with_mlp_co"] = fixed(co.float())
-        return cols
+            ids, lift, co = fires_with(r, torch.cat([x[1] for x in wit]), n, self.rate.cpu(), self.rate_floor,
+                                       L * P * f, hi - lo)
+            parts.append(graph.from_pole_in("mlp", dst_site, layer, dst_units, dst_poles,
+                                            ids[row_idx], lift[row_idx], f, P,
+                                            channel=with_channel, mechanism="context_with", aux=co[row_idx]))
+        nonempty = [t for t in parts if t.num_rows > 0]
+        return pa.concat_tables(nonempty) if nonempty else graph.empty_table()
 
     def summary(self) -> dict:
         """Per layer and channel: the firings, the largest error and each kind of source's mean share."""

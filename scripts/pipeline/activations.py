@@ -17,10 +17,11 @@ One forward pass per batch of documents, eager attention in bf16, over every doc
 - **QK neurons** (``--site qk``, a pass of their own: a Gated DeltaNet's query and key channels,
   ``neuron_lens.qk_neurons``), at each DeltaNet layer's mixer, the delta rule run exactly beside the model's own:
   each QK neuron's key side (``β̄ k̂_c``, the write) and query side (``q̂_c ‖S[c, :] ⊙ gate‖ / rms``, the read), each
-  signed, collected as ``2W`` sided channels (the key sides, then the query sides) as the MLP neurons are and written a
-  row per pole with every column twice, ``k_*`` and ``q_*``; at each top firing the key side's ``β̄`` (``k_top_beta``:
-  how much of a write is its strength) or the query side's ``q̂_c`` (``q_top_query``: how much of a read is the asking
-  rather than the slot), and no ``neg_lobe``;
+  signed, collected as ``2W`` sided channels (the key sides, then the query sides) as the MLP neurons are and written in
+  long format (``side="k"`` `+`/`−`, then ``side="q"`` `+`/`−`) with the same column names as MLP/OV/K/Q neurons; at
+  each top firing ``top_side_val`` holds the key side's ``β̄`` (how much of a write is its strength) on ``side="k"`` rows
+  and the query side's ``q̂_c`` (how much of a read is the asking rather than the slot) on ``side="q"`` rows, and no
+  ``neg_lobe``;
 - **K neurons** and **Q neurons** (``--site k``, ``--site q``, a pass each: a softmax attention's key and query channels
   each in the basis ``19_kq_basis.py`` fitted to its side, ``neuron_lens.kq_neurons``), from the attention's key or query norm's output,
   collected as OV neurons are, without ``top_gate`` or ``neg_lobe``;
@@ -106,7 +107,7 @@ import pyarrow.parquet as pq
 import torch
 
 from neuron_lens import device as dev_util
-from neuron_lens.data import corpus, ngrams
+from neuron_lens.data import corpus, metadata, ngrams
 from neuron_lens.estimator.kernels import mps as mps_kernels
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
@@ -135,10 +136,13 @@ from neuron_lens.data.catalog import (
     kept,
     neuron_keys,
     neuron_table,
+    qk_sided_keys,
+    round_tf32,
     site_signs,
     tokenizer,
     write,
     write_heads,
+    write_table,
 )
 from neuron_lens.data.corpus import act_docs, act_slices
 from neuron_lens.paths import atomic_save, detach
@@ -236,7 +240,7 @@ class Collector:
         self.top = {"val": torch.full((nl, P, k, f), -torch.inf, device=device),
                     "doc": torch.zeros((nl, P, k, f), dtype=torch.int32, device=device),
                     "pos": torch.zeros((nl, P, k, f), dtype=torch.int16, device=device),
-                    **({"gate": torch.zeros((nl, P, k, f), dtype=torch.float16, device=device)} if self.has_gate else {})}
+                    **({"gate": torch.zeros((nl, P, k, f), dtype=torch.float32, device=device)} if self.has_gate else {})}
         if heads:
             self.top |= {"h_val": torch.full((L, H, k), -torch.inf, device=device),
                          "h_doc": torch.zeros((L, H, k), dtype=torch.int32, device=device),
@@ -247,7 +251,7 @@ class Collector:
             self.top |= {"e_val": torch.full((L, self.E, k), -torch.inf, device=device),
                          "e_doc": torch.zeros((L, self.E, k), dtype=torch.int32, device=device),
                          "e_pos": torch.zeros((L, self.E, k), dtype=torch.int16, device=device),
-                         "e_weight": torch.zeros((L, self.E, k), dtype=torch.float16, device=device),
+                         "e_weight": torch.zeros((L, self.E, k), dtype=torch.float32, device=device),
                          "e_out": torch.zeros((L, self.E, TYPICAL, d), dtype=torch.float16, device=device)}
         self.extra = {**({"expert_width": self.I} if self.E else {}),"first_val": torch.full((nl, P, FIRST_K, f), -torch.inf), "first_tok": torch.zeros((nl, P, FIRST_K, f), dtype=torch.int32),
                       "first_chat": torch.zeros(nl, f), "induction": torch.zeros(L, H), "duplicate": torch.zeros(L, H)}
@@ -322,8 +326,9 @@ class Collector:
         self.top["val"][li, p][:, cols] = v
         new = {"doc": doc[:, None].expand(-1, len(cols)), "pos": pos[:, cols].to(torch.int16)}
         if self.has_gate:
-            new["gate"] = (torch.full((ext.shape[0], len(cols)), float("nan"), dtype=torch.float16, device=ext.device)
-                           if gate_at is None else gate_at[:, cols].half())
+            gdtype = self.top["gate"].dtype
+            new["gate"] = (torch.full((ext.shape[0], len(cols)), float("nan"), dtype=gdtype, device=ext.device)
+                           if gate_at is None else gate_at[:, cols].to(gdtype))
         for k, x in new.items():
             self.top[k][li, p][:, cols] = torch.cat([self.top[k][li, p][:, cols], x]).gather(0, i)
 
@@ -1189,9 +1194,10 @@ def head_modes(saved: dict) -> dict:
     top = saved["state"]["top"]
     L, H, K = top["h_val"].shape
     doc, pos, src = top["h_doc"].long(), top["h_pos"].long(), top["h_src"].long()
+    ok = top["h_val"] > -torch.inf
     cur, att = (firing_tokens(saved["tokens"], saved["doc_start"], doc, p) for p in (pos, src))
-    return {"cur_mode": modal_share(cur, torch.ones_like(cur, dtype=torch.bool)).flatten(),
-            "src_mode": modal_share(att, att >= 0).flatten()}
+    return {"cur_mode": modal_share(cur, ok).flatten(),
+            "src_mode": modal_share(att, ok & (att >= 0)).flatten()}
 
 
 def _layer_own(saved: dict, li: int) -> tuple[int, torch.Tensor]:
@@ -1259,11 +1265,12 @@ def _neuron_layer(li: int) -> None:
     # where a gate's pre-activation below zero turns the activation's sign: SiLU's negative lobe (an MLP's, a DeltaNet's
     # silu(z)); gated attention's σ and Sprout DeltaNet's sigmoid have none
     g_lay = arch.layout(MODEL)[layer]
+    ov_ungated = site == "ov" and (not g_lay.gated or "gate" not in top)
     lobed = site == "mlp" or (site == "ov" and g_lay.deltanet and g_lay.gate_act != "sigmoid")
     acc = {k: [] for k in ("act_top", "act_max", "pos_share", "rate", *[f"rate_{s}" for s in SLICES],
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts",
                            "cur_mode", "next_mode")
-           if not (k == "neg_lobe" and (site in ("qk", "k", "q") or "gate" not in top))}
+           if not (k == "neg_lobe" and site in ("qk", "k", "q"))}
     P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
     for p in range(P):
         val = top["val"][p]  # [K, f]
@@ -1285,7 +1292,10 @@ def _neuron_layer(li: int) -> None:
         following = torch.where(after < start[docs + 1], flat[after.clamp_max(len(flat) - 1)].long(), -1)
         size = val.clamp_min(0)  # activation-weighted, so a pole's weak tail of top firings doesn't decide its side
         if "neg_lobe" in acc:
-            acc["neg_lobe"].append((size * (top["gate"][p] < 0) * lobed).sum(0).double() / size.sum(0).clamp_min(1e-9))
+            if ov_ungated:
+                acc["neg_lobe"].append(torch.full((f,), float("nan"), dtype=torch.float64))
+            else:
+                acc["neg_lobe"].append((size * (top["gate"][p] < 0) * lobed).sum(0).double() / size.sum(0).clamp_min(1e-9))
         val_l, peak_l, foll_l = val.T.tolist(), peak.T.tolist(), following.T.tolist()
         docs_l, poss_l = docs.T.tolist(), poss.T.tolist()
         before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
@@ -1320,21 +1330,35 @@ def _neuron_layer(li: int) -> None:
         a_dec = tok.batch_decode(after_seqs) if after_seqs else []
         idx = 0
         for cnt in ctx_n:
-            acc["contexts"].append(" ‖ ".join(
-                f"{b_dec[idx + j]}⟦{dec(mid_toks[idx + j])}⟧{a_dec[idx + j]}".replace("\n", "⏎")
-                for j in range(cnt)))
+            acc["contexts"].append([
+                f"{b_dec[idx + j]}⟦{dec(mid_toks[idx + j])}⟧{a_dec[idx + j]}".replace("\n", "⏎").replace("\r", "␍")
+                for j in range(cnt)])
             idx += cnt
     for k, v in acc.items():
-        cols[k] = pa.array(v) if isinstance(v[0], str) else pa.array(torch.cat(v).float().numpy())
+        if k == "contexts":
+            cols[k] = pa.array(v, pa.list_(pa.string()))
+        elif isinstance(v[0], str):
+            cols[k] = pa.array(v)
+        else:
+            cols[k] = pa.array(torch.cat(v).float().numpy())
     ng = _SAVED["ng"]
     ng_str, ng_mode, ng_lift = ngrams.format_layer(ng["per_layer"][li], ng["corp"], ng["total"], ng["v_stride"], dec, dec_seq)
     cols["peak_ngrams"] = pa.array(ng_str)
     cols["ngram_mode"] = pa.array(ng_mode)
     cols["ngram_lift"] = pa.array(ng_lift)
     none = torch.cat([top["val"][p].T for p in range(P)]) == -torch.inf  # a shorter list's padding
-    for k in ("doc", "pos", "val") + (("gate",) if "gate" in top else ()):  # K, Q and ungated synthetic OV have no gate
+    top_emit = ("doc", "pos", "val") + (("gate",) if ("gate" in top or site == "ov") else ())
+    for k in top_emit:  # K and Q have no gate; OV always emits top_gate (all-NaN on ungated layers) for uniform schema
+        if k == "gate" and ov_ungated:
+            cols["top_gate"] = fixed(round_tf32(torch.full((P * f, top["val"].shape[1]), float("nan"), dtype=torch.float32)))
+            continue
         x = torch.cat([top[k][p].T for p in range(P)])
-        cols[f"top_{k}"] = fixed(x.masked_fill(none, -1 if k in ("doc", "pos") else float("nan")))
+        if k == "doc":
+            cols["top_doc"] = fixed(x.to(torch.int32).masked_fill(none, -1))
+        elif k == "pos":
+            cols["top_pos"] = fixed(x.to(torch.int16).masked_fill(none, -1))
+        else:
+            cols[f"top_{k}"] = fixed(round_tf32(x.float().masked_fill(none, float("nan"))))
     fv, ft = extra["first_val"][li][..., own], extra["first_tok"][li][..., own]  # [P, K, f]
     cols["first_max"] = pa.array(fv[:, 0].flatten().masked_fill(fv[:, 0].flatten() == -torch.inf, float("nan")).numpy())
     fv_l, ft_l = fv.tolist(), ft.tolist()
@@ -1342,13 +1366,12 @@ def _neuron_layer(li: int) -> None:
                                                 if fv_l[p][j][nn] > float("-inf"))
                                      for p in range(P) for nn in range(f)])
     cols["first_chat"] = pa.array(torch.cat([s * extra["first_chat"][li][own] for s in site_signs(MODEL, site)]).numpy())
-    if site == "qk":  # 4W rows (+: key sides, query sides; −: the same) → a row per pole, each column twice
+    if site == "qk":  # 4W rows in [pole, side, n] order → long format [side, pole, n]: k (+, −) then q (+, −)
         W = f // 2
-        rows = 2 * W * torch.arange(2).view(2, 1, 1) + W * torch.arange(2).view(1, 2, 1) + torch.arange(W)  # [pole, side, n]
-        idx = {"k": pa.array(rows[:, 0].flatten().numpy()), "q": pa.array(rows[:, 1].flatten().numpy())}
-        rename = {"k": {"top_gate": "top_beta"}, "q": {"top_gate": "top_query"}}
-        cols = neuron_keys(layer, W, site=site) | {
-            f"{s}_{rename[s].get(k, k)}": v.take(idx[s]) for s in "kq" for k, v in cols.items()
+        rows = 2 * W * torch.arange(2).view(1, 2, 1) + W * torch.arange(2).view(2, 1, 1) + torch.arange(W)
+        order = pa.array(rows.flatten().numpy())
+        cols = qk_sided_keys(layer, W, MODEL) | {
+            ("top_side_val" if k == "top_gate" else k): v.take(order) for k, v in cols.items()
         }
     path = neuron_table("acts", layer, site=site)
     write(cols, path)
@@ -1365,14 +1388,14 @@ def head_tables(saved: dict, device) -> None:
     n = n_s.sum()
     E_s = past(st["h_count"].double().reshape(len(n_s), L, NB, H)).transpose(1, 2)  # [S, len(EDGES), L, H]
     E = E_s.sum(0)
-    out_top = top["h_val"][..., :TYPICAL].median(-1).values.double()  # [L, H]
+    act_top = top["h_val"][..., :TYPICAL].median(-1).values.clamp_min(0).double()  # [L, H]
     cols = head_keys()  # over the grid of heads; write_heads keeps those that exist
-    cols["out_top"] = pa.array(out_top.flatten().float().numpy())
-    cols["out_max"] = pa.array(top["h_val"][..., 0].flatten().numpy())
+    cols["act_top"] = pa.array(act_top.flatten().float().numpy())
+    cols["act_max"] = pa.array(top["h_val"][..., 0].flatten().nan_to_num(nan=float("nan"), neginf=float("nan")).float().numpy())
     flatE = E.reshape(len(EDGES), L * H)
-    cols["rate"] = pa.array(interp(flatE, n, out_top.flatten() / 4).float().numpy())
+    cols["rate"] = pa.array(interp(flatE, n, act_top.flatten() / 4).float().numpy())
     for si, s in enumerate(SLICES):
-        cols[f"rate_{s}"] = pa.array(interp(E_s[si].reshape(len(EDGES), L * H), n_s[si].clamp_min(1), out_top.flatten() / 4).float().numpy())
+        cols[f"rate_{s}"] = pa.array(interp(E_s[si].reshape(len(EDGES), L * H), n_s[si].clamp_min(1), act_top.flatten() / 4).float().numpy())
     for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(EDGES.double(), flatE / n)):
         cols[k] = pa.array(q.float().numpy())
     mean = st["h_sum"].sum(0) / n
@@ -1383,17 +1406,32 @@ def head_tables(saved: dict, device) -> None:
     cols["induction"] = pa.array(extra["induction"].flatten().numpy())
     cols["duplicate"] = pa.array(extra["duplicate"].flatten().numpy())
     docs, pos, src = top["h_doc"].long(), top["h_pos"].long(), top["h_src"].long()
+    h_val = top["h_val"].reshape(L * H, K).float()
+    h_none = h_val == -torch.inf
     cur, att = flat[start[docs] + pos], flat[start[docs] + src]
-    cols["top_doc"], cols["top_pos"], cols["top_val"] = (fixed(x.reshape(L * H, K)) for x in (top["h_doc"], top["h_pos"], top["h_val"]))
-    cols["src_pos"] = fixed(top["h_src"].reshape(L * H, K))
+    cols["top_doc"] = fixed(top["h_doc"].reshape(L * H, K).to(torch.int32).masked_fill(h_none, -1))
+    cols["top_pos"] = fixed(top["h_pos"].reshape(L * H, K).to(torch.int16).masked_fill(h_none, -1))
+    cols["top_val"] = fixed(round_tf32(h_val.masked_fill(h_none, float("nan"))))
+    cols["src_pos"] = fixed(top["h_src"].reshape(L * H, K).to(torch.int16).masked_fill(h_none, -1))
+    h_ok = (top["h_val"] > -torch.inf)
     for name, t in (("peak_tokens", cur), ("src_tokens", att)):
-        cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[l, h].tolist()).most_common(5))
+        cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[l, h][h_ok[l, h]].tolist()).most_common(5))
                                for l in range(L) for h in range(H)])
     doc_slices = [flat[start[d]:start[d + 1]] for d in range(len(start) - 1)]
-    entries = [(int(docs[l, h, j]), int(pos[l, h, j]), int(src[l, h, j]))
-               for l in range(L) for h in range(H) for j in range(N_CONTEXTS)]
-    dec_ctx = batch_contexts(tok, doc_slices, entries)
-    cols["contexts"] = pa.array([" ‖ ".join(dec_ctx[i:i + N_CONTEXTS]) for i in range(0, len(dec_ctx), N_CONTEXTS)])
+    entries, counts = [], []
+    for l in range(L):
+        for h in range(H):
+            n0 = len(entries)
+            for j in range(N_CONTEXTS):
+                if h_ok[l, h, j]:
+                    entries.append((int(docs[l, h, j]), int(pos[l, h, j]), int(src[l, h, j])))
+            counts.append(len(entries) - n0)
+    dec_ctx = [c.replace("\r", "␍") for c in batch_contexts(tok, doc_slices, entries)]
+    ctxs, off = [], 0
+    for c in counts:
+        ctxs.append(dec_ctx[off:off + c])
+        off += c
+    cols["contexts"] = pa.array(ctxs, pa.list_(pa.string()))
     cols |= {k: pa.array(v.float().numpy()) for k, v in head_modes(saved).items()}
     write_heads(cols, head_table("acts"))
     print(f"{time.strftime('%H:%M:%S')} heads/acts written", flush=True)
@@ -1429,15 +1467,16 @@ def expert_tables(saved: dict) -> None:
     cols["weight"] = pa.array((st["e_w"][at] / count.clamp_min(1)).flatten().float().numpy())
     val = top["e_val"][at].reshape(nl * E, K).float()
     none = val == -torch.inf  # a shorter list's padding
-    out_top = val[:, :TYPICAL].masked_fill(none[:, :TYPICAL], float("nan")).nanmedian(-1).values.double()
-    cols["out_top"] = pa.array(out_top.float().numpy())
-    cols["out_max"] = pa.array(val[:, 0].masked_fill(none[:, 0], float("nan")).numpy())
+    raw_top = val[:, :TYPICAL].masked_fill(none[:, :TYPICAL], float("nan")).nanmedian(-1).values.double()
+    silent = raw_top.isnan()  # never routed to
+    act_top = raw_top.nan_to_num(0.0).clamp_min(0.0)
+    cols["act_top"] = pa.array(act_top.float().numpy())
+    cols["act_max"] = pa.array(val[:, 0].masked_fill(none[:, 0], float("nan")).numpy())
     E_s = past(st["e_count"][:, at].double()).transpose(1, 2).reshape(len(n_s), len(EDGES), nl * E)
     flatE = E_s.sum(0)
-    silent = out_top.isnan()  # never routed to
-    cols["rate"] = pa.array(interp(flatE, n, out_top.nan_to_num(1.0) / 4).masked_fill(silent, 0).float().numpy())
+    cols["rate"] = pa.array(interp(flatE, n, raw_top.nan_to_num(1.0) / 4).masked_fill(silent, 0).float().numpy())
     for si, s in enumerate(SLICES):
-        r = interp(E_s[si], n_s[si].clamp_min(1), out_top.nan_to_num(1.0) / 4).masked_fill(silent, 0)
+        r = interp(E_s[si], n_s[si].clamp_min(1), raw_top.nan_to_num(1.0) / 4).masked_fill(silent, 0)
         cols[f"rate_{s}"] = pa.array(r.float().numpy())
     for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(EDGES.double(), flatE / n)):
         cols[k] = pa.array(q.float().numpy())
@@ -1445,9 +1484,10 @@ def expert_tables(saved: dict) -> None:
     cols["mean"] = pa.array(mean.float().numpy())
     cols["std"] = pa.array((st["e_sumsq"][:, at].sum(0).flatten() / n - mean.pow(2)).clamp_min(0).sqrt().float().numpy())
     docs, pos = top["e_doc"][at].reshape(nl * E, K).long(), top["e_pos"][at].reshape(nl * E, K).long()
-    cols["top_doc"], cols["top_pos"] = fixed(docs.masked_fill(none, -1).int()), fixed(pos.masked_fill(none, -1).short())
-    cols["top_val"] = fixed(val.masked_fill(none, float("nan")))
-    cols["top_weight"] = fixed(top["e_weight"][at].reshape(nl * E, K).float().masked_fill(none, float("nan")))
+    cols["top_doc"] = fixed(docs.masked_fill(none, -1).to(torch.int32))
+    cols["top_pos"] = fixed(pos.masked_fill(none, -1).to(torch.int16))
+    cols["top_val"] = fixed(round_tf32(val.masked_fill(none, float("nan"))))
+    cols["top_weight"] = fixed(round_tf32(top["e_weight"][at].reshape(nl * E, K).float().masked_fill(none, float("nan"))))
     docs, pos = docs.masked_fill(none, 0), pos.masked_fill(none, 0)
     cur, nxt = firing_tokens(flat, start, docs, pos), firing_tokens(flat, start, docs, pos, 1)
     for name, t, ok in (("peak_tokens", cur, ~none), ("next_tokens", nxt, ~none & (nxt >= 0))):
@@ -1461,17 +1501,18 @@ def expert_tables(saved: dict) -> None:
             if not none[r, j]:
                 entries.append((int(docs[r, j]), int(pos[r, j]), None))
         counts.append(len(entries) - n0)
-    dec_ctx = batch_contexts(tok, doc_slices, entries)
+    dec_ctx = [c.replace("\r", "␍") for c in batch_contexts(tok, doc_slices, entries)]
     ctxs, off = [], 0
     for c in counts:
-        ctxs.append(" ‖ ".join(dec_ctx[off:off + c]))
+        ctxs.append(dec_ctx[off:off + c])
         off += c
-    cols["contexts"] = pa.array(ctxs)
+    cols["contexts"] = pa.array(ctxs, pa.list_(pa.string()))
     cols["cur_mode"] = pa.array(modal_share(cur, ~none).float().numpy())
     cols["next_mode"] = pa.array(modal_share(nxt, ~none & (nxt >= 0)).float().numpy())
+    offsets = pa.array(np.arange(0, (nl * E + 1) * I, I, dtype=np.int32), pa.int32())
     for k, name in (("e_cg", "mean_cg"), ("e_cu", "mean_cu")):
         m = st[k][at].view(nl, E, I) / count[..., None].clamp_min(1)
-        cols[name] = fixed(m.reshape(nl * E, I).float())
+        cols[name] = pa.ListArray.from_arrays(offsets, pa.array(m.reshape(-1).float().numpy(), pa.float32()))
     write(cols, expert_table("acts"))
     print(f"{time.strftime('%H:%M:%S')} experts/acts written", flush=True)
 
@@ -1507,6 +1548,7 @@ def main() -> None:
     if args.docs is not None and not args.tables:  # the tables are the catalog's; a partial pass must not replace them
         print(f"smoke test done: {ACTS.name} saved, tables not written", flush=True)
         return
+    res_stats = bar_stats = None
     for site, saved in all_saved.items():
         neuron_tables(saved, args.table_workers)
         if site != "mlp":
@@ -1515,9 +1557,15 @@ def main() -> None:
             expert_tables(saved)
         if neuron_layers(saved)[0] == 0:
             head_tables(saved, args.device)
-        write({"doc": pa.array(range(len(docs)), pa.int32()), "slice": pa.array([SLICES[s] for s, _, _ in docs]),
-               "line": pa.array([ln for _, ln, _ in docs], pa.int32()),
-               "tokens": pa.array([len(r) for _, _, r in docs], pa.int16())}, catalog_dir() / "docs.parquet")
+        write_table(pa.table({"doc": pa.array(range(len(docs)), pa.int32()),
+                              "slice": pa.array([SLICES[s] for s, _, _ in docs]),
+                              "line": pa.array([ln for _, ln, _ in docs], pa.int32()),
+                              "tokens": pa.array([len(r) for _, _, r in docs], pa.int16())}),
+                    catalog_dir() / "docs.parquet")
+        ex = saved["state"]["extra"]
+        res_stats, bar_stats = ex.get("residual_stats"), ex.get("bar_stats")
+    metadata.write_layers_table(MODEL, residual_stats=res_stats, bar_stats=bar_stats)
+    metadata.write_manifest(MODEL)
 
 
 if __name__ == "__main__":

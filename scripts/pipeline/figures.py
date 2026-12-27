@@ -1113,14 +1113,14 @@ def fig_media_gallery() -> None:
     reads = {}
     for layer in sorted({p.layer for p in picks}):
         t = pq.read_table(catalog_dir(GEMMA) / "mlp_neurons" / "image" / f"L{layer:02d}.parquet",
-                          columns=["neuron", "pole", "read_png"],
-                          filters=[("neuron", "in", [p.neuron for p in picks if p.layer == layer])]).to_pylist()
-        reads.update({(layer, r["neuron"], r["pole"]): r["read_png"] for r in t})
+                          columns=["unit", "pole", "read_png"],
+                          filters=[("unit", "in", [p.unit for p in picks if p.layer == layer])]).to_pylist()
+        reads.update({(layer, r["unit"], r["pole"]): r["read_png"] for r in t})
     n = len(picks)
     fig, axes = plt.subplots(2, n, figsize=(1.0 * n + 0.6, 3.9), dpi=100)
     fig.subplots_adjust(left=0.05, right=0.99, top=0.69, bottom=0.12, wspace=0.08, hspace=0.22)
     for i, p in enumerate(picks):
-        for row, img in ((0, png(reads[(p.layer, p.neuron, p.pole)])), (1, png(p.opt_png))):
+        for row, img in ((0, png(reads[(p.layer, p.unit, p.pole)])), (1, png(p.opt_png))):
             ax = axes[row, i]
             ax.imshow(img, interpolation="nearest")
             ax.set_xticks([])
@@ -1128,7 +1128,7 @@ def fig_media_gallery() -> None:
             ax.grid(False)
             for s in ax.spines.values():
                 s.set_visible(False)
-        axes[0, i].set_title(pole_name(p.layer, p.neuron, p.pole), fontsize=7.5, fontweight="normal")
+        axes[0, i].set_title(pole_name(p.layer, p.unit, p.pole), fontsize=7.5, fontweight="normal")
         axes[1, i].set_xlabel(p.label if len(p.label) <= 15 else p.label[:14] + "…", fontsize=7, color=INK2)
     axes[0, 0].set_ylabel("S-lens read", fontsize=8)
     axes[1, 0].set_ylabel("optimised", fontsize=8)
@@ -1182,7 +1182,7 @@ def fig_crossmodal() -> None:
 
 
 def fig_heads_media() -> None:
-    keys = ["layer", "head", "kv_head"]
+    keys = ["layer", "unit", "kv_head"]
     image, audio = (pq.read_table(catalog_dir(GEMMA) / "heads" / f"{m}.parquet").to_pandas().add_prefix(f"{m}_").rename(columns={f"{m}_{k}": k for k in keys})
                     for m in ("image", "audio"))
     t = image.merge(audio, on=keys)
@@ -1219,9 +1219,9 @@ def fig_heads_media() -> None:
            "findings §18; data/summary/head_media_gemma-4-12b.json; heads/image, heads/audio",
            "Left: attention from the text after the image or sound to its 64 slots, as a multiple of an even spread over "
            "the keys, for the layer's strongest head and its median head. The text reads images most at L23-L31 and L44 "
-           f"(up to {t.image_read_ratio.max():.2f} of an even spread) and sounds most at L0-L10 ({arch.head_id(GEMMA, aud.layer, aud.head)}: "
+           f"(up to {t.image_read_ratio.max():.2f} of an even spread) and sounds most at L0-L10 ({arch.head_id(GEMMA, aud.layer, aud.unit)}: "
            f"{aud.audio_read_ratio:.2f} times). Right: zeroing single heads raises the right image label's loss more than a "
-           "wrong one's, most for " + ", ".join(f"{arch.head_id(GEMMA, r.layer, r.head)} (z {r.image_content_z:.1f})"
+           "wrong one's, most for " + ", ".join(f"{arch.head_id(GEMMA, r.layer, r.unit)} (z {r.image_content_z:.1f})"
                                                  for r in top.itertuples()) +
            f"; {100 * (mid.image_content_z > 3).mean():.0f}% of the workspace band's heads (L{w_lo}-L{w_hi}) exceed z = 3. For sound none does "
            f"(the largest z is {t.audio_content_z.max():.1f}), and the model ranks a sound's own label above another's "

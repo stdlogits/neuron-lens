@@ -19,7 +19,7 @@ import time
 import torch
 
 from neuron_lens import device as dev_util
-from neuron_lens.data import corpus
+from neuron_lens.data import corpus, metadata
 from neuron_lens.models import anatomy, arch
 from neuron_lens.units import basis as basis_io, kq as kq_neurons, ov as ov_neurons
 from neuron_lens.data.catalog import MODEL, acts_path, catalog_dir, documents, tokenizer
@@ -246,6 +246,7 @@ def main() -> None:
         if ov_dirty % 8:
             basis_io.flush_file(MODEL, "ov", ("ov",), ov_data, stride=args.stride, positions=total_pos)
         ov_neurons._load_bases.cache_clear()
+        ov_neurons.width.cache_clear()
     SUMMARY.mkdir(parents=True, exist_ok=True)
     if any(s in ("k", "q") for s in sides):
         p_kq.write_text(json.dumps({"stride": args.stride, "positions": total_pos, **summary_kq}, indent=1))
@@ -253,6 +254,9 @@ def main() -> None:
     if "ov" in sides:
         p_ov.write_text(json.dumps({"stride": args.stride, "positions": total_pos, "ov": summary_ov}, indent=1))
         print(f"wrote {p_ov}", flush=True)
+    if catalog_dir(MODEL).exists():
+        metadata.write_layers_table(MODEL)
+        metadata.write_manifest(MODEL)
 
 
 if __name__ == "__main__":

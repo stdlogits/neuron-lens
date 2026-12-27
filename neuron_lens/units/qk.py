@@ -103,10 +103,18 @@ def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
 
 
 def sided(table, name: str) -> torch.Tensor:
-    """``[2, 2, n, ...]`` (pole, side, QK neuron): a QK neuron table's ``k_<name>`` and ``q_<name>``."""
+    """``[2, 2, n, ...]`` (pole, side, QK neuron): a long-format QK neuron table's column ``name``
+    (rows ordered: side ``"k"`` ``+`` poles, ``"k"`` ``−`` poles, ``"q"`` ``+`` poles, ``"q"`` ``−`` poles).
+    Works on both list columns (via ``catalog.column``) and scalar numeric/bool columns."""
+    import pyarrow as pa
     from neuron_lens.data.catalog import column
-    k, q = column(table, f"k_{name}"), column(table, f"q_{name}")
-    return torch.stack([k.view(2, -1, *k.shape[1:]), q.view(2, -1, *q.shape[1:])], 1)
+
+    c = table.column(name).combine_chunks()
+    if pa.types.is_fixed_size_list(c.type) or pa.types.is_list(c.type) or pa.types.is_large_list(c.type):
+        x = column(table, name)
+    else:
+        x = torch.from_numpy(c.to_numpy(zero_copy_only=False).copy())
+    return x.view(2, 2, -1, *x.shape[1:]).transpose(0, 1).contiguous()
 
 
 class Unrolled(NamedTuple):

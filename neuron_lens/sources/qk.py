@@ -2,20 +2,22 @@
 import time
 from collections import defaultdict
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.data import corpus
+from neuron_lens.data import corpus, graph
 from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch
-from neuron_lens.units import kq as kq_neurons, qk as qk_neurons
+from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
     TOP,
     column,
-    neuron_keys,
+    fixed,
     neuron_table,
 )
 from neuron_lens.estimator.rules import attention, norm_weight
@@ -27,7 +29,6 @@ from neuron_lens.sources.stream import (
     _input_norm,
     mean_top,
     mixer_parts,
-    pole_list,
     split,
 )
 
@@ -56,7 +57,7 @@ class QKSources(OVSources):
         self.QW = QW = qk_neurons.width(MODEL)
         plans = []
         for l in layers:  # every top firing of each side, with its rank, on the grid
-            t = pq.read_table(neuron_table("acts", l, site="qk"), columns=[f"{s}_top_{x}" for s in "kq" for x in ("doc", "pos", "val")])
+            t = pq.read_table(neuron_table("acts", l, site="qk"), columns=["top_doc", "top_pos", "top_val"])
             doc, pos, val = (qk_neurons.sided(t, f"top_{x}").flatten(0, 2) for x in ("doc", "pos", "val"))
             r, k = (val > 0).nonzero(as_tuple=True)
             plans.append((doc.long()[r, k], pos.long()[r, k], qk_neurons.rows(MODEL, l).flatten()[r], k))
@@ -136,7 +137,7 @@ class QKSources(OVSources):
             flat = part.flatten(1)  # [F, Hv · dv]: OV neurons
             vec[q] = flat @ Wo.T
             keep = rank[q] < N_CONTEXTS
-            if keep.any():
+            if keep.any() and ov_neurons.has_ov(MODEL, m):
                 p2 = flat[keep].pow(2)
                 v, i = (p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)).topk(min(RANK, p2.shape[1]), dim=1)
                 ids = m * 2 * self.W + i + self.W * (flat[keep].gather(1, i) < 0)
@@ -155,23 +156,41 @@ class QKSources(OVSources):
             self.wcard[m].index_add_(0, j[card], v[card])
         self.wbuf = []
 
-    def table(self, layer: int, extra: dict | None = None) -> dict:
-        """A layer's rows, a pole each: per side the sources' columns (``columns``; ``k_*``, ``q_*``) and ``extra``'s (columns
-        over the layer's rows of the grid), and the query side's top writers (``q_src_*``, as an OV neuron's
-        looked-at position) and feeds (``q_feeds_ov_*``)."""
+    def table(self, layer: int) -> tuple[dict, pa.Table]:
+        """Layer ``layer``'s non-key source scalar & query top-writer columns in long format (``4 * w_l`` rows:
+        ``side="k"`` ``+``/``−`` then ``side="q"`` ``+``/``−``, matching ``catalog.qk_sided_keys``), plus canonical
+        ``graph`` edges (``context_driven``, ``context_with``, and ``context_feed`` into OV neurons)."""
         lo = layer * self.per_layer
-        cols = self.columns([layer]) | (extra or {})
-        ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
-        pole_list(cols, "feeds_ov", ids, values, "share", self.W, P=2)
-        R = qk_neurons.rows(MODEL, layer) - lo  # [2, 2, n]: the layer's rows
-        out = neuron_keys(layer, qk_neurons.width(MODEL, layer), site="qk")
-        for s, side in enumerate("kq"):
-            take = pa.array(R[:, s].flatten().numpy())
-            out |= {f"{side}_{k.removeprefix('x_')}": v.take(take) for k, v in cols.items() if side == "q" or not k.startswith("feeds_")}
-        t = pq.read_table(neuron_table("acts", layer, site="qk"), columns=["q_top_doc", "q_top_pos"])
+        cols = self.columns([layer])
+        w_l = qk_neurons.width(MODEL, layer)
+        R = qk_neurons.rows(MODEL, layer) - lo  # [2, 2, w_l]: [pole, side, n]
+        take_4w = pa.array(torch.cat([R[:, 0].flatten(), R[:, 1].flatten()]).numpy())
+        out = {k.removeprefix("x_"): v.take(take_4w) for k, v in cols.items()}
+        t = pq.read_table(neuron_table("acts", layer, site="qk"), columns=["side", "top_doc", "top_pos"])
+        t_q = t.filter(pc.equal(t.column("side"), "q"))
         rq = lo + R[:, 1].flatten()
-        return out | self.looked_columns(column(t, "q_top_doc").long(), column(t, "q_top_pos").long(),
-                                         self.src_pos[rq].long(), self.src_share[rq], prefix="q_")
+        q_looked = self.looked_columns(column(t_q, "top_doc").long(), column(t_q, "top_pos").long(),
+                                       self.src_pos[rq].long(), self.src_share[rq])
+        nk = 2 * w_l
+        out["src_pos"] = pa.concat_arrays([fixed(torch.full((nk, TOP), -1, dtype=torch.int16)), q_looked["src_pos"]])
+        out["src_share"] = pa.concat_arrays([fixed(torch.full((nk, TOP), float("nan"), dtype=torch.float32)), q_looked["src_share"]])
+        out["src_tokens"] = pa.concat_arrays([pa.array([""] * nk, pa.string()), q_looked["src_tokens"]])
+        out["src_contexts"] = pa.concat_arrays([pa.array([[] for _ in range(nk)], pa.list_(pa.string())), q_looked["src_contexts"]])
+        dst_u = np.tile(np.arange(w_l, dtype=np.int32), 2)
+        dst_p = np.concatenate([np.ones(w_l, dtype=np.int8), -np.ones(w_l, dtype=np.int8)])
+        parts = []
+        for s, side in enumerate("kq"):
+            r_idx = R[:, s].flatten()
+            parts.append(self.graph_for_layer(layer, "qk", dst_u, dst_p, r_idx,
+                                              channel_map={"x": side}, with_channel=side))
+        if ov_neurons.has_ov(MODEL, layer):
+            ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
+            q_idx = R[:, 1].flatten()
+            parts.append(graph.from_pole_out("qk", layer, dst_u, dst_p, "ov",
+                                             ids[q_idx], values[q_idx], self.W, 2,
+                                             channel="q", mechanism="context_feed"))
+        nonempty = [x for x in parts if x.num_rows > 0]
+        return out, (pa.concat_tables(nonempty) if nonempty else graph.empty_table())
 
     def means(self, layer: int, count: torch.Tensor, card: bool = False) -> torch.Tensor:
         """``[4W, d]``: the layer's mean writes (``card``: over the first ``N_CONTEXTS`` firings), ``count`` ``[4W]`` each
@@ -220,7 +239,9 @@ class KQSources(OVSources):
         self.doc, self.pos, self.row, self.rank = doc[order], pos[order], row[order], rank[order]
         self.accumulators(per)
         self.feeds = defaultdict(list)  # per layer: (rows, OV neuron pole ids, shares)
-        self.docs, self.buf = None, []
+        d = self.flow.all_heads.shape[0]
+        self.write = {l: torch.zeros(per, d) for l in layers}  # per layer and grid row, residual write sum (feeds_ov @ W_O)
+        self.docs, self.buf, self.wbuf = None, [], []
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
         self.at = None
 
@@ -322,14 +343,25 @@ class KQSources(OVSources):
         return r, inv[bi, t, 0] * rms * sg, own * sg, pre.abs()
 
     def look(self, m: int, prep, bi: torch.Tensor, rows: torch.Tensor, t: torch.Tensor,
-             lens: torch.Tensor | None = None) -> None:
-        """The OV neurons each split firing moves (``feeds_ov_*``)."""
-        q, n = self.unit(rows % self.per_layer)
+             rank: torch.Tensor, y: torch.Tensor, lens: torch.Tensor | None = None) -> None:
+        """At every top firing of layer ``m``: project its first-order OV feeds through ``W_O`` into residual space
+        (for ``write_R`` / ``write_S`` on ``k_neurons/firings`` and ``q_neurons/firings``), and for the first
+        ``N_CONTEXTS`` firings record ``feeds_ov`` into ``self.feeds[m]``."""
+        j = rows % self.per_layer
+        q, n = self.unit(j)
         dev = self.dev
-        if not self.W:
-            return
+        a0 = 0 if m == 0 else self.flow.head_end[m - 1]
+        Wo = self.flow.all_heads[:, a0:self.flow.head_end[m]]  # [d, H·hd] (or [d, Hv·dv] on DeltaNet)
+        d = Wo.shape[0]
+        yt = y[bi, t]
+        yc = yt - yt.mean(-1, keepdim=True) if self.flow.centred else yt
+        rms = yc.pow(2).mean(-1).sqrt().clamp_min(1e-12)
+        vec = torch.zeros(len(t), d, device=dev)
+        keep_rank = rank < N_CONTEXTS
         if isinstance(prep, kq_neurons.DeltaKQState):
-            dk, dv = prep.un.dk, prep.un.u.shape[-1]
+            dk, dv, rep = prep.un.dk, prep.un.u.shape[-1], prep.rep
+            Hk = prep.K.shape[2]
+            Wo_h = Wo.view(d, Hk, rep * dv)
             units = torch.arange(dv, device=dev)
             for side in (True, False):
                 at = (q == side).nonzero().squeeze(1)
@@ -341,29 +373,69 @@ class KQSources(OVSources):
                     f = kq_neurons.bgdn_q_feeds(prep, b_, t_, h, c_ch)  # [F, rep * dv]
                 else:
                     f = kq_neurons.bgdn_k_feeds(prep, b_, t_, h, c_ch, lens=lens).flatten(1)
-                heads = h[:, None] * prep.rep + torch.arange(prep.rep, device=dev)
-                ids = ((heads * dv)[..., None] + units).flatten(1)
-                p2 = f.pow(2)
-                self.buf.append((self.feeds[m], rows[at], m * 2 * self.W + ids + self.W * (f < 0),
-                                 p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+                for hi in h.unique().tolist():
+                    sel = h == hi
+                    vec[at[sel]] = f[sel] @ Wo_h[:, hi].T
+                if ov_neurons.has_ov(MODEL, m):
+                    sp = keep_rank[at]
+                    if sp.any():
+                        f_s, h_s = f[sp], h[sp]
+                        heads = h_s[:, None] * rep + torch.arange(rep, device=dev)
+                        ids = ((heads * dv)[..., None] + units).flatten(1)
+                        p2 = f_s.pow(2)
+                        self.buf.append((self.feeds[m], rows[at[sp]], m * 2 * self.W + ids + self.W * (f_s < 0),
+                                         p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+            self.wbuf.append((m, j, vec / rms[:, None]))
             return
         hd = prep.o.shape[-1]
+        H, G, rep = prep.Q.shape[2], prep.K.shape[2], prep.rep
+        Wo_q = Wo.view(d, H, hd)
+        Wo_k = Wo.view(d, G, rep * hd)
         units = torch.arange(hd, device=dev)
         for side in (True, False):
             at = (q == side).nonzero().squeeze(1)
             if not len(at):
                 continue
             u, b_, t_ = n[at], bi[at], t[at]
+            h = u // hd
             if side:
-                f = kq_neurons.q_feeds(prep, b_, t_, u // hd, u % hd)  # [F, hd]: the head's OV neurons
-                ids = (u // hd * hd)[:, None] + units
+                f = kq_neurons.q_feeds(prep, b_, t_, h, u % hd)  # [F, hd]
+                for hi in h.unique().tolist():
+                    sel = h == hi
+                    vec[at[sel]] = f[sel] @ Wo_q[:, hi].T
+                if ov_neurons.has_ov(MODEL, m):
+                    sp = keep_rank[at]
+                    if sp.any():
+                        f_s = f[sp]
+                        ids = (h[sp] * hd)[:, None] + units
+                        p2 = f_s.pow(2)
+                        self.buf.append((self.feeds[m], rows[at[sp]], m * 2 * self.W + ids + self.W * (f_s < 0),
+                                         p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
             else:
-                f = kq_neurons.k_feeds(prep, b_, t_, u // hd, u % hd, lens=lens).flatten(1)  # [F, rep · hd]: the heads reading it
-                heads = (u // hd)[:, None] * prep.rep + torch.arange(prep.rep, device=dev)
-                ids = ((heads * hd)[..., None] + units).flatten(1)
-            p2 = f.pow(2)
-            self.buf.append((self.feeds[m], rows[at], m * 2 * self.W + ids + self.W * (f < 0),
-                             p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+                f = kq_neurons.k_feeds(prep, b_, t_, h, u % hd, lens=lens).flatten(1)  # [F, rep · hd]
+                for gi in h.unique().tolist():
+                    sel = h == gi
+                    vec[at[sel]] = f[sel] @ Wo_k[:, gi].T
+                if ov_neurons.has_ov(MODEL, m):
+                    sp = keep_rank[at]
+                    if sp.any():
+                        f_s = f[sp]
+                        heads = h[sp][:, None] * rep + torch.arange(rep, device=dev)
+                        ids = ((heads * hd)[..., None] + units).flatten(1)
+                        p2 = f_s.pow(2)
+                        self.buf.append((self.feeds[m], rows[at[sp]], m * 2 * self.W + ids + self.W * (f_s < 0),
+                                         p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+        self.wbuf.append((m, j, vec / rms[:, None]))
+
+    def flush(self) -> None:
+        super().flush()
+        for m, j, v in self.wbuf:
+            self.write[m].index_add_(0, j.cpu(), v.cpu())
+        self.wbuf = []
+
+    def means(self, layer: int, side: str, count: torch.Tensor) -> torch.Tensor:
+        """``[2f, d]``: mean residual writes of ``side`` (``"k"`` or ``"q"``) at layer ``layer`` over its top firings."""
+        return self.write[layer][self.grid_rows(layer, side)] / count.clamp_min(1)[:, None]
 
     @torch.inference_mode()
     def run(self, docs: list[torch.Tensor], batch_docs: int = 32, accs: dict | None = None, matcher=None) -> None:
@@ -460,18 +532,18 @@ class KQSources(OVSources):
                         if m not in self.bases:
                             self.bases[m] = kq_neurons.basis(MODEL, m, dev)
                         cos, sin = kq_neurons.rope_tables(self.stack, m, xn)
-                        prep = kq_neurons.attend(attention(lay), xn, self.bases[m], need_ov=has_split,
+                        prep = kq_neurons.attend(attention(lay), xn, self.bases[m], need_ov=True,
                                                  ov_basis=self.flow.ov_bases.get(m), cos=cos, sin=sin)
+                    bi_all = torch.searchsorted(bs, fb[at_m])
                     if matcher is not None:
-                        bi_all = torch.searchsorted(bs, fb[at_m])
                         matcher.match_state(m, prep, lens[bs], bi_all, ft[at_m], fr[at_m] % per, fk[at_m],
                                             self.off["q"], self.nw["k"], self.nw["q"])
+                    self.look(m, prep, bi_all, fr[at_m], ft[at_m], fk[at_m], y_b, lens=lens[bs])
                     if has_split:
                         idx = at_m[split[at_m]]
                         bi_s = torch.searchsorted(bs, fb[idx])
                         inv_b = self.input_scale(y_b, m)
                         rr, wp, oo, wt = self.doc_reads(m, prep, bi_s, fr[idx] % per, ft[idx], y_b, inv_b)
-                        self.look(m, prep, bi_s, fr[idx], ft[idx], lens=lens[bs])
                         R.append(rr), own.append(oo), wts.append(wt)
                         Ms.append(torch.full_like(idx, m)), Fr_s.append(fr[idx])
                         if isinstance(wp, tuple):
@@ -525,12 +597,22 @@ class KQSources(OVSources):
         for x in hooks:
             x.remove()
 
-    def table(self, layer: int, side: str) -> dict:
-        """A side's rows of a layer (``+`` poles first): the sources' columns (``columns``, the channel's prefix dropped)
-        and ``feeds_ov_*``."""
+    def table(self, layer: int, side: str) -> tuple[dict, pa.Table]:
+        """Slimmed scalar ``sources`` columns for ``side`` (``"k"`` or ``"q"``) at ``layer``, plus canonical ``graph``
+        edges (``context_driven``, ``context_with``, and ``context_feed`` into OV neurons)."""
         lo = layer * self.per_layer
         cols = self.columns([layer])
-        ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
-        pole_list(cols, "feeds_ov", ids, values, "share", self.W, P=2)
-        take = pa.array(self.grid_rows(layer, side).numpy())
-        return {k.removeprefix("x_"): v.take(take) for k, v in cols.items()}
+        r_idx = self.grid_rows(layer, side)
+        take = pa.array(r_idx.numpy())
+        out = {k.removeprefix("x_"): v.take(take) for k, v in cols.items()}
+        f_s = kq_neurons.width(MODEL, side, layer)
+        dst_u = np.tile(np.arange(f_s, dtype=np.int32), 2)
+        dst_p = np.concatenate([np.ones(f_s, dtype=np.int8), -np.ones(f_s, dtype=np.int8)])
+        parts = [self.graph_for_layer(layer, side, dst_u, dst_p, r_idx, channel_map={"x": side})]
+        if ov_neurons.has_ov(MODEL, layer):
+            ids, values = mean_top(self.feeds[layer], self.count[lo:lo + self.per_layer].clamp_min(1), self.L * 2 * self.W, lo)
+            parts.append(graph.from_pole_out(side, layer, dst_u, dst_p, "ov",
+                                             ids[r_idx], values[r_idx], self.W, 2,
+                                             channel=side, mechanism="context_feed"))
+        nonempty = [x for x in parts if x.num_rows > 0]
+        return out, (pa.concat_tables(nonempty) if nonempty else graph.empty_table())

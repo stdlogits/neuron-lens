@@ -17,7 +17,7 @@
 #
 # When the queue is done, copy the results to the machine that keeps the catalog and destroy the box:
 #
-#   rsync -av --include='*/' --include='*.parquet' --include='*.pt' --exclude='*' box:neuron-lens/data/catalog/ data/catalog/
+#   rsync -av --include='*/' --include='*.parquet' --include='*.json' --include='*.pt' --exclude='*' box:neuron-lens/data/catalog/ data/catalog/
 #   rsync -av box:neuron-lens/data/acts/ data/acts/
 #   rsync -av box:neuron-lens/data/causal/ data/causal/
 #   rsync -av box:neuron-lens/data/summary/ data/summary/

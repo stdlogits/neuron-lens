@@ -140,7 +140,7 @@ def cards(poles: list[tuple[int, int, int]], causal: dict) -> list[str]:
             pos, k = Counter(fired).most_common(1)[0]
             if k >= len(fired) / 3:
                 lines.append(f"- peaks at position {pos} in {k} of these {len(fired)} top documents")
-        lines += [f"  - context: {c}" for c in str(e["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+        lines += [f"  - context: {c}" for c in (e["contexts"] or ())[:N_CONTEXTS] if c]
         if e["first_max"] > e["act_top"] / 4:
             lines.append(f"- at the first position (no context; skipped above): up to {e['first_max']:.3g} on "
                          f"{e['first_tokens']}; on '<|im_start|>' {e['first_chat']:.3g}")

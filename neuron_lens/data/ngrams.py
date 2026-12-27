@@ -63,27 +63,66 @@ def _extract_unit_cands(val: np.ndarray, doc: np.ndarray, pos: np.ndarray,
     if len(flat_np) == 0 or len(start_np) < 2:
         return [(0, []) for _ in range(P * f)], {pat: set() for pat in PATTERNS}
     use_int64 = v_stride <= MAX_INT64_TRIGRAM_VOCAB
-    flat_base = start_np[doc.clip(0, len(start_np) - 2)] + pos  # [P, K, f]
-    # Fetch t_{-lag} for lag = 0..3 with safe clamping; validity checked by pos >= lag
-    max_idx = len(flat_np) - 1
-    toks = [flat_np[(flat_base - lag).clip(0, max_idx)].astype(np.int64) for lag in range(4)]
     fired_mask = (val > 0) & (doc >= 0) & (pos >= 0)
-
-    # Pre-pack all 5 patterns across [P, K, f] in one vectorized step
-    packed_by_pat: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
-    for pat in PATTERNS:
-        need = max(pat)
-        ok = fired_mask & (pos >= need)
-        if use_int64:
-            keys = _pack([toks[lag] for lag in pat], v_stride)
-        else:
-            keys = np.stack([toks[lag] for lag in pat], axis=-1)
-        packed_by_pat[pat] = (keys, ok)
-
     n_fired_arr = fired_mask.sum(axis=1)  # [P, f]
-    # Per-pole candidate lists in standard pole-major order (p = 0..P-1, nn = 0..f-1)
-    pole_out: list[tuple[int, list[tuple[tuple[int, ...], int | tuple[int, ...], int]]]] = []
     cand_sets: dict[tuple[int, ...], set] = {pat: set() for pat in PATTERNS}
+    if K < min_count:
+        return [(int(nf), []) for nf in n_fired_arr.ravel().tolist()], cand_sets
+
+    # Transpose to [P, f, K] contiguous along K once so per-pattern sorting runs in C without extra transposes
+    pos_t = np.ascontiguousarray(pos.transpose(0, 2, 1))
+    fired_t = np.ascontiguousarray(fired_mask.transpose(0, 2, 1))
+    flat_base_t = start_np[doc.clip(0, len(start_np) - 2)].transpose(0, 2, 1) + pos_t  # [P, f, K]
+    max_idx = len(flat_np) - 1
+    toks_t = [np.ascontiguousarray(flat_np[(flat_base_t - lag).clip(0, max_idx)].astype(np.int64)) for lag in range(4)]
+
+    if use_int64:
+        # Per-pole candidate lists in standard pole-major order (p = 0..P-1, nn = 0..f-1)
+        pole_entries: list[list[tuple[tuple[int, ...], int, int]]] = [[] for _ in range(P * f)]
+        step = max(1, min_count - 1)
+        for pat in PATTERNS:
+            need = max(pat)
+            ok_t = fired_t & (pos_t >= need)
+            keys = _pack([toks_t[lag] for lag in pat], v_stride)
+            s = np.where(ok_t, keys, np.int64(-1))
+            s.sort(axis=-1)
+            if min_count <= 1:
+                has_cand = s[..., -1] >= 0
+            else:
+                has_cand = ((s[..., step:] == s[..., :-step]) & (s[..., step:] >= 0)).any(axis=-1)
+            hits_p, hits_n = np.nonzero(has_cand)
+            if len(hits_p) == 0:
+                continue
+            flat_idx = hits_p * f + hits_n
+            rows = s[hits_p, hits_n]  # [M, K], sorted ascending per row, -1 for invalid
+            m_hits = len(hits_p)
+            # Pad each row with -2 sentinel so flattened runs never bleed across rows
+            padded = np.full((m_hits, K + 1), -2, dtype=np.int64)
+            padded[:, :K] = rows
+            flat = padded.ravel()
+            change = np.empty(flat.size + 1, dtype=bool)
+            change[0] = True
+            change[1:-1] = flat[1:] != flat[:-1]
+            change[-1] = True
+            idx = np.flatnonzero(change)
+            starts = idx[:-1]
+            counts = np.diff(idx)
+            vals = flat[starts]
+            keep = (vals >= 0) & (counts >= min_count)
+            k_poles = flat_idx[starts[keep] // (K + 1)].tolist()
+            k_vals = vals[keep].tolist()
+            k_cnts = counts[keep].tolist()
+            cand_sets[pat].update(k_vals)
+            for pi, kv, cnt in zip(k_poles, k_vals, k_cnts):
+                pole_entries[pi].append((pat, kv, cnt))
+        return list(zip(n_fired_arr.ravel().tolist(), pole_entries)), cand_sets
+
+    # Rare fallback for vocab > 2M (tuple keys)
+    packed_by_pat = {
+        pat: (np.stack([toks_t[lag] for lag in pat], axis=-1), fired_t & (pos_t >= max(pat)))
+        for pat in PATTERNS
+    }
+    pole_out: list[tuple[int, list[tuple[tuple[int, ...], tuple[int, ...], int]]]] = []
     for p in range(P):
         for nn in range(f):
             nf = int(n_fired_arr[p, nn])
@@ -92,15 +131,12 @@ def _extract_unit_cands(val: np.ndarray, doc: np.ndarray, pos: np.ndarray,
                 continue
             entries = []
             for pat in PATTERNS:
-                keys, ok = packed_by_pat[pat]
-                m = ok[p, :, nn]
+                keys, ok_t = packed_by_pat[pat]
+                m = ok_t[p, nn]
                 if int(m.sum()) < min_count:
                     continue
-                if use_int64:
-                    vals = keys[p, m, nn].tolist()
-                else:
-                    vals = [tuple(r) for r in keys[p, m, nn].tolist()]
-                for k_val, cnt in Counter(vals).items():
+                vals_t = [tuple(r) for r in keys[p, nn, m].tolist()]
+                for k_val, cnt in Counter(vals_t).items():
                     if cnt >= min_count:
                         entries.append((pat, k_val, cnt))
                         cand_sets[pat].add(k_val)

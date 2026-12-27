@@ -30,7 +30,7 @@ scored.
   (``drivers_sum``);
 - ``value_S_looked``, ``value_R_looked``: the same reads name the token each top firing looked at (``17_firings.py``'s
   ``src_pos``: the position with the largest share of the channel's mixed value), where the value reads; ``write_R_looked``:
-  the write promotes it (the channel copies what it reads, as a head's ``ov_copy``). Where the sources tables exist;
+  the write promotes it (the channel copies what it reads, as a head's ``ov_copy``). Where the firings tables hold ``src_pos``;
 - ``gate_S``: the gate row's own part (its head's shared direction out) names the peak tokens of the top firings, where
   the gate reads; ``gate_R``: its R-lens read names the pole's exact drivers at their own position (``drivers``);
 - ``write_R``, ``write_S``: the column through the R-lens from the MLP input promotes the tokens that follow the
@@ -355,10 +355,10 @@ def ov(dev) -> tuple[list[str], dict]:
         if u["gate"] is not None:
             sg = unit(u["gate"] @ K_in) if K_in is not None else unit(u["gate"])
             stats["gate_S"] = mean_z(signed(sg, gate_sign), emb, fr["cur"], fr["ok_cur"], perm)
-        src = neuron_table("sources", layer, site="ov")
-        looked = src.exists()
+        fir = neuron_table("firings", layer, site="ov")
+        looked = fir.exists() and "src_pos" in pq.read_schema(fir).names
         if looked:  # the token each top firing looked at
-            sp = column(pq.read_table(src, columns=["src_pos"]), "src_pos").long()
+            sp = column(pq.read_table(fir, columns=["src_pos"]), "src_pos").long()
             t = torch.where(sp >= 0, firing_tokens(flat, start, fr["doc"], sp.clamp_min(0)), -1).long()
             k_look = torch.where(t >= 0, kidx[t.clamp_min(0)], -1)
             ok_look = fr["fired"] & (k_look >= 0)

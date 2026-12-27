@@ -9,23 +9,22 @@ Standard ``neuron-lens`` tables stay untouched under ``data/catalog/daughter-eim
   - ``copy_lag`` (``[L, K, d]``): ``∂log α_{t, t-Δ} / ∂h_L(t0)`` for copy lags ``Δ = 0..K-1``;
   - ``vocab_pre`` (``[L, V, d]``): ``∂log p_t(c) / ∂h_L(t0)`` (pre-scatter vocab log-probs);
   - ``logp`` (``[L, V, d]``): ``∂log P_t(c) / ∂h_L(t0)`` (full post-scatter output log-probs);
-- ``mlp_neurons/copy_reads/L<layer>.parquet``: per MLP neuron pole, ``copy_gate``, ``copy_lag``, ``copy_target_*``,
-  ``copy_after_*``, ``write_full_R_*``, and ``write_desc_*`` / ``read_desc_*``;
-- ``heads/copy_reads.parquet`` and ``heads/pointer.parquet``;
+- ``mlp_neurons/copy_reads/L<layer>.parquet`` and ``ov_neurons/copy_reads/L<layer>.parquet``: per pole, ``copy_gate``,
+  ``copy_lag``, ``copy_target_*``, ``copy_after_*``, ``write_full_R_*``, and ``write_desc_*`` / ``read_desc_*``;
+- ``heads/copy_reads.parquet``;
 - ``descriptors/features.parquet``: all 128 frozen descriptor features with labels, positive characters, norms and top
   reading/writing MLP neurons.
 """
 import time
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
 
-from neuron_lens.estimator import layers, metric
+from neuron_lens.estimator import layers
 from neuron_lens.models import arch, daughter
 from neuron_lens.units import mlp as mlp_neurons
-from neuron_lens.data.catalog import TOP, catalog_dir, fixed, head_keys, kept, neuron_keys, put, tokenizer, write, write_heads
+from neuron_lens.data.catalog import TOP, catalog_dir, fixed, head_keys, kept, neuron_keys, put, round_tf32, tokenizer, write, write_heads
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, FITS
 from neuron_lens.estimator.transport import SKIP_FIRST
@@ -371,7 +370,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         all_desc_write.append(w_desc)
         di, dv, ds = _top_desc(w_desc)
         cols["write_desc_ids"] = fixed(di.to(torch.int16))
-        cols["write_desc_val"] = fixed(dv.float())
+        cols["write_desc_val"] = fixed(round_tf32(dv.float()))
         cols["write_desc_str"] = ds
 
         # Read side: neuron's read covector pulled through S_mid to embedding space, projected onto input_meaning
@@ -382,7 +381,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         all_desc_read.append(r_desc)
         di, dv, ds = _top_desc(r_desc)
         cols["read_desc_ids"] = fixed(di.to(torch.int16))
-        cols["read_desc_val"] = fixed(dv.float())
+        cols["read_desc_val"] = fixed(round_tf32(dv.float()))
         cols["read_desc_str"] = ds
 
         write(cols, catalog_dir(model_id) / "mlp_neurons" / "copy_reads" / f"L{layer:02d}.parquet")
@@ -408,10 +407,10 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         cols["copy_lag_val"] = pa.array(lv.numpy(), pa.float32())
         logp_sc = (lp @ wn2).T[:, keep]
         vals, idx = logp_sc.topk(TOP, dim=1)
-        put(cols, "write_full", keep[idx], vals)
+        put(cols, "write_full_R", keep[idx], vals)
         z = (logp_sc - logp_sc.mean(0)) / logp_sc.std(0).clamp_min(1e-8)
         zvals, zidx = z.topk(TOP, dim=1)
-        put(cols, "write_full_z", keep[zidx], zvals)
+        put(cols, "write_full_R_z", keep[zidx], zvals)
         w_fin = J_mid[layer].float() @ wn2
         w_fin = w_fin * torch.rsqrt(w_fin.pow(2).mean(0, keepdim=True) + 1e-6)
         q_w = (Pq @ w_fin).T
@@ -424,7 +423,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
             put(cols, f"{name}_z", keep[zi], zv)
         di, dv, ds = _top_desc(w_fin.T @ out_m)
         cols["write_desc_ids"] = fixed(di.to(torch.int16))
-        cols["write_desc_val"] = fixed(dv.float())
+        cols["write_desc_val"] = fixed(round_tf32(dv.float()))
         cols["write_desc_str"] = ds
         c_val = ov_d["value"].float()
         c_val2 = torch.cat([c_val, -c_val], dim=0)
@@ -432,7 +431,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         c_emb = c_emb / c_emb.norm(dim=1, keepdim=True).clamp_min(1e-12)
         di, dv, ds = _top_desc(c_emb @ in_m)
         cols["read_desc_ids"] = fixed(di.to(torch.int16))
-        cols["read_desc_val"] = fixed(dv.float())
+        cols["read_desc_val"] = fixed(round_tf32(dv.float()))
         cols["read_desc_str"] = ds
         write(cols, catalog_dir(model_id) / "ov_neurons" / "copy_reads" / f"L{layer:02d}.parquet")
         print(f"ov_neurons/copy_reads/L{layer:02d}.parquet written ({2 * n_ov} poles)", flush=True)
@@ -469,7 +468,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
     h_cols["copy_lag_top"] = pa.array(h_lag_top, pa.int16())
     h_cols["copy_lag_val"] = pa.array(h_lag_val, pa.float32())
     h_cols["write_desc_ids"] = fixed(torch.stack(h_wd_ids).to(torch.int16))
-    h_cols["write_desc_val"] = fixed(torch.stack(h_wd_val).float())
+    h_cols["write_desc_val"] = fixed(round_tf32(torch.stack(h_wd_val).float()))
     h_cols["write_desc_str"] = pa.array(h_wd_str)
     write_heads(h_cols, catalog_dir(model_id) / "heads" / "copy_reads.parquet", model=model_id)
     print("heads/copy_reads.parquet written", flush=True)
@@ -496,7 +495,7 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
     for side, M in (("read", R_all.T), ("write", W_all.T)):  # [128, L*f]
         vals, idx = M.topk(8, dim=1)
         d_cols[f"top_{side}_layer"] = fixed((idx // f0).to(torch.int16))
-        d_cols[f"top_{side}_neuron"] = fixed((idx % f0).to(torch.int16))
+        d_cols[f"top_{side}_unit"] = fixed((idx % f0).to(torch.int32))
         d_cols[f"top_{side}_val"] = fixed(vals.float())
     write(d_cols, catalog_dir(model_id) / "descriptors" / "features.parquet")
     print("descriptors/features.parquet written (128 features)", flush=True)

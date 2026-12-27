@@ -28,7 +28,7 @@ import torch
 
 from neuron_lens import device as dev_util
 from neuron_lens.models import arch
-from neuron_lens.data.catalog import MODEL, TOP, catalog_dir, put, tokenizer, write
+from neuron_lens.data.catalog import MODEL, TOP, catalog_dir, put, vocab, write_table
 from neuron_lens.units.mlp import softcap
 from neuron_lens.units.readout import layer_reads, load as load_readout, s_tops
 
@@ -47,10 +47,11 @@ def main() -> None:
     r = layer_reads(TX, U, g, None, signs=(1,), k=TOP, kz=TOP, softcap=softcap(MODEL),
                     centre=arch.centred(MODEL))
     del TX
-    cols = {"token": pa.array(keep.numpy().astype("int32")),
-            "token_str": pa.array(tokenizer().batch_decode([[i] for i in keep.tolist()]))}
+    v = vocab(MODEL)
+    cols = {"token": pa.array(keep.numpy(), pa.int32()),
+            "token_str": pa.array([v[i] for i in keep.tolist()], pa.string())}
     counts = torch.load(arch.counts_path(MODEL), weights_only=True)["counts"]
-    cols["count"] = pa.array(counts[keep].numpy())
+    cols["count"] = pa.array(counts[keep].numpy(), pa.int64())
     put(cols, "write_R", keep[r["ids"][1]], r["probs"][1])
     put(cols, "write_R_z", keep[r["zids"][1]], r["z"][1])
     del r
@@ -62,7 +63,7 @@ def main() -> None:
     put(cols, "read_S", keep[s["raw", 1][0]], s["raw", 1][1])
     put(cols, "read_S_z", keep[s["z", 1][0]], s["z", 1][1])
     path = catalog_dir() / "tokens" / "reads.parquet"
-    write(cols, path)
+    write_table(pa.table(cols), path)
     print(f"{path}: {len(keep)} tokens in {time.perf_counter() - t0:.0f}s", flush=True)
 
 

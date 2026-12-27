@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 
@@ -80,55 +81,49 @@ DATA_FIGURES = {"qwen3": ("01_anatomy.png", "03_depth_map.png", "12_rank_depth.p
                 "gemma-4": ("01_anatomy.png", "17_two_models.png", "19_gemma_census.png", "21_media_gallery.png",
                             "22_crossmodal.png", "23_heads_media.png")}
 SHARDED = ("mlp_neurons", "ov_neurons", "qk_neurons", "k_neurons", "q_neurons")  # a table per layer, L<layer>.parquet; the other sides' tables are one file each
+TOP_TABLES = {
+    "units": "unified lightweight catalog index across all sites in viewer-first column order (primary key, depth band, labels, depth-plan and top-8 previews, activity scalars with split next_mode/src_mode, silent flags, folded lineage parent_unit/parent_status/child_unit/child_status, and graph degrees/hubness with hub_ctx_out covering context_driven + context_through + context_feed)",
+    "graph": "unified inter-unit circuit graph coalesced into graph/L*.parquet (sorted by dst_site, mechanism, dst_layer, dst_unit, dst_pole, channel, rank_in, rank_out; tf32-in-fp32 value/aux; weight edges, bilinear M pairings, in-context RelP drivers, K/Q/QK → OV read-through and feeds, K↔Q matches, and co-firing lift)",
+    "layers": "per-layer geometry, basis kinds, reading plans, silent floors, residual RMS scales and BAR routing statistics",
+    "docs": "activation corpus document index (slice, line, token length)",
+}
 TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top firings",
-                      "drivers": "every pole's 64 token drivers in real contexts",
-                      "reads": "every pole's weight-only reads through both lenses",
-                      "labels": "every pole's labels, by Claude Haiku 5.5",
-                      "edges": "every pole's strongest direct weight edges from earlier units and to later ones",
-                      "firings": "what the residual holds, what the MLP layer writes and what the model predicts at every pole's top firings",
-                      "sources": "what drives every pole when it fires, and the poles that fire with it",
-                      "copy_reads": "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts",
-                      "lineage": "every pole's parent in the model it was pruned from, or its child in the model pruned from it",
-                      "image": "every pole's image read and write, the images that drive it, and its cross-modal ranks",
-                      "audio": "every pole's audio read and write, the sounds that drive it, and its cross-modal ranks"},
+                          "drivers": "every pole's 64 token drivers in real contexts",
+                          "reads": "every pole's weight-only reads through both lenses",
+                          "labels": "every pole's labels, by Claude Haiku 5.5",
+                          "firings": "what the residual holds, what the MLP layer writes, what the model predicts, and aggregate RelP source shares (embedding, heads, MLPs, constant) at every pole's top firings",
+                          "copy_reads": "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts",
+                          "lineage": "every pole's parent in the model it was pruned from, or its child in the model pruned from it",
+                          "image": "every pole's image read and write, the images that drive it, and its cross-modal ranks",
+                          "audio": "every pole's audio read and write, the sounds that drive it, and its cross-modal ranks"},
           "ov_neurons": {"acts": "every OV neuron pole's activation statistics, gate and top firings",
-                           "drivers": "every OV neuron pole's 64 token drivers in real contexts",
-                           "reads": "every OV neuron pole's value, gate and write read through both lenses",
-                           "firings": "what the residual holds, what the attention layer writes and what the model predicts at every OV neuron pole's top firings",
-                           "sources": "what drives every OV neuron pole's value and gate when it fires, and the poles that fire with it",
-                           "edges": "every OV neuron pole's strongest direct weight edges into its value and gate and out of its write",
-                           "labels": "every OV neuron pole's labels, by Claude Haiku 5.5",
-                           "copy_reads": "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts per synthetic OV neuron",
-                           "lineage": "every OV neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
-          "qk_neurons": {"acts": "every QK neuron pole's key and query activation statistics and top firings",
-                            "drivers": "every QK neuron pole's 64 token drivers of its key and of its query, in real contexts",
-                            "reads": "every QK neuron pole's key and query rows read through both lenses",
-                            "firings": "what the residual holds, what the slot's reads write and what the model predicts at every QK neuron pole's top key and query firings",
-                            "sources": "what drives every QK neuron pole's key and query when they fire, what each read retrieves and from where, and the OV neurons it feeds",
-                            "edges": "every QK neuron pole's strongest direct weight edges into its key and its query",
-                            "labels": "every QK neuron pole's labels, by Claude Haiku 5.5",
-                            "lineage": "every QK neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
+                         "drivers": "every OV neuron pole's 64 token drivers in real contexts",
+                         "reads": "every OV neuron pole's value, gate and write read through both lenses",
+                         "firings": "what the residual holds, what the attention layer writes, what the model predicts, aggregate RelP source shares, and looked-at positions and contexts at every OV neuron pole's top firings",
+                         "labels": "every OV neuron pole's labels, by Claude Haiku 5.5",
+                         "copy_reads": "Daughter's copy-head R-lens readouts (copy_gate, copy_lag, pointer copy_target/copy_after, full log P) and 128-feature descriptor readouts per synthetic OV neuron",
+                         "lineage": "every OV neuron pole's counterpart, the same-index pole, in the model it was pruned from or pruned to"},
+          "qk_neurons": {"acts": "every QK neuron pole's key and query activation statistics and top firings (long format: side='k' and 'q' rows)",
+                         "drivers": "every QK neuron pole's 64 token drivers of its key and of its query in real contexts (long format: side='k' and 'q' rows)",
+                         "reads": "every QK neuron pole's key and query rows read through both lenses (long format: side='k' and 'q' rows)",
+                         "firings": "long-format (side='k'|'q') firing reads (residual, slot write, model prediction), aggregate RelP source shares, card writes (card_write_R_*), and query top-writer positions and contexts at every QK neuron pole's top firings",
+                         "labels": "every QK neuron pole's labels (one row per slot pole), by Claude Haiku 5.5",
+                         "lineage": "every QK neuron pole's counterpart, the same-index pole (one row per slot pole), in the model it was pruned from or pruned to"},
           "k_neurons": {"acts": "every K neuron pole's activation statistics and top firings",
                         "drivers": "every K neuron pole's 64 token drivers in real contexts",
-                        "reads": "every K neuron pole's key row read through both lenses, basis stats, M pairs and β",
-                        "firings": "what the residual holds and what the model predicts at every K neuron pole's top firings",
-                        "sources": "what drives every K neuron pole when it fires, its matches in attention and the OV neurons it feeds",
-                        "edges": "every K neuron pole's strongest direct weight edges from earlier MLP and OV neurons",
+                        "reads": "every K neuron pole's key row read through both lenses, basis stats and β",
+                        "firings": "what the residual holds, what the key writes through W_O, what the model predicts, aggregate RelP source shares, and matched query positions and contexts at every K neuron pole's top firings",
                         "labels": "every K neuron pole's labels, by Claude Haiku 5.5"},
           "q_neurons": {"acts": "every Q neuron pole's activation statistics and top firings",
                         "drivers": "every Q neuron pole's 64 token drivers in real contexts",
-                        "reads": "every Q neuron pole's query row read through both lenses, basis stats and M pairs",
-                        "firings": "what the residual holds and what the model predicts at every Q neuron pole's top firings",
-                        "sources": "what drives every Q neuron pole when it fires, its matches in attention and the OV neurons it feeds",
-                        "edges": "every Q neuron pole's strongest direct weight edges from earlier MLP and OV neurons",
+                        "reads": "every Q neuron pole's query row read through both lenses and basis stats",
+                        "firings": "what the residual holds, what the query writes through W_O, what the model predicts, aggregate RelP source shares, and matched key positions and contexts at every Q neuron pole's top firings",
                         "labels": "every Q neuron pole's labels, by Claude Haiku 5.5"},
           "heads": {"acts": "every head's output statistics, top firings and attention patterns",
                     "drivers": "every head's 64 token drivers, as query and as key",
                     "reads": "every head's OV and QK circuits read per token",
                     "labels": "every head's labels, by Claude Haiku 5.5",
-                    "edges": "every head's strongest direct weight edges with earlier and later units",
-                    "firings": "what the residual holds at the query and attended positions, what the whole attention layer writes and what the model predicts at every head's top firings",
-                    "sources": "what drives every head when it fires, through its value, query and key, and the poles that fire with it",
+                    "firings": "what the residual holds at the query and attended positions, what the whole attention layer writes, what the model predicts, and aggregate RelP source shares (value, query, key) at every head's top firings",
                     "copy_reads": "Daughter's copy-head R-lens (copy_gate, copy_lag) and 128-feature descriptor write readouts per head",
                     "image": "every head in image contexts",
                     "audio": "every head in audio contexts"},
@@ -136,12 +131,11 @@ TABLES = {"mlp_neurons": {"acts": "every pole's activation statistics and top fi
                       "drivers": "every expert's 64 token drivers, of its output and of its routing",
                       "reads": "every expert's router row and mean map read through both lenses",
                       "labels": "every expert's labels, by Claude Haiku 5.5",
-                      "edges": "every expert's strongest direct weight edges into its output and router and out of its write",
-                      "firings": "what the residual holds, what the MLP layer and the expert write and what the model predicts at every expert's top firings",
-                      "sources": "what drives every expert when it fires, through its output and its router, and the poles that fire with it",
+                      "firings": "what the residual holds, what the MLP layer and the expert write (write_R/write_S), what the model predicts, and aggregate RelP source shares (output, router) at every expert's top firings",
                       "shared": "the shared expert's gate row, a row per layer"},
           "descriptors": {"features": "Daughter's 128 frozen semantic, grammatical and Mandarin phonological descriptor features with top reading and writing MLP neurons"},
           "tokens": {"reads": "every kept token's embedding and unembedding rows read end to end",
+                     "units": "inverted token → units index partitioned per (token, role, site, rank) with token_str across 5 roles (write_R, write_R_z, read_S, read_R_z, drivers; default top_k = 32 per site; head/expert ov_R mapped to write_R_z)",
                      "glosses": "English poetic glosses and Mandarin pinyin for all 384 characters of Daughter's vocabulary"}}
 OPTIMISED = {"image": "the patch that most raises each of the best-labelled poles",
              "audio": "the 40 ms of sound that most raises each of the best-labelled poles"}
@@ -259,24 +253,48 @@ def pick(fam: str, kind: str, f: dict) -> tuple[str | None, dict | None]:
     return found[0] if found else (None, None)
 
 
+def split_name(stem: str) -> str:
+    """HF dataset split name for a model stem (matches ``[a-zA-Z0-9_]+``)."""
+    return re.sub(r"[^a-zA-Z0-9]+", "_", stem).strip("_")
+
+
+def table_config_name(config: str, stem: str) -> str:
+    """Canonical kebab-case table config name (stripping any legacy ``<stem>-`` prefix)."""
+    prefix = f"{stem}-"
+    if config.startswith(prefix):
+        config = config[len(prefix):]
+    return config.replace("_", "-")
+
+
+def is_v4(rec: dict) -> bool:
+    """Whether a release record describes a format v4.0 catalog (vs legacy pre-v4)."""
+    if str(rec.get("format_version", "")).startswith("4."):
+        return True
+    stem = rec.get("dir", "")
+    cfgs = {table_config_name(c[0] if isinstance(c, (list, tuple)) else c, stem) for c in rec.get("configs", [])}
+    return "units" in cfgs or "graph" in cfgs
+
+
 def labelled(x: dict) -> list[str]:
     """The folders (MLP neurons, OV neurons, QK neurons, heads, experts) the model's catalog has labels for, from its
     record's configs."""
-    names = {c for c, *_ in x.get("configs", [])}
+    stem = x["dir"]
+    names = {table_config_name(c, stem) for c, *_ in x.get("configs", [])}
     return [s for s in ("mlp_neurons", "ov_neurons", "qk_neurons", "k_neurons", "q_neurons", "heads", "experts")
-            if f"{x['dir']}-{s.replace('_', '-')}-labels" in names]
+            if f"{s.replace('_', '-')}-labels" in names]
 
 
 def media_tables(f: dict) -> bool:
     """Whether a catalog among ``f``'s holds Gemma 4's image and sound tables (``scripts/pipeline/media/tables.py``)."""
-    return any(c.endswith("-mlp-neurons-image") for x in f.values() for c, *_ in x.get("configs", []))
+    return any(table_config_name(c, x["dir"]) == "mlp-neurons-image"
+               for x in f.values() for c, *_ in x.get("configs", []))
 
 
 def media_split(f: dict, part: str) -> tuple[list[str], list[str]]:
     """Gemma 4's models whose home holds media ``part`` (``lenses``: image lens facts in the record; ``catalog``: image
     tables among its configs), and those whose home doesn't."""
     has = ((lambda x: bool(x.get("lenses", {}).get("image"))) if part == "lenses" else
-           (lambda x: any(c.endswith("-mlp-neurons-image") for c, *_ in x.get("configs", []))))
+           (lambda x: any(table_config_name(c, x["dir"]) == "mlp-neurons-image" for c, *_ in x.get("configs", []))))
     return [m for m, x in f.items() if has(x)], [m for m, x in f.items() if not has(x)]
 
 
@@ -302,7 +320,9 @@ def media_r(f: dict) -> bool:
 
 
 def config_rows(x: dict, config: str) -> int | None:
-    return next((rows for c, _, _, rows in x.get("configs", []) if c == f"{x['dir']}-{config}"), None)
+    want = config.replace("_", "-")
+    stem = x["dir"]
+    return next((rows for c, _, _, rows in x.get("configs", []) if table_config_name(c, stem) == want), None)
 
 
 def whole_r(t: dict, layers: int, model: str | None = None) -> bool:
@@ -432,7 +452,7 @@ def head_reads_text(m: str, j: dict) -> str:
     first, last = list(b)[0], list(b)[-1]
     lab = band_label(m)
     lf, ll = lab.get(first, first), lab.get(last, last)
-    return (f"For {name(m)}, `qk_self_S` finds duplicate-token heads at AUROC {j['qk_self_S_auroc']:.2f}. `qk_S` agrees with "
+    return (f"For {name(m)}, `qk_self_S_med` finds duplicate-token heads at AUROC {j['qk_self_S_auroc']:.2f}. `qk_S` agrees with "
             f"the attention tokens receive in context (`qk_ctx_rho` past +0.2) for {pct(b[first]['ctx'][2])} of "
             f"{lf}'s heads (another head's read: {pct(b[first]['ctx'][3])}) and {pct(b[last]['ctx'][2])} "
             f"of {ll}'s ({pct(b[last]['ctx'][3])}); {pct(b[last]['align'][2])} of {ll}'s heads "
@@ -445,10 +465,10 @@ def seek_text(m: str, q: dict) -> str:
     qb = {k: v for k, v in q["bands"].items() if k != f"L1-{n - 1}"}
     qm = list(qb)[-1]
     qs = q["late"]["seek and suppress"]
-    return (f"A head's median `qk_self_R` tracks how much it attends, in context, to earlier copies of the token its position "
+    return (f"A head's median `qk_self_R` (`qk_self_R_med`) tracks how much it attends, in context, to earlier copies of the token its position "
             f"is about to say (the R-lens top-1 at its input; `checks/head_seek.py`, §10): Spearman "
             f"{qb[qm]['rho_seek']['RS']:+.2f} across {name(m)}'s heads at {band_label(m).get(qm, qm)} (another head's read "
-            f"{qb[qm]['rho_seek_control']:+.2f}, `qk_self_S` {qb[qm]['rho_seek']['SS']:+.2f}), and it finds the "
+            f"{qb[qm]['rho_seek_control']:+.2f}, `qk_self_S_med` {qb[qm]['rho_seek']['SS']:+.2f}), and it finds the "
             f"{qs['heads']} heads there that seek and lower that token's logit, copy suppression, at AUROC {qs['RS']:.2f}.")
 
 

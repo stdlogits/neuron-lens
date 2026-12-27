@@ -158,7 +158,7 @@ def cards(args) -> None:
             if silent:
                 lines.append("- near-silent: no top context recorded")
             else:
-                lines += [f"  - context: {c}" for c in str(e["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+                lines += [f"  - context: {c}" for c in (e["contexts"] or ())[:N_CONTEXTS] if c]
             cards["contexts"][i] = "\n".join(lines)
             cards["both"][i] = "\n".join(head + lens + lines[len(head):])
             fired = [j for j, v in enumerate(e["top_val"]) if v > 0]

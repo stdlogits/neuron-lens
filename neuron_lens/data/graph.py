@@ -1,0 +1,1011 @@
+"""First-class unified inter-unit circuit graph under ``<model>/graph/*.parquet``.
+
+Every inter-unit link across the catalog — direct weight edges, K↔Q bilinear ``M`` pairings, in-context RelP
+attributions (``context_driven``), intra-layer QK/K/Q → OV read-through (``context_through``), K/Q/QK → OV feeds
+(``context_feed``), K↔Q in-context attention matches (``context_match``), and co-firing lift (``context_with``) —
+lives in one canonical 14-column long-format schema partitioned by destination layer.
+
+During pipeline runs, stages write disjoint per-layer shards (``weights_<site>_L<m>.parquet``,
+``context_<site>_L<m>.parquet``); ``coalesce()`` (called by ``scripts/pipeline/index.py`` and ``publish.py``) merges
+all shards of each destination layer into one canonical ``graph/L<m>.parquet`` file (skipping 0-row layers).
+
+Canonical schema (identical across every file in ``graph/``):
+
+- ``src_site`` (string): ``"mlp"``, ``"ov"``, ``"qk"``, ``"k"``, ``"q"``, ``"head"``, ``"expert"``
+- ``src_layer`` (int16)
+- ``src_unit`` (int32)
+- ``src_pole`` (int8): ``+1`` or ``-1`` for signed sites, ``0`` iff ``site in ("head", "expert")``
+- ``dst_site`` (string)
+- ``dst_layer`` (int16)
+- ``dst_unit`` (int32)
+- ``dst_pole`` (int8): ``+1`` or ``-1`` for signed sites, ``0`` iff ``site in ("head", "expert")``
+- ``channel`` (string): ``"read"``, ``"v"``, ``"g"``, ``"k"``, ``"q"``, ``"o"``, ``"r"``, ``"pair"``,
+  ``"through"``, ``"k_match"``, ``"q_match"``, ``"self"``
+- ``mechanism`` (string): ``"weight"``, ``"bilinear_M"``, ``"context_driven"``, ``"context_through"``,
+  ``"context_feed"``, ``"context_match"``, ``"context_with"``
+- ``value`` (float32): ``push`` / ``|M|`` / ``share`` / ``lift``
+- ``aux`` (float32): ``cos`` / ``NaN`` / ``hit_rate`` / ``co_rate``
+- ``rank_in`` (nullable int16): ``0..63`` in ``dst``'s incoming list, ``null`` if out-only
+- ``rank_out`` (nullable int16): ``0..63`` in ``src``'s outgoing list, ``null`` if in-only
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+import torch
+
+from neuron_lens.data.catalog import MODEL, TOP, UNIT, _parquet_leaf_paths, catalog_dir, round_tf32, write_table
+
+GRAPH_SCHEMA = pa.schema([
+    ("src_site", pa.string()),
+    ("src_layer", pa.int16()),
+    ("src_unit", pa.int32()),
+    ("src_pole", pa.int8()),
+    ("dst_site", pa.string()),
+    ("dst_layer", pa.int16()),
+    ("dst_unit", pa.int32()),
+    ("dst_pole", pa.int8()),
+    ("channel", pa.string()),
+    ("mechanism", pa.string()),
+    ("value", pa.float32()),
+    ("aux", pa.float32()),
+    ("rank_in", pa.int16()),
+    ("rank_out", pa.int16()),
+])
+
+SITES = ("mlp", "ov", "qk", "k", "q", "head", "expert")
+MECHANISMS = ("weight", "bilinear_M", "context_driven", "context_through", "context_feed", "context_match", "context_with")
+GRAPH_SORT_ORDER = ("dst_site", "mechanism", "dst_layer", "dst_unit", "dst_pole", "channel", "rank_in", "rank_out")
+_DEDUP_SORT_KEYS = (
+    "dst_site", "dst_layer", "dst_unit", "dst_pole",
+    "mechanism", "channel",
+    "src_site", "src_layer", "src_unit", "src_pole",
+    "rank_in", "rank_out",
+)
+STAGE_SHARDS = (
+    "weights_mlp", "weights_ov", "weights_qk", "weights_kq", "weights_experts",
+    "context_mlp", "context_heads", "context_experts",
+    "context_ov", "context_ov_through", "context_qk", "context_kq",
+)
+GRAPH_ROW_GROUP_SIZE = 65_536
+_RANK_SENTINEL = np.int32(32767)
+
+
+def _tf32_np(arr) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    if not a.flags.writeable or not a.flags.c_contiguous:
+        a = np.array(a, dtype=np.float32, copy=True)
+    return round_tf32(torch.from_numpy(a)).numpy()
+
+
+def graph_dir(model: str = MODEL) -> Path:
+    return catalog_dir(model) / "graph"
+
+
+def graph_path(name: str | None, layer: int, model: str = MODEL) -> Path:
+    """Path to a destination-layer graph shard: ``graph/L12.parquet`` (``name=None``) or ``graph/<name>_L12.parquet``."""
+    fname = f"L{layer:02d}.parquet" if name is None else f"{name}_L{layer:02d}.parquet"
+    return graph_dir(model) / fname
+
+
+def empty_table() -> pa.Table:
+    return pa.table({f.name: pa.array([], type=f.type) for f in GRAPH_SCHEMA}, schema=GRAPH_SCHEMA)
+
+
+def _rank_array(arr: np.ndarray | None, n: int) -> pa.Array:
+    """Convert optional rank array (where ``< 0`` marks absent) to a nullable ``pa.int16()`` Arrow array."""
+    if arr is None:
+        return pa.nulls(n, type=pa.int16())
+    a = np.asarray(arr, dtype=np.int16)
+    mask = a < 0
+    return pa.array(a, type=pa.int16(), mask=mask if mask.any() else None)
+
+
+def make_table(
+    src_site: str | np.ndarray,
+    src_layer: np.ndarray,
+    src_unit: np.ndarray,
+    src_pole: np.ndarray,
+    dst_site: str | np.ndarray,
+    dst_layer: np.ndarray,
+    dst_unit: np.ndarray,
+    dst_pole: np.ndarray,
+    channel: str | np.ndarray,
+    mechanism: str | np.ndarray,
+    value: np.ndarray,
+    aux: np.ndarray | None = None,
+    rank_in: np.ndarray | None = None,
+    rank_out: np.ndarray | None = None,
+) -> pa.Table:
+    """Construct a canonical ``GRAPH_SCHEMA`` Arrow table from numpy arrays (or scalar strings)."""
+    n = len(src_layer)
+    if n == 0:
+        return empty_table()
+
+    def _str(x):
+        return pa.array([x] * n, pa.string()) if isinstance(x, str) else pa.array(x, pa.string())
+
+    val_arr = _tf32_np(value)
+    aux_arr = np.full(n, np.nan, dtype=np.float32) if aux is None else _tf32_np(aux)
+    return pa.table({
+        "src_site": _str(src_site),
+        "src_layer": pa.array(np.asarray(src_layer, dtype=np.int16), pa.int16()),
+        "src_unit": pa.array(np.asarray(src_unit, dtype=np.int32), pa.int32()),
+        "src_pole": pa.array(np.asarray(src_pole, dtype=np.int8), pa.int8()),
+        "dst_site": _str(dst_site),
+        "dst_layer": pa.array(np.asarray(dst_layer, dtype=np.int16), pa.int16()),
+        "dst_unit": pa.array(np.asarray(dst_unit, dtype=np.int32), pa.int32()),
+        "dst_pole": pa.array(np.asarray(dst_pole, dtype=np.int8), pa.int8()),
+        "channel": _str(channel),
+        "mechanism": _str(mechanism),
+        "value": pa.array(val_arr, pa.float32()),
+        "aux": pa.array(aux_arr, pa.float32()),
+        "rank_in": _rank_array(rank_in, n),
+        "rank_out": _rank_array(rank_out, n),
+    }, schema=GRAPH_SCHEMA)
+
+
+def _rank_to_sentinel(col: pa.ChunkedArray) -> np.ndarray:
+    """Nullable ``int16`` rank column -> ``int32`` numpy array with ``null`` (or ``< 0``) mapped to ``32767``."""
+    arr = col.combine_chunks()
+    vals = arr.fill_null(int(_RANK_SENTINEL)).to_numpy(zero_copy_only=False).astype(np.int32)
+    return np.where(vals < 0, _RANK_SENTINEL, vals)
+
+
+def _sentinel_to_rank(vals: np.ndarray) -> pa.Array:
+    mask = vals >= _RANK_SENTINEL
+    return pa.array(np.where(mask, 0, vals).astype(np.int16), type=pa.int16(), mask=mask if mask.any() else None)
+
+
+def _dict_codes(col: pa.ChunkedArray) -> tuple[np.ndarray, int]:
+    """Dictionary-encode a string column across all chunks into contiguous integer codes and cardinality."""
+    d = pc.dictionary_encode(col).combine_chunks()
+    n_dict = len(d.dictionary)
+    if d.null_count:
+        idx = d.indices.fill_null(n_dict).to_numpy(zero_copy_only=False)
+        return idx, n_dict + 1
+    return d.indices.to_numpy(zero_copy_only=False), n_dict
+
+
+def _try_pack_keys(tab: pa.Table) -> tuple[np.ndarray, np.ndarray] | None:
+    """Pack the 10 edge-key columns into two ``uint64`` arrays (``k_hi`` = 59 bits, ``k_lo`` = 50 bits) using
+    dynamic dictionary codes, or return ``None`` if any cardinality or range exceeds the packed bit widths."""
+    ds_c, n_ds = _dict_codes(tab.column("dst_site"))
+    m_c, n_m = _dict_codes(tab.column("mechanism"))
+    ch_c, n_ch = _dict_codes(tab.column("channel"))
+    ss_c, n_ss = _dict_codes(tab.column("src_site"))
+    dl = tab.column("dst_layer").to_numpy(zero_copy_only=False)
+    dp = tab.column("dst_pole").to_numpy(zero_copy_only=False)
+    sl = tab.column("src_layer").to_numpy(zero_copy_only=False)
+    sp = tab.column("src_pole").to_numpy(zero_copy_only=False)
+
+    if not (
+        n_ds <= 16 and n_m <= 16 and n_ch <= 32 and n_ss <= 16
+        and int(dl.min()) >= 0 and int(dl.max()) < 4096
+        and int(sl.min()) >= 0 and int(sl.max()) < 4096
+        and int(dp.min()) >= -1 and int(dp.max()) <= 1
+        and int(sp.min()) >= -1 and int(sp.max()) <= 1
+    ):
+        return None
+
+    # k_hi (59 bits): [chan:5 | mech:4 | dst_site:4 | dst_layer:12 | (dst_pole+1):2 | dst_unit:32]
+    du = tab.column("dst_unit").to_numpy(zero_copy_only=False)
+    k_hi = du.astype(np.uint32, copy=False).astype(np.uint64)
+    k_hi |= (dp.astype(np.int64) + 1).astype(np.uint64) << np.uint64(32)
+    k_hi |= dl.astype(np.uint64) << np.uint64(34)
+    k_hi |= ds_c.astype(np.uint64) << np.uint64(46)
+    k_hi |= m_c.astype(np.uint64) << np.uint64(50)
+    k_hi |= ch_c.astype(np.uint64) << np.uint64(54)
+    del du, dl, dp, ds_c, m_c, ch_c
+
+    # k_lo (50 bits): [src_site:4 | src_layer:12 | (src_pole+1):2 | src_unit:32]
+    su = tab.column("src_unit").to_numpy(zero_copy_only=False)
+    k_lo = su.astype(np.uint32, copy=False).astype(np.uint64)
+    k_lo |= (sp.astype(np.int64) + 1).astype(np.uint64) << np.uint64(32)
+    k_lo |= sl.astype(np.uint64) << np.uint64(34)
+    k_lo |= ss_c.astype(np.uint64) << np.uint64(46)
+    del su, sl, sp, ss_c
+    return k_hi, k_lo
+
+
+def _same_keys_fallback(tab: pa.Table, order: np.ndarray) -> np.ndarray:
+    """Exact 10-column duplicate-run mask in ``order`` when ``_try_pack_keys`` bounds are exceeded."""
+    n = tab.num_rows
+    same = np.zeros(n, dtype=bool)
+    if n <= 1:
+        return same
+    same[1:] = True
+    cols = [
+        _dict_codes(tab.column("dst_site"))[0],
+        tab.column("dst_layer").to_numpy(zero_copy_only=False),
+        tab.column("dst_unit").to_numpy(zero_copy_only=False),
+        tab.column("dst_pole").to_numpy(zero_copy_only=False),
+        _dict_codes(tab.column("mechanism"))[0],
+        _dict_codes(tab.column("channel"))[0],
+        _dict_codes(tab.column("src_site"))[0],
+        tab.column("src_layer").to_numpy(zero_copy_only=False),
+        tab.column("src_unit").to_numpy(zero_copy_only=False),
+        tab.column("src_pole").to_numpy(zero_copy_only=False),
+    ]
+    for arr in cols:
+        a = arr[order]
+        same[1:] &= (a[1:] == a[:-1])
+        if not same.any():
+            return same
+    return same
+
+
+def dedup_bidirectional(tables: list[pa.Table]) -> pa.Table:
+    """Concatenate edge tables and deduplicate identical 10-tuple edge keys (including runs of >=3 rows) using
+    multi-threaded Arrow ``pc.sort_indices`` on packed ``uint64`` edge keys and ``np.minimum.at``, keeping the
+    minimum valid ``rank_in`` and ``rank_out`` (and preferring valid ``rank_in`` rows for ``value``/``aux``)."""
+    nonempty = [t for t in tables if t.num_rows > 0]
+    if not nonempty:
+        return empty_table()
+    tab = pa.concat_tables(nonempty) if len(nonempty) > 1 else nonempty[0]
+    n = tab.num_rows
+    if n <= 1:
+        return tab
+
+    ri = _rank_to_sentinel(tab.column("rank_in"))
+    ro = _rank_to_sentinel(tab.column("rank_out"))
+    packed = _try_pack_keys(tab)
+    if packed is not None:
+        k_hi, k_lo = packed
+        del packed
+        # Pack (rank_in, rank_out) into uint32 so valid rank_in (0..63) sorts before sentinel (32767).
+        r_pack = (ri.astype(np.uint32) << np.uint32(16)) | ro.astype(np.uint32)
+        key_tab = pa.table({"hi": pa.array(k_hi), "lo": pa.array(k_lo), "r": pa.array(r_pack)})
+        order = pc.sort_indices(
+            key_tab, sort_keys=[("hi", "ascending"), ("lo", "ascending"), ("r", "ascending")],
+        ).to_numpy(zero_copy_only=False)
+        del key_tab, r_pack
+        k_hi_s = k_hi[order]
+        del k_hi
+        same_hi = k_hi_s[1:] == k_hi_s[:-1]
+        del k_hi_s
+        if not same_hi.any():
+            return tab
+        k_lo_s = k_lo[order]
+        del k_lo
+        same = np.zeros(n, dtype=bool)
+        same[1:] = same_hi & (k_lo_s[1:] == k_lo_s[:-1])
+        del same_hi, k_lo_s
+    else:
+        # Multi-threaded Arrow C++ sort; PyArrow places nulls at the end by default so valid rank_in
+        # sorts before null and in-list rows become run heads.
+        order = pc.sort_indices(
+            tab, sort_keys=[(c, "ascending") for c in _DEDUP_SORT_KEYS],
+        ).to_numpy(zero_copy_only=False)
+        same = _same_keys_fallback(tab, order)
+
+    if not same.any():
+        return tab
+
+    keep_mask = ~same
+    # Map every row in sorted order to its compact unique-run index 0..U-1.
+    run_id = np.cumsum(keep_mask) - 1
+    U = int(run_id[-1]) + 1
+
+    ri_s = ri[order]
+    ro_s = ro[order]
+    del ri, ro
+    ri_min = np.full(U, _RANK_SENTINEL, dtype=np.int32)
+    ro_min = np.full(U, _RANK_SENTINEL, dtype=np.int32)
+    np.minimum.at(ri_min, run_id, ri_s)
+    np.minimum.at(ro_min, run_id, ro_s)
+    del ri_s, ro_s
+
+    val_s = tab.column("value").to_numpy(zero_copy_only=False)[order]
+    aux_s = tab.column("aux").to_numpy(zero_copy_only=False)[order]
+    head_pos = np.flatnonzero(keep_mask)
+    val_out = val_s[head_pos].copy()
+    aux_out = aux_s[head_pos].copy()
+    # Fill NaN value/aux on run head from the earliest non-NaN duplicate in the run.
+    dup = np.flatnonzero(same)
+    if len(dup):
+        r_d = run_id[dup]
+        need_v = np.isnan(val_out[r_d]) & ~np.isnan(val_s[dup])
+        if need_v.any():
+            idx_v = np.flatnonzero(need_v)[::-1]
+            val_out[r_d[idx_v]] = val_s[dup[idx_v]]
+        need_a = np.isnan(aux_out[r_d]) & ~np.isnan(aux_s[dup])
+        if need_a.any():
+            idx_a = np.flatnonzero(need_a)[::-1]
+            aux_out[r_d[idx_a]] = aux_s[dup[idx_a]]
+    del val_s, aux_s, same, keep_mask, run_id, dup
+
+    out = tab.take(pa.array(order[head_pos], pa.int64()))
+    del order, head_pos
+    return out.set_column(
+        GRAPH_SCHEMA.get_field_index("value"), "value", pa.array(val_out, pa.float32())
+    ).set_column(
+        GRAPH_SCHEMA.get_field_index("aux"), "aux", pa.array(aux_out, pa.float32())
+    ).set_column(
+        GRAPH_SCHEMA.get_field_index("rank_in"), "rank_in", _sentinel_to_rank(ri_min)
+    ).set_column(
+        GRAPH_SCHEMA.get_field_index("rank_out"), "rank_out", _sentinel_to_rank(ro_min)
+    )
+
+
+def sort_table(tab: pa.Table) -> pa.Table:
+    """Canonical lexicographic sort by ``(dst_site, mechanism, dst_layer, dst_unit, dst_pole, channel, rank_in, rank_out)``
+    with nulls placed at the end so valid ``rank_in = 0..63`` always precede out-only rows."""
+    if tab.num_rows <= 1:
+        return tab
+    return tab.sort_by([(col, "ascending") for col in GRAPH_SORT_ORDER])
+
+
+def write_graph(tab: pa.Table, path: Path, *, dedup: bool = False) -> None:
+    """Atomically write a canonical ``GRAPH_SCHEMA`` table (zstd L3 + BSS, ``row_group_size=65_536``)."""
+    if dedup:
+        tab = dedup_bidirectional([tab])
+    tab = sort_table(tab)
+    write_table(tab, path, row_group_size=GRAPH_ROW_GROUP_SIZE)
+
+
+def _in_set(col: pa.ChunkedArray, vals: tuple[str, ...]) -> pa.ChunkedArray:
+    if len(vals) == 1:
+        return pc.equal(col, vals[0])
+    return pc.is_in(col, value_set=pa.array(vals, pa.string()))
+
+
+def stage_owned_mask(tab: pa.Table, stage: str) -> pa.ChunkedArray | None:
+    """Boolean mask of rows in ``tab`` owned by per-stage shard ``<stage>_L<m>.parquet``,
+    or ``None`` if ``stage`` is not a recognized pipeline stage shard."""
+    if stage not in STAGE_SHARDS:
+        return None
+    if tab.num_rows == 0:
+        return pa.chunked_array([pa.array([], pa.bool_())])
+    mech = tab.column("mechanism")
+    src = tab.column("src_site")
+    dst = tab.column("dst_site")
+    if stage == "weights_mlp":
+        return pc.and_(pc.equal(mech, "weight"), pc.and_(_in_set(src, ("mlp", "head")), _in_set(dst, ("mlp", "head"))))
+    if stage == "weights_ov":
+        return pc.and_(
+            pc.equal(mech, "weight"),
+            pc.or_(
+                pc.and_(pc.equal(src, "ov"), _in_set(dst, ("mlp", "ov"))),
+                pc.and_(pc.equal(src, "mlp"), pc.equal(dst, "ov")),
+            ),
+        )
+    if stage == "weights_qk":
+        return pc.and_(pc.equal(mech, "weight"), pc.and_(_in_set(src, ("mlp", "ov")), pc.equal(dst, "qk")))
+    if stage == "weights_kq":
+        return pc.or_(
+            pc.and_(pc.equal(mech, "weight"), pc.and_(_in_set(src, ("mlp", "ov")), _in_set(dst, ("k", "q")))),
+            pc.equal(mech, "bilinear_M"),
+        )
+    if stage == "weights_experts":
+        return pc.and_(pc.equal(mech, "weight"), pc.or_(pc.equal(src, "expert"), pc.equal(dst, "expert")))
+    if stage == "context_mlp":
+        return pc.and_(_in_set(mech, ("context_driven", "context_with")), pc.equal(dst, "mlp"))
+    if stage == "context_heads":
+        return pc.and_(_in_set(mech, ("context_driven", "context_with")), pc.equal(dst, "head"))
+    if stage == "context_experts":
+        return pc.and_(_in_set(mech, ("context_driven", "context_with")), pc.equal(dst, "expert"))
+    if stage == "context_ov":
+        return pc.and_(_in_set(mech, ("context_driven", "context_with")), pc.equal(dst, "ov"))
+    if stage == "context_ov_through":
+        return pc.and_(pc.equal(mech, "context_through"), pc.equal(dst, "ov"))
+    if stage == "context_qk":
+        return pc.or_(
+            pc.and_(_in_set(mech, ("context_driven", "context_with")), pc.equal(dst, "qk")),
+            pc.and_(pc.equal(mech, "context_feed"), pc.and_(pc.equal(src, "qk"), pc.equal(dst, "ov"))),
+        )
+    if stage == "context_kq":
+        return pc.or_(
+            pc.or_(
+                pc.and_(_in_set(mech, ("context_driven", "context_with")), _in_set(dst, ("k", "q"))),
+                pc.and_(pc.equal(mech, "context_feed"), pc.and_(_in_set(src, ("k", "q")), pc.equal(dst, "ov"))),
+            ),
+            pc.equal(mech, "context_match"),
+        )
+    return None
+
+
+def _file_dst_mech_pairs(path: Path) -> set[tuple[str, str]]:
+    """Return the ``(dst_site, mechanism)`` pairs present in a graph Parquet file using row-group min/max stats
+    where pure and reading only ``["dst_site", "mechanism"]`` for mixed row groups."""
+    pf = pq.ParquetFile(path)
+    meta = pf.metadata
+    if meta.num_rows == 0:
+        return set()
+    schema = pf.schema_arrow
+    ds_i = schema.get_field_index("dst_site")
+    m_i = schema.get_field_index("mechanism")
+    pairs: set[tuple[str, str]] = set()
+    mixed_rgs: list[int] = []
+    for rg in range(meta.num_row_groups):
+        rg_meta = meta.row_group(rg)
+        if rg_meta.num_rows == 0:
+            continue
+        ds_st = rg_meta.column(ds_i).statistics
+        m_st = rg_meta.column(m_i).statistics
+        if (
+            ds_st is not None and ds_st.has_min_max and ds_st.null_count == 0 and ds_st.min == ds_st.max
+            and m_st is not None and m_st.has_min_max and m_st.null_count == 0 and m_st.min == m_st.max
+        ):
+            ds_v = ds_st.min.decode() if isinstance(ds_st.min, bytes) else ds_st.min
+            m_v = m_st.min.decode() if isinstance(m_st.min, bytes) else m_st.min
+            pairs.add((ds_v, m_v))
+        else:
+            mixed_rgs.append(rg)
+    if mixed_rgs:
+        sub = pf.read_row_groups(mixed_rgs, columns=["dst_site", "mechanism"])
+        ds_d = pc.dictionary_encode(sub.column("dst_site")).combine_chunks()
+        m_d = pc.dictionary_encode(sub.column("mechanism")).combine_chunks()
+        ds_dict = ds_d.dictionary.to_pylist()
+        m_dict = m_d.dictionary.to_pylist()
+        n_m = len(m_dict)
+        if n_m > 0:
+            codes = np.unique(
+                ds_d.indices.to_numpy(zero_copy_only=False).astype(np.int64) * n_m
+                + m_d.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+            )
+            for c in codes.tolist():
+                pairs.add((ds_dict[c // n_m], m_dict[c % n_m]))
+    return pairs
+
+
+def coalesce(model: str = MODEL) -> list[Path]:
+    """Partition-aware streaming merge of per-stage shards (``<stage>_L<m>.parquet``, plus any existing
+    ``L<m>.parquet``) into one canonical ``graph/L<m>.parquet`` per destination layer.
+
+    Streams one ``(dst_site, mechanism)`` group at a time in canonical sorted order through a single
+    ``pq.ParquetWriter`` so peak RAM stays bounded by the largest single group rather than the whole layer.
+    When ``L<m>.parquet`` already exists alongside fresh ``<stage>_L<m>.parquet`` shards, rows owned by each present
+    stage are filtered out of ``L<m>.parquet`` before merging the fresh shards so re-running a stage replaces its
+    edges cleanly with zero zombie rows while leaving other stages untouched. Known disjoint stages concatenate
+    directly; unrecognized shard names fall back to ``dedup_bidirectional``."""
+    gdir = graph_dir(model)
+    if not gdir.is_dir():
+        return []
+    by_layer: dict[int, list[tuple[str | None, Path]]] = {}
+    for p in sorted(gdir.glob("*.parquet")):
+        stem = p.stem
+        if stem.startswith("L") and stem[1:].isdigit():
+            by_layer.setdefault(int(stem[1:]), []).append((None, p))
+        elif "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
+            stage, l_str = stem.rsplit("_L", 1)
+            by_layer.setdefault(int(l_str), []).append((stage, p))
+    float_cols, other_cols = _parquet_leaf_paths(GRAPH_SCHEMA)
+    written: list[Path] = []
+    for l, items in sorted(by_layer.items()):
+        target = graph_path(None, l, model)
+        fresh = [(stage, p) for stage, p in items if stage is not None]
+        if not fresh:
+            written.append(target)
+            continue
+        all_known = all(stage in STAGE_SHARDS for stage, _ in fresh)
+        existing_pairs = _file_dst_mech_pairs(target) if target.exists() else set()
+        fresh_pairs = [(stage, p, _file_dst_mech_pairs(p)) for stage, p in fresh]
+        all_pairs = sorted(existing_pairs.union(*(ps for _, _, ps in fresh_pairs)))
+
+        if not all_pairs:
+            if target.exists():
+                target.unlink()
+            for _, p in fresh:
+                p.unlink(missing_ok=True)
+            continue
+
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        total_rows = 0
+        try:
+            with pq.ParquetWriter(
+                tmp, GRAPH_SCHEMA,
+                compression="zstd", compression_level=3,
+                use_dictionary=other_cols if other_cols else False,
+                use_byte_stream_split=float_cols if float_cols else False,
+            ) as writer:
+                for ds, mech in all_pairs:
+                    flts = [("dst_site", "=", ds), ("mechanism", "=", mech)]
+                    group_tabs: list[pa.Table] = []
+                    if (ds, mech) in existing_pairs:
+                        existing = pq.read_table(target, filters=flts)
+                        if existing.num_rows > 0:
+                            drop_mask = None
+                            for stage, _ in fresh:
+                                m = stage_owned_mask(existing, stage)
+                                if m is not None:
+                                    drop_mask = m if drop_mask is None else pc.or_(drop_mask, m)
+                            if drop_mask is not None:
+                                filtered = existing.filter(pc.invert(drop_mask))
+                                del existing, drop_mask
+                                existing = filtered
+                                del filtered
+                        if existing.num_rows > 0:
+                            group_tabs.append(existing)
+                        del existing
+                    for _, p, ps in fresh_pairs:
+                        if (ds, mech) not in ps:
+                            continue
+                        t = pq.read_table(p, filters=flts)
+                        if t.num_rows > 0:
+                            group_tabs.append(t)
+                        del t
+                    if not group_tabs:
+                        continue
+                    if all_known:
+                        g = pa.concat_tables(group_tabs) if len(group_tabs) > 1 else group_tabs[0]
+                    else:
+                        g = dedup_bidirectional(group_tabs)
+                    del group_tabs
+                    g = sort_table(g)
+                    writer.write_table(g, row_group_size=GRAPH_ROW_GROUP_SIZE)
+                    total_rows += g.num_rows
+                    del g
+            if total_rows > 0:
+                os.replace(tmp, target)
+                written.append(target)
+            else:
+                tmp.unlink(missing_ok=True)
+                if target.exists():
+                    target.unlink()
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        for _, p in fresh:
+            p.unlink(missing_ok=True)
+    return written
+
+
+# ---------------------------------------------------------------- encoders from dense [N, K] ranked tensors
+
+def from_pole_in(
+    src_site: str,
+    dst_site: str,
+    dst_layer: int,
+    dst_units: np.ndarray,
+    dst_poles: np.ndarray,
+    ids: torch.Tensor,
+    value: torch.Tensor,
+    f_src: int,
+    p_src: int,
+    channel: str,
+    mechanism: str,
+    aux: torch.Tensor | None = None,
+    valid: torch.Tensor | None = None,
+) -> pa.Table:
+    """Encode an incoming top-``K`` pole list ``[N, K]`` (``ids = layer * (p_src * f_src) + row``) into canonical edges."""
+    if ids.numel() == 0 or f_src <= 0:
+        return empty_table()
+    ok = (ids >= 0) if valid is None else (valid & (ids >= 0))
+    if not ok.any():
+        return empty_table()
+    row_i, rnk = ok.nonzero(as_tuple=True)
+    row_np, rnk_np = row_i.cpu().numpy(), rnk.cpu().numpy().astype(np.int16)
+    id_v = ids[row_i, rnk].long().cpu().numpy()
+    pf = p_src * f_src
+    sl = (id_v // pf).astype(np.int16)
+    rem = id_v % pf
+    su = (rem % f_src).astype(np.int32)
+    sp = (1 - 2 * (rem // f_src)).astype(np.int8)
+    val_np = value[row_i, rnk].float().cpu().numpy()
+    aux_np = None if aux is None else aux[row_i, rnk].float().cpu().numpy()
+    return make_table(
+        src_site=src_site, src_layer=sl, src_unit=su, src_pole=sp,
+        dst_site=dst_site, dst_layer=np.full(len(row_np), dst_layer, dtype=np.int16),
+        dst_unit=dst_units[row_np], dst_pole=dst_poles[row_np],
+        channel=channel, mechanism=mechanism, value=val_np, aux=aux_np,
+        rank_in=rnk_np, rank_out=None,
+    )
+
+
+def from_pole_out(
+    src_site: str,
+    src_layer: int,
+    src_units: np.ndarray,
+    src_poles: np.ndarray,
+    dst_site: str,
+    ids: torch.Tensor,
+    value: torch.Tensor,
+    f_dst: int,
+    p_dst: int,
+    channel: str,
+    mechanism: str,
+    aux: torch.Tensor | None = None,
+    valid: torch.Tensor | None = None,
+    filter_dst_layer: int | None = None,
+) -> pa.Table:
+    """Encode an outgoing top-``K`` pole list ``[N, K]`` (``ids = layer * (p_dst * f_dst) + row``) into canonical edges."""
+    if ids.numel() == 0 or f_dst <= 0:
+        return empty_table()
+    ok = (ids >= 0) if valid is None else (valid & (ids >= 0))
+    if filter_dst_layer is not None:
+        pf = p_dst * f_dst
+        ok = ok & (ids.div(pf, rounding_mode="floor") == filter_dst_layer)
+    if not ok.any():
+        return empty_table()
+    row_i, rnk = ok.nonzero(as_tuple=True)
+    row_np, rnk_np = row_i.cpu().numpy(), rnk.cpu().numpy().astype(np.int16)
+    id_v = ids[row_i, rnk].long().cpu().numpy()
+    pf = p_dst * f_dst
+    dl = (id_v // pf).astype(np.int16)
+    rem = id_v % pf
+    du = (rem % f_dst).astype(np.int32)
+    dp = (1 - 2 * (rem // f_dst)).astype(np.int8)
+    val_np = value[row_i, rnk].float().cpu().numpy()
+    aux_np = None if aux is None else aux[row_i, rnk].float().cpu().numpy()
+    return make_table(
+        src_site=src_site, src_layer=np.full(len(row_np), src_layer, dtype=np.int16),
+        src_unit=src_units[row_np], src_pole=src_poles[row_np],
+        dst_site=dst_site, dst_layer=dl, dst_unit=du, dst_pole=dp,
+        channel=channel, mechanism=mechanism, value=val_np, aux=aux_np,
+        rank_in=None, rank_out=rnk_np,
+    )
+
+
+def from_unit_out(
+    src_site: str,
+    src_layer: int,
+    src_units: np.ndarray,
+    src_poles: np.ndarray,
+    dst_site: str,
+    lists: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    n_dst: int,
+    channel: str,
+    sign_grid: torch.Tensor | None = None,
+    filter_dst_layer: int | None = None,
+) -> pa.Table:
+    """Encode an outgoing top-``K`` unit list ``(score, ids, push, cos)`` (``ids = layer * n_dst + unit``, for OV/QK/K/Q
+    targets) into canonical weight edges.
+    - When opposite poles read opposite signs (``sp != sm``), emits the pushed pole (``+1`` or ``-1``) with positive ``push``/``cos``.
+    - When both poles share a sign (OV gate ``"g"`` or one-sided DeltaNet ``"v"``), emits BOTH ``dst_pole = +1`` and
+      ``dst_pole = -1`` with ``sp * push`` / ``sp * cos`` so ``pole == 0`` stays strictly reserved for unsigned blocks
+      (``head`` / ``expert``) and weight edges join 1-to-1 with ``context_driven``."""
+    score, ids, push, cos = lists
+    ok = score > 0
+    if filter_dst_layer is not None:
+        ok = ok & (ids.div(n_dst, rounding_mode="floor") == filter_dst_layer)
+    if not ok.any():
+        return empty_table()
+    row_i, rnk = ok.nonzero(as_tuple=True)
+    id_v = ids[row_i, rnk].long()
+    dl = id_v.div(n_dst, rounding_mode="floor")
+    du = id_v % n_dst
+    c_v = cos[row_i, rnk].float()
+    p_v = push[row_i, rnk].float()
+    row_np = row_i.cpu().numpy()
+    rnk_np = rnk.cpu().numpy().astype(np.int16)
+    dl_np = dl.cpu().numpy().astype(np.int16)
+    du_np = du.cpu().numpy().astype(np.int32)
+
+    if sign_grid is not None:
+        sp = sign_grid[dl, 0, du].to(c_v.dtype)
+        sm = sign_grid[dl, 1, du].to(c_v.dtype)
+        opp = (sp != sm).cpu().numpy()
+        parts = []
+        if opp.any():
+            m = torch.from_numpy(opp)
+            dp_opp = torch.where(c_v[m] >= 0, sp[m], sm[m]).to(torch.int8).cpu().numpy()
+            sgn_opp = torch.where(c_v[m] >= 0, 1.0, -1.0)
+            parts.append(make_table(
+                src_site=src_site, src_layer=np.full(int(opp.sum()), src_layer, dtype=np.int16),
+                src_unit=src_units[row_np[opp]], src_pole=src_poles[row_np[opp]],
+                dst_site=dst_site, dst_layer=dl_np[opp], dst_unit=du_np[opp], dst_pole=dp_opp,
+                channel=channel, mechanism="weight",
+                value=(sgn_opp * p_v[m]).cpu().numpy(), aux=(sgn_opp * c_v[m]).cpu().numpy(),
+                rank_in=None, rank_out=rnk_np[opp],
+            ))
+        if (~opp).any():
+            sh = ~opp
+            m = torch.from_numpy(sh)
+            sgn_sh = sp[m]
+            v_sh = (sgn_sh * p_v[m]).cpu().numpy()
+            a_sh = (sgn_sh * c_v[m]).cpu().numpy()
+            n_sh = int(sh.sum())
+            for dp_v in (1, -1):
+                parts.append(make_table(
+                    src_site=src_site, src_layer=np.full(n_sh, src_layer, dtype=np.int16),
+                    src_unit=src_units[row_np[sh]], src_pole=src_poles[row_np[sh]],
+                    dst_site=dst_site, dst_layer=dl_np[sh], dst_unit=du_np[sh],
+                    dst_pole=np.full(n_sh, dp_v, dtype=np.int8),
+                    channel=channel, mechanism="weight", value=v_sh, aux=a_sh,
+                    rank_in=None, rank_out=rnk_np[sh],
+                ))
+        return pa.concat_tables(parts) if len(parts) > 1 else parts[0]
+
+    is_signed = channel in ("v", "k", "q")
+    if is_signed:
+        dp = torch.where(c_v >= 0, 1, -1).to(torch.int8)
+        sgn = dp.to(c_v.dtype)
+        return make_table(
+            src_site=src_site, src_layer=np.full(len(row_np), src_layer, dtype=np.int16),
+            src_unit=src_units[row_np], src_pole=src_poles[row_np],
+            dst_site=dst_site, dst_layer=dl_np, dst_unit=du_np, dst_pole=dp.cpu().numpy(),
+            channel=channel, mechanism="weight",
+            value=(sgn * p_v).cpu().numpy(), aux=(sgn * c_v).cpu().numpy(),
+            rank_in=None, rank_out=rnk_np,
+        )
+    # Shared unsigned channel (e.g. gate "g" without sign_grid): emit both +1 and -1 poles.
+    parts = [make_table(
+        src_site=src_site, src_layer=np.full(len(row_np), src_layer, dtype=np.int16),
+        src_unit=src_units[row_np], src_pole=src_poles[row_np],
+        dst_site=dst_site, dst_layer=dl_np, dst_unit=du_np, dst_pole=np.full(len(row_np), dp_v, dtype=np.int8),
+        channel=channel, mechanism="weight", value=p_v.cpu().numpy(), aux=c_v.cpu().numpy(),
+        rank_in=None, rank_out=rnk_np,
+    ) for dp_v in (1, -1)]
+    return pa.concat_tables(parts)
+
+
+def from_unsigned_in(
+    src_site: str,
+    dst_site: str,
+    dst_layer: int,
+    dst_units: np.ndarray,
+    dst_poles: np.ndarray,
+    ids: torch.Tensor,
+    value: torch.Tensor,
+    stride_src: int,
+    channel: str,
+    mechanism: str,
+    aux: torch.Tensor | None = None,
+    valid: torch.Tensor | None = None,
+) -> pa.Table:
+    """Encode an incoming top-``K`` unsigned list (heads or experts: ``ids = layer * stride_src + unit``, ``pole = 0``)."""
+    if ids.numel() == 0 or stride_src <= 0:
+        return empty_table()
+    ok = (ids >= 0) if valid is None else (valid & (ids >= 0))
+    if not ok.any():
+        return empty_table()
+    row_i, rnk = ok.nonzero(as_tuple=True)
+    row_np, rnk_np = row_i.cpu().numpy(), rnk.cpu().numpy().astype(np.int16)
+    id_v = ids[row_i, rnk].long().cpu().numpy()
+    sl = (id_v // stride_src).astype(np.int16)
+    su = (id_v % stride_src).astype(np.int32)
+    val_np = value[row_i, rnk].float().cpu().numpy()
+    aux_np = None if aux is None else aux[row_i, rnk].float().cpu().numpy()
+    return make_table(
+        src_site=src_site, src_layer=sl, src_unit=su, src_pole=np.zeros(len(row_np), dtype=np.int8),
+        dst_site=dst_site, dst_layer=np.full(len(row_np), dst_layer, dtype=np.int16),
+        dst_unit=dst_units[row_np], dst_pole=dst_poles[row_np],
+        channel=channel, mechanism=mechanism, value=val_np, aux=aux_np,
+        rank_in=rnk_np, rank_out=None,
+    )
+
+
+def from_unsigned_out(
+    src_site: str,
+    src_layer: int,
+    src_units: np.ndarray,
+    src_poles: np.ndarray,
+    dst_site: str,
+    ids: torch.Tensor,
+    value: torch.Tensor,
+    stride_dst: int,
+    channel: str,
+    mechanism: str,
+    aux: torch.Tensor | None = None,
+    valid: torch.Tensor | None = None,
+    filter_dst_layer: int | None = None,
+) -> pa.Table:
+    """Encode an outgoing top-``K`` unsigned list (heads or experts: ``ids = layer * stride_dst + unit``, ``pole = 0``)."""
+    if ids.numel() == 0 or stride_dst <= 0:
+        return empty_table()
+    ok = (ids >= 0) if valid is None else (valid & (ids >= 0))
+    if filter_dst_layer is not None:
+        ok = ok & (ids.div(stride_dst, rounding_mode="floor") == filter_dst_layer)
+    if not ok.any():
+        return empty_table()
+    row_i, rnk = ok.nonzero(as_tuple=True)
+    row_np, rnk_np = row_i.cpu().numpy(), rnk.cpu().numpy().astype(np.int16)
+    id_v = ids[row_i, rnk].long().cpu().numpy()
+    dl = (id_v // stride_dst).astype(np.int16)
+    du = (id_v % stride_dst).astype(np.int32)
+    val_np = value[row_i, rnk].float().cpu().numpy()
+    aux_np = None if aux is None else aux[row_i, rnk].float().cpu().numpy()
+    return make_table(
+        src_site=src_site, src_layer=np.full(len(row_np), src_layer, dtype=np.int16),
+        src_unit=src_units[row_np], src_pole=src_poles[row_np],
+        dst_site=dst_site, dst_layer=dl, dst_unit=du, dst_pole=np.zeros(len(row_np), dtype=np.int8),
+        channel=channel, mechanism=mechanism, value=val_np, aux=aux_np,
+        rank_in=None, rank_out=rnk_np,
+    )
+
+
+def head_top_to_table(
+    dst_site: str,
+    dst_layer: int,
+    dst_units: np.ndarray,
+    dst_poles: np.ndarray,
+    mean_heads: torch.Tensor,
+    H: int,
+    silent: torch.Tensor,
+    channel: str,
+    mechanism: str = "context_driven",
+) -> pa.Table:
+    """Top-``TOP`` upstream head shares from ``mean_heads`` ``[N, nh*H]`` directly into canonical edges."""
+    if mean_heads.numel() == 0:
+        return empty_table()
+    k = min(TOP, mean_heads.shape[1])
+    v, idx = mean_heads.abs().topk(k, dim=1)
+    share = mean_heads.gather(1, idx)
+    ok = (v > 0) & (~silent[:, None])
+    return from_unsigned_in(
+        src_site="head", dst_site=dst_site, dst_layer=dst_layer,
+        dst_units=dst_units, dst_poles=dst_poles,
+        ids=idx, value=share, stride_src=H, channel=channel, mechanism=mechanism, valid=ok,
+    )
+
+
+# ---------------------------------------------------------------- query helpers
+
+def _layer_files(layer: int, model: str = MODEL, name: str | None = None) -> list[Path]:
+    """Files in ``graph/`` holding destination layer ``layer`` (supports both pre-coalesce and coalesced ``L<m>.parquet``)."""
+    gdir = graph_dir(model)
+    if not gdir.is_dir():
+        return []
+    if name is not None:
+        specific = graph_path(name, layer, model)
+        if specific.exists():
+            return [specific]
+        coalesced = graph_path(None, layer, model)
+        return [coalesced] if coalesced.exists() else []
+    paths = []
+    coalesced = graph_path(None, layer, model)
+    if coalesced.exists():
+        paths.append(coalesced)
+    paths += [p for p in sorted(gdir.glob(f"*_L{layer:02d}.parquet")) if p != coalesced]
+    return paths
+
+
+def read_part(name: str | None, layer: int, model: str = MODEL, *, filters=None) -> pa.Table:
+    """Read destination layer ``layer`` from ``graph/<name>_L<layer>.parquet`` (falling back to coalesced
+    ``graph/L<layer>.parquet``), optionally with PyArrow filters."""
+    paths = _layer_files(layer, model, name=name)
+    tabs = [t for p in paths if (t := pq.read_table(p, filters=filters)).num_rows]
+    return pa.concat_tables(tabs) if tabs else empty_table()
+
+
+def read_incoming(layer: int, dst_site: str, model: str = MODEL, *,
+                  src_site: str | None = None, mechanism: str | None = None,
+                  channel: str | None = None) -> pa.Table:
+    """Read all incoming edges targeting ``(dst_site, layer)``."""
+    paths = _layer_files(layer, model)
+    if not paths:
+        return empty_table()
+    flts = [("dst_site", "=", dst_site), ("dst_layer", "=", layer)]
+    if src_site is not None:
+        flts.append(("src_site", "=", src_site))
+    if mechanism is not None:
+        flts.append(("mechanism", "=", mechanism))
+    if channel is not None:
+        flts.append(("channel", "=", channel))
+    tabs = [t for p in paths if (t := pq.read_table(p, filters=flts)).num_rows]
+    return pa.concat_tables(tabs) if tabs else empty_table()
+
+
+def read_outgoing(layer: int, src_site: str, model: str = MODEL, *,
+                  dst_site: str | None = None, mechanism: str | None = None,
+                  channel: str | None = None) -> pa.Table:
+    """Read all outgoing edges originating from ``(src_site, layer)`` across destination layers ``>= layer``."""
+    gdir = graph_dir(model)
+    if not gdir.is_dir():
+        return empty_table()
+    flts = [("src_site", "=", src_site), ("src_layer", "=", layer)]
+    if dst_site is not None:
+        flts.append(("dst_site", "=", dst_site))
+    if mechanism is not None:
+        flts.append(("mechanism", "=", mechanism))
+    if channel is not None:
+        flts.append(("channel", "=", channel))
+    tabs = []
+    for p in sorted(gdir.glob("*.parquet")):
+        stem = p.stem
+        dl = None
+        if stem.startswith("L") and stem[1:].isdigit():
+            dl = int(stem[1:])
+        elif "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
+            dl = int(stem.rsplit("_L", 1)[1])
+        if dl is not None and dl < layer:
+            continue
+        t = pq.read_table(p, filters=flts)
+        if t.num_rows:
+            tabs.append(t)
+    return pa.concat_tables(tabs) if tabs else empty_table()
+
+
+def for_unit(site: str, layer: int, unit: int, pole: int = 0, model: str = MODEL) -> dict[str, pa.Table]:
+    """Return ``{"in": Table, "out": Table}`` of all graph edges entering or leaving one unit."""
+    gdir = graph_dir(model)
+    if not gdir.is_dir():
+        return {"in": empty_table(), "out": empty_table()}
+    in_flt = [("dst_site", "=", site), ("dst_layer", "=", layer), ("dst_unit", "=", unit), ("dst_pole", "=", pole)]
+    out_flt = [("src_site", "=", site), ("src_layer", "=", layer), ("src_unit", "=", unit), ("src_pole", "=", pole)]
+    in_tabs = [t for p in _layer_files(layer, model) if (t := pq.read_table(p, filters=in_flt)).num_rows]
+    out_tabs = []
+    for p in sorted(gdir.glob("*.parquet")):
+        stem = p.stem
+        dl = None
+        if stem.startswith("L") and stem[1:].isdigit():
+            dl = int(stem[1:])
+        elif "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
+            dl = int(stem.rsplit("_L", 1)[1])
+        if dl is not None and dl < layer:
+            continue
+        t = pq.read_table(p, filters=out_flt)
+        if t.num_rows:
+            out_tabs.append(t)
+    return {
+        "in": pa.concat_tables(in_tabs) if in_tabs else empty_table(),
+        "out": pa.concat_tables(out_tabs) if out_tabs else empty_table(),
+    }
+
+
+def top_in_ids(
+    part: str | None,
+    layer: int,
+    n_units: int,
+    p_dst: int,
+    f_src: int,
+    p_src: int,
+    k: int = TOP,
+    *,
+    src_site: str = "mlp",
+    dst_site: str = "mlp",
+    mechanism: str = "weight",
+    channel: str = "read",
+    model: str = MODEL,
+) -> torch.Tensor:
+    """Reconstruct a dense ``[p_dst * n_units, k]`` tensor of incoming global pole ids
+    ``src_layer * p_src * f_src + src_unit + f_src * (src_pole < 0)`` ordered by ``rank_in`` (−1 where none).
+    Works seamlessly on both uncoalesced ``<part>_L<layer>.parquet`` and coalesced ``L<layer>.parquet``."""
+    flts = [("src_site", "=", src_site), ("dst_site", "=", dst_site),
+            ("dst_layer", "=", layer), ("mechanism", "=", mechanism),
+            ("channel", "=", channel),
+            ("rank_in", ">=", 0), ("rank_in", "<", k)]
+    t = read_part(part, layer, model, filters=flts)
+    out = torch.full((p_dst * n_units, k), -1, dtype=torch.long)
+    if t.num_rows == 0:
+        return out
+    du = t.column("dst_unit").to_numpy(zero_copy_only=False).astype(np.int64)
+    dp = t.column("dst_pole").to_numpy(zero_copy_only=False)
+    ri = _rank_to_sentinel(t.column("rank_in")).astype(np.int64)
+    sl = t.column("src_layer").to_numpy(zero_copy_only=False).astype(np.int64)
+    su = t.column("src_unit").to_numpy(zero_copy_only=False).astype(np.int64)
+    sp = t.column("src_pole").to_numpy(zero_copy_only=False)
+    valid = ri < k
+    du, dp, ri, sl, su, sp = du[valid], dp[valid], ri[valid], sl[valid], su[valid], sp[valid]
+    pid = sl * (p_src * f_src) + su + (f_src * (sp < 0) if p_src == 2 else 0)
+    row = du + (n_units * (dp < 0) if p_dst == 2 else 0)
+    out[torch.from_numpy(row), torch.from_numpy(ri)] = torch.from_numpy(pid)
+    return out
+
+
+def format_unit(site: str, layer: int, unit: int, pole: int, model: str = MODEL) -> str:
+    """Format a unit address as ``L12 mlp7934 −``, ``L20Q17``/``L21V19``, or ``L24MLP17``."""
+    if site == "head":
+        from neuron_lens.models import arch
+        return arch.head_id(model, layer, unit)
+    if site == "expert":
+        return f"L{layer}MLP{unit}"
+    mark = UNIT.get(site, site)
+    ps = "+" if pole > 0 else "−" if pole < 0 else "±"
+    return f"L{layer} {mark}{unit} {ps}"
+
+
+def format_edges(tab: pa.Table, direction: str, k: int = 6, model: str = MODEL) -> str:
+    """Format the top ``k`` rows of a single-mechanism/channel slice of ``for_unit``."""
+    if tab.num_rows == 0:
+        return ""
+    rank_col = "rank_in" if direction == "in" else "rank_out"
+    vals = np.abs(tab.column("value").to_numpy(zero_copy_only=False))
+    rnk = _rank_to_sentinel(tab.column(rank_col))
+    if (rnk < _RANK_SENTINEL).any():
+        order = np.lexsort((-vals, rnk))[:k]
+    else:
+        order = np.argsort(-vals)[:k]
+    pre = "src_" if direction == "in" else "dst_"
+    sl = tab.column(f"{pre}site").to_pylist()
+    ll = tab.column(f"{pre}layer").to_pylist()
+    ul = tab.column(f"{pre}unit").to_pylist()
+    pl = tab.column(f"{pre}pole").to_pylist()
+    vl = tab.column("value").to_pylist()
+    return " | ".join(f"{format_unit(sl[i], ll[i], ul[i], pl[i], model=model)} {vl[i]:.2f}" for i in order)

@@ -28,8 +28,8 @@ prompt is ``scripts/prompts/ov_neurons.md`` with the model's worked examples.
 QK neuron shows, for each pole, its two columns: the key side (where the slot is written: its row's S and R reads,
 ``arch.qk_reads``, the lag its convolution mostly looks back, what its writes become when the slot is read, and its
 first 5 top contexts) and the query side (where the slot is read: the same reads, what its reads write, and its first 5
-top contexts with the token that wrote most of what it read marked). The writes are ``qk_neurons/sources``'
-``write_R``, over the firings the card shows. Labels: ``key``, ``query`` and ``writes`` (what reading the slot writes),
+top contexts with the token that wrote most of what it read marked). The writes are ``qk_neurons/firings``'
+``card_write_R``, over the firings the card shows. Labels: ``key``, ``query`` and ``writes`` (what reading the slot writes),
 into ``qk_neurons/labels``. The prompt is ``scripts/prompts/qk_neurons.md`` with the model's worked examples.
 
 **Heads** (``--side heads``): the card per head shows its attention pattern scores, one OV read (what it copies and
@@ -54,7 +54,7 @@ and of routing (``experts/drivers``), each list to 24 tokens, and its first 5 to
 chooses says so and shows its weight reads alone. The plan's choices were rated on MLP neurons and heads; an expert's card
 borrows them until experts' reads are rated. Labels: ``fires``, ``routed`` and ``writes``, into ``experts/labels``.
 ``check --side experts`` tests them as the heads' are, among experts with 4 held-out firings: the firing test with
-``fires`` and ``routed``, the writes judge with ``experts/firings``' ``out_R_z`` (what the expert's own output promotes
+``fires`` and ``routed``, the writes judge with ``experts/firings``' ``write_R_z`` (what the expert's own output promotes
 there).
 
 The prompts are ``scripts/prompts/<side>.md``, with the model's name and its worked examples
@@ -105,6 +105,7 @@ from multiprocessing import Pool
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
@@ -120,7 +121,9 @@ from neuron_lens.data.catalog import (  # noqa: F401  (SILENT: the checks read i
     context,
     corpus_doc_tokens,
     doc_tokens,
+    expert_keys,
     expert_table,
+    head_keys,
     head_table,
     load_experts,
     load_heads,
@@ -130,6 +133,7 @@ from neuron_lens.data.catalog import (  # noqa: F401  (SILENT: the checks read i
     silent_floor,
     tokenizer,
     write,
+    write_heads,
 )
 from neuron_lens.paths import DATA, ROOT, SUMMARY
 
@@ -146,7 +150,7 @@ PER_REQUEST = {"mlp": 10, "heads": 8, "ov": 10, "qk": 5, "experts": 8}  # cards 
 FIELDS = {"mlp": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "ov": ("fires", "attends", "writes"),
           "qk": ("key", "query", "writes"),
           "experts": ("fires", "routed", "writes")}
-KEYS = {"heads": ("layer", "head"), "experts": ("layer", "expert")}  # a unit's key, on the sides without poles
+KEYS = {"heads": ("layer", "unit"), "experts": ("layer", "unit")}  # a unit's key, on the sides without poles
 MAX_TOKENS = 12000
 MAX_REQUESTS, MAX_BYTES = 3000, 200_000_000  # per batch, under the API's 100,000 and 256 MB
 SHADOW = 1 / 4  # a pole on the negative lobe under this share of its partner's act_top is a faint shadow of it (§7)
@@ -269,10 +273,10 @@ def hubs(t: pa.Table, reads: list[str]) -> dict:
     return hub
 
 
-def context_lines(contexts: str, silent: bool = False) -> list[str]:
+def context_lines(contexts: list[str] | None, silent: bool = False) -> list[str]:
     if silent:
         return ["- no contexts: it barely fires"]
-    return [f"- context: {c}".replace("\r", "␍") for c in str(contexts).split(" ‖ ")[:N_CONTEXTS] if c]  # as reads show it
+    return [f"- context: {c}".replace("\r", "␍") for c in (contexts or ())[:N_CONTEXTS] if c]  # as reads show it
 
 
 def shared(a: set, b: set) -> list[str]:
@@ -357,19 +361,30 @@ def cards_ov_layer(layer: int) -> int:
     used = [*values, *([gate] if has_gate else []), out]
     f = t.num_rows // 2
     hub = hubs(t, used)
-    ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where sources ran
+    ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where firings ran
     qpath = neuron_table("labels", layer, site="qk")
-    qlab = {(r["neuron"], r["pole"]): r for r in pq.read_table(qpath, columns=["neuron", "pole", "key", "query"]).to_pylist()} \
-        if "driven_qk_neuron" in t.column_names and qpath.exists() else {}
-    through = [f"driven_qk_{x}" for x in ("neuron", "pole", "share")] if qlab else []
+    qlab = {(r["unit"], r["pole"]): r for r in pq.read_table(qpath, columns=["unit", "pole", "key", "query"]).to_pylist()} \
+        if qpath.exists() else {}
+    through_map = collections.defaultdict(list)
+    if qlab:
+        from neuron_lens.data import graph
+        gt = graph.read_part("context_ov_through", layer, filters=[
+            ("src_site", "=", "qk"), ("dst_site", "=", "ov"), ("dst_layer", "=", layer),
+            ("mechanism", "=", "context_through"), ("channel", "=", "through"),
+        ])
+        for rec in gt.to_pylist():
+            rnk = rec["rank_in"] if rec["rank_in"] is not None else 32767
+            through_map[(rec["dst_unit"], rec["dst_pole"])].append((rnk, rec["src_unit"], rec["src_pole"], rec["value"]))
+        for k_m in through_map:
+            through_map[k_m].sort()
     extra = [c for c in ("live", "neg_lobe", "v_lag", "v_pos_share") if c in t.column_names]
-    rows = t.select(["act_top", ctx] + [b + "_ids" for b in used] + through + extra).to_pylist()
+    rows = t.select(["act_top", ctx] + [b + "_ids" for b in used] + extra).to_pylist()
     kind = kinds()[layer]
     quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="ov")
 
-    def read_through(r: dict) -> list[str]:  # the QK neurons its read goes through, with their labels
-        got = [f"qk{n} {'+' if p > 0 else '−'} ({s:.0%}): key “{qlab[n, p]['key']}”, query “{qlab[n, p]['query']}”"
-               for n, p, s in zip(*(r[x] for x in through)) if n >= 0 and s >= THROUGH and (n, p) in qlab]
+    def read_through(unit_i: int, pole_i: int) -> list[str]:  # the QK neurons its read goes through, with their labels
+        got = [f"qk{qn} {'+' if qp > 0 else '−'} ({s:.0%}): key “{qlab[qn, qp]['key']}”, query “{qlab[qn, qp]['query']}”"
+               for _, qn, qp, s in through_map.get((unit_i, pole_i), ()) if s >= THROUGH and (qn, qp) in qlab]
         return ["reads its memory through: " + "; ".join(got[:3])] if got else []
     with open(OUT["ov"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
@@ -400,7 +415,7 @@ def cards_ov_layer(layer: int) -> int:
                 for b in ([out] if shadow else [*values, out]):
                     tag = " (value on SiLU negative lobe)" if (v_neg and b in values) else ""
                     lines.append(f"{READ[b]}{tag}: " + shown(r, b))
-                lines += [] if shadow or not qlab else read_through(r)
+                lines += [] if shadow or not qlab else read_through(n, pole)
                 in_stems = (stems(r0 if same_gate else r, gate) if has_gate else set()).union(*(stems(r, b) for b in values))
                 lines += [] if shadow else shared(in_stems, stems(r, out))
                 lines += context_lines(r[ctx], r["act_top"] < quiet)
@@ -423,27 +438,29 @@ def cards_qk_layer(layer: int) -> int:
         return cache[i]
 
     reads = arch.qk_reads(PLAN["plan"], layer)
-    used = [*reads["k"], *reads["q"], "k_card_write_R", "q_card_write_R"]
-    t = load_layer(layer, site="qk")
-    f = t.num_rows // 2
-    hub = hubs(t, used)
-    ctx = {"k": "k_contexts", "q": "q_src_contexts"}
-    rows = t.select(["k_act_top", "q_act_top", "k_lag", "q_lag", *ctx.values()] + [b + "_ids" for b in used]).to_pylist()
-    quiet = {s: silent_floor(t.column(f"{s}_act_top").to_pylist(), layer, site="qk") for s in "kq"}
+    side_reads = {s: [b.removeprefix(f"{s}_") for b in reads[s]] for s in "kq"}
+    ts = {s: load_layer(layer, site="qk", side=s) for s in "kq"}
+    f = ts["k"].num_rows // 2
+    hub = {s: hubs(ts[s], [*side_reads[s], "card_write_R"]) for s in "kq"}
+    ctx = {"k": "contexts", "q": "src_contexts" if "src_contexts" in ts["q"].column_names else "contexts"}
+    rows = {s: ts[s].select(["act_top", "lag", ctx[s]] + [b + "_ids" for b in [*side_reads[s], "card_write_R"]]).to_pylist()
+            for s in "kq"}
+    quiet = {s: silent_floor(ts[s].column("act_top").to_pylist(), layer, site="qk") for s in "kq"}
     what = {"k": "key, where the slot is written", "q": "query, where the slot is read"}
-    toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
-    shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
+    toks = lambda s, r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[s][b]]
+    shown = lambda s, r, b: (grouped(toks(s, r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
         else "(empty)"
     with open(OUT["qk"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             lines = [f"## layer {layer}, QK neuron {n}"]
-            for pole, r in ((1, rows[n]), (-1, rows[f + n])):
+            for pole, idx in ((1, n), (-1, f + n)):
                 lines.append(f"\n### {'+' if pole > 0 else '−'}")
                 for s in "kq":
-                    lag = r[f"{s}_lag"]
+                    r = rows[s][idx]
+                    lag = r["lag"]
                     lines.append(f"{what[s]} ({'at its own token' if lag == 0 else f'mostly from the token {lag} back'}):")
-                    lines += [f"{READ[b]}: " + shown(r, b) for b in [*reads[s], f"{s}_card_write_R"]]
-                    lines += context_lines(r[ctx[s]], r[f"{s}_act_top"] < quiet[s])
+                    lines += [f"{READ[f'{s}_{b}']}: " + shown(s, r, b) for b in [*side_reads[s], "card_write_R"]]
+                    lines += context_lines(r[ctx[s]], r["act_top"] < quiet[s])
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
     return layer
 
@@ -474,7 +491,7 @@ def head_cards() -> None:
     (OUT["heads"] / "cards").mkdir(parents=True, exist_ok=True)
     by_layer = collections.defaultdict(list)
     for r in rows:
-        layer, h = r["layer"], r["head"]
+        layer, h = r["layer"], r["unit"]
         ov = at_depth("heads", layer)
         lines = [f"## layer {layer}, attention head {h}{kind[layer]}",
                  (f"- attention: sink {r['sink']:.2f}, previous token {r['prev']:.2f}, self {r['self']:.2f}, "
@@ -512,7 +529,7 @@ def expert_cards() -> None:
     (OUT["experts"] / "cards").mkdir(parents=True, exist_ok=True)
     by_layer = collections.defaultdict(list)
     for r in rows:
-        layer, e = r["layer"], r["expert"]
+        layer, e = r["layer"], r["unit"]
         router, ov = ROUTER[at_depth("in", layer)], at_depth("heads", layer)
         lines = [f"## layer {layer}, expert {e}"]
         if r["routed"] == 0:
@@ -642,7 +659,7 @@ def parse(side: str, text: str, part: list):
             key = next(iter(want))  # a one-unit request whose id lost its unit number (L18): only one unit it can be
         else:
             continue
-        rec = dict(zip(("layer", "neuron", "pole") if side in SITE else KEYS[side], key))
+        rec = dict(zip(("layer", "unit", "pole") if side in SITE else KEYS[side], key))
         for i, k in enumerate(fields):
             rec[k] = LEAD.sub("", cells[1 + 2 * i])
             try:
@@ -837,10 +854,11 @@ def shards(args) -> None:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 o = json.loads(line)
-                got[(o["layer"], o["neuron"], o["pole"]) if side in SITE else tuple(o[k] for k in KEYS[side])] = o
+                u_id = o.get("unit", o.get("neuron", o.get("head", o.get("expert"))))
+                got[(o["layer"], u_id, o["pole"]) if side in SITE else (o["layer"], u_id)] = o
 
     def blank(key) -> dict:
-        names = ("layer", "neuron", "pole") if side in SITE else KEYS[side]
+        names = ("layer", "unit", "pole") if side in SITE else KEYS[side]
         return dict(zip(names, key)) | {k: "" for k in fields} | {f"{k}_conf": float("nan") for k in fields}
     missing = sorted(carded - set(got))
     got |= {k: blank(k) for k in missing}
@@ -859,7 +877,7 @@ def shards(args) -> None:
         for layer in sorted(layers):
             path = neuron_table("labels", layer, site=SITE[side])
             here = {k: v for k, v in got.items() if k[0] == layer and k in carded}
-            have = {(r["layer"], r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()} if path.exists() else {}
+            have = {(r["layer"], r["unit"], r["pole"]): r for r in pq.read_table(path).to_pylist()} if path.exists() else {}
             if side == "ov":
                 f = ov_neurons.width(MODEL, layer)
             else:
@@ -877,11 +895,19 @@ def shards(args) -> None:
                                 here.setdefault((layer, n, s), blank((layer, n, s)))
             rows = [here[(layer, n, s)] for s in signs for n in range(f)]
             write(neuron_keys(layer, f, site=SITE[side]) | columns(rows), path)
+    elif side == "heads":
+        hk = head_keys()
+        grid = arch.head_grid(MODEL).flatten().tolist()
+        rows = [got[(l, u)] if ok else blank((l, u))
+                for l, u, ok in zip(hk["layer"].to_pylist(), hk["unit"].to_pylist(), grid)]
+        write_heads(hk | columns(rows), head_table("labels"))
     else:
-        table = (lambda t: head_table(t)) if side == "heads" else (lambda t: expert_table(t))
-        keys = pq.read_table(table("reads"), columns=["layer", "head", "kv_head"] if side == "heads" else list(KEYS[side]))
-        rows = [got[u] for u in zip(*(keys.column(k).to_pylist() for k in KEYS[side]))]
-        write({k: keys.column(k) for k in keys.column_names} | columns(rows), table("labels"))
+        rkeys = pq.read_table(expert_table("reads"), columns=["layer", "unit"])
+        elayers = sorted(set(rkeys.column("layer").to_pylist()))
+        n_exp = max(rkeys.column("unit").to_pylist()) + 1
+        ek = expert_keys(elayers, n_exp)
+        rows = [got[(l, u)] for l, u in zip(ek["layer"].to_pylist(), ek["unit"].to_pylist())]
+        write(ek | columns(rows), expert_table("labels"))
     print(f"{time.strftime('%H:%M:%S')} {side}/labels written" + (f", {len(missing)} without a label" if missing else ""))
 
 
@@ -913,10 +939,13 @@ def inherit(args) -> None:
     pairs = ([(neuron_table("labels", layer, sib, site), neuron_table("labels", layer, site=site))
               for layer in unit_layers(side)]
              if site else [(table("labels", sib), table("labels"))])
-    keys = ("layer", "neuron", "pole") if site else KEYS[side]
+    keys = ("site", "layer", "unit", "pole")
     for src, dst in pairs:
         t = pq.read_table(src)
-        mine = units(neuron_table("acts", int(t.column("layer")[0].as_py()), site=site) if site else table("reads"), keys)
+        req_cols = (*keys, "side") if site == "qk" else keys
+        mine = units(neuron_table("acts", int(t.column("layer")[0].as_py()), site=site) if site else table("reads"), req_cols)
+        if site == "qk" and "side" in mine.column_names:
+            mine = mine.filter(pc.equal(mine.column("side"), "k"))
         if any(mine.column(k).to_pylist() != t.column(k).to_pylist() for k in keys):
             raise SystemExit(f"{src} and {MODEL}'s catalog list different units")
         if t.column("labelled_on")[0].as_py() != arch.stem(sib):
@@ -950,13 +979,13 @@ experts of its layer), and four descriptions of what an expert writes, A to D. E
 Reply with one JSON line and nothing else: {"pick": "A"} (or B, C, D)."""}
 
 # What the check reads of each side: the unit's name and ID, its tables, the label shown beside `fires` and how, and
-# the in-context output read the judge sees (``heads/firings``' ``attn_R_z``; ``experts/firings``' ``out_R_z``, its own
+# the in-context output read the judge sees (``heads/firings``' ``attn_R_z``; ``experts/firings``' ``write_R_z``, its own
 # output's), neither on the card.
 CHECKED = {
-    "heads": {"unit": "head", "id": lambda r: arch.head_id(MODEL, r["layer"], r["head"]), "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
+    "heads": {"unit": "head", "id": lambda r: arch.head_id(MODEL, r["layer"], r["unit"]), "load": load_heads, "table": head_table, "second": ("attends", "It attends to"),
               "written": "attn_R_z"},
-    "experts": {"unit": "expert", "id": lambda r: arch.expert_id(r["layer"], r["expert"]), "load": load_experts, "table": expert_table,
-                "second": ("routed", "The router chooses it for"), "written": "out_R_z"},
+    "experts": {"unit": "expert", "id": lambda r: arch.expert_id(r["layer"], r["unit"]), "load": load_experts, "table": expert_table,
+                "second": ("routed", "The router chooses it for"), "written": "write_R_z"},
 }
 
 

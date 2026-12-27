@@ -40,7 +40,7 @@ def main() -> None:
         out[layer] = {}
         for side in "kq":
             t = pq.read_table(neuron_table("acts", layer, site=side), columns=["top_doc", "top_pos", "top_val"])
-            s = pq.read_table(neuron_table("sources", layer, site=side), columns=["match_pos"])
+            s = pq.read_table(neuron_table("firings", layer, site=side), columns=["match_pos"])
             doc, pos, val = (column(t, c).numpy() for c in ("top_doc", "top_pos", "top_val"))
             m = column(s, "match_pos").numpy()
             ok = (val > 0) & (m >= 0)

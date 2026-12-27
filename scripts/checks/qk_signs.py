@@ -8,7 +8,7 @@ match comes out at ``P(q̂ > 0) P(k̂ > 0) + P(q̂ < 0) P(k̂ < 0)`` over the do
 
 Per DeltaNet layer: the share of reads with ``q̂ > 0``, and the share-weighted match over every read, over reads with
 ``q̂ > 0`` and over reads with ``q̂ < 0``. The reads come from the catalog (``--source catalog``, the default where the
-model's ``qk_neurons/acts`` tables are: both poles' ``q_top_*`` merged, in the activation documents) or from a fresh
+model's ``qk_neurons/acts`` tables are: both poles' ``top_*`` for ``side="q"`` merged, in the activation documents) or from a fresh
 pass (``--source fresh``: ``qk_neurons.sides`` over the first ``--docs`` DCLM activation documents of 512 tokens,
 past the first 4 positions). Into ``data/summary/qk_signs_<model>.{json,md}``.
 
@@ -18,6 +18,7 @@ import argparse
 import json
 import time
 
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -49,8 +50,9 @@ def catalog_reads(layers: list[int], k: int) -> dict:
     """``{layer: {unit: [(document, position)]}}`` from the catalog's query sides, both poles merged."""
     out = {}
     for l in layers:
-        t = pq.read_table(neuron_table("acts", l, site="qk"), columns=["q_top_doc", "q_top_pos", "q_top_val"])
-        d, p, v = (column(t, f"q_top_{x}") for x in ("doc", "pos", "val"))
+        t = pq.read_table(neuron_table("acts", l, site="qk"), columns=["side", "top_doc", "top_pos", "top_val"])
+        t = t.filter(pc.equal(t.column("side"), "q"))
+        d, p, v = (column(t, f"top_{x}") for x in ("doc", "pos", "val"))
         n = len(d) // 2
         out[l] = {}
         for u in range(n):

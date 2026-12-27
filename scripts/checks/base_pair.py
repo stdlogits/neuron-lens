@@ -143,8 +143,8 @@ def docs_part(base: str, post: str, least: int = 12) -> tuple[dict, list[str]]:
             "Six random poles a depth among those firing at a rate over 1e-4 in both; `docs` is the share of the second "
             "model's top documents among the first's.", ""]
     for layer in range(L):
-        p, b = (pq.read_table(neuron_table("acts", layer, m), columns=["neuron", "pole", "top_doc"]) for m in (post, base))
-        if any(p.column(k).to_pylist() != b.column(k).to_pylist() for k in ("neuron", "pole")):
+        p, b = (pq.read_table(neuron_table("acts", layer, m), columns=["unit", "pole", "top_doc"]) for m in (post, base))
+        if any(p.column(k).to_pylist() != b.column(k).to_pylist() for k in ("unit", "pole")):
             raise SystemExit(f"L{layer}: the two catalogs list different poles")
         dp, db = ([{d for d in r if d >= 0} for r in t.column("top_doc").to_pylist()] for t in (p, b))
         perm = list(range(len(dp)))
@@ -171,15 +171,15 @@ def docs_part(base: str, post: str, least: int = 12) -> tuple[dict, list[str]]:
 
 
 def pole_pages(layer: int, base: str, post: str, dp: list[set], db: list[set], rng: random.Random) -> list[str]:
-    cols = ["neuron", "pole", "rate", "peak_tokens", "contexts"]
+    cols = ["unit", "pole", "rate", "peak_tokens", "contexts"]
     p, b = (pq.read_table(neuron_table("acts", layer, m), columns=cols).to_pylist() for m in (post, base))
     out = []
     for i in rng.sample([i for i in range(len(p)) if p[i]["rate"] > 1e-4 and b[i]["rate"] > 1e-4], 6):
-        out += [f"### mlp{p[i]['neuron']} {'+' if p[i]['pole'] > 0 else '−'} (rate {b[i]['rate']:.1e} and {p[i]['rate']:.1e}; "
+        out += [f"### mlp{p[i]['unit']} {'+' if p[i]['pole'] > 0 else '−'} (rate {b[i]['rate']:.1e} and {p[i]['rate']:.1e}; "
                 f"docs {len(dp[i] & db[i]) / max(len(dp[i]), 1):.2f})", ""]
         for m, r in ((base, b[i]), (post, p[i])):
             out.append(f"- **{arch.stem(m)}** peak: `{r['peak_tokens']}`")
-            out += [f"  - {c}" for c in str(r["contexts"]).split(" ‖ ")[:5] if c]
+            out += [f"  - {c}" for c in (r["contexts"] or ())[:5] if c]
         out.append("")
     return out
 

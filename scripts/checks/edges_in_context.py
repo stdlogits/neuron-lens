@@ -57,14 +57,15 @@ if str(Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.checks.causal_lens import CAUSAL, random_neurons
 from neuron_lens import device as dev_util
+from neuron_lens.data import graph
 from neuron_lens.estimator import metric
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
+    TOP,
     column,
     documents,
-    edge_list,
     entry,
     head_entry,
     lobe_signs,
@@ -97,14 +98,12 @@ def firings(layer: int, neurons: list[int]) -> tuple[torch.Tensor, ...]:
                  for k in ("top_doc", "top_pos", "top_val"))
 
 
-def in_edges(layer: int, neurons: list[int]) -> torch.Tensor:
+def in_edges(layer: int, neurons: list[int], f: int, k: int = TOP) -> torch.Tensor:
     """``[n, P, K]``: each pole's in-edges as global pole ids ``l · P·f + row`` (−1 where none)."""
-    t = pq.read_table(neuron_table("edges", layer), columns=["in_mlp_layer", "in_mlp_neuron", "in_mlp_pole"])
-    f = t.num_rows // P
+    all_ids = graph.top_in_ids("weights_mlp", layer, f, P, f, P, k,
+                               src_site="mlp", dst_site="mlp", mechanism="weight", channel="read")
     rows = torch.tensor([q * f + n for q in range(P) for n in neurons])
-    l, n, p = (column(t, k)[rows].long() for k in ("in_mlp_layer", "in_mlp_neuron", "in_mlp_pole"))
-    ids = l * P * f + n + f * (p < 0)
-    return torch.where(l >= 0, ids, -1).view(P, len(neurons), -1).transpose(0, 1)
+    return all_ids[rows].view(P, len(neurons), k).transpose(0, 1)
 
 
 class Model:
@@ -231,7 +230,7 @@ def measure(args) -> None:
     dev, L, f = model.dev, model.L, model.f
     docs = documents()
     picks = random_neurons(L, f, PER_LAYER)
-    K = pq.read_schema(neuron_table("edges", 0)).field("in_mlp_layer").type.list_size
+    K = TOP
     meta = {"model": MODEL, "per_layer": PER_LAYER, "contexts": N_CONTEXTS, "k": K, "dtype": "fp32"}
     if PATH.exists():
         out = torch.load(PATH, weights_only=False)
@@ -249,7 +248,7 @@ def measure(args) -> None:
         idx = [i for i, (l, _) in enumerate(picks) if l == M]
         neurons = [picks[i][1] for i in idx]
         doc, pos, val = firings(M, neurons)
-        listed = in_edges(M, neurons).to(dev)
+        listed = in_edges(M, neurons, f, K).to(dev)
         rows = [(j, p, k) for j in range(len(idx)) for p in range(P) for k in range(N_CONTEXTS) if val[j, p, k] > 0]
         batch_size = 64 if str(dev).startswith("cuda") else BATCH
         for batch, seqs in batches(rows, doc, pos, docs, batch_size):
@@ -333,8 +332,12 @@ def explain(args) -> None:
     docs = documents()
     src = model.sources(M, torch.tensor([n] * len(rows), device=dev), torch.full((len(rows),), float(p), device=dev),
                         [docs[int(doc[k])][:int(pos[k]) + 1].long() for k in rows])
+    import pyarrow.compute as pc
+
     e = entry(M, n, p)
-    print(f"L{M} mlp{n} {'+' if p > 0 else '−'}: {e['fires']}\n  in-edges: {edge_list(e, 'in_mlp', 8)}\n"
+    g_in = graph.for_unit("mlp", M, n, p)["in"]
+    w_in = g_in.filter(pc.and_(pc.equal(g_in.column("mechanism"), "weight"), pc.equal(g_in.column("src_site"), "mlp"))) if g_in.num_rows else g_in
+    print(f"L{M} mlp{n} {'+' if p > 0 else '−'}: {e['fires']}\n  in-edges: {graph.format_edges(w_in, 'in', 8)}\n"
           f"  mean shares over {len(rows)} firings: embedding {src['emb'].mean():.3f}, heads "
           f"{src['heads'].sum(1).mean():.3f}, MLP neurons {src['mlp'].sum(1).mean():.3f}")
     neuron_share = torch.zeros(M * P * f, device=dev).index_add_(0, src["pid"].flatten(), src["mlp"].flatten()) / len(rows)

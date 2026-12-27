@@ -5,11 +5,12 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from neuron_lens.data import corpus
+from neuron_lens.data import corpus, graph
 from neuron_lens.estimator import layers
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
@@ -20,8 +21,8 @@ from neuron_lens.data.catalog import (
     batch_contexts,
     column,
     fixed,
-    neuron_keys,
     neuron_table,
+    round_tf32,
     tokenizer,
 )
 from neuron_lens.estimator.rules import attention, gate_proj, norm_weight
@@ -34,7 +35,6 @@ from neuron_lens.sources.stream import (
     _input_norm,
     mean_top,
     mixer_parts,
-    pole_list,
     split,
 )
 
@@ -807,39 +807,63 @@ class OVSources(HeadSources):
         for x in hooks:
             x.remove()
 
-    def table(self, layer: int) -> dict:
-        """A layer's rows: the sources' columns (``columns``), and what each top firing looked at: ``src_pos`` and
-        ``src_share`` (``[TOP]``, as the acts table's ``top_doc``; −1 and NaN where none), ``src_tokens`` (the most common
-        tokens there) and ``src_contexts`` (``contexts`` with the looked-at token in ``⟪ ⟫``, as a head's)."""
+    def table(self, layer: int) -> tuple[dict, pa.Table, pa.Table]:
+        """Layer ``layer``'s non-key source & looked-at columns (folded into ``ov_neurons/firings``, uniform schema
+        across gated and synthetic ICA layers), its ``context_ov`` graph table, and its ``context_ov_through``
+        read-through graph table (empty when neither QK nor K/Q neurons exist)."""
         here = ov_neurons.grid_rows(MODEL, layer)  # the layer's own rows of the grid's
+        f_l = ov_neurons.width(MODEL, layer)
         rows = layer * self.per_layer + here
         sp = self.src_pos[rows].long()
         unsplit = (lambda c: torch.ones(self.L * self.per_layer, dtype=torch.bool) if c == "g" else None) \
             if ov_neurons.fitted(MODEL, layer) else (lambda c: None)
-        cols = self.columns([layer], unsplit=unsplit) | (self.read_through_columns(layer) if self.QW or self.kq else {})
+        cols = self.columns([layer], unsplit=unsplit)
+        if "g" not in self.channels:
+            nan_grid = pa.array(np.full(self.per_layer, np.nan, dtype=np.float32), pa.float32())
+            for k in ("g_emb_share", "g_mlp_share", "g_const_share", "g_head_share"):
+                cols[k] = nan_grid
+        rt_cols, through_tab = self.read_through_outputs(layer) if (self.QW or self.kq) else (
+            {"driven_q_mean_share": pa.array(np.full(self.per_layer, np.nan, dtype=np.float32), pa.float32())},
+            graph.empty_table(),
+        )
+        cols |= rt_cols
         cols = {k: v.take(pa.array(here.numpy())) for k, v in cols.items()}
-        cols = neuron_keys(layer, ov_neurons.width(MODEL, layer), site="ov") | cols
         vp, vt = self.v_pos[rows].cpu(), self.v_tot[rows].cpu()
-        cols["v_pos_share"] = pa.array(torch.where(vt > 0, vp / vt.clamp_min(1), float("nan")).numpy())
+        cols["v_pos_share"] = pa.array(torch.where(vt > 0, vp / vt.clamp_min(1), float("nan")).numpy(), pa.float32())
         t = pq.read_table(neuron_table("acts", layer, site="ov"), columns=["top_doc", "top_pos"])
-        return cols | self.looked_columns(column(t, "top_doc").long(), column(t, "top_pos").long(), sp, self.src_share[rows])
+        cols |= self.looked_columns(column(t, "top_doc").long(), column(t, "top_pos").long(), sp, self.src_share[rows])
+        dst_u = np.tile(np.arange(f_l, dtype=np.int32), 2)
+        dst_p = np.concatenate([np.ones(f_l, dtype=np.int8), -np.ones(f_l, dtype=np.int8)])
+        gtab = self.graph_for_layer(layer, "ov", dst_u, dst_p, here, unsplit=unsplit)
+        return cols, gtab, through_tab
 
-    def read_through_columns(self, layer: int) -> dict:
-        """Over the layer's rows of the grid, each row's units read through by their mean share of its split firings:
-        ``driven_qk_*`` in a model with QK neurons; ``driven_k_*``, ``driven_q_*`` and ``driven_q_mean_share`` in one
-        with K and Q neurons."""
-        lo, cols = layer * self.per_layer, {}
+    def read_through_outputs(self, layer: int) -> tuple[dict, pa.Table]:
+        """Return ``(scalar_cols_on_grid, through_graph_table)`` for layer ``layer``: ``driven_q_mean_share`` scalar
+        (NaN when K/Q neurons don't exist at ``layer``) and canonical ``context_through`` (``channel="through"``) edges
+        from ``qk``/``k``/``q`` into ``ov``."""
+        lo = layer * self.per_layer
         cnt = self.count[lo:lo + self.per_layer]
         n = cnt.clamp_min(1)
-        lists = ((("driven_qk", self.by_qk, self.QW),) if self.QW else ()) + (
-            (("driven_k", self.by_k, self.KW), ("driven_q", self.by_q, self.NQ)) if self.kq else ())
-        for name, by, w in lists:
+        here = ov_neurons.grid_rows(MODEL, layer)
+        f_l = ov_neurons.width(MODEL, layer)
+        dst_u = np.tile(np.arange(f_l, dtype=np.int32), 2)
+        dst_p = np.concatenate([np.ones(f_l, dtype=np.int8), -np.ones(f_l, dtype=np.int8)])
+        lists = ((("qk", self.by_qk, self.QW),) if self.QW else ()) + (
+            (("k", self.by_k, self.KW), ("q", self.by_q, self.NQ)) if self.kq else ())
+        parts = []
+        for src_site, by, w in lists:
             ids, values = mean_top(by[layer], n, self.L * 2 * w, lo)
-            pole_list(cols, name, ids, values, "share", w, P=2)
+            parts.append(graph.from_pole_in(src_site, "ov", layer, dst_u, dst_p,
+                                            ids[here], values[here], w, 2,
+                                            channel="through", mechanism="context_through"))
         if self.kq:
             mean = self.q_mean[lo:lo + self.per_layer].cpu() / n
-            cols["driven_q_mean_share"] = pa.array(torch.where((cnt > 0) & (layer in self.kq_layers), mean, float("nan")).numpy())
-        return cols
+            dq = pa.array(torch.where((cnt > 0) & (layer in self.kq_layers), mean, float("nan")).numpy(), pa.float32())
+        else:
+            dq = pa.array(np.full(self.per_layer, np.nan, dtype=np.float32), pa.float32())
+        cols = {"driven_q_mean_share": dq}
+        nonempty = [t for t in parts if t.num_rows > 0]
+        return cols, (pa.concat_tables(nonempty) if nonempty else graph.empty_table())
 
     @torch.inference_mode()
     def read_through(self, docs: list[torch.Tensor], batch_docs: int = 32) -> None:
@@ -896,9 +920,10 @@ class OVSources(HeadSources):
             x.remove()
 
     def looked_columns(self, doc: torch.Tensor, pos: torch.Tensor, sp: torch.Tensor, share: torch.Tensor, prefix: str = "") -> dict:
-        """``src_pos``, ``src_share``, ``src_tokens``, ``src_contexts`` from the acts table's ``top_doc`` and ``top_pos`` and each
-        top firing's looked-at position ``sp`` and share (``[rows, TOP]``)."""
-        cols = {f"{prefix}src_pos": fixed(sp.int()), f"{prefix}src_share": fixed(share)}
+        """``src_pos`` (int16), ``src_share`` (tf32-rounded float32), ``src_tokens``, ``src_contexts`` (native
+        ``list<string>``) from the acts table's ``top_doc`` and ``top_pos`` and each top firing's looked-at position
+        ``sp`` and share (``[rows, TOP]``)."""
+        cols = {f"{prefix}src_pos": fixed(sp.to(torch.int16)), f"{prefix}src_share": fixed(round_tf32(share))}
         docs = self.docs or []
         tok = tokenizer()
         dec = functools.cache(lambda i: tok.decode([i]))
@@ -916,9 +941,9 @@ class OVSources(HeadSources):
         dec_ctx = batch_contexts(tok, docs, entries)
         ctxs, off = [], 0
         for c in counts:
-            ctxs.append(" ‖ ".join(dec_ctx[off:off + c]))
+            ctxs.append(dec_ctx[off:off + c])
             off += c
-        cols[f"{prefix}src_contexts"] = pa.array(ctxs)
+        cols[f"{prefix}src_contexts"] = pa.array(ctxs, pa.list_(pa.string()))
         return cols
 
     def summary(self) -> dict:

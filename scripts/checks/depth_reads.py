@@ -37,6 +37,7 @@ import argparse
 import collections
 import importlib.util
 import json
+import math
 import random
 import statistics
 from pathlib import Path
@@ -127,19 +128,23 @@ def deck(args) -> None:
             for ids in t.column(b + "_ids").to_pylist():
                 c.update(set(ids))
             hub[b] = set() if b.endswith("_z") else {k for k, v in c.items() if v / t.num_rows >= lb.HUB}
-        rows = t.select(["act_top", "neg_lobe", "contexts"] + [b + "_ids" for b in INS + OUTS]).to_pylist()
+        cols_sel = (["act_top", "contexts"] + (["neg_lobe"] if "neg_lobe" in t.column_names else [])
+                    + [b + "_ids" for b in INS + OUTS])
+        rows = t.select(cols_sel).to_pylist()
         quiet = silent_floor(t.column("act_top").to_pylist(), layer, site=args.site)
         ok = []
         for i, r in enumerate(rows):
             other = rows[i + f if i < f else i - f]
-            shadow = r["neg_lobe"] > 0.5 and other["act_top"] >= quiet and r["act_top"] < lb.SHADOW * other["act_top"]
+            nl = r.get("neg_lobe")
+            nl = 0.0 if (nl is None or math.isnan(nl)) else nl
+            shadow = nl > 0.5 and other["act_top"] >= quiet and r["act_top"] < lb.SHADOW * other["act_top"]
             if r["act_top"] >= quiet and not shadow and r["contexts"]:
                 ok.append(i)
         for i in rng.sample(ok, min(PER_LAYER, len(ok))):
             r = rows[i]
             lists = {b: lb.grouped([dec(x) for x in r[b + "_ids"] if x >= 0 and x not in hub[b]][:SHOW])[0] for b in INS + OUTS}
-            poles.append({"layer": layer, "neuron": i % f, "pole": 1 if i < f else -1,
-                          "contexts": str(r["contexts"]).split(" ‖ ")[:N_CONTEXTS], "lists": lists})
+            poles.append({"layer": layer, "unit": i % f, "pole": 1 if i < f else -1,
+                          "contexts": [c for c in (r["contexts"] or ())[:N_CONTEXTS] if c], "lists": lists})
     rng.shuffle(poles)
     out, deck_dir = answers(args.site) / args.round, decks(args.site) / args.round
     out.mkdir(parents=True, exist_ok=True)
@@ -150,7 +155,7 @@ def deck(args) -> None:
         ins, outs = list(INS), list(OUTS)
         rng.shuffle(ins)
         rng.shuffle(outs)
-        key[pid] = {"layer": p["layer"], "neuron": p["neuron"], "pole": p["pole"],
+        key[pid] = {"layer": p["layer"], "unit": p["unit"], "pole": p["pole"],
                     **{f"I{j + 1}": b for j, b in enumerate(ins)}, **{f"O{j + 1}": b for j, b in enumerate(outs)}}
         lines += ["", f"## {pid}", *[f"  - context: {c}" for c in p["contexts"] if c]]
         lines += [f"I{j + 1}: {p['lists'][b] or '(empty)'}" for j, b in enumerate(ins)]

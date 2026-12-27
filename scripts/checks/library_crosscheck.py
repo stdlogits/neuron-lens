@@ -73,8 +73,8 @@ def coverage(lib: dict) -> tuple[list[str], dict]:
     per = []  # (poles, poles caught, write-legible, write-legible caught) per layer
     q = torch.load(UNITS, weights_only=False)["mlp"]["q"]["write_R"]  # [L, 2f], the catalog's row order
     for layer in range(36):
-        t = pq.read_table(neuron_table("reads", layer), columns=["neuron", "pole"]).to_pydict()
-        hit = torch.tensor([(layer, n, s) in caught for n, s in zip(t["neuron"], t["pole"])])
+        t = pq.read_table(neuron_table("reads", layer), columns=["unit", "pole"]).to_pydict()
+        hit = torch.tensor([(layer, n, s) in caught for n, s in zip(t["unit"], t["pole"])])
         w = q[layer] <= FDR
         per.append((len(hit), int(hit.sum()), int(w.sum()), int((hit & w).sum())))
     lines = ["\ncoverage: the library's steering (any published row), share of all poles | of write-legible poles "

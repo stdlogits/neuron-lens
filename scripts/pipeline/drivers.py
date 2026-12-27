@@ -17,8 +17,8 @@ continues from their cache.
   heads: at the token the channel's gate and query side (and the value it reads from itself), summed over the 16
   after also where later positions read the token's value.
 - **QK neurons** (``qk_neurons/drivers/L<layer>.parquet``, a Gated DeltaNet's query and key channels,
-  ``neuron_lens.qk_neurons``): the same two lists of each side's activation (``k_drivers``, ``k_drivers_sum``,
-  ``q_drivers``, ``q_drivers_sum``), with the heads. The delta rule runs exactly in fp32 from the memory and the
+  ``neuron_lens.qk_neurons``): the same two lists (``drivers``, ``drivers_sum``) in long format (``side="k"`` `+`/`−`
+  then ``side="q"`` `+`/`−`), with the heads. The delta rule runs exactly in fp32 from the memory and the
   convolution's inputs each document's prefix left (``qk_neurons.sides``): a key at the token, and summed over the
   16 after also where the convolution carries it into later keys; a read at the token, of what the prefix and the
   token wrote, and summed over the 16 after also where later positions read what the token wrote.
@@ -71,6 +71,7 @@ from neuron_lens.data.catalog import (
     neuron_keys,
     neuron_table,
     put,
+    qk_sided_keys,
     tokenizer,
     write,
     write_heads,
@@ -493,11 +494,11 @@ def main() -> None:
         write(cols, neuron_table("drivers", l))
     for l, i in ql.items():
         w = qk_neurons.width(MODEL, l)
-        cols = neuron_keys(l, w, site="qk")
-        for s, side in enumerate("kq"):
-            for key, name in (("qk_at", "drivers"), ("qk_sum", "drivers_sum")):
-                put_drivers(cols, f"{side}_{name}", torch.cat([best_ids[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu(),
-                            torch.cat([best[key][i, p, s * fq:s * fq + w] for p in range(2)]).cpu())
+        cols = qk_sided_keys(l, w, MODEL)
+        for key, name in (("qk_at", "drivers"), ("qk_sum", "drivers_sum")):
+            ids = torch.cat([best_ids[key][i, p, s * fq:s * fq + w] for s in range(2) for p in range(2)]).cpu()
+            val = torch.cat([best[key][i, p, s * fq:s * fq + w] for s in range(2) for p in range(2)]).cpu()
+            put_drivers(cols, name, ids, val)
         write(cols, neuron_table("drivers", l, site="qk"))
     for l, i in kl.items():
         for side in "kq":

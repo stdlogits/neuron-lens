@@ -14,12 +14,13 @@
 # 17 --parts ov, 07's heads group, 16 --site ov), a Gated DeltaNet's its QK neurons (06 --site qk, 17 --parts qk, 07's
 # heads group, 08's qk part, 16 --site qk), a sparse model its experts (06's and 07's heads groups, 17 --parts experts,
 # 16 --site experts). A table missing from a release (drivers, edges, the causal sample) is made here. APPEND=qk adds
-# QK neurons to a released catalog and runs nothing else: 06 --site qk, 17 --parts qk, 17 --parts ov_through (OV neurons'
-# sources gain driven_qk_*, the rest of each table as released), 07 --only qk, 08 --parts qk and 16 --site qk (MLP
-# neurons' and OV neurons' edges gain the k_out_qk_* and q_out_qk_* columns), with the released OV neurons' acts,
-# sources and edges fetched beside the tables it keeps.
-# A sparse model runs 06, 07 and 17's MLP neurons in layer groups of a quarter of its layers (17's of FIRINGS_LAYERS layers,
-# if set). 17 and the edges check keep OFFLOAD (default 24 for sparse, 32 for 27B+ dense on <100 GB GPUs) layers on the GPU.
+# QK neurons to a released catalog and runs nothing else: 06 --site qk, 17 --parts qk, 17 --parts ov_through (updating
+# graph/ with context_through links into OV neurons), 07 --only qk, 08 --parts qk and 16 --site qk (adding QK weight
+# edges into graph/), with the released OV neurons' acts and firings fetched beside the tables it keeps.
+# After edges/tokens/reads/firings finish, scripts/pipeline/index.py coalesces graph/*_L*.parquet -> graph/L*.parquet,
+# builds units.parquet and tokens/units.parquet, and refreshes layers.parquet and manifest.json.
+# A sparse model runs 06 and 07 in layer groups of a quarter of its layers, and 17's MLP neurons in groups of
+# FIRINGS_LAYERS (default 5) layers. 17 and the edges check keep OFFLOAD (default 24 for sparse, 32 for 27B+ dense on <100 GB GPUs) layers on the GPU.
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on (exiting non-zero
 # if any model failed). Rerun to resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also
@@ -63,10 +64,14 @@ DRIVERS_BATCH_USER="${DRIVERS_BATCH-}"
 FIRINGS_BATCH_USER="${FIRINGS_BATCH-}"
 CUR_FAM="default"
 model_up_markers=()
-up() {  # up <stage> <model> <publish.py's flags>: in the background, serialized per family repo
+up() {  # up <stage> <model> <publish.py's flags>: in the background, serialized per family repo (lenses vs catalog)
     [ "$UPLOAD" = 1 ] || return 0
     local name="$1" model="$2"; shift 2
-    local lock="logs/upload_${CUR_FAM}.lock"
+    local repo_kind="catalog" arg
+    for arg in "$@"; do
+        [ "$arg" = "--lenses" ] && { repo_kind="lenses"; break; }
+    done
+    local lock="logs/upload_${repo_kind}_${CUR_FAM}.lock"
     local marker="logs/upload_active/$$_${RANDOM}_${name}"
     echo "pending" > "$marker"
     model_up_markers+=("$marker")
@@ -93,10 +98,25 @@ from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
 from neuron_lens.models import arch
 model, s = sys.argv[1:]
-keep = ("mlp_neurons/acts/", "mlp_neurons/drivers/", "mlp_neurons/edges/", "mlp_neurons/labels/", "mlp_neurons/lineage/",
-        "heads/drivers.", "heads/edges.", "heads/labels.", "experts/", "causal/causal.pt", "token_counts.pt", "docs.parquet")
-if os.environ.get("APPEND"):  # what an append's passes read or extend: the OV neurons' plan, sources and edges
-    keep += ("ov_neurons/acts/", "ov_neurons/sources/", "ov_neurons/edges/")
+keep = ("mlp_neurons/acts/", "mlp_neurons/drivers/", "mlp_neurons/labels/", "mlp_neurons/lineage/",
+        "ov_neurons/labels/", "ov_neurons/lineage/", "qk_neurons/labels/", "qk_neurons/lineage/",
+        "k_neurons/labels/", "q_neurons/labels/",
+        "heads/drivers.", "heads/labels.", "experts/", "units.parquet", "tokens/units.parquet",
+        "layers.parquet", "manifest.json", "causal/causal.pt", "token_counts.pt", "docs.parquet")
+if os.environ.get("APPEND"):  # preserve every existing site and table for APPEND=qk / APPEND=kq index.py rebuilds
+    keep += ("mlp_neurons/reads/", "mlp_neurons/firings/", "heads/", "ov_neurons/",
+             "qk_neurons/", "k_neurons/", "q_neurons/", "tokens/reads.")
+def want(f):
+    rel = f[len(s) + 1:]
+    parts = Path(rel).parts
+    if (len(parts) >= 3 and parts[1] in ("edges", "sources")) or (
+        len(parts) == 2 and parts[1] in ("edges.parquet", "sources.parquet")
+    ):
+        return False
+    if rel.startswith("graph/"):  # coalesced graph/L*.parquet only (never stale context_* / weights_* shards)
+        st = Path(rel).stem
+        return rel.endswith(".parquet") and st.startswith("L") and st[1:].isdigit()
+    return rel.startswith(keep)
 for repo, rev in (arch.homes(model)[1:],):
     try:
         files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev) if f.startswith(f"{s}/")]
@@ -116,7 +136,7 @@ def get(f):  # one at a time is bound by each file's latency (1 MB/s); eight at 
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(hf_hub_download(repo, f, repo_type="dataset", revision=rev, local_dir="data/hub"), dest)
 with ThreadPoolExecutor(8) as ex:
-    list(ex.map(get, [f for f in files if f[len(s) + 1:].startswith(keep)]))
+    list(ex.map(get, [f for f in files if want(f)]))
 print("released")
 EOF
 }
@@ -264,11 +284,25 @@ for i in "${!specs[@]}"; do
     fi
     has_ov=0
     { [ "$gated" = 1 ] || [ "$ungated_attn" = 1 ]; } && has_ov=1
-    have() { [ "$(ls "data/catalog/$s/mlp_neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]; }  # every layer's table
+    have() {  # every layer's table, coalesced/uncoalesced graph shards for edges, or v4.0 index files
+        if [ "$1" = edges ]; then
+            [ "$(ls "data/catalog/$s/graph/L"[0-9]*.parquet 2> /dev/null | wc -l)" -ge "$(( n > 1 ? n - 1 : 1 ))" ] ||
+                [ "$(ls "data/catalog/$s/graph/weights_mlp_L"*.parquet 2> /dev/null | wc -l)" -ge "$n" ]
+        elif [ "$1" = index ]; then
+            [ -s "data/catalog/$s/units.parquet" ] && [ -s "data/catalog/$s/tokens/units.parquet" ] &&
+                [ -s "data/catalog/$s/layers.parquet" ] && [ -s "data/catalog/$s/manifest.json" ]
+        else
+            [ "$(ls "data/catalog/$s/mlp_neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]
+        fi
+    }
     groups=("0-$((n - 1))")
     [ "$sparse" = 1 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
     fgroups=("${groups[@]}")
-    [ -n "${FIRINGS_LAYERS:-}" ] && read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
+    if [ -n "${FIRINGS_LAYERS:-}" ]; then
+        read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
+    elif [ "$sparse" = 1 ]; then
+        read -ra fgroups <<< "$(groups_of "$n" 5)"
+    fi
     offload=()
     ov_offload=()
     if [ "$sparse" = 1 ]; then
@@ -303,11 +337,19 @@ for i in "${!specs[@]}"; do
             --source-batch "$src_batch" "${ov_offload[@]}" || { failed=1; continue; }
         run "firings_ov_through_$s" "$m" python scripts/pipeline/firings.py --parts ov_through \
             --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || { failed=1; continue; }
-        up "firings_qk_$s" "$m" --tables firings,sources
+        up "firings_qk_$s" "$m" --tables firings
         run "drivers_qk_$s" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --only qk &&
             up "drivers_qk_$s" "$m" --tables drivers || failed=1
         run "reads_qk_$s" "$m" python scripts/pipeline/reads.py --parts qk && up "reads_qk_$s" "$m" --tables reads || failed=1
-        run "edges_qk_$s" "$m" python scripts/pipeline/edges.py --site qk && up "edges_qk_$s" "$m" --tables edges || failed=1
+        run "edges_qk_$s" "$m" python scripts/pipeline/edges.py --site qk || failed=1
+        if [ "$UPLOAD" = 1 ] && [ "${#model_up_markers[@]}" -gt 0 ]; then
+            wait_markers "${model_up_markers[@]}"
+        fi
+        if run "index_qk_$s" "$m" python scripts/pipeline/index.py && have index; then
+            up "index_qk_$s" "$m" --tables index
+        else
+            failed=1
+        fi
         if [ "${DROP:-0}" = 1 ]; then
             wait_markers "${model_up_markers[@]}"
             if hf cache rm -y "model/$m" > /dev/null 2>&1; then
@@ -346,7 +388,7 @@ for i in "${!specs[@]}"; do
         fi
         [ "$gated" = 1 ] && [ "$kq" = 1 ] && [ "$ungated_attn" = 0 ] && { run "firings_ov_through_$s" "$m" python scripts/pipeline/firings.py --parts ov_through \
             --batch-docs "$FIRINGS_BATCH" "${ov_offload[@]}" || { failed=1; continue; }; }
-        up "firings_kq_$s" "$m" --tables firings,sources
+        up "firings_kq_$s" "$m" --tables firings
         only_drv="$(if [ "$kq" = 1 ] && [ "$ungated_attn" = 1 ]; then echo synthetic; elif [ "$kq" = 1 ]; then echo kq; else echo ov; fi)"
         run "drivers_kq_$s" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --only "$only_drv" &&
             up "drivers_kq_$s" "$m" --tables drivers || failed=1
@@ -355,8 +397,15 @@ for i in "${!specs[@]}"; do
         [ "$ungated_attn" = 1 ] && edge_append+=(ov)
         [ "$kq" = 1 ] && edge_append+=(kq)
         if [ "${#edge_append[@]}" -gt 0 ]; then
-            run "edges_kq_$s" "$m" python scripts/pipeline/edges.py --site "$(IFS=,; echo "${edge_append[*]}")" &&
-                up "edges_kq_$s" "$m" --tables edges || failed=1
+            run "edges_kq_$s" "$m" python scripts/pipeline/edges.py --site "$(IFS=,; echo "${edge_append[*]}")" || failed=1
+        fi
+        if [ "$UPLOAD" = 1 ] && [ "${#model_up_markers[@]}" -gt 0 ]; then
+            wait_markers "${model_up_markers[@]}"
+        fi
+        if run "index_kq_$s" "$m" python scripts/pipeline/index.py && have index; then
+            up "index_kq_$s" "$m" --tables index
+        else
+            failed=1
         fi
         if [ "${DROP:-0}" = 1 ]; then
             wait_markers "${model_up_markers[@]}"
@@ -412,7 +461,7 @@ for i in "${!specs[@]}"; do
         run "acts_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
         up_table "acts_$s" "$m" --tables acts,docs
     fi
-    # 17: MLP firings/sources, then ONE fused pass for heads + ov + qk + kq (sharing forward, attend, and unrolled)
+    # 17: MLP firings (with folded sources + graph context shards), then ONE fused pass for heads + ov + qk + kq
     ok=1
     if [ "$sparse" = 1 ]; then
         for g in "${fgroups[@]}"; do
@@ -433,7 +482,7 @@ for i in "${!specs[@]}"; do
     [ $ok = 1 ] && { run "firings_fused_$s" "$m" python scripts/pipeline/firings.py --parts "$fused_csv" \
         --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" "${ov_offload[@]}" || ok=0; }
     [ $ok = 1 ] || { failed=1; continue; }
-    up_table "firings_$s" "$m" --tables firings,sources
+    up_table "firings_$s" "$m" --tables firings
     # 07: exact drivers (lens-free: a released catalog's stay; a gated or synthetic-OV model's OV neurons and a sparse
     # model's experts ride the heads group)
     ok=1
@@ -464,11 +513,17 @@ for i in "${!specs[@]}"; do
     [ "$sparse" = 1 ] && edge_sites+=(experts)
     if [ "${#edge_sites[@]}" -gt 0 ]; then
         edge_csv="$(IFS=,; echo "${edge_sites[*]}")"
-        if run "edges_$s" "$m" python scripts/pipeline/edges.py --site "$edge_csv"; then
-            up_table "edges_$s" "$m" --tables edges
-        else
-            failed=1; model_ok=0
-        fi
+        run "edges_$s" "$m" python scripts/pipeline/edges.py --site "$edge_csv" || { failed=1; model_ok=0; }
+    fi
+    # Coalesce graph/*_L*.parquet -> graph/L*.parquet, build units.parquet + tokens/units.parquet, refresh metadata.
+    # Wait for prior background uploads before coalescing unlinks per-stage graph shards (no-op under FRESH=1).
+    if [ "$UPLOAD" = 1 ] && [ "$FRESH" != 1 ] && [ "${#model_up_markers[@]}" -gt 0 ]; then
+        wait_markers "${model_up_markers[@]}"
+    fi
+    if run "index_$s" "$m" python scripts/pipeline/index.py && have index; then
+        up_table "index_$s" "$m" --tables index
+    else
+        failed=1; model_ok=0
     fi
     if { [ "$need_mlp_edges" = 1 ] || [ "$FRESH" = 1 ]; } && [ -e "logs/edges_$s.done" ]; then
         { run "edges_context_$s" "$m" python scripts/checks/edges_in_context.py measure "${offload[@]}" &&
@@ -502,7 +557,7 @@ for i in "${!specs[@]}"; do
                     drop_model_artifacts "$m" "$s" "$had_fit" "$had_basis"
                 fi
             fi
-        ) 9> "logs/upload_${CUR_FAM}.lock" &
+        ) 9> "logs/upload_catalog_${CUR_FAM}.lock" &
     elif [ "${DROP:-0}" = 1 ] && [ "$model_ok" = 1 ]; then
         drop_model_artifacts "$m" "$s" "$had_fit" "$had_basis"
     fi

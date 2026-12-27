@@ -204,9 +204,12 @@ def test_drivers_cache_restore_resets_deltanet_cumulative_length():
     assert torch.allclose(y0, y1, atol=1e-6)
 
 
-def test_edges_unit_columns_sign_grid_and_imports():
+def test_edges_unit_columns_sign_grid_and_imports(tmp_path):
     import importlib.util
     from pathlib import Path
+    import numpy as np
+    import pyarrow.parquet as pq
+    from neuron_lens.data import graph
 
     spec = importlib.util.spec_from_file_location("edges_mod", Path("scripts/pipeline/edges.py"))
     mod = importlib.util.module_from_spec(spec)
@@ -221,12 +224,50 @@ def test_edges_unit_columns_sign_grid_and_imports():
         torch.tensor([[1.0, 2.0, -3.0, -4.0]]),
         torch.tensor([[0.5, 0.6, -0.7, -0.8]]),
     )
-    cols = {}
-    mod.unit_columns(cols, "v_out_ov", lists, 3, "v", sign_grid)
-    poles = cols["v_out_ov_pole"].to_pylist()[0]
-    cos = cols["v_out_ov_cos"].to_pylist()[0]
-    assert poles == [1, -1, 1, 0]
-    assert torch.allclose(torch.tensor(cos), torch.tensor([0.5, 0.6, 0.7, -0.8]))
+    out_tab = graph.from_unit_out("mlp", 0, np.array([7], dtype=np.int32), np.array([1], dtype=np.int8),
+                                  "ov", lists, 3, "v", sign_grid)
+    assert out_tab.schema == graph.GRAPH_SCHEMA
+    # Shared-sign unit 2 emits BOTH dst_pole=+1 and dst_pole=-1 (never 0 on a signed site)
+    assert out_tab.column("dst_pole").to_pylist() == [1, -1, 1, 1, -1]
+    assert torch.allclose(torch.tensor(out_tab.column("aux").to_pylist()),
+                          torch.tensor([0.5, 0.6, 0.7, -0.8, -0.8]), atol=1e-3, rtol=1e-3)
+    assert out_tab.column("rank_out").to_pylist() == [0, 1, 2, 3, 3]
+    assert out_tab.column("rank_in").to_pylist() == [None, None, None, None, None]
+
+    # Verify _unit_in_graph matches from_unit_out on all three sign cases and deduplicates bidirectionally!
+    in_lists = (
+        torch.tensor([[0.5], [0.4], [0.2]]),
+        torch.tensor([[7], [7], [7]]),
+        torch.tensor([[1.0], [2.0], [-4.0]]),
+        torch.tensor([[0.5], [0.6], [-0.8]]),
+    )
+    in_tab = mod._unit_in_graph("mlp", "ov", 0, in_lists, f_src=10, p_src=2, channel="v",
+                                sign_pair=(sign_grid[0, 0], sign_grid[0, 1]))
+    # Also test dedup_bidirectional with 3+ duplicate copies of the same edge key
+    dup_extra = graph.make_table(
+        src_site="mlp", src_layer=np.array([0]), src_unit=np.array([7]), src_pole=np.array([1]),
+        dst_site="ov", dst_layer=np.array([0]), dst_unit=np.array([0]), dst_pole=np.array([1]),
+        channel="v", mechanism="weight", value=np.array([0.5]), aux=np.array([0.5]),
+        rank_in=np.array([5]), rank_out=np.array([4]),
+    )
+    p = tmp_path / "weights_ov_L00.parquet"
+    graph.write_graph(graph.dedup_bidirectional([in_tab, out_tab, dup_extra]), p)
+    got = pq.read_table(p)
+    assert got.schema == graph.GRAPH_SCHEMA
+    # Check zstd compression and BYTE_STREAM_SPLIT on float columns
+    meta = pq.read_metadata(p)
+    assert meta.row_group(0).column(0).compression == "ZSTD"
+    col_encs = {meta.row_group(0).column(i).path_in_schema: set(meta.row_group(0).column(i).encodings)
+                for i in range(meta.row_group(0).num_columns)}
+    assert "BYTE_STREAM_SPLIT" in col_encs["value"]
+    assert "BYTE_STREAM_SPLIT" in col_encs["aux"]
+    # Every signed edge must have non-zero dst_pole, and min valid rank is kept across 3 duplicates!
+    by_dst = {(r["dst_unit"], r["dst_pole"]): (r["rank_in"], r["rank_out"], r["value"], r["aux"]) for r in got.to_pylist()}
+    assert by_dst[0, 1][:2] == (0, 0) and abs(by_dst[0, 1][3] - 0.5) < 1e-3
+    assert by_dst[1, -1][:2] == (0, 1) and abs(by_dst[1, -1][3] - 0.6) < 1e-3
+    assert by_dst[2, 1][:2] == (0, 3) and abs(by_dst[2, 1][3] - (-0.8)) < 1e-3
+    assert by_dst[2, -1][:2] == (0, 3) and abs(by_dst[2, -1][3] - (-0.8)) < 1e-3
+    assert (2, 0) not in by_dst
 
 
 def test_full_covariance_metric_invariants():
@@ -688,6 +729,7 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
         if hasattr(mod, "MODEL"):
             monkeypatch.setattr(mod, "MODEL", fake_id)
     monkeypatch.setattr(arch, "layout", lambda m: geo)
+    monkeypatch.setattr(arch, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, vocab_size=10))
     monkeypatch.setattr(arch, "n_poles", lambda m: 2)
     monkeypatch.setattr(arch, "centred", lambda m: False)
     monkeypatch.setattr(arch, "max_heads", lambda m: 2)
@@ -773,7 +815,8 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
         s.rank = torch.tensor([0, 0, 1, 0])
         s.accumulators(per)
         s.feeds = __import__("collections").defaultdict(list)
-        s.docs, s.buf = None, []
+        s.write = {1: torch.zeros(per, 24)}
+        s.docs, s.buf, s.wbuf = None, [], []
         s.sc = torch.cat([torch.ones(1), s.flow.scalars.cumprod(0)])
         s.at = None
         return s
@@ -817,6 +860,8 @@ def test_run_fused_matches_standalone_sources(monkeypatch):
     assert torch.allclose(ov_solo.q_mean, ov_f.q_mean, atol=1e-5)
     assert torch.equal(qk_solo.src_pos, qk_f.src_pos)
     assert torch.allclose(qk_solo.write[0], qk_f.write[0], atol=1e-5)
+    assert torch.allclose(kq_solo.write[1], kq_f.write[1], atol=1e-5)
+    assert kq_solo.write[1].abs().sum() > 0
     assert int(qk_acc.src_count[0].sum()) == int((qk_f.src_pos >= 0).sum())
     assert hd_acc.count[0][0] == 1 and hd_acc.count[1].sum() == 2 and hd_acc.src_count[1][0] == 1 and hd_acc.src_count[1][1] == 0
 
@@ -905,3 +950,241 @@ def test_stream_layer_write_matches_mlp_write_without_double_layer_scale(monkeyp
     want = arch.mlp_write(lay)
     assert torch.allclose(got, want, atol=1e-6)
     assert not torch.allclose(got, want * 0.3, atol=1e-4)
+
+
+def test_graph_roundtrip_kq_matcher_and_metadata(tmp_path, monkeypatch):
+    """Verify graph.top_in_ids, graph.for_unit, graph.coalesce, KQMatcher.graph aggregation,
+    and round_tf32 + BYTE_STREAM_SPLIT Parquet invariants."""
+    import importlib.util
+    from pathlib import Path
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from neuron_lens.data import catalog, graph
+
+    monkeypatch.setattr(graph, "catalog_dir", lambda m=catalog.MODEL: tmp_path)
+    # 1. top_in_ids & for_unit (before and after graph.coalesce)
+    t_mlp = graph.make_table(
+        src_site="mlp", src_layer=np.array([0, 1]), src_unit=np.array([3, 5]), src_pole=np.array([1, -1]),
+        dst_site="mlp", dst_layer=np.array([2, 2]), dst_unit=np.array([4, 4]), dst_pole=np.array([1, 1]),
+        channel="read", mechanism="weight", value=np.array([0.8, -0.4]), aux=np.array([0.3, -0.2]),
+        rank_in=np.array([0, 1]), rank_out=np.array([2, -1]),
+    )
+    graph.write_graph(t_mlp, graph.graph_path("weights_mlp", 2))
+    assert pq.read_table(graph.graph_path("weights_mlp", 2)).column("rank_out").to_pylist() == [2, None]
+    ids = graph.top_in_ids("weights_mlp", 2, n_units=8, p_dst=2, f_src=10, p_src=2, k=4)
+    assert ids[4].tolist() == [0 * 20 + 3, 1 * 20 + 10 + 5, -1, -1]
+    assert ids[8 + 4].tolist() == [-1, -1, -1, -1]
+
+    t_ov = graph.make_table(
+        src_site="mlp", src_layer=np.array([0, 0]), src_unit=np.array([1, 2]), src_pole=np.array([1, 1]),
+        dst_site="ov", dst_layer=np.array([1, 1]), dst_unit=np.array([3, 3]), dst_pole=np.array([1, 1]),
+        channel=np.array(["v", "g"]), mechanism="weight", value=np.array([0.7, 0.5]),
+        rank_in=np.array([0, 0]), rank_out=np.array([0, 1]),
+    )
+    graph.write_graph(t_ov, graph.graph_path("weights_ov", 1))
+    ov_in = graph.for_unit("ov", 1, 3, 1)["in"]
+    assert set(ov_in.column("channel").to_pylist()) == {"v", "g"}
+
+    # Coalesce per-stage shards into graph/L<m>.parquet and verify all readers still work identically
+    written = graph.coalesce()
+    assert {p.name for p in written} == {"L01.parquet", "L02.parquet"}
+    assert not graph.graph_path("weights_mlp", 2).exists()
+    assert not graph.graph_path("weights_ov", 1).exists()
+    ids_c = graph.top_in_ids("weights_mlp", 2, n_units=8, p_dst=2, f_src=10, p_src=2, k=4)
+    assert torch.equal(ids, ids_c)
+    assert set(graph.for_unit("ov", 1, 3, 1)["in"].column("channel").to_pylist()) == {"v", "g"}
+
+    # 2. round_tf32 precision/exponent/NaN/Inf & catalog.write_table encoding
+    vals = torch.tensor([0.0, -0.0, 1.5e-24, -1.234567, float("nan"), float("inf"), float("-inf")])
+    r = catalog.round_tf32(vals)
+    assert r[0] == 0.0 and r[1] == 0.0
+    assert abs(r[2].item() - 1.5e-24) / 1.5e-24 < 1e-3  # full fp32 exponent preserved!
+    assert abs(r[3].item() - (-1.234567)) / 1.234567 < 1e-3
+    assert torch.isnan(r[4]) and torch.isposinf(r[5]) and torch.isneginf(r[6])
+    tp = tmp_path / "enc.parquet"
+    tbl = pa.table({
+        "u": pa.array([0, 1], pa.int32()),
+        "x": pa.array([1.25, 2.5], pa.float32()),
+        "v": catalog.fixed(catalog.round_tf32(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))),
+        "ctx": pa.array([["a", "b"], []], pa.list_(pa.string())),
+    })
+    catalog.write_table(tbl, tp)
+    meta = pq.read_metadata(tp)
+    encs = {meta.row_group(0).column(i).path_in_schema: set(meta.row_group(0).column(i).encodings)
+            for i in range(meta.row_group(0).num_columns)}
+    assert "BYTE_STREAM_SPLIT" in encs["x"]
+    assert "BYTE_STREAM_SPLIT" in encs["v.list.element"]
+    assert pq.read_table(tp).column("ctx").to_pylist() == [["a", "b"], []]
+
+    # 3. KQMatcher.graph aggregation for k_match and q_match
+    spec = importlib.util.spec_from_file_location("firings_mod", Path("scripts/pipeline/firings.py"))
+    fmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fmod)
+    monkeypatch.setattr(fmod.kq_neurons, "width", lambda m, s, l=None: 4)
+    matcher = fmod.KQMatcher.__new__(fmod.KQMatcher)
+    matcher.out = {
+        ("q", 0): {
+            "partner": torch.tensor([[2, 2, 1, -1]] + [[-1] * 4] * 7, dtype=torch.int32),
+            "partner_pole": torch.tensor([[1, 1, -1, 0]] + [[0] * 4] * 7, dtype=torch.int8),
+            "partner_share": torch.tensor([[0.6, 0.3, 0.9, float("nan")]] + [[float("nan")] * 4] * 7),
+        },
+        ("k", 0): {
+            "partner": torch.tensor([[0, 0, -1, -1]] + [[-1] * 4] * 7, dtype=torch.int32),
+            "partner_pole": torch.tensor([[1, 1, 0, 0]] + [[0] * 4] * 7, dtype=torch.int8),
+            "partner_share": torch.tensor([[0.8, 0.4, float("nan"), float("nan")]] + [[float("nan")] * 4] * 7),
+        },
+    }
+    qg = matcher.graph("q", 0)
+    assert qg.schema == graph.GRAPH_SCHEMA and qg.num_rows == 2
+    q_rows = qg.to_pylist()
+    # Both partner (k=2+, sum=0.9/3=0.3, hit=2/3) and (k=1-, sum=0.9/3=0.3, hit=1/3) appear with dst=q0+
+    assert all(r["src_site"] == "k" and r["dst_site"] == "q" and r["channel"] == "q_match" and r["mechanism"] == "context_match" for r in q_rows)
+    assert {r["src_unit"] for r in q_rows} == {1, 2}
+    assert all(r["rank_out"] is None for r in q_rows)
+    kg = matcher.graph("k", 0)
+    assert kg.schema == graph.GRAPH_SCHEMA and kg.num_rows == 1
+    kr = kg.to_pylist()[0]
+    assert (kr["src_site"], kr["src_unit"], kr["dst_site"], kr["dst_unit"], kr["channel"], kr["rank_out"], kr["rank_in"]) == ("k", 0, "q", 0, "k_match", 0, None)
+    assert abs(kr["value"] - 0.6) < 1e-3 and abs(kr["aux"] - 1.0) < 1e-3
+
+    # 4. Partition-aware graph.coalesce replacement (no zombie rows) + B2 sort order + scalar qk.sided + HF Image metadata
+    t_mlp_v2 = graph.make_table(
+        src_site="mlp", src_layer=np.array([1]), src_unit=np.array([9]), src_pole=np.array([1]),
+        dst_site="mlp", dst_layer=np.array([2]), dst_unit=np.array([4]), dst_pole=np.array([1]),
+        channel="read", mechanism="weight", value=np.array([0.9]), aux=np.array([0.5]),
+        rank_in=np.array([0]), rank_out=np.array([0]),
+    )
+    graph.write_graph(t_mlp_v2, graph.graph_path("weights_mlp", 2))
+    graph.coalesce()
+    got_l2 = pq.read_table(tmp_path / "graph" / "L02.parquet")
+    assert got_l2.num_rows == 1 and got_l2.column("src_unit").to_pylist() == [9]
+    # Variable-length list column + scalar qk.sided + silent_floor zero-median guard + HF Image metadata
+    var_t = pa.table({"m": pa.ListArray.from_arrays(pa.array([0, 3, 6], pa.int32()), pa.array([1, 2, 3, 4, 5, 6], pa.float32()))})
+    assert catalog.column(var_t, "m").shape == (2, 3)
+    qk_sc = pa.table({"s": pa.array([1.0, 2.0, 3.0, 4.0], pa.float32())})
+    assert qk_neurons.sided(qk_sc, "s").shape == (2, 2, 1)
+    assert catalog.silent_floor([0.0, 0.0, 0.0, 1.0], 0) > 0.0
+    import datasets
+    img_t = catalog.with_hf_image_metadata(
+        pa.table({"read_png": pa.array([{"bytes": b"x", "path": None}], pa.struct([("bytes", pa.binary()), ("path", pa.string())]))}),
+        ("read_png",),
+    )
+    assert datasets.Features.from_arrow_schema(img_t.schema)["read_png"] == datasets.Image()
+
+
+def test_index_stage_units_and_token_units(tmp_path, monkeypatch):
+    """End-to-end check of scripts/pipeline/index.py: graph.coalesce, units.parquet (with reverse-hubness
+    and combined QK slot rows), and tokens/units.parquet inverted token index."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from neuron_lens.data import catalog, graph
+    from neuron_lens.models import arch
+    from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
+
+    spec = importlib.util.spec_from_file_location("index_mod", Path("scripts/pipeline/index.py"))
+    imod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(imod)
+
+    fake = "test/tiny-index"
+    for mod in (catalog, graph, imod):
+        monkeypatch.setattr(mod, "catalog_dir", lambda m=fake: tmp_path)
+    geo = [
+        arch.Layer(1, 1, 1, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=1, gated=True),
+        arch.Layer(2, 2, 4, False, "full_attention", "layers.1.", 1, deltanet=False, gated=False),
+    ]
+    monkeypatch.setattr(arch, "layout", lambda m: geo)
+    monkeypatch.setattr(arch, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, vocab_size=10))
+    monkeypatch.setattr(arch, "n_poles", lambda m: 2)
+    monkeypatch.setattr(arch, "plan", lambda m: None)
+    monkeypatch.setattr(arch, "head_grid", lambda m: [[True, True], [True, True]])
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [])
+    monkeypatch.setattr(kq_neurons, "layers", lambda m: [])
+    monkeypatch.setattr(qk_neurons, "layers", lambda m: [0])
+    monkeypatch.setattr(catalog, "silent_floor", lambda act_top, l, m, s="mlp": 0.1)
+    monkeypatch.setattr(catalog, "vocab", lambda m: [f"tok{i}" for i in range(10)])
+    monkeypatch.setattr(catalog, "kept", lambda m: torch.tensor([1, 2, 3], dtype=torch.long))
+    monkeypatch.setattr(imod, "silent_floor", lambda act_top, l, m, s="mlp": 0.1)
+
+    # Write minimal MLP L0 acts + reads + drivers + graph
+    mlp_keys = catalog.neuron_keys(0, 2, fake, site="mlp")
+    catalog.write_table(pa.table(mlp_keys | {
+        "act_top": pa.array([1.0, 0.05, 0.5, 0.0], pa.float32()),
+        "act_max": pa.array([2.0, 0.1, 1.0, float("nan")], pa.float32()),
+        "rate": pa.array([0.2, 0.01, 0.1, 0.0], pa.float32()),
+        "cur_mode": pa.array([0.5, 0.1, 0.2, 0.0], pa.float32()),
+        "next_mode": pa.array([0.3, 0.1, 0.1, 0.0], pa.float32()),
+        "peak_tokens": pa.array(["tok1", "", "tok2", ""], pa.string()),
+        "peak_ngrams": pa.array(["", "", "", ""], pa.string()),
+        "ngram_lift": pa.array([float("nan")] * 4, pa.float32()),
+    }), tmp_path / "mlp_neurons" / "acts" / "L00.parquet")
+    catalog.write_table(pa.table(mlp_keys | {
+        "w_norm": pa.array([1.0, 1.0, 1.0, 1.0], pa.float32()),
+        "read_S_str": pa.array(["tok1", "tok2", "tok3", ""], pa.string()),
+        "read_R_str": pa.array(["tok2", "", "", ""], pa.string()),
+        "write_R_str": pa.array(["tok3", "", "", ""], pa.string()),
+        "write_S_str": pa.array(["", "", "", ""], pa.string()),
+        "write_R_ids": catalog.fixed(torch.tensor([[3, -1], [2, -1], [1, -1], [-1, -1]], dtype=torch.int32)),
+        "write_R_val": catalog.fixed(torch.tensor([[0.9, float("nan")], [0.4, float("nan")], [0.2, float("nan")], [float("nan"), float("nan")]])),
+        "write_R_z_ids": catalog.fixed(torch.tensor([[3, -1], [-1, -1], [-1, -1], [-1, -1]], dtype=torch.int32)),
+        "write_R_z_val": catalog.fixed(torch.tensor([[5.0, float("nan")], [float("nan")] * 2, [float("nan")] * 2, [float("nan")] * 2])),
+        "read_S_ids": catalog.fixed(torch.tensor([[1, -1], [2, -1], [-1, -1], [-1, -1]], dtype=torch.int32)),
+        "read_S_val": catalog.fixed(torch.tensor([[0.7, float("nan")], [0.3, float("nan")], [float("nan")] * 2, [float("nan")] * 2])),
+    }), tmp_path / "mlp_neurons" / "reads" / "L00.parquet")
+
+    # Write minimal long-format QK L0 acts + reads (4*1 = 4 rows -> 2 slot poles in units.parquet)
+    qk_keys = catalog.qk_sided_keys(0, 1, fake)
+    catalog.write_table(pa.table(qk_keys | {
+        "act_top": pa.array([0.8, 0.0, 0.6, 0.0], pa.float32()),
+        "act_max": pa.array([1.2, float("nan"), 0.9, float("nan")], pa.float32()),
+        "rate": pa.array([0.1, 0.0, 0.2, 0.0], pa.float32()),
+        "cur_mode": pa.array([0.4, 0.0, 0.3, 0.0], pa.float32()),
+        "next_mode": pa.array([0.2, 0.0, 0.5, 0.0], pa.float32()),
+        "peak_tokens": pa.array(["tok1", "", "tok2", ""], pa.string()),
+        "peak_ngrams": pa.array(["", "", "", ""], pa.string()),
+        "ngram_lift": pa.array([float("nan")] * 4, pa.float32()),
+    }), tmp_path / "qk_neurons" / "acts" / "L00.parquet")
+
+    # Write minimal graph edges out of mlp 0:0+ (2 weight edges, 1 context_driven edge)
+    g = graph.make_table(
+        src_site="mlp", src_layer=np.array([0, 0, 0]), src_unit=np.array([0, 0, 0]), src_pole=np.array([1, 1, 1]),
+        dst_site="mlp", dst_layer=np.array([1, 1, 1]), dst_unit=np.array([0, 1, 0]), dst_pole=np.array([1, 1, 1]),
+        channel="read", mechanism=np.array(["weight", "weight", "context_driven"]),
+        value=np.array([0.5, 0.4, 0.3]), rank_in=np.array([0, 1, 0]), rank_out=np.array([0, 1, -1]),
+    )
+    graph.write_graph(g, graph.graph_path("weights_mlp", 1, fake))
+    graph.coalesce(fake)
+
+    imod.build_units_index(fake)
+    ut = pq.read_table(tmp_path / "units.parquet")
+    assert ut.num_rows == 6  # 4 MLP poles + 2 QK slot poles
+    # Verify viewer-first column order, split src_mode, and folded lineage columns
+    assert ut.column_names[:10] == ["unit_id", "site", "layer", "unit", "pole", "depth_band", "plan_in_str", "plan_out_str", "label_in", "label_out"]
+    assert "src_mode" in ut.column_names and "parent_unit" in ut.column_names and "child_status" in ut.column_names
+    by_key = {(r["site"], r["layer"], r["unit"], r["pole"]): r for r in ut.to_pylist()}
+    assert by_key[("mlp", 0, 0, 1)]["hub_weight_out"] == 2
+    assert by_key[("mlp", 0, 0, 1)]["hub_ctx_out"] == 1
+    assert by_key[("mlp", 0, 0, 1)]["silent"] is False
+    assert by_key[("mlp", 0, 1, 1)]["silent"] is True
+    assert by_key[("qk", 0, 0, 1)]["silent"] is False and abs(by_key[("qk", 0, 0, 1)]["act_max"] - 1.2) < 1e-6
+    assert by_key[("qk", 0, 0, -1)]["silent"] is True
+
+    imod.build_token_units_index(fake)
+    tu = pq.read_table(tmp_path / "tokens" / "units.parquet")
+    assert tu.column_names == ["token", "token_str", "role", "site", "rank", "layer", "unit", "pole", "value"]
+    from neuron_lens.data import metadata
+    assert ut.schema.equals(metadata.UNITS_SCHEMA, check_metadata=False)
+    assert tu.schema.equals(metadata.TOKENS_UNITS_SCHEMA, check_metadata=False)
+    assert tuple(imod.TOKEN_ROLES) == tuple(metadata.TOKENS_UNITS_ROLES)
+    assert tu.num_rows == 6
+    by_tr = {(r["token"], r["role"], r["site"], r["rank"]): r for r in tu.to_pylist()}
+    assert by_tr[(3, "write_R", "mlp", 0)]["token_str"] == "tok3"
+    assert (by_tr[(3, "write_R", "mlp", 0)]["unit"], by_tr[(3, "write_R", "mlp", 0)]["pole"]) == (0, 1)
+    assert abs(by_tr[(3, "write_R_z", "mlp", 0)]["value"] - 5.0) < 1e-2
+    assert by_tr[(1, "read_S", "mlp", 0)]["unit"] == 0 and by_tr[(2, "read_S", "mlp", 0)]["unit"] == 1
+    assert by_tr[(1, "write_R", "mlp", 0)]["pole"] == -1
+

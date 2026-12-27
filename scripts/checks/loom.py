@@ -369,8 +369,8 @@ def sample_poles(layers: list[int], per_layer: int, seed: int = 0) -> list[tuple
     rng = random.Random(seed)
     out = []
     for l in layers:
-        t = pq.read_table(neuron_table("acts", l, MODEL), columns=["neuron", "pole", "act_top", "rate"]).to_pylist()
-        live = [(l, x["neuron"], x["pole"]) for x in t if x["rate"] > 0 and x["act_top"] > 0]
+        t = pq.read_table(neuron_table("acts", l, MODEL), columns=["unit", "pole", "act_top", "rate"]).to_pylist()
+        live = [(l, x["unit"], x["pole"]) for x in t if x["rate"] > 0 and x["act_top"] > 0]
         out += sorted(rng.sample(live, per_layer))
     return out
 
@@ -380,7 +380,7 @@ def acts_rows(poles) -> dict:
     out = {}
     for l in sorted({p[0] for p in poles}):
         t = pq.read_table(neuron_table("acts", l, MODEL)).to_pylist()
-        idx = {(x["layer"], x["neuron"], x["pole"]): x for x in t}
+        idx = {(x["layer"], x["unit"], x["pole"]): x for x in t}
         out |= {p: idx[p] for p in poles if p[0] == l}
     return out
 
@@ -527,9 +527,9 @@ def score(args) -> None:
     key = lambda p: f"{p[0]}/{p[1]}/{p[2]}"
     reads = {}
     for l in sorted({p[0] for p in poles}):
-        t = pq.read_table(neuron_table("reads", l, MODEL), columns=["layer", "neuron", "pole", "write_R_ids",
+        t = pq.read_table(neuron_table("reads", l, MODEL), columns=["layer", "unit", "pole", "write_R_ids",
                                                                      "write_R_z_ids"]).to_pylist()
-        reads |= {(x["layer"], x["neuron"], x["pole"]): x for x in t}
+        reads |= {(x["layer"], x["unit"], x["pole"]): x for x in t}
     acts = acts_rows(poles)
     docs = documents(MODEL)
     nxt = {}

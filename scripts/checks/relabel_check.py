@@ -24,6 +24,7 @@ where it has one (what it reads at other positions is part of where it fires; an
 import argparse
 import importlib.util
 import json
+import math
 import random
 import re
 from pathlib import Path
@@ -51,10 +52,17 @@ def firing_poles(flipped: bool, site: str) -> dict[int, list[dict]]:
     """Per layer, the poles (only the flipped ones, with ``flipped``) that fire with enough held-out firings to show."""
     out = {}
     for l in range(labels.LAYERS):
-        if not neuron_table("acts", l, site=site).exists():  # a layer without this site's units
+        path = neuron_table("acts", l, site=site)
+        if not path.exists():  # a layer without this site's units
             continue
-        t = pq.read_table(neuron_table("acts", l, site=site), columns=["layer", "neuron", "pole", "act_top", "neg_lobe", "top_doc", "top_pos", "top_val"])
-        lobe, top = t.column("neg_lobe").to_pylist(), t.column("act_top").to_pylist()
+        schema_names = set(pq.read_schema(path).names)
+        want = ["layer", "unit", "pole", "act_top", "top_doc", "top_pos", "top_val"]
+        if "neg_lobe" in schema_names:
+            want.append("neg_lobe")
+        t = pq.read_table(path, columns=want)
+        lobe = ([0.0 if (x is None or math.isnan(x)) else x for x in t.column("neg_lobe").to_pylist()]
+                if "neg_lobe" in schema_names else [0.0] * t.num_rows)
+        top = t.column("act_top").to_pylist()
         rows = [t.slice(i, 1).to_pylist()[0] for i, (a, b) in enumerate(zip(lobe, top)) if (a > 0.5 or not flipped) and b >= labels.SILENT]
         rows = [r for r in rows if r["top_val"][HELD_OUT - 1] > 0]
         if len(rows) >= 3:
@@ -63,13 +71,13 @@ def firing_poles(flipped: bool, site: str) -> dict[int, list[dict]]:
 
 
 def label_table(layer: int, path) -> dict:
-    return {(r["neuron"], r["pole"]): r for r in pq.read_table(path).to_pylist()}
+    return {(r["unit"], r["pole"]): r for r in pq.read_table(path).to_pylist()}
 
 
 def earlier_table(layer: int, folder: Path) -> dict:
-    """An earlier labelling's parsed labels of a layer, by (neuron, pole)."""
+    """An earlier labelling's parsed labels of a layer, by (unit, pole)."""
     path = folder / f"L{layer:02d}.jsonl"
-    return {(r["neuron"], r["pole"]): r for r in map(json.loads, path.read_text().splitlines())} if path.exists() else {}
+    return {(r.get("unit", r.get("neuron")), r["pole"]): r for r in map(json.loads, path.read_text().splitlines())} if path.exists() else {}
 
 
 def described(unit: str, desc: dict) -> str:
@@ -110,10 +118,10 @@ def main() -> None:
             for j in rng.sample(range(N_CONTEXTS, HELD_OUT), SHOWN):
                 ctx.append((context(tok, docs[src["top_doc"][j]], src["top_pos"][j], after=0), truth))
         rng.shuffle(ctx)
-        pid = f"L{l}_n{r['neuron']}_{'p' if r['pole'] > 0 else 'm'}"
+        pid = f"L{l}_n{r['unit']}_{'p' if r['pole'] > 0 else 'm'}"
         text = "\n".join(f"{i + 1}. {c}" for i, (c, _) in enumerate(ctx))
-        key = (r["neuron"], r["pole"])
-        arms = {"new": new[l][key], "control": new[l][third["neuron"], third["pole"]]}
+        key = (r["unit"], r["pole"])
+        arms = {"new": new[l][key], "control": new[l][third["unit"], third["pole"]]}
         if key in old.get(l, {}):
             arms["old"] = old[l][key]
         for arm, desc in arms.items():

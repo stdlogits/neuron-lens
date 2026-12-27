@@ -17,11 +17,16 @@ basis``). All are fp32 means over both halves of the documents; ``provenance`` (
 split-half difference by layer. A lens not fitted on this machine goes out as its home holds it (``carry``), with its
 facts read from its provenance.
 
-**Catalog.** Per model, the catalog as ``neuron_lens.data.catalog`` lays it out, one viewer config per table:
-``mlp_neurons/<table>/L<layer>.parquet``, ``ov_neurons/<table>/L<layer>.parquet`` (a gated mixer's output channels,
-Qwen3.5's), ``qk_neurons/<table>/L<layer>.parquet`` (a Gated DeltaNet's key and query channels), ``heads/<table>.parquet``, ``experts/<table>.parquet`` (a sparse model's), ``tokens/reads.parquet`` and
-``docs.parquet``, each activation document's source. Beside them, as plain files, ``token_counts.pt`` and the causal
-sample, ``causal/causal.pt``. Gemma 4 adds the image and audio tables (``media/tables.py``,
+**Catalog (format v4.0).** Per model, the catalog as ``neuron_lens.data.catalog`` lays it out, grouped on the Hub as
+one viewer config per table with one split per model (``config = table``, ``split = model``): top-level
+``units.parquet`` (all-sites index), ``graph/L<m>.parquet`` (unified inter-unit circuit graph), ``layers.parquet``,
+``docs.parquet``, and ``manifest.json``; per-site tables ``mlp_neurons/<table>/L<layer>.parquet``,
+``ov_neurons/<table>/L<layer>.parquet``, ``qk_neurons/<table>/L<layer>.parquet`` (long-format ``side = "k" | "q"`` for
+``acts``, ``drivers``, ``reads``, ``firings``; slot-level for ``labels`` and ``lineage``),
+``k_neurons/<table>/L<layer>.parquet``, ``q_neurons/<table>/L<layer>.parquet``, ``heads/<table>.parquet``,
+``experts/<table>.parquet`` (all with folded ``firings`` and no separate ``sources/``); ``tokens/reads.parquet`` and
+``tokens/units.parquet`` (inverted token → units index). Beside them, as plain files, ``token_counts.pt`` and the
+causal sample, ``causal/causal.pt``. Gemma 4 adds the image and audio tables (``media/tables.py``,
 ``media/optimised.py``, ``checks/head_media.py``) and ``media/<modality>_docs.parquet``, each image's or sound's
 source row (the media are not re-hosted).
 
@@ -48,7 +53,8 @@ repo, and numbers from ``data/summary/``.
 - ``--hub-facts`` refreshes every family model's lens, covariance and catalog facts from its home before the cards are
   built (minutes for a family the size of Qwen3's).
 
-    NEURON_LENS_MODEL=... python scripts/release/publish.py --tables firings,sources
+    NEURON_LENS_MODEL=... python scripts/release/publish.py --tables firings
+    NEURON_LENS_MODEL=... python scripts/release/publish.py --tables index
     NEURON_LENS_MODEL=... python scripts/release/publish.py --lenses r,s,cov
     NEURON_LENS_MODEL=... python scripts/release/publish.py [--parts lenses,catalog] [--branch b] [--dry-run]
     NEURON_LENS_MODEL=Qwen/Qwen3.5-2B python scripts/release/publish.py --parts "" --hub-facts --dry-run
@@ -76,6 +82,7 @@ from huggingface_hub.utils import filter_repo_objects
 
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import qk as qk_neurons
+from neuron_lens.data import graph, metadata
 from neuron_lens.data.catalog import MODEL, TOP, TYPICAL, catalog_dir, kept
 from neuron_lens.paths import CORPUS_DIR, DATA, FITS, ROOT, SUMMARY
 from neuron_lens.estimator.rules import HALF_RULE_BETA
@@ -97,12 +104,14 @@ from scripts.release.cards import (  # noqa: E402
     PARTS,
     SHARDED,
     TABLES,
+    TOP_TABLES,
     catalog_card,
     family_facts,
     homes,
     labeller,
     lens_card,
     link,
+    media_tables,
     model_link,
     name,
     on_card,
@@ -331,8 +340,9 @@ def write_ov_basis(model: str, out: Path) -> bool:
 
 def catalog_files(model: str) -> list[tuple[Path, str]]:
     """The model's catalog as this machine holds it: ``(local source, path in the model's folder)`` for every table
-    (``TABLES``, and Gemma 4's optimised media reads) and plain file (the documents, ``token_counts.pt``, the causal
-    sample, the media documents)."""
+    (``TABLES``, coalesced ``graph/L*.parquet``, Gemma 4's optimised media reads and media documents) and top-level /
+    plain files (``units.parquet``, ``layers.parquet``, ``docs.parquet``, ``manifest.json``, ``token_counts.pt``,
+    ``causal/causal.pt``)."""
     base, stem = catalog_dir(model), arch.stem(model)
     files = []
     for side, tables in TABLES.items():
@@ -342,8 +352,12 @@ def catalog_files(model: str) -> list[tuple[Path, str]]:
             elif (base / side / f"{t}.parquet").exists():
                 files.append((base / side / f"{t}.parquet", f"{side}/{t}.parquet"))
     files += [(p, f"mlp_neurons/{p.name}") for p in sorted((base / "mlp_neurons").glob("*_optimised.parquet"))]
-    plain = [(base / "docs.parquet", "docs.parquet"), (arch.counts_path(model), "token_counts.pt"),
-             (DATA / "causal" / f"{stem}-causal.pt", "causal/causal.pt")]
+    if (base / "graph").is_dir():
+        files += [(p, f"graph/{p.name}") for p in sorted((base / "graph").glob("L[0-9]*.parquet"))
+                  if p.stem[1:].isdigit()]
+    plain = [(base / "units.parquet", "units.parquet"), (base / "docs.parquet", "docs.parquet"),
+             (base / "layers.parquet", "layers.parquet"), (base / "manifest.json", "manifest.json"),
+             (arch.counts_path(model), "token_counts.pt"), (DATA / "causal" / f"{stem}-causal.pt", "causal/causal.pt")]
     return files + [(p, rel) for p, rel in plain if p.exists()] + [(p, f"media/{p.name}") for p in sorted((base / "media").glob("*_docs.parquet"))]
 
 
@@ -398,7 +412,16 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
         with fs.open(path) as f:
             return pq.ParquetFile(f).metadata.num_rows
 
-    found = []  # [config, glob, what, paths]
+    found = []  # [table_config, glob, what, paths]
+    if "units.parquet" in have:
+        found.append(["units", f"{stem}/units.parquet", TOP_TABLES["units"], [have["units.parquet"]]])
+    if graph_paths := [have[p] for p in sorted(fnmatch.filter(have, "graph/L[0-9]*.parquet"))
+                       if Path(p).stem[1:].isdigit()]:
+        found.append(["graph", f"{stem}/graph/L*.parquet", TOP_TABLES["graph"], graph_paths])
+    if "layers.parquet" in have:
+        found.append(["layers", f"{stem}/layers.parquet", TOP_TABLES["layers"], [have["layers.parquet"]]])
+    if "docs.parquet" in have:
+        found.append(["docs", f"{stem}/docs.parquet", TOP_TABLES["docs"], [have["docs.parquet"]]])
     who = labeller(arch.family(model))
     for side, tables in TABLES.items():
         for t, what in tables.items():
@@ -407,16 +430,29 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
             if paths:
                 glob = f"{stem}/{side}/{t}/*.parquet" if side in SHARDED else f"{stem}/{side}/{t}.parquet"
                 desc = what.replace("Claude Haiku 5.5", who) if t == "labels" else what
-                found.append([f"{stem}-{side.replace('_', '-')}-{t}", glob, desc, paths])
+                found.append([f"{side.replace('_', '-')}-{t.replace('_', '-')}", glob, desc, paths])
         if side == "mlp_neurons":
             for m, what in OPTIMISED.items():
                 if (p := f"mlp_neurons/{m}_optimised.parquet") in have:
-                    found.append([f"{stem}-mlp-neurons-{m}-optimised", f"{stem}/{p}", what, [have[p]]])
+                    found.append([f"mlp-neurons-{m.replace('_', '-')}-optimised", f"{stem}/{p}", what, [have[p]]])
+    for p in sorted(fnmatch.filter(have, "media/*_docs.parquet")):
+        mod = Path(p).stem.removesuffix("_docs").replace("_", "-")
+        found.append([f"media-{mod}-docs", f"{stem}/{p}", f"source document metadata and links for {mod} exemplars", [have[p]]])
     with ThreadPoolExecutor(8) as pool:
         configs = [[c, glob, what, sum(pool.map(rows, paths))] for c, glob, what, paths in found]
-    with fs.open(have["docs.parquet"]) as f:
-        tokens = pq.read_table(f, columns=["tokens"]).column(0).to_numpy()
-    facts = {"configs": configs, "docs": len(tokens), "positions": int((tokens - 1).sum())}
+    facts: dict = {"configs": configs}
+    if "docs.parquet" in have:
+        with fs.open(have["docs.parquet"]) as f:
+            tokens = pq.read_table(f, columns=["tokens"]).column(0).to_numpy()
+        facts |= {"docs": len(tokens), "positions": int((tokens - 1).sum())}
+    if "manifest.json" in have:
+        try:
+            with fs.open(have["manifest.json"], "rb") as f:
+                manifest = json.loads(f.read())
+            if fv := manifest.get("format_version"):
+                facts["format_version"] = fv
+        except Exception:
+            pass
     if "tokens/reads.parquet" in have:
         facts["kept"] = rows(have["tokens/reads.parquet"])
     elif arch.counts_path(model).exists():
@@ -477,6 +513,22 @@ def copy_branch(repo: str, repo_type: str, stem: str, src: str, dst: str | None,
             return {}
 
     have, want = files(dst), files(src)
+    if repo_type == "dataset":
+        is_v4_src = f"{stem}/units.parquet" in want or f"{stem}/manifest.json" in want
+
+        def _keep_rel(p: str) -> bool:
+            if (fnmatch.fnmatch(p, f"{stem}/graph/context_*.parquet")
+                    or fnmatch.fnmatch(p, f"{stem}/graph/weights_*.parquet")):
+                return False
+            if is_v4_src:
+                parts = Path(p[len(stem) + 1:]).parts
+                if len(parts) >= 3 and parts[1] in ("edges", "sources"):
+                    return False
+                if len(parts) == 2 and parts[1] in ("edges.parquet", "sources.parquet"):
+                    return False
+            return True
+
+        want = {p: sz for p, sz in want.items() if _keep_rel(p)}
     if not want:
         raise SystemExit(f"{repo}@{src} holds no {stem}/")
     new = [p for p in want if p not in have]
@@ -499,31 +551,69 @@ def copy_branch(repo: str, repo_type: str, stem: str, src: str, dst: str | None,
 
 def upload_tables(model: str, tables: list[str], branch: str | None = None) -> None:
     """``tables`` of the model's catalog, as they are, to its dataset (``homes``; ``branch`` overrides the home's). A
-    table is its ``mlp_neurons/<t>/``, ``ov_neurons/<t>/``, ``qk_neurons/<t>/`` shards, ``heads/<t>.parquet``,
-    ``experts/<t>.parquet``, ``tokens/<t>.parquet`` and ``mlp_neurons/<t>_optimised.parquet``, whichever exist; ``docs`` is ``docs.parquet``, ``media``
-    the media documents, ``tokens`` the token tables; ``files`` the plain files (the documents, ``token_counts.pt``, the
-    causal sample, the media documents); ``all`` every table and file the model has here (files already up are not
-    sent again)."""
+    table is its ``mlp_neurons/<t>/``, ``ov_neurons/<t>/``, ``qk_neurons/<t>/``, ``k_neurons/<t>/``, ``q_neurons/<t>/``
+    shards, ``heads/<t>.parquet``, ``experts/<t>.parquet``, and ``mlp_neurons/<t>_optimised.parquet``, whichever exist
+    (``reads`` includes ``experts/shared.parquet``); ``index`` is ``units.parquet``, ``tokens/units.parquet``,
+    ``layers.parquet``, ``manifest.json``, and coalesced ``graph/L*.parquet`` (deleting any stale uncoalesced
+    ``graph/context_*.parquet`` / ``graph/weights_*.parquet`` shards and, on a v4 catalog, legacy v3
+    ``*/edges/**`` / ``*/sources/**`` trees on the Hub); ``edges`` is ``layers.parquet`` and
+    ``manifest.json`` (graph shards are uploaded only after coalescing via ``index`` or ``all``); ``docs`` is
+    ``docs.parquet``, ``layers.parquet``, and ``manifest.json``; ``media`` the media documents; ``tokens`` the token
+    tables; ``files`` the plain files (documents, metadata, ``token_counts.pt``, the causal sample, media documents);
+    ``all`` every table and file the model has here without committing in-tree files twice (and on a v4 catalog,
+    deleting stale uncoalesced graph shards and legacy v3 ``*/edges/**`` / ``*/sources/**`` trees on the Hub)."""
     stem, api = arch.stem(model), HfApi()
     _, dataset, home = homes(model)
     branch = branch or home
     api.create_repo(dataset, repo_type="dataset", private=True, exist_ok=True)
     if branch:
         api.create_branch(dataset, repo_type="dataset", branch=branch, exist_ok=True)
-    named = {"docs": ["docs.parquet"], "media": ["media/*_docs.parquet"], "tokens": ["tokens/*.parquet"], "all": ["**/*.parquet"]}
+    named = {"docs": ["docs.parquet", "layers.parquet", "manifest.json"],
+             "layers": ["layers.parquet", "manifest.json"],
+             "units": ["units.parquet", "layers.parquet", "manifest.json"],
+             "index": ["units.parquet", "tokens/units.parquet", "layers.parquet", "manifest.json", "graph/L[0-9]*.parquet"],
+             "graph": ["graph/L[0-9]*.parquet"],
+             "edges": ["layers.parquet", "manifest.json"],
+             "media": ["media/*_docs.parquet"],
+             "tokens": ["tokens/*.parquet"],
+             "all": ["*.parquet", "manifest.json"]}
+    base_dir = catalog_dir(model)
     if "files" in tables or "all" in tables:
-        plain = [(src, dest) for src, dest in catalog_files(model) if not dest.endswith(".parquet") or dest.startswith("media/")
-                 or dest == "docs.parquet"]
-        api.create_commit(dataset, repo_type="dataset", revision=branch, commit_message=f"{stem}: files",
-                          operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in plain])
+        base_resolved = base_dir.resolve()
+        if "all" in tables:
+            # In-tree catalog files (docs.parquet, layers.parquet, manifest.json, media/*_docs.parquet) are uploaded
+            # once in the upload_folder commit below; only out-of-tree plain files (token_counts.pt, causal.pt) go here.
+            plain = [(src, dest) for src, dest in catalog_files(model) if not src.resolve().is_relative_to(base_resolved)]
+        else:
+            plain = [(src, dest) for src, dest in catalog_files(model) if not dest.endswith(".parquet") or dest.startswith("media/")
+                     or dest in ("docs.parquet", "layers.parquet")]
+        if plain:
+            api.create_commit(dataset, repo_type="dataset", revision=branch, commit_message=f"{stem}: files",
+                              operations=[CommitOperationAdd(f"{stem}/{dest}", src) for src, dest in plain])
     if rest := [t for t in tables if t != "files"]:
-        pats = [p for t in rest for p in named.get(t, [f"mlp_neurons/{t}/L*.parquet", f"ov_neurons/{t}/L*.parquet",
-                                                       f"qk_neurons/{t}/L*.parquet", f"k_neurons/{t}/L*.parquet",
-                                                       f"q_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
-                                                       f"experts/{t}.parquet", f"mlp_neurons/{t}_optimised.parquet",
-                                                       *(["experts/shared.parquet"] if t == "reads" else [])])]
-        api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=catalog_dir(model), path_in_repo=stem,
-                          allow_patterns=pats, commit_message=f"{stem}: {', '.join(rest)}")
+        pats = list(dict.fromkeys(
+            p for t in rest for p in named.get(t, [f"mlp_neurons/{t}/L*.parquet", f"ov_neurons/{t}/L*.parquet",
+                                                   f"qk_neurons/{t}/L*.parquet", f"k_neurons/{t}/L*.parquet",
+                                                   f"q_neurons/{t}/L*.parquet", f"heads/{t}.parquet",
+                                                   f"experts/{t}.parquet", f"mlp_neurons/{t}_optimised.parquet",
+                                                   *(["experts/shared.parquet"] if t == "reads" else [])])
+        ))
+        # HfApi.upload_folder matches allow/ignore/delete_patterns relative to path_in_repo (stem/).
+        ignore_pats = ["graph/context_*.parquet", "graph/weights_*.parquet"]
+        delete_pats: list[str] = []
+        has_coalesced_graph = (base_dir / "graph").is_dir() and any(
+            p.stem[1:].isdigit() for p in (base_dir / "graph").glob("L[0-9]*.parquet")
+        )
+        is_v4_local = (base_dir / "units.parquet").exists() or (base_dir / "manifest.json").exists()
+        if "index" in rest or ("all" in rest and has_coalesced_graph):
+            delete_pats += ["graph/context_*.parquet", "graph/weights_*.parquet"]
+        if ("all" in rest or "index" in rest) and is_v4_local:
+            legacy_v3 = ["*/edges/**", "*/sources/**", "*/edges.parquet", "*/sources.parquet"]
+            ignore_pats += legacy_v3
+            delete_pats += legacy_v3
+        api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=base_dir, path_in_repo=stem,
+                          allow_patterns=pats, ignore_patterns=ignore_pats, delete_patterns=delete_pats or None,
+                          commit_message=f"{stem}: {', '.join(rest)}")
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(tables)} on {dataset}@{branch or 'main'}", flush=True)
 
 
@@ -649,6 +739,10 @@ def main() -> None:
     branch = args.branch or home
     api = HfApi()
 
+    for m in FAMILY_MODELS[fam] if args.hub_facts else ():  # one model at a time: the Hub rate-limits file reads
+        if m == MODEL or (SUMMARY / f"release_{arch.stem(m)}.json").exists():
+            hub_facts(m)
+
     # The model's lens files, then the catalog's, staged as the repos lay them out.
     lens_root, data_root = DATA / "release" / fam / "lenses", DATA / "release" / fam / "catalog"
     sides = ("r", "s") if "lenses" in parts else tuple(s for s in ("r", "s") if s in parts)
@@ -668,11 +762,28 @@ def main() -> None:
                       ([f"{stem}/cov.pt"] if "cov" in parts and (lens_root / stem / "cov.pt").exists() else []) +
                       ([f"{stem}/kq-basis.pt"] if has_kq else []) +
                       ([f"{stem}/ov-basis.pt"] if has_ov else []))
+    elif parts & {"lenses", "r", "s", "cov", "kq", "ov"}:
+        fs = HfFileSystem()
+        lroot = f"{lens_repo}@{args.from_branch}/{stem}"
+        r = side_facts(fs, lroot, "r")
+        s = side_facts(fs, lroot, "s")
+        sc = cov_facts(fs, f"{lroot}/cov.pt")
+        record(MODEL, lenses={"text": r | s} if r or s else None, scale=sc or None)
     built = []
     if "catalog" in parts:
         if args.from_branch:
             record(MODEL, catalog=catalog_facts(MODEL, f"datasets/{dataset}@{args.from_branch}/{stem}", HfFileSystem()))
         else:
+            base = catalog_dir(MODEL)
+            if (base / "graph").is_dir() and any((base / "graph").glob("*_L*.parquet")):
+                coalesced = graph.coalesce(MODEL)
+                print(f"{time.strftime('%H:%M:%S')} {stem}: coalesced graph into {len(coalesced)} layer shards", flush=True)
+            if (base / "mlp_neurons").is_dir():
+                if not (base / "units.parquet").exists():
+                    print(f"{time.strftime('%H:%M:%S')} {stem}: note: units.parquet is missing "
+                          "(run scripts/pipeline/index.py to build units.parquet and tokens/units.parquet)", flush=True)
+                metadata.write_layers_table(MODEL)
+                metadata.write_manifest(MODEL)
             files = catalog_files(MODEL)
             if not any(rel.startswith("mlp_neurons/") for _, rel in files):
                 raise SystemExit(f"{catalog_dir(MODEL)} has no MLP neuron tables, and the release would delete the Hub's: "
@@ -683,9 +794,6 @@ def main() -> None:
             record(MODEL, catalog=catalog_facts(MODEL, str(data_root / stem), LocalFileSystem(),
                                                 causal=data_root / stem / "causal" / "causal.pt"))
             built = [f"{stem}/{rel}" for _, rel in files]
-    for m in FAMILY_MODELS[fam] if args.hub_facts else ():  # one model at a time: the Hub rate-limits file reads
-        if m == MODEL or (SUMMARY / f"release_{arch.stem(m)}.json").exists():
-            hub_facts(m)
     if not parts and not args.hub_facts:
         record(MODEL)  # its geometry, for a model new to the cards
     f = family_facts(fam)
@@ -707,8 +815,7 @@ def main() -> None:
     (lens_root / "README.md").write_text(to_come(lens_card(fam, f_lens, date), f,
                                                  {m for m, x in f_lens.items() if x.get("lenses") or x.get("scale")}, coming))
     cat_shown = {m for m, x in f_cat.items() if "configs" in x}
-    media = () if fam != "gemma-4" or any("-mlp-neurons-image" in c for m in cat_shown for c, *_ in f[m]["configs"]) \
-        else ("the image and sound tables",)
+    media = () if fam != "gemma-4" or media_tables({m: f[m] for m in cat_shown}) else ("the image and sound tables",)
     stale = ["figures/*"] + ([f"{stem}/*", f"{stem}/**"] if built else [])
     if args.dry_run:
         if with_catalog:
@@ -732,6 +839,8 @@ def main() -> None:
                       commit_message=f"{stem}: {', '.join(sorted(parts & {'lenses', 'r', 's', 'cov', 'kq', 'ov'}))}, cards and figures"
                       if lens_files else "Cards and figures")
     lens_rev = api.repo_info(lens_repo, revision=branch).sha[:10]
+    if "lenses" in sent:
+        record(MODEL, held={"lenses": True})
     print(f"{time.strftime('%H:%M:%S')} {lens_repo}@{branch or 'main'} at {lens_rev}", flush=True)
     if not with_catalog:
         print(f"{fam}: no catalog on the Hub yet, so no catalog card", flush=True)
@@ -743,6 +852,8 @@ def main() -> None:
                       allow_patterns=["README.md", "figures/*", *built], delete_patterns=stale,
                       commit_message=(f"{stem}: catalog, cards" if "catalog" in parts else "Cards")
                                      + f" and figures (reads through {lens_repo}@{lens_rev})")
+    if "catalog" in sent:
+        record(MODEL, held={"catalog": True})
     print(f"{time.strftime('%H:%M:%S')} https://huggingface.co/datasets/{dataset}@{branch or 'main'}", flush=True)
 
 

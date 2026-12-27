@@ -1,17 +1,16 @@
 """MLP neuron and sparse-expert source decomposition (``Sources``, ``ExpertSources``)."""
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from neuron_lens.data import graph
 from neuron_lens.estimator import layers
 from neuron_lens.models import arch, experts
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
     column,
-    expert_keys,
-    fixed,
-    neuron_keys,
     neuron_table,
 )
 from neuron_lens.data.firings import firing_plan
@@ -24,14 +23,12 @@ from neuron_lens.sources.stream import (
     Held,
     Stream,
     acts_column,
-    head_list,
-    pole_list,
 )
 
 
 class Sources:
-    """The ``mlp_neurons/sources`` tables, filled over a forward pass: ``locate`` a batch's firings, run the stack, ``split``
-    them."""
+    """The source columns folded into ``mlp_neurons/firings`` and ``graph/context_mlp_L<l>.parquet``, filled over a
+    forward pass: ``locate`` a batch's firings, run the stack, ``split`` them."""
 
     def __init__(self, stack, layers: list[int], dev, positions: int):
         self.stack, self.layers, self.dev, self.flow = stack, layers, dev, Stream(stack)
@@ -451,30 +448,41 @@ class Sources:
             }
         self.held = state["held"]
 
-    def table(self, M: int) -> dict:
-        f, H = self.f, self.H
+    def table(self, M: int) -> tuple[dict, pa.Table]:
+        """Layer ``M``'s non-key source scalar columns (folded into ``mlp_neurons/firings``) and canonical ``graph``
+        edges (``context_driven``, ``context_with``)."""
+        f, H, P = self.f, self.H, self.P
         d = {k: v.cpu() for k, v in self.dense[M].items()}
         n = d["n"].clamp_min(1)
-        cols = neuron_keys(M, f) | {"n_contexts": pa.array(d["n"].numpy(), pa.int16())}
+        cols = {"n_contexts": pa.array(d["n"].to(torch.int16).numpy(), pa.int16())}
         for k in SHARES:
-            cols[f"{k}_share"] = pa.array((d[k] / n).numpy())
+            cols[f"{k}_share"] = pa.array((d[k] / n).numpy(), pa.float32())
         mean_heads = d["heads"] / n[:, None]
-        cols["head_share"] = pa.array(mean_heads.sum(1).numpy())
-        head_list(cols, "driven", mean_heads, H, d["n"] == 0)  # no firing: no sources
+        cols["head_share"] = pa.array(mean_heads.sum(1).numpy(), pa.float32())
         held = self.held[M]
         held.flush(d["n"], self.rate_cpu, self.rate_floor)
-        pole_list(cols, "driven_mlp", *held.out["driven"], "share", f)
+        dst_u = np.tile(np.arange(f, dtype=np.int32), P)
+        dst_p = np.concatenate([np.full(f, s, dtype=np.int8) for s in arch.signs(MODEL)])
+        parts = [
+            graph.head_top_to_table("mlp", M, dst_u, dst_p, mean_heads, H, d["n"] == 0, channel="read"),
+            graph.from_pole_in("mlp", "mlp", M, dst_u, dst_p, *held.out["driven"], f, P,
+                               channel="read", mechanism="context_driven"),
+        ]
         if self.ov_width:
-            pole_list(cols, "driven_ov", *held.out["ov"], "share", self.ov_width, P=2)
+            parts.append(graph.from_pole_in("ov", "mlp", M, dst_u, dst_p, *held.out["ov"], self.ov_width, 2,
+                                            channel="read", mechanism="context_driven"))
         wi, wl, wc = held.out["with"]
-        pole_list(cols, "with_mlp", wi, wl, "lift", f)
-        cols["with_mlp_co"] = fixed(wc.float())
-        return cols
+        parts.append(graph.from_pole_in("mlp", "mlp", M, dst_u, dst_p, wi, wl, f, P,
+                                        channel="self", mechanism="context_with", aux=wc))
+        nonempty = [t for t in parts if t.num_rows > 0]
+        gtab = pa.concat_tables(nonempty) if nonempty else graph.empty_table()
+        return cols, gtab
 
 
 class ExpertSources(Sources):
-    """The ``experts/sources`` table (``17_firings.py --parts experts``): what drives each expert of a sparse MLP at its
-    first ``N_CONTEXTS`` top firings (``06_activations.py``: by the norm of its output), through its two inputs, each a
+    """The source columns folded into ``experts/firings`` and ``graph/context_experts_L<l>.parquet``
+    (``firings.py --parts experts``): what drives each expert of a sparse MLP at its
+    first ``N_CONTEXTS`` top firings (``activations.py``: by the norm of its output), through its two inputs, each a
     read of the residual entering the MLP at the firing, split as an MLP neuron's is (``Sources``, over the active experts
     upstream).
 
@@ -535,27 +543,33 @@ class ExpertSources(Sources):
             r_eff = r_eff - r_eff.mean(-1, keepdim=True)
         return flow.read_parts(self.cap, M, u, r_eff, torch.zeros(len(row), device=x.device))
 
-    def table(self, M: int) -> dict:
-        """Layer ``M``'s rows of ``experts/sources``: per channel the shares and lists of a head's (``HeadSources``), and
-        ``with_mlp_*``, the MLP neuron poles firing at the firings."""
-        E, f, H = self.E, self.f, self.H
+    def table(self, M: int) -> tuple[dict, pa.Table]:
+        """Layer ``M``'s non-key source scalar columns (folded into ``experts/firings``) and canonical ``graph`` edges."""
+        E, f, H, P = self.E, self.f, self.H, self.P
         d = {k: v.cpu() for k, v in self.dense[M].items()}
         n = d["n"].clamp_min(1)
-        cols = expert_keys([M], E) | {"n_contexts": pa.array(d["n"][:E].numpy(), pa.int16())}
+        cols = {"n_contexts": pa.array(d["n"][:E].to(torch.int16).numpy(), pa.int16())}
         held = self.held[M]
         held.flush(d["n"], self.rate_cpu, self.rate_floor)
+        dst_u = np.arange(E, dtype=np.int32)
+        dst_p = np.zeros(E, dtype=np.int8)
+        parts = []
         for c, name in enumerate(self.channels):
             rows = slice(c * E, (c + 1) * E)
             nc = n[rows]
             for k in SHARES:
-                cols[f"{name}_{k}_share"] = pa.array((d[k][rows] / nc).numpy())
+                cols[f"{name}_{k}_share"] = pa.array((d[k][rows] / nc).numpy(), pa.float32())
             mean_heads = d["heads"][rows] / nc[:, None]
-            cols[f"{name}_head_share"] = pa.array(mean_heads.sum(1).numpy())
-            head_list(cols, f"{name}_driven", mean_heads, H, d["n"][rows] == 0)
-            pole_list(cols, f"{name}_driven_mlp", *(x[rows] for x in held.out["driven"]), "share", f)
+            cols[f"{name}_head_share"] = pa.array(mean_heads.sum(1).numpy(), pa.float32())
+            parts.append(graph.head_top_to_table("expert", M, dst_u, dst_p, mean_heads, H, d["n"][rows] == 0, channel=name))
+            parts.append(graph.from_pole_in("mlp", "expert", M, dst_u, dst_p, *(x[rows] for x in held.out["driven"]),
+                                            f, P, channel=name, mechanism="context_driven"))
             if self.ov_width:
-                pole_list(cols, f"{name}_driven_ov", *(x[rows] for x in held.out["ov"]), "share", self.ov_width, P=2)
+                parts.append(graph.from_pole_in("ov", "expert", M, dst_u, dst_p, *(x[rows] for x in held.out["ov"]),
+                                                self.ov_width, 2, channel=name, mechanism="context_driven"))
         wi, wl, wc = (x[:E] for x in held.out["with"])  # the output's rows: one per firing
-        pole_list(cols, "with_mlp", wi, wl, "lift", f)
-        cols["with_mlp_co"] = fixed(wc.float())
-        return cols
+        parts.append(graph.from_pole_in("mlp", "expert", M, dst_u, dst_p, wi, wl, f, P,
+                                        channel="self", mechanism="context_with", aux=wc))
+        nonempty = [t for t in parts if t.num_rows > 0]
+        gtab = pa.concat_tables(nonempty) if nonempty else graph.empty_table()
+        return cols, gtab

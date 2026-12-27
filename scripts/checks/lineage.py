@@ -658,8 +658,8 @@ STATUS = ("identified", "supported", "provisional", "near-silent", "cut")
 def lineage_tables() -> tuple[list[str], dict]:
     """The catalog's ``lineage`` tables (a row per pole, the + poles first), for the model and its base and for its parent
     and the parent's base, which keep the same neuron indices (§19, ``checks/base_pair.py``). Every model has the same columns: ``parent_layer``,
-    ``parent_neuron``, ``parent_pole``, ``parent_status``, ``parent_by`` and the same for ``child``; a model fills the side
-    it has and leaves the other at −1 (layer, neuron), 0 (pole) and empty. A neuron's status: ``identified`` (the weight
+    ``parent_unit``, ``parent_pole``, ``parent_status``, ``parent_by`` and the same for ``child``; a model fills the side
+    it has and leaves the other at −1 (layer, unit), null (pole) and empty. A neuron's status: ``identified`` (the weight
     match is an independent signal's best: ``by`` names them), ``supported`` (it is in a signal's top 4), ``provisional``
     (the weights alone), ``near-silent`` (a near-silent neuron, which matches the other model's near-silent neurons as a
     class but not one by one: no single neuron named), and on the parent's side ``cut`` (no child). A pole maps to the
@@ -716,17 +716,17 @@ def lineage_tables() -> tuple[list[str], dict]:
 
 def side_cols(layer: int, idx, stat, by, own: str, n: int | None = None, width: int | None = None) -> dict:
     """A lineage table's columns for one side (``own``: ``parent`` or ``child``), two rows per unit (+ poles, then −
-    poles): ``idx`` the counterpart's index in ``layer`` (−1 for none), pole for pole, with its ``stat`` and ``by``; with
-    ``idx`` None, ``n`` units without that side (−1, pole 0, empty)."""
+    poles): ``idx`` the counterpart's index in ``layer`` (−1 for none), pole for pole (null for none), with its ``stat``
+    and ``by``; with ``idx`` None, ``n`` units without that side (−1, null pole, empty)."""
     import pyarrow as pa
     if idx is None:
         idx, stat, by = np.full(n, -1), [""] * n, [[] for _ in range(n)]
     some = idx >= 0
-    pole = np.concatenate([np.where(some, 1, 0), np.where(some, -1, 0)])
-    span = width if width is not None else max(len(idx), int(np.max(idx)) + 1 if len(idx) else 0)
-    nt = pa.int32() if span > 32767 else pa.int16()
+    pole = np.concatenate([np.where(some, 1, 0), np.where(some, -1, 0)]).astype(np.int8)
+    null_mask = np.tile(~some, 2)
     return {f"{own}_layer": pa.array(np.tile(np.where(some, layer, -1), 2), pa.int16()),
-            f"{own}_neuron": pa.array(np.tile(idx, 2), nt), f"{own}_pole": pa.array(pole, pa.int8()),
+            f"{own}_unit": pa.array(np.tile(idx, 2), pa.int32()),
+            f"{own}_pole": pa.array(pole, type=pa.int8(), mask=null_mask),
             f"{own}_status": pa.array(list(stat) * 2, pa.string()), f"{own}_by": pa.array(list(by) * 2, pa.list_(pa.string()))}
 
 

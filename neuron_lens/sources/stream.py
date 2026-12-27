@@ -6,7 +6,7 @@ import torch
 
 from neuron_lens.models import anatomy, arch, experts
 from neuron_lens.units import ov as ov_neurons
-from neuron_lens.data.catalog import MODEL, TOP, fixed, neuron_dtype, neuron_table
+from neuron_lens.data.catalog import MODEL, TOP, neuron_table
 from neuron_lens.estimator.rules import is_centred, mlp_act, norm_eps, norm_weight
 
 RANK = 256  # candidates kept per firing for driven-by
@@ -575,33 +575,6 @@ class Held:
         arrived = (torch.where(self.firings >= 0, self.slot[self.firings.clamp_min(0)], -1) >= 0).any(1)
         rows = (arrived & ~self.done).nonzero().squeeze(1)
         self._reduce(rows, n[rows.to(n.device)].cpu(), rate, floor)
-
-
-def head_list(cols: dict, name: str, mean: torch.Tensor, H: int, silent: torch.Tensor) -> None:
-    """``<name>_head_layer``, ``<name>_head``, ``<name>_head_share``: the ``TOP`` largest |mean share| of ``mean`` ``[rows, heads]``."""
-    v, i = mean.abs().topk(min(TOP, mean.shape[1]), dim=1)
-    pad = TOP - v.shape[1]
-    ids = torch.nn.functional.pad(i, (0, pad), value=-1)
-    share = torch.nn.functional.pad(mean.gather(1, i), (0, pad), value=float("nan"))
-    none = torch.nn.functional.pad(v == 0, (0, pad), value=True)  # fewer heads before it than TOP: the rest are no source
-    ids[silent], share[silent] = -1, float("nan")
-    ids[none], share[none] = -1, float("nan")
-    cols[f"{name}_head_layer"] = fixed(torch.where(ids >= 0, ids // H, -1).to(torch.int16))
-    cols[f"{name}_head"] = fixed(torch.where(ids >= 0, ids % H, -1).to(torch.int16))
-    cols[f"{name}_head_share"] = fixed(share)
-
-
-def pole_list(cols: dict, name: str, ids: torch.Tensor, value: torch.Tensor, value_name: str, f: int, P: int | None = None) -> None:
-    """``<name>_layer``, ``<name>_neuron``, ``<name>_pole``, ``<name>_<value_name>`` from pole ids ``layer · P·f + row``, ``−1``
-    for none (``P`` the poles a unit has: a neuron's ``arch.n_poles``, an OV neuron's 2)."""
-    ok = (ids >= 0) & (f > 0)
-    P = arch.n_poles(MODEL) if P is None else P
-    fd = max(f, 1)
-    layer, row = ids.div(P * fd, rounding_mode="floor"), ids % (P * fd)
-    cols[f"{name}_layer"] = fixed(torch.where(ok, layer, -1).to(torch.int16))
-    cols[f"{name}_neuron"] = fixed(torch.where(ok, row % fd, -1).to(neuron_dtype(fd)))
-    cols[f"{name}_pole"] = fixed(torch.where(ok, 1 - 2 * (row // fd), 0).to(torch.int8))
-    cols[f"{name}_{value_name}"] = fixed(value.float())
 
 
 def acts_column(layer: int, name: str) -> torch.Tensor:

@@ -18,7 +18,7 @@ documents first, then the test ones. Sounds: ESC-50 (``media.sounds(…, "esc")`
 first, then the test ones; the audio S-lens was fitted on all of ESC-50's clips, so the test clips
 are new to the optimisation but not to the lens.
 
-One file per modality, ``mlp_neurons/<modality>_optimised.parquet``: ``layer``, ``neuron``, ``pole``,
+One file per modality, ``mlp_neurons/<modality>_optimised.parquet``: ``site``, ``layer``, ``unit``, ``pole``,
 ``label``, ``label_z``, ``gain``, ``gain_lens``, ``act_base`` (the mean activation without), and
 ``opt_png`` (images: the 48 × 48 patch, as ``read_png``) or ``opt_wave`` (audio: 640 samples, fp16,
 in units of a frame's RMS).
@@ -38,7 +38,7 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 
 from neuron_lens import device as dev_util
 from neuron_lens.models import arch
-from neuron_lens.data.catalog import MODEL, catalog_dir, write
+from neuron_lens.data.catalog import MODEL, catalog_dir, write_table
 from neuron_lens.data.media import images, processed, slot_token, sounds
 from neuron_lens.paths import SUMMARY
 from neuron_lens.estimator.transport import decoder_stack
@@ -89,9 +89,9 @@ def main() -> None:
     poles, start = [], []
     for L in layers:
         t = pq.read_table(catalog_dir() / "mlp_neurons" / modality / f"L{L:02d}.parquet",
-                          columns=["layer", "neuron", "pole", "label", "label_z", "sig", "stable", "read_S_basis"]).to_pandas()
+                          columns=["layer", "unit", "pole", "label", "label_z", "sig", "stable", "read_S_basis"]).to_pandas()
         t = t[t["sig"] & t["stable"]].sort_values("label_z", ascending=False).head(args.per_layer)
-        poles += [(int(r.layer), int(r.neuron), int(r.pole), r.label, float(r.label_z)) for r in t.itertuples()]
+        poles += [(int(r.layer), int(r.unit), int(r.pole), r.label, float(r.label_z)) for r in t.itertuples()]
         start.append(torch.tensor(np.stack(t["read_S_basis"].to_numpy())).float())
     basis = mt.released(f"{modality}/s-lens", "mid.pt")["basis"].float()
     r_lens = to_media(torch.cat(start) @ basis).reshape(len(poles), -1)  # [P, D]: each pole's S-lens read
@@ -182,16 +182,24 @@ def main() -> None:
     gain, gain_lens = gain - base, gain_lens - base
     for h in hooks:
         h.remove()
-    cols = {"layer": pa.array([p[0] for p in poles], pa.int16()), "neuron": pa.array([p[1] for p in poles], pa.int16()),
-            "pole": pa.array([p[2] for p in poles], pa.int8()), "label": pa.array([p[3] for p in poles]),
-            "label_z": pa.array([p[4] for p in poles], pa.float32()), "gain": pa.array(gain.numpy()),
-            "gain_lens": pa.array(gain_lens.numpy()), "act_base": pa.array(base.numpy())}
+    cols = {"site": pa.array(["mlp"] * P, pa.string()),
+            "layer": pa.array([p[0] for p in poles], pa.int16()),
+            "unit": pa.array([p[1] for p in poles], pa.int32()),
+            "pole": pa.array([p[2] for p in poles], pa.int8()),
+            "label": pa.array([p[3] for p in poles], pa.string()),
+            "label_z": pa.array([p[4] for p in poles], pa.float32()),
+            "gain": pa.array(gain.numpy(), pa.float32()),
+            "gain_lens": pa.array(gain_lens.numpy(), pa.float32()),
+            "act_base": pa.array(base.numpy(), pa.float32())}
     if modality == "image":
         cols["opt_png"] = pa.array(mt.pngs(opt.reshape(P, mt.SIDE, mt.SIDE, 3)), pa.struct([("bytes", pa.binary()), ("path", pa.string())]))
     else:
         o = opt / opt.pow(2).mean(-1, keepdim=True).sqrt()
         cols["opt_wave"] = pa.FixedSizeListArray.from_arrays(pa.array(o.half().flatten().numpy()), o.shape[1])
-    write(cols, Path(args.out) if args.out else catalog_dir() / "mlp_neurons" / f"{modality}_optimised.parquet")
+    tab = pa.table(cols)
+    if modality == "image":
+        tab = mt.with_hf_image_metadata(tab, ("opt_png",))
+    write_table(tab, Path(args.out) if args.out else catalog_dir() / "mlp_neurons" / f"{modality}_optimised.parquet")
     if args.out is None and args.layers is None:
         summarize(modality)
     print(f"{modality}: {P} optimised reads; held-out gain median {gain.median():.3g} (S-lens read {gain_lens.median():.3g}), "

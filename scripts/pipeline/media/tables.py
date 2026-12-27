@@ -2,7 +2,7 @@
 real images and sounds that drive it (the media counterpart of ``mlp_neurons/reads`` and ``mlp_neurons/acts``).
 
 Per modality (``image``, ``audio``), one table per layer, ``mlp_neurons/<modality>/L<layer>.parquet``, a
-row per pole with ``layer``, ``neuron``, ``pole`` in front, and no forward pass:
+row per pole with ``site``, ``layer``, ``unit``, ``pole`` in front, and no forward pass:
 
 - ``read_S_basis``: the pole's read direction ``â ± b̂`` (gate and up rows times the pre-feedforward
   norm, normalized, as ``08_reads.py``) through the modality's released S-lens to the layer's MLP
@@ -42,13 +42,27 @@ import io
 import json
 import time
 
+import numpy as np
 import pyarrow as pa
 import torch
 from huggingface_hub import hf_hub_download
 
 from neuron_lens import device as dev_util
 from neuron_lens.models import arch
-from neuron_lens.data.catalog import MODEL, TOP, catalog_dir, kept, lobe_signs, neuron_keys, put, vocab, write
+from neuron_lens.data.catalog import (
+    MODEL,
+    TOP,
+    catalog_dir,
+    fixed,
+    kept,
+    lobe_signs,
+    neuron_keys,
+    put,
+    round_tf32,
+    vocab,
+    write,
+    write_table,
+)
 from neuron_lens.units.mlp import poles, softcap
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.units.readout import layer_reads
@@ -108,13 +122,28 @@ def link(ref: dict | None) -> str | None:
     return f"https://huggingface.co/datasets/{ref['repo']}"
 
 
+def with_hf_image_metadata(table: pa.Table, image_cols: tuple[str, ...] | list[str]) -> pa.Table:
+    """Attach Hugging Face ``Image()`` feature metadata on ``image_cols`` so HF Hub renders thumbnails."""
+    from neuron_lens.data import catalog
+    fn = getattr(catalog, "with_hf_image_metadata", None)
+    if fn is not None:
+        return fn(table, image_cols)
+    import datasets
+    feats = datasets.Features.from_arrow_schema(table.schema)
+    for col in image_cols:
+        if col in feats:
+            feats[col] = datasets.Image()
+    return table.replace_schema_metadata({**(table.schema.metadata or {}), **(feats.arrow_schema.metadata or {})})
+
+
 def docs_table(ex: dict, modality: str) -> None:
     refs = ex.get("doc_ref") or [None] * len(ex["doc_source"])
-    write({"doc": pa.array(range(len(refs)), pa.int32()), "source": pa.array(ex["doc_source"]),
-           "labels": pa.array([" | ".join(x) for x in ex["doc_labels"]]),
-           "caption": pa.array([c if isinstance(c, str) else None for c in ex["doc_caption"]]),
-           "ref": pa.array([json.dumps(r, default=str, ensure_ascii=False) if r else None for r in refs]),
-           "link": pa.array([link(r) for r in refs])}, MEDIA / f"{modality}_docs.parquet")
+    write({"doc": pa.array(range(len(refs)), pa.int32()),
+           "source": pa.array(ex["doc_source"], pa.string()),
+           "labels": pa.array([list(x) for x in ex["doc_labels"]], pa.list_(pa.string())),
+           "caption": pa.array([c if isinstance(c, str) else None for c in ex["doc_caption"]], pa.string()),
+           "ref": pa.array([json.dumps(r, default=str, ensure_ascii=False) if r else None for r in refs], pa.string()),
+           "link": pa.array([link(r) for r in refs], pa.string())}, MEDIA / f"{modality}_docs.parquet")
 
 
 def summarize(base=None) -> None:
@@ -129,7 +158,7 @@ def summarize(base=None) -> None:
     out = {}
     for m in ("image", "audio"):
         labels = pd.read_parquet(f"{base}/media/{m}_docs.parquet", columns=["labels"])["labels"]
-        per = labels.str.split(" | ", regex=False).explode().value_counts()
+        per = (labels.str.split(" | ", regex=False) if len(labels) and isinstance(labels.iloc[0], str) else labels).explode().dropna().value_counts()
         out[m] = {"documents": len(labels), "labels": len(per), "labels_scored": int((per >= 8).sum()), "bands": {}}
         for lo, hi in arch.bands(MODEL):
             t = pd.concat([pd.read_parquet(f"{base}/mlp_neurons/{m}/L{layer:02d}.parquet", columns=["sig", "stable", "auroc_heldout", *ranks])
@@ -177,7 +206,11 @@ def main() -> None:
             del p
             coords = c @ S["K"][layer].float().to(dev)  # [2f, k]
             cols = neuron_keys(layer, f)
-            cols["read_S_basis"] = pa.FixedSizeListArray.from_arrays(pa.array(coords.half().cpu().flatten().numpy()), coords.shape[1])
+            n_rows, k_basis = coords.shape
+            offsets = pa.array(np.arange(0, (n_rows + 1) * k_basis, k_basis, dtype=np.int32), pa.int32())
+            cols["read_S_basis"] = pa.ListArray.from_arrays(
+                offsets, pa.array(coords.half().cpu().flatten().numpy(), pa.float16())
+            )
             u = coords @ basis  # [2f, d]: the embedding covector each pole reads
             if modality == "image":
                 cols["read_png"] = pa.array([x for s in range(0, 2 * f, 4096) for x in pngs(to_media(u[s:s + 4096]))],
@@ -198,14 +231,15 @@ def main() -> None:
                 cols[k] = pa.array(torch.cat([e[p][k][layer] for p in (1, -1)]).numpy())
             cols["auroc_heldout"] = pa.array(torch.cat([e[p]["auroc_heldout"][layer] for p in (1, -1)]).float().numpy())
             tv = {p: ex["top_docs"][p] for p in (1, -1)}
-            cols["top_doc"] = pa.FixedSizeListArray.from_arrays(
-                pa.array(torch.cat([tv[p][1][layer] for p in (1, -1)]).int().flatten().numpy()), tv[1][1].shape[-1])
-            cols["top_val"] = pa.FixedSizeListArray.from_arrays(
-                pa.array(torch.cat([tv[p][0][layer] for p in (1, -1)]).float().flatten().numpy()), tv[1][0].shape[-1])
+            cols["top_doc"] = fixed(torch.cat([tv[p][1][layer] for p in (1, -1)]).to(torch.int32))
+            cols["top_val"] = fixed(round_tf32(torch.cat([tv[p][0][layer] for p in (1, -1)]).float()))
             for key, col in (("fire", "text_fire_rank"), ("s_read", "text_read_rank"), ("r_write", "text_write_rank")):
                 cols[col] = pa.array([xm.get((layer, n, p), {}).get(key, float("nan")) for p in (1, -1) for n in range(f)],
                                      pa.float32())
-            write(cols, catalog_dir() / "mlp_neurons" / modality / f"L{layer:02d}.parquet")
+            tab = pa.table(cols)
+            if modality == "image":
+                tab = with_hf_image_metadata(tab, ("read_png",))
+            write_table(tab, catalog_dir() / "mlp_neurons" / modality / f"L{layer:02d}.parquet")
             print(f"{time.strftime('%H:%M:%S')} {modality} L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
         print(f"{modality}: done in {time.perf_counter() - t_mod:.0f}s; write_R e.g. {v[int(keep[r['ids'][1][0, 0]])]!r}", flush=True)
     if args.layers is None and args.modality == "image,audio":

@@ -364,9 +364,8 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                         bs_ut = torch.tensor(bs_u, device=dev)
                         xn = layers._normed(_input_norm(lay), cap["y", m][bs_ut])[0]
                         cos, sin = kq_neurons.rope_tables(stack, m, xn)
-                        kq_split_m = bool((b_kq[4][b_kq[3] == m] < N_CONTEXTS).any()) if has_kq_m else False
                         prep = kq_neurons.attend(
-                            attention(lay), xn, kq_bases[m], need_ov=(ov_needs_kq or kq_split_m),
+                            attention(lay), xn, kq_bases[m], need_ov=(ov_needs_kq or has_kq_m),
                             ov_basis=flow.ov_bases.get(m), cos=cos, sin=sin,
                         )
 
@@ -384,20 +383,20 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                     at_m = (fM_k == m).nonzero().squeeze(1)
                     bs_ut = torch.tensor(bs_u, device=dev)
                     per_k = ksrc.per_layer
+                    bi_all = torch.searchsorted(bs_ut, fb_k[at_m])
+                    y_b = cap["y", m][bs_ut]
                     if kq.get("matcher") is not None:
-                        bi_all = torch.searchsorted(bs_ut, fb_k[at_m])
                         kq["matcher"].match_state(
                             m, prep, lens_t[bs_ut], bi_all, ft_k[at_m], fr_k[at_m] % per_k, fk_k[at_m],
                             ksrc.off["q"], ksrc.nw["k"], ksrc.nw["q"],
                         )
+                    ksrc.look(m, prep, bi_all, fr_k[at_m], ft_k[at_m], fk_k[at_m], y_b, lens=lens_t[bs_ut])
                     sp_m = fk_k[at_m] < N_CONTEXTS
                     if sp_m.any():
                         idx = at_m[sp_m]
                         bi_s = torch.searchsorted(bs_ut, fb_k[idx])
-                        y_b = cap["y", m][bs_ut]
                         inv_b = ksrc.input_scale(y_b, m)
                         rr, wp, oo, wt = ksrc.doc_reads(m, prep, bi_s, fr_k[idx] % per_k, ft_k[idx], y_b, inv_b)
-                        ksrc.look(m, prep, bi_s, fr_k[idx], ft_k[idx], lens=lens_t[bs_ut])
                         kq_R.append(rr)
                         if isinstance(wp, tuple):
                             kq_Pos_s.append(wp[0])

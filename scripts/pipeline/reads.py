@@ -36,9 +36,9 @@ lens's stretch removed), which asks which input token would put it there (findin
   2024), and ``vocab_skew``, ``vocab_kurt`` of ``W_U · norm(w)`` over
   the vocabulary (Gurnee et al. 2024's prediction and suppression neurons).
 
-**OV neurons** (``ov_neurons/reads/L<layer>.parquet``: a gated mixer's channels, Qwen3.5's,
-``neuron_lens.ov_neurons``), read as the MLP neurons are at the attention's points, its input (layer ``L − 1``'s output)
-and the MLP input it writes:
+**OV neurons** (``ov_neurons/reads/L<layer>.parquet``: gated mixers and fitted synthetic OV bases,
+``neuron_lens.units.ov``), read as the MLP neurons are at the attention's points, its input (layer ``L − 1``'s output)
+and the MLP input it writes. Every layer and model emits the same uniform schema:
 
 - ``write_R``, ``write_S``: the column ``±W_O[:, n]`` through the R-lens from the MLP input and against the S-lens's
   footprints there (through its polar factor), as ``write_R`` and ``write_S`` read an MLP neuron's;
@@ -46,36 +46,37 @@ and the MLP input it writes:
   attends to, a covector at the attention's input: as a vector in the metric (``metric.read_metric``) through the R-lens
   from there (from L1; empty at L0), and through the S-lens there (L0: the embeddings);
 - ``gate_R``, ``gate_S``: the gate row's own part (its head's shared direction projected out), the same way, on both
-  poles: when the channel opens;
-- weights: ``w_norm``, ``null_share``, ``vocab_skew``, ``vocab_kurt`` as an MLP neuron's; ``gate_shared``, the gate row's
-  cosine with its head's shared direction; ``cos_write_value`` (positive where the channel writes toward what it
-  carries, a copy) and ``cos_write_gate``, cosines in the metric at the attention's input.
+  poles: when the channel opens (empty on ungated layers);
+- weights & basis stats: ``w_norm``, ``null_share``, ``vocab_skew``, ``vocab_kurt`` as an MLP neuron's;
+  ``cos_write_value`` (positive where the channel writes toward what it carries, a copy), ``v_lag`` / ``v_tap``,
+  ``gate_shared`` and ``cos_write_gate`` (``NaN`` on ungated layers), and ``live`` (``True`` on natural layers),
+  ``stability``, ``kurtosis``, ``skew`` (``NaN`` on natural layers).
 
 **QK neurons** (``qk_neurons/reads/L<layer>.parquet``: a Gated DeltaNet's query and key channels,
-``neuron_lens.qk_neurons``), each side's row of the mixer's input, as an OV neuron's value row is read:
+``neuron_lens.units.qk``), long-format with ``4f`` rows (``side="k"`` ``+``/``−`` poles, then ``side="q"`` ``+``/``−``
+poles), each side's row of the mixer's input read as an OV neuron's value row:
 
-- ``k_read_R``, ``k_read_S``: the key row on the pole's sign (``qk_neurons.read_rows``: the projection row times the
+- ``read_R``, ``read_S``: the side's row on the pole's sign (``qk_neurons.read_rows``: the projection row times the
   convolution's taps summed, as the heads' QK reads take it; the largest tap's sign differs from the sum's in 0-6% of
-  Olmicro-275M's and Qwen3.5-2B's channels), what writes the slot: through the R-lens from layer ``L − 1``'s output (from
-  L1) and the S-lens there (L0: the embeddings);
-- ``q_read_R``, ``q_read_S``: the query row the same way, what reads it (late in the model the R side says what the
-  position is about to say, as a head's ``qk_self_R`` does);
-- ``k_lag``, ``q_lag``: each side's largest tap's lag (0 the position itself: a key commonly looks one token back), and
-  ``k_tap``, ``q_tap``, that tap's share of the taps' summed size; ``cos_key_query``, the two rows' cosine in the metric
-  (positive where a slot is read where it is written).
+  Olmicro-275M's and Qwen3.5-2B's channels), through the R-lens from layer ``L − 1``'s output (from L1; empty at L0)
+  and the S-lens there (L0: the embeddings) — what writes the slot on ``side="k"`` and what reads it on ``side="q"``
+  (late in the model the query R side says what the position is about to say, as a head's ``qk_self_R`` does);
+- ``lag`` (int8): the side's largest tap's lag (0 the position itself: a key commonly looks one token back), ``tap``:
+  that tap's share of the taps' summed size, and ``cos_key_query``: the slot's key and query rows' cosine in the metric
+  (positive where a slot is read where it is written, repeated on both sides).
 
 **K neurons** and **Q neurons** (``k_neurons/reads/L<layer>.parquet``, ``q_neurons/reads/L<layer>.parquet``: a
-softmax attention's key and query channels in their fitted basis, ``neuron_lens.kq_neurons``), each one's row of the
-attention's input (``kq_neurons.read_rows``: its filter or pattern through the norm's gain and the projection), read as a
-QK neuron's side is:
+softmax attention's or bilinear GDN's key and query channels, ``neuron_lens.units.kq``), each one's row of the
+attention's input (``kq_neurons.read_rows``: its filter or pattern through the norm's gain and the projection), read as
+a QK neuron's side is:
 
 - ``read_R``, ``read_S``: the row on the pole's sign through the R-lens from layer ``L − 1``'s output (from L1) and the
   S-lens there (L0: the embeddings): what puts a key there, or what a query there seeks (late in the model the R side
   says what the position is about to say, as a head's ``qk_self_R`` does);
-- the fit's ``live``, ``stability``, ``kurtosis`` and ``skew`` (``skew`` signed by the pole), its strongest partners
-  through ``M = scale · Bᵀ A`` (``pairs_q_*`` for K neurons, ``pairs_k_*`` for Q neurons: ``_layer``, ``_neuron``,
-  ``_pole`` as ``int8`` padded with 0, ``_val``), and a K neuron's ``beta``, its pull from the average query of the
-  heads reading it (signed by the pole).
+- basis stats ``live``, ``stability``, ``kurtosis``, ``skew`` (``skew`` signed by the pole), ``rotary`` (always
+  emitted: whether the channel sits in the RoPE subspace, ``False`` on NoPE/bGDN layers), and a K neuron's ``beta``,
+  its pull from the average query of the heads reading it (signed by the pole). K↔Q pairings through ``M`` live in the
+  unified graph table (``edges.py --site kq``).
 
 **Heads** (``heads/reads.parquet``; findings §10): a head reads token ``v`` as its S-lens
 footprint at layer ``L − 1``'s output (the centred embedding at L0) and writes into layer ``L``'s
@@ -92,8 +93,8 @@ MLP input (``neuron_lens.heads``).
   footprints at unit length: each key token's z over the vocabulary under the head's mean query,
   what it attends to (``qk_S_neg``: avoids); ``qk_self_S``: each token's z in its own row, where it
   ranks among the keys it favours as a query whose position holds it (its S-lens footprint as the query too),
-  and the scalar ``qk_self_S`` the median of that z over tokens, which finds duplicate-token heads (§10);
-  ``qk_self_R``: the same with the query the R-lens direction at ``L − 1``'s output that promotes the token
+  and the scalar ``qk_self_S_med`` the median of that z over tokens, which finds duplicate-token heads (§10);
+  ``qk_self_R`` (with scalar median ``qk_self_R_med``): the same with the query the R-lens direction at ``L − 1``'s output that promotes the token
   (the covector ``W_U diag(γ_f) J^out_{L−1}`` as a vector through the R-lens's polar factor in the metric, ``S # Q⁻¹``
   as ``read_R``'s; the position is about to say it), which finds the late heads that look up
   earlier copies of what is about to be said, with a negative ``ov_R_copy`` the copy suppressors (§10; from L1,
@@ -169,18 +170,18 @@ from neuron_lens.data.catalog import (
     column,
     expert_keys,
     expert_table,
-    fixed,
     head_keys,
     head_table,
     kept,
     lobe_signs,
     neuron_keys,
     neuron_table,
-    neuron_type,
     ov_signs,
     put,
+    qk_sided_keys,
     write,
     write_heads,
+    write_table,
 )
 from neuron_lens.units.heads import copy_score, norm_derivative, own_token_z, rope_mean
 from neuron_lens.units.heads import weights as head_weights
@@ -346,9 +347,6 @@ def ov_reads(layers: list[int], dev) -> None:
     J_in_all, K_out = _attn_in_lens("R", R_FIT), _lens("S_out", S_FIT)
     J_w, K_w = _head_write_lens("R", R_FIT), _head_write_lens("S", S_FIT)
     signs = (1, -1)
-    all_ov = ov_neurons.layers(MODEL)
-    any_gated = any(arch.layout(MODEL)[l].gated for l in all_ov)
-    any_fitted = any(ov_neurons.fitted(MODEL, l) for l in all_ov)
     for layer in layers:
         t0 = time.perf_counter()
         u = ov_neurons.units(MODEL, layer, dev)
@@ -360,25 +358,25 @@ def ov_reads(layers: list[int], dev) -> None:
         write_columns(cols, wd, signs, null, unembed, gamma)
         w = wd.T / metric.vec_norm(wd.T, s2).clamp_min(1e-30)
         cv = (w * u["value"]).sum(1).cpu()
-        cols["cos_write_value"] = pa.array((pole_sign * val_sign * torch.cat([cv, cv])).numpy())
-        cols["v_lag"] = pa.array(torch.cat([u["v_lag"], u["v_lag"]]).to(torch.int8).cpu().numpy())
-        cols["v_tap"] = pa.array(torch.cat([u["v_tap"], u["v_tap"]]).cpu().numpy())
+        cols["cos_write_value"] = pa.array((pole_sign * val_sign * torch.cat([cv, cv])).float().numpy(), pa.float32())
+        cols["v_lag"] = pa.array(torch.cat([u["v_lag"], u["v_lag"]]).to(torch.int8).cpu().numpy(), pa.int8())
+        cols["v_tap"] = pa.array(torch.cat([u["v_tap"], u["v_tap"]]).float().cpu().numpy(), pa.float32())
+        nan = pa.array(torch.full((2 * f,), float("nan"), dtype=torch.float32).numpy(), pa.float32())
         if u["gate"] is not None:
             cg = (w * u["gate"]).sum(1).cpu()
-            cols["gate_shared"] = pa.array(torch.cat([u["gate_shared"].cpu()] * 2).numpy())
-            cols["cos_write_gate"] = pa.array((pole_sign * gate_sign * torch.cat([cg, cg])).numpy())
-        elif any_gated:
-            nan = pa.array(torch.full((2 * f,), float("nan")).numpy())
+            cols["gate_shared"] = pa.array(torch.cat([u["gate_shared"].cpu()] * 2).float().numpy(), pa.float32())
+            cols["cos_write_gate"] = pa.array((pole_sign * gate_sign * torch.cat([cg, cg])).float().numpy(), pa.float32())
+        else:
             cols["gate_shared"], cols["cos_write_gate"] = nan, nan
         if ov_neurons.fitted(MODEL, layer):
             bov = ov_neurons.basis(MODEL, layer)
-            for k in ("live", "stability", "kurtosis"):
-                cols[k] = pa.array(torch.cat([bov[k], bov[k]]).numpy())
-            sk = bov["skew"]
-            cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
-        elif any_fitted:
-            cols["live"] = pa.array(torch.ones(2 * f, dtype=torch.bool).numpy())
-            nan = pa.array(torch.full((2 * f,), float("nan")).numpy())
+            cols["live"] = pa.array(torch.cat([bov["live"], bov["live"]]).bool().cpu().numpy(), pa.bool_())
+            for k in ("stability", "kurtosis"):
+                cols[k] = pa.array(torch.cat([bov[k], bov[k]]).float().cpu().numpy(), pa.float32())
+            sk = bov["skew"].float().cpu()
+            cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy(), pa.float32())
+        else:
+            cols["live"] = pa.array(torch.ones(2 * f, dtype=torch.bool).numpy(), pa.bool_())
             for k in ("stability", "kurtosis", "skew"):
                 cols[k] = nan
         dead_w = torch.cat([((~torch.isfinite(wd).all(0)) | (wd.norm(dim=0) == 0)).cpu()] * 2)[:, None]
@@ -437,7 +435,7 @@ def ov_reads(layers: list[int], dev) -> None:
                 st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), TOP)
                 for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
                     out(x, keep[st[kind, 1][0]], st[kind, 1][1])
-        if u["gate"] is None and any_gated:
+        if u["gate"] is None:
             empty(cols, "gate_R", 2 * f)
             empty(cols, "gate_S", 2 * f)
         write(cols, neuron_table("reads", layer, site="ov"))
@@ -446,8 +444,8 @@ def ov_reads(layers: list[int], dev) -> None:
 
 
 def qk_reads(layers: list[int], dev) -> None:
-    """The QK neurons' reads (``qk_neurons/reads/L<layer>.parquet``): each side's row on the pole's sign, at the
-    mixer's input (layer ``L − 1``'s output), as an OV neuron's value row."""
+    """The QK neurons' reads (``qk_neurons/reads/L<layer>.parquet``): long-format ``4f`` rows (``side="k"`` ``+``/``−``
+    poles, then ``side="q"`` ``+``/``−`` poles), each side's row at the mixer's input (layer ``L − 1``'s output)."""
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev, with_null=False)
     J_in_all, K_out = _attn_in_lens("R", R_FIT), _lens("S_out", S_FIT)
@@ -456,67 +454,49 @@ def qk_reads(layers: list[int], dev) -> None:
         t0 = time.perf_counter()
         r = qk_neurons.read_rows(MODEL, layer, dev)
         f, s2 = r["k"].shape[0], metric.s2(MODEL, "in", layer, dev)
-        cols = neuron_keys(layer, f, site="qk")
+        cols = qk_sided_keys(layer, f, MODEL)
         J_in = J_in_all[layer].to(dev) if layer else None
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the mixer's input (L0: the embeddings)
         G = metric.read_metric(MODEL, J_in, s2) if layer else None
+        per = {k: [] for k in ("read_R", "read_R_z", "read_S", "read_S_z")}
+        deads, lags, taps = [], [], []
         for side in "kq":
             c = r[side]
-            dead = torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None]  # a zero row (taps summing to zero)
-            name = f"{side}_read"
+            deads.append(torch.cat([(c.norm(dim=1) == 0).cpu()] * 2)[:, None])  # a zero row (taps summing to zero)
             if layer:
                 rr = layer_reads(metric.to_vector(c, G).T, unembed, gamma, J_in, signs=signs, k=TOP,
                                  kz=TOP, softcap=CAP, centre=CENTRE)
-                put_live(cols, f"{name}_R", keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs), dead)
-                put_live(cols, f"{name}_R_z", keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs), dead)
-            else:
-                empty(cols, f"{name}_R", 2 * f)
+                per["read_R"].append((keep[by_sign(rr["ids"], signs)], by_sign(rr["probs"], signs)))
+                per["read_R_z"].append((keep[by_sign(rr["zids"], signs)], by_sign(rr["z"], signs)))
             cs = c @ K_in if K_in is not None else c
             st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, TOP)
-            for kind, x in (("raw", f"{name}_S"), ("z", f"{name}_S_z")):
-                put_live(cols, x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]), dead)
-            cols[f"{side}_lag"] = pa.array(torch.cat([r[f"{side}_lag"]] * 2).to(torch.int8).cpu().numpy())
-            cols[f"{side}_tap"] = pa.array(torch.cat([r[f"{side}_tap"]] * 2).cpu().numpy())
+            for kind, x in (("raw", "read_S"), ("z", "read_S_z")):
+                per[x].append((keep[torch.cat([st[kind, y][0] for y in signs])],
+                               torch.cat([st[kind, y][1] for y in signs])))
+            lags.append(torch.cat([r[f"{side}_lag"]] * 2).to(torch.int8).cpu())
+            taps.append(torch.cat([r[f"{side}_tap"]] * 2).float().cpu())
+        dead = torch.cat(deads)
+        if layer:
+            for x in ("read_R", "read_R_z"):
+                put_live(cols, x, torch.cat([p[0] for p in per[x]]), torch.cat([p[1] for p in per[x]]), dead)
+        else:
+            empty(cols, "read_R", 4 * f)
+        for x in ("read_S", "read_S_z"):
+            put_live(cols, x, torch.cat([p[0] for p in per[x]]), torch.cat([p[1] for p in per[x]]), dead)
+        cols["lag"] = pa.array(torch.cat(lags).numpy(), pa.int8())
+        cols["tap"] = pa.array(torch.cat(taps).numpy(), pa.float32())
         unit = {s: r[s] / metric.cov_norm(r[s], s2).clamp_min(1e-30) for s in "kq"}
         cos = (unit["k"] * metric.vector(unit["q"], s2)).sum(1).cpu()
-        cols["cos_key_query"] = pa.array(torch.cat([cos, cos]).numpy())  # a pole negates both rows: one cosine
+        cols["cos_key_query"] = pa.array(torch.cat([cos] * 4).float().numpy(), pa.float32())  # slot-level cosine on both sides
         write(cols, neuron_table("reads", layer, site="qk"))
-        print(f"{time.strftime('%H:%M:%S')} QK neurons L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
-
-
-def kq_pair_lists(cols: dict, M: torch.Tensor, live_self: torch.Tensor, live_other: torch.Tensor,
-                  ids: torch.Tensor, side: str) -> None:
-    """A K or Q neuron pole's partners through ``M`` (``kq_neurons.pairs``): ``pairs_<other>_layer``, ``_neuron``,
-    ``_pole``, ``_val``, ``[TOP]``, the other side's poles that raise the logit with this one, strongest first, ``|M|``
-    each. ``M`` ``[n, n_other]`` (rows this side's neurons, zero across heads that don't meet), ``ids`` ``[n_other]``
-    the other side's neuron indices; a pole's partner has the sign of ``pole · M`` (``int8``, 0 where none)."""
-    m = M.masked_fill(~live_other[None] | ~live_self[:, None], 0.0)
-    v, j = m.abs().topk(min(TOP, m.shape[1]), dim=1)
-    sgn = torch.sign(m.gather(1, j))
-    layer_id = cols["layer"][0].as_py()
-    out = {"layer": [], "neuron": [], "pole": [], "val": []}
-    for pole in (1, -1):
-        ok = v > 0
-        out["layer"].append(torch.where(ok, layer_id, -1))
-        out["neuron"].append(torch.where(ok, ids[j], -1))
-        out["pole"].append(torch.where(ok, (pole * sgn).to(torch.int8), torch.zeros((), dtype=torch.int8)))
-        out["val"].append(torch.where(ok, v, float("nan")))
-    pad = TOP - v.shape[1]
-    nt = torch.int16 if neuron_type(M.shape[1]) == pa.int16() else torch.int32
-    dtypes = {"layer": torch.int16, "neuron": nt, "pole": torch.int8, "val": torch.float32}
-    pads = {"layer": -1, "neuron": -1, "pole": 0, "val": float("nan")}
-    for k, x in out.items():
-        x = torch.cat(x).to(dtypes[k])
-        if pad:
-            x = torch.nn.functional.pad(x, (0, pad), value=pads[k])
-        cols[f"pairs_{side}_{k}"] = fixed(x.cpu())
+        print(f"{time.strftime('%H:%M:%S')} QK neurons L{layer}: {4 * f} sided poles in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def kq_reads(layers: list[int], dev) -> None:
     """The K and Q neurons' reads (``k_neurons/reads``, ``q_neurons/reads``, ``L<layer>.parquet``): each one's row on the
     pole's sign at the attention's input (layer ``L − 1``'s output), as a QK neuron's side, with its basis's stats and
-    its partners through ``M`` (``kq_pair_lists``); a K neuron's ``beta``, its pull from the average query of the query
-    heads reading it (their mean ``β``, signed by the pole)."""
+    a K neuron's ``beta`` (its pull from the average query of the query heads reading it, signed by the pole).
+    K↔Q pairings through ``M`` live in the unified graph table (``edges.py --site kq``)."""
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev, with_null=False)
     J_in_all, K_out = _attn_in_lens("R", R_FIT), _lens("S_out", S_FIT)
@@ -530,7 +510,7 @@ def kq_reads(layers: list[int], dev) -> None:
         r = kq_neurons.read_rows(MODEL, layer, dev)
         s2 = metric.s2(MODEL, "in", layer, dev)
         geo = arch.layout(MODEL)[layer]
-        hd, rep = geo.kd, geo.q_heads // geo.kv_heads
+        hd = geo.kd
         inv = arch.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
         Rbar = None
         if inv is not None and st_off is not None:
@@ -538,16 +518,10 @@ def kq_reads(layers: list[int], dev) -> None:
             Rbar = rope_mean(off, inv, hd, attn_scale=arch.layer_rope_attn_scale(MODEL, layer))
         elif kq_neurons.rotary_mask(MODEL, layer).any():
             print(f"WARNING: kq_reads L{layer} has RoPE but {ACTS} lacks offset/inv_freq; falling back to Rbar=I", flush=True)
-        M, beta = kq_neurons.pairs(MODEL, layer, Rbar=Rbar)  # [H, i, j], [H, j]
+        _, beta = kq_neurons.pairs(MODEL, layer, Rbar=Rbar)  # [H, j]
         b_lay = kq_neurons.basis(MODEL, layer)
-        live = {x: b_lay[x]["live"] for x in "kq"}
-        # M as one block matrix, Q neurons by K neurons, zero where a query head doesn't read a key-value head
         qh = geo.kv_heads if geo.deltanet else geo.q_heads
         rep = qh // geo.kv_heads
-        big = torch.zeros(qh * hd, geo.kv_heads * hd)
-        for h in range(qh):
-            g = h // rep
-            big[h * hd:(h + 1) * hd, g * hd:(g + 1) * hd] = M[h].float()
         J_in = J_in_all[layer].to(dev) if layer else None
         K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
         G = metric.read_metric(MODEL, J_in, s2) if layer else None
@@ -569,20 +543,20 @@ def kq_reads(layers: list[int], dev) -> None:
             st = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, TOP)
             for kind, x in (("raw", "read_S"), ("z", "read_S_z")):
                 put_live(cols, x, keep[torch.cat([st[kind, y][0] for y in signs])], torch.cat([st[kind, y][1] for y in signs]), dead)
-            for k in ("live", "stability", "kurtosis"):
-                cols[k] = pa.array(torch.cat([bside[k], bside[k]]).numpy())
-            sk = bside["skew"]
-            cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy())
-            for flag in ("shifted", "rotary"):
-                if flag in bside:
-                    cols[flag] = pa.array(torch.cat([bside[flag], bside[flag]]).numpy())
-            other = "q" if side == "k" else "k"
-            kq_pair_lists(cols, big.T if side == "k" else big, live[side].cpu(), live[other].cpu(),
-                          torch.arange(big.shape[0] if side == "k" else big.shape[1]), other)
+            cols["live"] = pa.array(torch.cat([bside["live"], bside["live"]]).bool().cpu().numpy(), pa.bool_())
+            for k in ("stability", "kurtosis"):
+                cols[k] = pa.array(torch.cat([bside[k], bside[k]]).float().cpu().numpy(), pa.float32())
+            sk = bside["skew"].float().cpu()
+            cols["skew"] = pa.array(torch.cat([sk, -sk]).numpy(), pa.float32())
+            rot = bside["rotary"].bool().cpu() if "rotary" in bside else kq_neurons.rotary_mask(MODEL, layer).repeat(f // hd)
+            cols["rotary"] = pa.array(torch.cat([rot, rot]).numpy(), pa.bool_())
+            if "shifted" in bside:
+                sh = bside["shifted"].bool().cpu()
+                cols["shifted"] = pa.array(torch.cat([sh, sh]).numpy(), pa.bool_())
             if side == "k":
                 b = beta.float().view(geo.kv_heads, rep, hd).mean(1).flatten()
                 b = b.masked_fill(~bside["live"].cpu(), float("nan"))
-                cols["beta"] = pa.array(torch.cat([b, -b]).numpy())
+                cols["beta"] = pa.array(torch.cat([b, -b]).numpy(), pa.float32())
             write(cols, neuron_table("reads", layer, site=side))
             print(f"{time.strftime('%H:%M:%S')} {side.upper()} neurons L{layer}: {2 * f} poles in "
                   f"{time.perf_counter() - t0:.0f}s", flush=True)
@@ -761,7 +735,7 @@ def heads(dev) -> None:
     cols = head_keys()
     cols |= {k: pa.array(v.flatten().numpy()) for k, v in score.items()}
     for k, v in med.items():
-        cols[k] = pa.array(v.flatten().numpy())
+        cols[f"{k}_med"] = pa.array(v.flatten().numpy())
     cols["qk_ctx_rho"] = pa.array(ctx.flatten().numpy())
     cols["qk_ov_rho"] = pa.array(align.flatten().numpy())
     for name in ("ov_R", "ov_S", "qk_S", "beta_S", "decay_S", "beta_R", "decay_R", "gate_S", "gate_R"):
@@ -826,7 +800,7 @@ def experts_reads(layers: list[int], dev) -> None:
     del head
     J_out, J_mid = _lens("R_out", R_FIT), _lens("R_mid", R_FIT)
     K_mid, K_out = _lens("S_mid", S_FIT), _lens("S_out", S_FIT)
-    acts = pq.read_table(expert_table("acts"), columns=["layer", "expert", "mean_cg", "mean_cu"])
+    acts = pq.read_table(expert_table("acts"), columns=["layer", "unit", "mean_cg", "mean_cu"])
     geo = arch.layout(MODEL)
     skel = anatomy.skeleton(MODEL)[1].layers
     out, shared_out = [], []
@@ -858,7 +832,13 @@ def experts_reads(layers: list[int], dev) -> None:
         if anatomy.module(skel[layer], "mlp.shared_expert_gate") is not None:
             sg = arch._weights(MODEL, geo[layer], {"s": ("mlp.shared_expert_gate", "weight")}, dev)["s"]  # [1, d]
             sg = sg if g is None else sg * g
-            scols = {"layer": pa.array([layer], pa.int16()), "shared_start": pa.array([n_exp * I], pa.int32())}
+            scols = {
+                "site": pa.array(["shared_expert"], pa.string()),
+                "layer": pa.array([layer], pa.int16()),
+                "unit": pa.array([0], pa.int32()),
+                "pole": pa.array([0], pa.int8()),
+                "shared_start": pa.array([n_exp * I], pa.int32()),
+            }
             vsn = metric.to_vector(sg, G)
             mean_r, std_r = layer_logit_stats(vn.T, unembed, gamma, J_mid[layer], centre=CENTRE)
             ts = rms_norm_columns(transport(vsn.T, J_mid[layer]), gamma.to(dev, torch.float32), centre=CENTRE)
@@ -939,14 +919,16 @@ def experts_reads(layers: list[int], dev) -> None:
             cols[f"{k}_copy"] = pa.array(score[k].numpy())
         out.append(pa.table(cols))
         print(f"{time.strftime('%H:%M:%S')} experts L{layer}: {n_exp} in {time.perf_counter() - t0:.0f}s", flush=True)
+    if not out:
+        return
     table = pa.concat_tables(out)
     path = expert_table("reads")
     if path.exists():
         import pyarrow.compute as pc
         old = pq.read_table(path)
         table = pa.concat_tables([old.filter(pc.invert(pc.is_in(old.column("layer"), pa.array(layers, pa.int16())))),
-                                  table]).sort_by([("layer", "ascending"), ("expert", "ascending")])
-    pq.write_table(table, path)
+                                  table]).sort_by([("layer", "ascending"), ("unit", "ascending")])
+    write_table(table, path)
     if shared_out:
         stable = pa.concat_tables(shared_out)
         spath = expert_table("shared")
@@ -955,7 +937,7 @@ def experts_reads(layers: list[int], dev) -> None:
             old = pq.read_table(spath)
             stable = pa.concat_tables([old.filter(pc.invert(pc.is_in(old.column("layer"), pa.array(layers, pa.int16())))),
                                        stable]).sort_by([("layer", "ascending")])
-        pq.write_table(stable, spath)
+        write_table(stable, spath)
 
 
 def main() -> None:

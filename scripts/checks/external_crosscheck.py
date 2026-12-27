@@ -95,8 +95,9 @@ def main() -> None:
                 rates = " ".join(f"{k.removeprefix('rate_')} {v:.1e}" for k, v in e.items() if k.startswith("rate_"))
                 lines.append(f"  {p} act:     top {e['act_top']:.2f}, max {e['act_max']:.2f}, rate {e['rate']:.1e}; {rates}")
                 lines.append(f"  {p} peaks:   {e['peak_tokens']}")
-                for c in str(e["contexts"]).split(" ‖ ")[:3]:
-                    lines.append(f"  {p} context: {c}")
+                for c in (e["contexts"] or ())[:3]:
+                    if c:
+                        lines.append(f"  {p} context: {c}")
     if args.sink:
         sink_check(lines)
     text = "\n".join(lines)

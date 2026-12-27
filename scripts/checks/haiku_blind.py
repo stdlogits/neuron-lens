@@ -83,7 +83,7 @@ def cards(args) -> None:
             lines = [f"- activation: typical high {e['act_top']:.2f}, max {e['act_max']:.2f}; fires (past a "
                      f"quarter of typical) at {e['rate']:.1e} of positions; by slice: "
                      + ", ".join(f"{k} {e[f'rate_{k}']:.1e}" for k in ("dclm", "zh", "code", "chat"))]
-            shown = [c for c in str(e["contexts"]).split(" ‖ ")[:N_CONTEXTS] if c]
+            shown = [c for c in (e["contexts"] or ())[:N_CONTEXTS] if c]
             lines += ["- near-silent: no top context recorded"] if silent else [f"  - context: {c}" for c in shown]
             ctx_c[pid] = lines
             fired = [j for j, v in enumerate(e["top_val"]) if v > 0]

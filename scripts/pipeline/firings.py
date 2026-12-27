@@ -159,18 +159,16 @@ import argparse
 import functools
 import gc
 import json
-import os
-import subprocess
-import sys
 import time
 from collections import Counter
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
 from neuron_lens import device as dev_util
-from neuron_lens.data import corpus
+from neuron_lens.data import corpus, graph, metadata
 from neuron_lens.estimator import metric
 from neuron_lens.models import arch, experts
 from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
@@ -180,21 +178,21 @@ from neuron_lens.data.catalog import (
     TOP,
     batch_contexts,
     column,
-    fixed,
-    tokenizer,
     documents,
     expert_keys,
     expert_table,
+    fixed,
     head_keys,
     head_table,
-    kept,
     neuron_keys,
     neuron_table,
-    neuron_type,
     put,
+    qk_sided_keys,
+    round_tf32,
     site_signs,
+    tokenizer,
     write,
-    write_heads,
+    write_table,
 )
 from neuron_lens.data.firings import (
     Accumulator,
@@ -219,18 +217,10 @@ from neuron_lens.sources import (
     restore_fp32,
     run_fused,
 )
-from neuron_lens.models.weights import tensors
 
 R_FIT, S_FIT = arch.fits(MODEL)
 STEM = arch.stem(MODEL)
 CAP = softcap(MODEL)
-
-
-def _write_table_atomic(table: pa.Table, path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    pq.write_table(table, tmp)
-    os.replace(tmp, path)
 
 
 def layer_plan(layer: int) -> tuple:
@@ -255,7 +245,7 @@ def collect(args, layers: list[int], docs: list[torch.Tensor], n_layers: int) ->
     cfg = stack.config
     acc = Accumulator({l: layer_plan(l) for l in layers}, arch.n_poles(MODEL) * experts.stack_width(stack), cfg.hidden_size,
                       args.device)
-    src = Sources(stack, [l for l in layers if l > 0], args.device, sum(len(d) for d in docs))
+    src = Sources(stack, layers, args.device, sum(len(d) for d in docs))
     meta = {"model": MODEL, "layers": layers, "top": TOP, "docs": len(docs)}
     next_doc = 0
     if args.docs is None and all(p.exists() for p in paths.values()):  # saved one after the other: a save cut short between them can't resume
@@ -315,10 +305,11 @@ def readout(dev) -> tuple:
     return load_readout(MODEL, dev)
 
 
-def tables(acc: Accumulator, layers: list[int], dev) -> None:
+def tables(acc: Accumulator, src: Sources, layers: list[int], dev) -> None:
     rd = readout(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    summary = {}
     for l in layers:
         t0 = time.perf_counter()
         cnt = acc.count[l].cpu()
@@ -331,33 +322,38 @@ def tables(acc: Accumulator, layers: list[int], dev) -> None:
         read_means(cols, "before", m["before"], fired, J_mid[l], K_mid[l], rd)
         read_means(cols, "mlp", m["mlp"], fired, J_out[l] if l < len(J_out) else None, K_out[l], rd)
         read_means(cols, "pred", m["pred"], fired, None, None, rd)
+        d = src.dense[l]
+        n = d["n"].sum().clamp_min(1)
+        err = d["err"].item() if d["n"].sum() > 0 else float("nan")
+        summary[l] = {"firings": int(d["n"].sum()), "err": err, "emb": float(d["emb"].sum() / n),
+                      "mlp": float(d["mlp"].sum() / n), "heads": float(d["heads"].sum() / n), "const": float(d["const"].sum() / n)}
+        print(f"L{l}: {summary[l]}", flush=True)
+        scols, gtab = src.table(l)
+        cols |= scols
         write(cols, neuron_table("firings", l))
+        graph.write_graph(gtab, graph.graph_path("context_mlp", l))
         for site in acc.sum:
             acc.sum[site].pop(l, None)
+        src.held.pop(l, None)
+        src.dense.pop(l, None)
+        gc.collect()
         print(f"{time.strftime('%H:%M:%S')} firings L{l} in {time.perf_counter() - t0:.0f}s", flush=True)
+    p = SUMMARY / f"sources_{STEM}.json"
+    prev = json.loads(p.read_text()) if p.exists() else {}
+    prev |= {str(k): v for k, v in summary.items()}
+    p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
 
 
-def source_tables(src: Sources, smoke: bool) -> None:
-    summary = {}
+def source_smoke(src: Sources) -> None:
     for M in src.layers:
         d = src.dense[M]
         n = d["n"].sum().clamp_min(1)
         err = d["err"].item() if d["n"].sum() > 0 else float("nan")
-        summary[M] = {"firings": int(d["n"].sum()), "err": err, "emb": float(d["emb"].sum() / n),
-                      "mlp": float(d["mlp"].sum() / n), "heads": float(d["heads"].sum() / n), "const": float(d["const"].sum() / n)}
-        print(f"L{M}: {summary[M]}", flush=True)
-        if not smoke:
-            write(src.table(M), neuron_table("sources", M))
-            src.held.pop(M, None)
-            src.dense.pop(M, None)
-            gc.collect()
-    if smoke:
-        src.table(src.layers[-1])  # the merge, on the partial data
-    else:
-        p = SUMMARY / f"sources_{STEM}.json"
-        prev = json.loads(p.read_text()) if p.exists() else {}
-        prev |= {str(k): v for k, v in summary.items()}
-        p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
+        print(f"L{M}: {{'firings': {int(d['n'].sum())}, 'err': {err}, 'emb': {float(d['emb'].sum() / n)}, "
+              f"'mlp': {float(d['mlp'].sum() / n)}, 'heads': {float(d['heads'].sum() / n)}, 'const': {float(d['const'].sum() / n)}}}",
+              flush=True)
+    if src.layers:
+        src.table(src.layers[-1])  # exercise the merge on partial data
 
 
 def over_docs(stack, acc: HeadAccumulator, docs: list[torch.Tensor], args, what: str) -> None:
@@ -403,28 +399,27 @@ def ov_through(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     src.stack = src.flow = None
     for l in layers:
         here = pa.array(ov_neurons.grid_rows(MODEL, l).numpy())
-        new = {k: v.take(here) for k, v in src.read_through_columns(l).items()}
+        rt_cols, through_tab = src.read_through_outputs(l)
+        new = {k: v.take(here) for k, v in rt_cols.items()}
         if args.docs is not None:
             cnt = src.count[l * src.per_layer:(l + 1) * src.per_layer][ov_neurons.grid_rows(MODEL, l)]
-            r = int(cnt.argmax())
-            lists = {k.removesuffix("_neuron"): list(zip(v[r].as_py()[:4], new[k.replace("_neuron", "_share")][r].as_py()[:4]))
-                     for k, v in new.items() if k.endswith("_neuron")}
-            print(f"L{l}: {int((cnt > 0).sum())} OV neuron poles read through in {args.docs} documents; row {r} "
-                  f"({int(cnt[r])} firings): {lists}" + (f", mean query {new['driven_q_mean_share'][r].as_py():.3f}"
-                                                        if "driven_q_mean_share" in new else ""))
+            print(f"L{l}: {int((cnt > 0).sum())} OV neuron poles read through in {args.docs} documents; "
+                  f"{through_tab.num_rows} read-through graph edges")
             continue
-        path = neuron_table("sources", l, site="ov")
-        old = pq.read_table(path)
-        cols = {k: old.column(k) for k in old.column_names if not k.startswith(("driven_qk_", "driven_k_", "driven_q_"))}
-        at = next((i for i, k in enumerate(cols) if k == "v_pos_share" or k.startswith("src_")), len(cols))  # where --parts ov puts them
-        items = list(cols.items())
-        write(dict(items[:at] + list(new.items()) + items[at:]), path)
-        print(f"{time.strftime('%H:%M:%S')} ov_neurons/sources L{l}: read through", flush=True)
+        graph.write_graph(through_tab, graph.graph_path("context_ov_through", l))
+        if new:
+            path = neuron_table("firings", l, site="ov")
+            old = pq.read_table(path)
+            cols = {k: old.column(k) for k in old.column_names if k != "driven_q_mean_share"}
+            at = next((i for i, k in enumerate(cols) if k == "v_pos_share" or k.startswith("src_")), len(cols))
+            items = list(cols.items())
+            write_table(pa.table(dict(items[:at] + list(new.items()) + items[at:])), path)
+        print(f"{time.strftime('%H:%M:%S')} graph/context_ov_through L{l} ({through_tab.num_rows} edges)", flush=True)
 
 
 def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
-    """``ov_neurons/firings/L<layer>.parquet``, the residual at each OV neuron pole's top firings, read, and
-    ``ov_neurons/sources/L<layer>.parquet``, what drives them: one pass for both."""
+    """``ov_neurons/firings/L<layer>.parquet`` (firing lens reads folded with source scalars and looked-at metadata)
+    plus ``graph/context_ov_L<layer>.parquet`` (and ``context_ov_through``): one pass for both."""
     if not layers:
         return
     dev_util.enable_tf32(args.device)
@@ -455,8 +450,13 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
             print(f"L{l}: {int((acc.count[l] > 0).sum())} OV neuron poles with a firing in {args.docs} documents")
             src.table(l)
         return
+    ov_scols = {}
     for l in layers:
-        write(src.table(l), neuron_table("sources", l, site="ov"))
+        ocols, gtab, through_tab = src.table(l)
+        ov_scols[l] = ocols
+        graph.write_graph(gtab, graph.graph_path("context_ov", l))
+        if src.QW or src.kq:
+            graph.write_graph(through_tab, graph.graph_path("context_ov_through", l))
     p = SUMMARY / f"ov_sources_{STEM}.json"
     prev = json.loads(p.read_text()) if p.exists() else {}
     prev |= {str(k): v for k, v in summary.items()}
@@ -475,6 +475,7 @@ def ov_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
         read_means(cols, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
         read_means(cols, "pred", m["pred"], fired, None, None, rd)
+        cols |= ov_scols.pop(l)
         write(cols, neuron_table("firings", l, site="ov"))
         for site in acc.sum:
             acc.sum[site].pop(l, None)
@@ -730,20 +731,15 @@ class KQMatcher:
             self.out[key] = {k: v.cpu() for k, v in o.items()}
 
     def columns(self, site: str, l: int, top_doc: torch.Tensor, top_pos: torch.Tensor) -> dict:
-        """``match_pos``, ``match_head`` (a K neuron's), ``match_share``, ``match_partner_neuron``,
-        ``match_partner_pole``, ``match_partner_share``, ``self_share``, ``match_tokens``, ``match_contexts``."""
+        """Match metadata folded into ``firings``: ``match_pos`` (int16), ``match_head`` (int16, a K neuron's),
+        ``match_share`` (tf32-rounded float32), ``self_share``, ``match_tokens``, ``match_contexts`` (native
+        ``list<string>``). Unit-to-unit match links go to ``graph/`` (``graph()``)."""
         o = self.out[site, l]
-        other = "q" if site == "k" else "k"
-        n_other = kq_neurons.width(MODEL, other, l)
-        pt = torch.int16 if neuron_type(n_other) == pa.int16() else torch.int32
-        cols = {"match_pos": fixed(o["pos"])}
+        cols = {"match_pos": fixed(o["pos"].to(torch.int16))}
         if site == "k":
-            cols["match_head"] = fixed(o["head"])
-        cols["match_share"] = fixed(o["share"])
-        cols["match_partner_neuron"] = fixed(o["partner"].to(pt))
-        cols["match_partner_pole"] = fixed(o["partner_pole"])
-        cols["match_partner_share"] = fixed(o["partner_share"])
-        cols["self_share"] = pa.array(o["self"].nanmean(1).numpy())
+            cols["match_head"] = fixed(o["head"].to(torch.int16))
+        cols["match_share"] = fixed(round_tf32(o["share"]))
+        cols["self_share"] = pa.array(o["self"].nanmean(1).numpy(), pa.float32())
         tok = tokenizer()
         dec = functools.cache(lambda i: tok.decode([i]))
         doc, pos, mp = top_doc.tolist(), top_pos.tolist(), o["pos"].tolist()
@@ -760,10 +756,62 @@ class KQMatcher:
         dec_ctx = batch_contexts(tok, self.docs, entries)
         ctxs, off = [], 0
         for c in counts:
-            ctxs.append(" ‖ ".join(dec_ctx[off:off + c]))
+            ctxs.append(dec_ctx[off:off + c])
             off += c
-        cols["match_contexts"] = pa.array(ctxs)
+        cols["match_contexts"] = pa.array(ctxs, pa.list_(pa.string()))
         return cols
+
+    def graph(self, site: str, l: int) -> pa.Table:
+        """Aggregate per-firing K↔Q matches into canonical ``context_match`` edges (always ``src_site="k", dst_site="q"``).
+        ``channel`` is ``"k_match"`` (from K's top firings, ``rank_out=0..63``) or ``"q_match"`` (from Q's top firings,
+        ``rank_in=0..63``); ``value`` is mean ``partner_share`` over matched firings, ``aux`` is hit rate."""
+        from neuron_lens.sources.stream import merged, top_by_row
+
+        o = self.out[site, l]
+        partner = o["partner"].long()
+        ppole = o["partner_pole"].long()
+        pshare = o["partner_share"].float()
+        ok = (partner >= 0) & (ppole != 0) & torch.isfinite(pshare)
+        if not ok.any():
+            return graph.empty_table()
+        n_rows = partner.shape[0]
+        f_self = n_rows // 2
+        other = "q" if site == "k" else "k"
+        f_other = kq_neurons.width(MODEL, other, l)
+        n_m = ok.sum(1).float().clamp_min(1.0)
+        row_i, rk_i = ok.nonzero(as_tuple=True)
+        pid_other = partner[row_i, rk_i] + f_other * (ppole[row_i, rk_i] < 0).long()
+        u_rows, u_ids, sum_sh = merged(row_i, pid_other, pshare[row_i, rk_i], 2 * f_other)
+        _, _, sum_cnt = merged(row_i, pid_other, torch.ones(len(row_i)), 2 * f_other)
+        mean_sh = sum_sh / n_m[u_rows]
+        hit_rate = sum_cnt / n_m[u_rows]
+        top_ids, top_val, top_hit = top_by_row(u_rows, u_ids, mean_sh, n_rows, TOP, mean_sh, hit_rate)
+        valid = top_ids >= 0
+        if not valid.any():
+            return graph.empty_table()
+        ri, rnk = valid.nonzero(as_tuple=True)
+        ri_np, rnk_np = ri.numpy(), rnk.numpy().astype(np.int16)
+        self_u = (ri_np % f_self).astype(np.int32)
+        self_p = np.where(ri_np < f_self, 1, -1).astype(np.int8)
+        oid = top_ids[ri, rnk].numpy()
+        other_u = (oid % f_other).astype(np.int32)
+        other_p = np.where(oid < f_other, 1, -1).astype(np.int8)
+        lay_arr = np.full(len(ri_np), l, dtype=np.int16)
+        val_np = top_val[ri, rnk].numpy()
+        aux_np = top_hit[ri, rnk].numpy()
+        if site == "k":
+            return graph.make_table(
+                src_site="k", src_layer=lay_arr, src_unit=self_u, src_pole=self_p,
+                dst_site="q", dst_layer=lay_arr, dst_unit=other_u, dst_pole=other_p,
+                channel="k_match", mechanism="context_match", value=val_np, aux=aux_np,
+                rank_in=None, rank_out=rnk_np,
+            )
+        return graph.make_table(
+            src_site="k", src_layer=lay_arr, src_unit=other_u, src_pole=other_p,
+            dst_site="q", dst_layer=lay_arr, dst_unit=self_u, dst_pole=self_p,
+            channel="q_match", mechanism="context_match", value=val_np, aux=aux_np,
+            rank_in=rnk_np, rank_out=None,
+        )
 
     def summary(self, l: int) -> dict:
         """Per site: how many matches, the share 1-3 away (``near``), the mean share and the mean ``self_share``."""
@@ -818,34 +866,41 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     if args.docs is not None:
         for l in layers:
             for site in "kq":
-                t = src.table(l, site)
-                mc = matcher.columns(site, l, tops[site, l][0], tops[site, l][1])
+                t, gtab = src.table(l, site)
+                mg = matcher.graph(site, l)
+                matcher.columns(site, l, tops[site, l][0], tops[site, l][1])
                 n = t["n_contexts"].to_numpy()
-                r = int(n.argmax())
                 print(f"L{l} {site}: {int((n > 0).sum())} poles split, {int((means[site].count[l] > 0).sum())} fired; "
-                      f"row {r} ({int(n[r])} firings): feeds "
-                      f"{list(zip(t['feeds_ov_neuron'][r].as_py()[:4], t['feeds_ov_pole'][r].as_py()[:4], [round(x, 3) for x in t['feeds_ov_share'][r].as_py()[:4]]))}, "
-                      f"driven_mlp {list(zip(t['driven_mlp_layer'][r].as_py()[:3], t['driven_mlp_neuron'][r].as_py()[:3], [round(x, 3) for x in t['driven_mlp_share'][r].as_py()[:3]]))}")
+                      f"{gtab.num_rows} source/feed edges, {mg.num_rows} match edges")
         return
     rd = readout(args.device)
     J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
-    for site in "kq":
-        acc = means[site]
-        for l in layers:
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    for l in layers:
+        g_parts = []
+        for site in "kq":
+            acc = means[site]
             cnt = acc.count[l].cpu()
             fired = cnt > 0
             m = {k: v[fired].to(args.device) for k, v in acc.means(l).items()}
+            w_mean = src.means(l, site, cnt)[fired].to(args.device)
             f = kq_neurons.width(MODEL, site, l)
             cols = neuron_keys(l, f, site=site)
             cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
             read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None,
                        K_out[l - 1] if l > 0 else None, rd)
+            read_means(cols, "write", w_mean, fired, J_w[l], K_w[l], rd)
             read_means(cols, "pred", m["pred"], fired, None, None, rd)
-            write(cols, neuron_table("firings", l, site=site))
             doc, pos, _ = tops[site, l]
-            write(neuron_keys(l, f, site=site) | src.table(l, site) | matcher.columns(site, l, doc, pos),
-                  neuron_table("sources", l, site=site))
-            print(f"{time.strftime('%H:%M:%S')} {site}_neurons/firings and sources L{l}", flush=True)
+            scols, sgtab = src.table(l, site)
+            cols |= scols | matcher.columns(site, l, doc, pos)
+            write(cols, neuron_table("firings", l, site=site))
+            g_parts.append(sgtab)
+            g_parts.append(matcher.graph(site, l))
+            print(f"{time.strftime('%H:%M:%S')} {site}_neurons/firings L{l}", flush=True)
+        nonempty = [x for x in g_parts if x.num_rows > 0]
+        graph.write_graph(pa.concat_tables(nonempty) if nonempty else graph.empty_table(),
+                          graph.graph_path("context_kq", l))
     p = SUMMARY / f"kq_sources_{STEM}.json"
     prev = json.loads(p.read_text()) if p.exists() else {}
     prev |= {str(k): v for k, v in summary.items()}
@@ -869,16 +924,26 @@ def _polar_k(K: torch.Tensor, device: torch.device) -> torch.Tensor:
     return pk
 
 
-def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J, K, rd: tuple) -> None:
+def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J, K, rd: tuple, *,
+               only_r: bool = False) -> None:
     """``<site>_R``, ``_R_z``, ``_S``, ``_S_z`` of mean vectors ``vec`` ``[rows that fired, d]`` (``fired`` ``[rows]``)
     through lenses ``J`` and ``K``: with no lens, the S side alone, of the embedding (the residual entering L0); for
-    ``site`` ``pred``, the mean logit (``pred``, ``pred_z``). ``rd``: ``readout``'s."""
+    ``site`` ``pred``, the mean logit (``pred``, ``pred_z``); with ``only_r=True``, only ``<site>_R``."""
     keep, unembed, gamma, emb = rd
     add = lambda name, ids, val: put(cols, name, widen(keep[ids], fired, -1), widen(val, fired, float("nan")))
     if not len(vec):
-        names = (f"{site}", f"{site}_z") if site == "pred" else (f"{site}_R", f"{site}_R_z", f"{site}_S", f"{site}_S_z")
+        if only_r:
+            names = (f"{site}_R",)
+        elif site == "pred":
+            names = (f"{site}", f"{site}_z")
+        else:
+            names = (f"{site}_R", f"{site}_R_z", f"{site}_S", f"{site}_S_z")
         for name in names:
             put(cols, name, torch.full((len(fired), TOP), -1), torch.full((len(fired), TOP), float("nan")))
+        return
+    if only_r:
+        r = layer_reads(vec.T, unembed, gamma, J, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=arch.centred(MODEL))
+        add(f"{site}_R", r["ids"][1], r["probs"][1])
         return
     if site == "pred":
         r = layer_reads(vec.T, unembed, gamma, None, signs=(1,), k=TOP, kz=TOP, softcap=CAP, renorm=False)
@@ -900,9 +965,8 @@ def read_means(cols: dict, site: str, vec: torch.Tensor, fired: torch.Tensor, J,
 
 
 def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
-    """``qk_neurons/sources/L<layer>.parquet``, what drives each QK neuron pole's two sides and what its reads
-    retrieve, and ``qk_neurons/firings/L<layer>.parquet``, the residual at each side's top firings, read: one pass for
-    both."""
+    """Long-format ``qk_neurons/firings/L<layer>.parquet`` (``4W`` rows via ``qk_sided_keys``: firing lens reads,
+    ``card_write_R_*``, source scalars, and query top writers) plus ``graph/context_qk_L<layer>.parquet``: one pass."""
     if not layers:
         return
     dev_util.enable_tf32(args.device)
@@ -923,27 +987,22 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     summary = {M: v for M, v in src.summary().items() if M in layers}
     for M in sorted(summary):
         print(f"L{M}: {summary[M]}", flush=True)
-    rd = readout(dev)
-    J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
-    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
-    for l in layers:  # the sources, with each side's write over the firings the cards show
-        n = src.count[l * 4 * QW:(l + 1) * 4 * QW]
-        extra = {}
-        read_means(extra, "card_write", src.means(l, n, card=True)[n > 0].to(dev), n > 0, J_w[l], K_w[l], rd)
-        if args.docs is None:
-            write(src.table(l, extra), neuron_table("sources", l, site="qk"))
-        else:
-            print(f"L{l}: {int((acc.count[l] > 0).sum())} QK neuron sides with a firing in {args.docs} documents")
-            src.table(l, extra)
     if args.docs is not None:
+        for l in layers:
+            print(f"L{l}: {int((acc.count[l] > 0).sum())} QK neuron sides with a firing in {args.docs} documents")
+            src.table(l)
         return
     p = SUMMARY / f"qk_sources_{STEM}.json"
     prev = json.loads(p.read_text()) if p.exists() else {}
     prev |= {str(k): v for k, v in summary.items()}
     p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
+    rd = readout(dev)
+    J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
+    J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
     for l in layers:
         t0 = time.perf_counter()
         cnt, scnt = acc.count[l].cpu(), acc.src_count[l].cpu()
+        n_ctx = src.count[l * 4 * QW:(l + 1) * 4 * QW]
         means = acc.means(l) | {"write": src.means(l, cnt)}
         fired, sfired = cnt > 0, scnt > 0
         m = {k: v[sfired if k == "src" else fired].to(dev) for k, v in means.items()}
@@ -954,12 +1013,16 @@ def qk_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         read_means(rows, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
         read_means(rows, "write", m["write"], fired, J_w[l], K_w[l], rd)
         read_means(rows, "pred", m["pred"], fired, None, None, rd)
-        R = qk_neurons.rows(MODEL, l) - l * 4 * QW  # [2, 2, n]: the layer's rows, a pole's sides
-        cols = neuron_keys(l, qk_neurons.width(MODEL, l), site="qk")
-        for s, side in enumerate("kq"):
-            take = pa.array(R[:, s].flatten().numpy())
-            cols |= {f"{side}_{k}": v.take(take) for k, v in rows.items() if side == "q" or not k.startswith("src_")}
+        read_means(rows, "card_write", src.means(l, n_ctx, card=True)[n_ctx > 0].to(dev), n_ctx > 0, J_w[l], K_w[l], rd,
+                   only_r=True)
+        R = qk_neurons.rows(MODEL, l) - l * 4 * QW  # [2, 2, w_l]: [pole, side, n]
+        take_4w = pa.array(torch.cat([R[:, 0].flatten(), R[:, 1].flatten()]).numpy())
+        cols = qk_sided_keys(l, qk_neurons.width(MODEL, l), MODEL)
+        cols |= {k: v.take(take_4w) for k, v in rows.items()}
+        scols, gtab = src.table(l)
+        cols |= scols
         write(cols, neuron_table("firings", l, site="qk"))
+        graph.write_graph(gtab, graph.graph_path("context_qk", l))
         for site in acc.sum:
             acc.sum[site].pop(l, None)
         print(f"{time.strftime('%H:%M:%S')} qk_neurons/firings L{l} in {time.perf_counter() - t0:.0f}s", flush=True)
@@ -970,9 +1033,9 @@ def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccu
     dev_util.enable_tf32(args.device)
     geo = arch.layout(MODEL)
     L = len(geo)
-    t = pq.read_table(head_table("acts"), columns=["layer", "head", "top_doc", "top_pos", "src_pos", "top_val"])
+    t = pq.read_table(head_table("acts"), columns=["layer", "unit", "top_doc", "top_pos", "src_pos", "top_val"])
     lay_col = t.column("layer").to_numpy()
-    hd_col = t.column("head").to_numpy()
+    hd_col = t.column("unit").to_numpy()
     td, tp, sp, tv = (column(t, k) for k in ("top_doc", "top_pos", "src_pos", "top_val"))
     raw_plan = {}
     used_docs: set[int] = set()
@@ -1004,8 +1067,9 @@ def head_firings_collect(args, docs: list[torch.Tensor], stack=None) -> HeadAccu
     return acc
 
 
-def head_firings_table(acc: HeadAccumulator, dev, *, shared=None) -> None:
-    """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses."""
+def head_firings_table(acc: HeadAccumulator, dev, *, src_cols: dict | None = None, shared=None) -> None:
+    """Write ``heads/firings.parquet`` from ``HeadAccumulator``'s means through the lenses, folded with
+    ``HeadSources`` scalar columns when provided."""
     geo = arch.layout(MODEL)
     if shared is not None:
         rd, J_in, K_out, J_w, K_w = shared
@@ -1013,30 +1077,55 @@ def head_firings_table(acc: HeadAccumulator, dev, *, shared=None) -> None:
         rd = readout(dev)
         J_in, K_out = arch.attn_in_lens(MODEL, "R", R_FIT), arch.lens(MODEL, "S_out", S_FIT)
         J_w, K_w = arch.head_write_lens(MODEL, "R", R_FIT), arch.head_write_lens(MODEL, "S", S_FIT)
+    hk_tab = pa.table(head_keys()).filter(pa.array(arch.head_grid(MODEL).flatten().numpy()))
     out = []
     t0 = time.perf_counter()
     for l, g in enumerate(geo):
-        Hl = g.q_heads
         cnt, scnt = acc.count[l].cpu(), acc.src_count[l].cpu()
         means = acc.means(l)
         fired, sfired = cnt > 0, scnt > 0
-        group = Hl // g.kv_heads
-        cols = {"layer": pa.array([l] * Hl, pa.int16()),
-                "head": pa.array(list(range(Hl)), pa.int16()),
-                "kv_head": pa.array([h // group for h in range(Hl)], pa.int16()),
-                "n_firings": pa.array(cnt.to(torch.int16).numpy())}
+        cols = {"n_firings": pa.array(cnt.to(torch.int16).numpy())}
         before = (J_in[l], K_out[l - 1]) if l > 0 else (None, None)
         read_means(cols, "before", means["before"][fired].to(dev), fired, *before, rd)
         read_means(cols, "src", means["src"][sfired].to(dev), sfired, *before, rd)
         read_means(cols, "attn", means["attn"][fired].to(dev), fired, J_w[l], K_w[l], rd)
         read_means(cols, "pred", means["pred"][fired].to(dev), fired, None, None, rd)
         out.append(pa.table(cols))
-    _write_table_atomic(pa.concat_tables(out), head_table("firings"))
+    ftab = pa.concat_tables(out)
+    merged = {name: hk_tab.column(name) for name in hk_tab.column_names}
+    for name in ftab.column_names:
+        merged[name] = ftab.column(name)
+    src_names = ["n_contexts"] + [
+        f"{c}_{k}_share" for c in ("v", "q", "k") for k in ("emb", "mlp", "const", "head")
+    ]
+    out_path = head_table("firings")
+    if src_cols is None:
+        n_rows = hk_tab.num_rows
+        existing = None
+        if out_path.exists():
+            prev = pq.read_table(out_path)
+            if prev.num_rows == n_rows and all(k in prev.column_names for k in src_names):
+                existing = prev
+        if existing is not None:
+            src_cols = {k: existing.column(k).combine_chunks() for k in src_names}
+            if not pa.types.is_int16(src_cols["n_contexts"].type):
+                src_cols["n_contexts"] = src_cols["n_contexts"].cast(pa.int16())
+            for k in src_names[1:]:
+                if not pa.types.is_float32(src_cols[k].type):
+                    src_cols[k] = src_cols[k].cast(pa.float32())
+        else:
+            nan_col = pa.array(np.full(n_rows, np.nan, dtype=np.float32), pa.float32())
+            src_cols = {"n_contexts": pa.array(np.zeros(n_rows, dtype=np.int16), pa.int16())} | {
+                k: nan_col for k in src_names[1:]
+            }
+    merged |= src_cols
+    write_table(pa.table(merged), out_path)
     print(f"{time.strftime('%H:%M:%S')} heads/firings written in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def head_sources(args, docs: list[torch.Tensor]) -> None:
-    """``heads/sources.parquet`` and ``heads/firings.parquet``: what drives each head, and what the stream holds at its firings."""
+    """``heads/firings.parquet`` (firing lens reads folded with source scalars) and per-layer
+    ``graph/context_heads_L<l>.parquet``."""
     dev_util.enable_tf32(args.device)
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     acc = head_firings_collect(args, docs, stack=stack)
@@ -1055,20 +1144,22 @@ def head_sources(args, docs: list[torch.Tensor]) -> None:
     worst = {c: max(s[c]["err"] for s in summary.values()) for c in ("v", "q", "k")}
     print("largest error per channel:", worst, flush=True)
     if args.docs is None:
-        head_firings_table(acc, args.device)
-        write_heads(src.table(), head_table("sources"))
+        hcols, hgtabs = src.table()
+        head_firings_table(acc, args.device, src_cols=hcols)
+        for l, gtab in hgtabs.items():
+            graph.write_graph(gtab, graph.graph_path("context_heads", l))
         (SUMMARY / f"head_sources_{STEM}.json").write_text(json.dumps(summary))
     else:
         src.table()
 
 
 def expert_firings(args, docs: list[torch.Tensor]) -> None:
-    """``experts/firings.parquet`` and ``experts/sources.parquet`` (module docstring), in one pass over the documents
-    holding an expert's top firing; a smoke test (``--docs``) prints the sources' summary and writes nothing."""
+    """``experts/firings.parquet`` (firing lens reads folded with source scalars) and per-layer
+    ``graph/context_experts_L<l>.parquet``, in one pass over the documents holding an expert's top firing."""
     dev_util.enable_tf32(args.device)
-    t = pq.read_table(expert_table("acts"), columns=["layer", "expert", "top_doc", "top_pos", "top_val"])
+    t = pq.read_table(expert_table("acts"), columns=["layer", "unit", "top_doc", "top_pos", "top_val"])
     lay = t.column("layer").to_numpy()
-    E = int(t.column("expert").to_numpy().max()) + 1
+    E = int(t.column("unit").to_numpy().max()) + 1
     plans, first = {}, {}  # every top firing (the means); the first N_CONTEXTS (the sources, those the cards show)
     for l in sorted(set(lay.tolist())):
         rows = (lay == l).nonzero()[0]
@@ -1126,16 +1217,21 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
     for M in list(summary)[::max(1, len(summary) // 8)]:
         print(f"L{M}: {summary[M]}", flush=True)
     print("largest error:", max(s["err"] for s in summary.values()), flush=True)
-    table = pa.concat_tables([pa.table(src.table(M)) for M in src.layers])
+    src_cols_by_layer = {}
+    for M in src.layers:
+        ecols, egtab = src.table(M)
+        src_cols_by_layer[M] = ecols
+        if args.docs is None:
+            graph.write_graph(egtab, graph.graph_path("context_experts", M))
     if args.docs is not None:
         return
-    _write_table_atomic(table, expert_table("sources"))
     (SUMMARY / f"expert_sources_{STEM}.json").write_text(json.dumps(summary))
-    expert_firings_table(acc, E, args.device)
+    expert_firings_table(acc, E, args.device, src_cols_by_layer=src_cols_by_layer)
 
 
-def expert_firings_table(acc: ExpertAccumulator, E: int, dev) -> None:
-    """``experts/firings.parquet`` from ``ExpertAccumulator``'s means through the lenses, as ``tables`` reads a pole's."""
+def expert_firings_table(acc: ExpertAccumulator, E: int, dev, *, src_cols_by_layer: dict | None = None) -> None:
+    """``experts/firings.parquet`` from ``ExpertAccumulator``'s means through the lenses, folded with
+    ``ExpertSources`` scalar columns."""
     rd = readout(dev)
     J_out, J_mid = arch.lens(MODEL, "R_out", R_FIT), arch.lens(MODEL, "R_mid", R_FIT)
     K_mid, K_out = arch.lens(MODEL, "S_mid", S_FIT), arch.lens(MODEL, "S_out", S_FIT)
@@ -1148,10 +1244,12 @@ def expert_firings_table(acc: ExpertAccumulator, E: int, dev) -> None:
         J_o = J_out[l] if l < len(J_out) else None
         read_means(cols, "before", m["before"], fired, J_mid[l], K_mid[l], rd)
         read_means(cols, "mlp", m["mlp"], fired, J_o, K_out[l], rd)
-        read_means(cols, "out", m["out"], fired, J_o, K_out[l], rd)
+        read_means(cols, "write", m["out"], fired, J_o, K_out[l], rd)
         read_means(cols, "pred", m["pred"], fired, None, None, rd)
+        if src_cols_by_layer is not None and l in src_cols_by_layer:
+            cols |= src_cols_by_layer[l]
         out.append(pa.table(cols))
-    _write_table_atomic(pa.concat_tables(out), expert_table("firings"))
+    write_table(pa.concat_tables(out), expert_table("firings"))
     print(f"{time.strftime('%H:%M:%S')} experts/firings written", flush=True)
 
 
@@ -1213,9 +1311,9 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
     if do_heads:
         geo = arch.layout(MODEL)
         L = len(geo)
-        t = pq.read_table(head_table("acts"), columns=["layer", "head", "top_doc", "top_pos", "src_pos", "top_val"])
+        t = pq.read_table(head_table("acts"), columns=["layer", "unit", "top_doc", "top_pos", "src_pos", "top_val"])
         lay_col = t.column("layer").to_numpy()
-        hd_col = t.column("head").to_numpy()
+        hd_col = t.column("unit").to_numpy()
         td, tp, sp, tv = (column(t, k) for k in ("top_doc", "top_pos", "src_pos", "top_val"))
         raw_plan = {}
         for l in range(L):
@@ -1259,8 +1357,10 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
         worst = {c: max(s[c]["err"] for s in summary.values()) for c in ("v", "q", "k")}
         print("heads largest error per channel:", worst, flush=True)
         if args.docs is None:
-            head_firings_table(hacc, dev, shared=(rd, J_in, K_out, J_w, K_w))
-            write_heads(hsrc.table(), head_table("sources"))
+            hcols, hgtabs = hsrc.table()
+            head_firings_table(hacc, dev, src_cols=hcols, shared=(rd, J_in, K_out, J_w, K_w))
+            for l, gtab in hgtabs.items():
+                graph.write_graph(gtab, graph.graph_path("context_heads", l))
             (SUMMARY / f"head_sources_{STEM}.json").write_text(json.dumps(summary))
         else:
             hsrc.table()
@@ -1276,8 +1376,13 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
             for l in ov_layers:
                 osrc.table(l)
         else:
+            ov_scols = {}
             for l in ov_layers:
-                write(osrc.table(l), neuron_table("sources", l, site="ov"))
+                ocols, ogtab, through_tab = osrc.table(l)
+                ov_scols[l] = ocols
+                graph.write_graph(ogtab, graph.graph_path("context_ov", l))
+                if osrc.QW or osrc.kq:
+                    graph.write_graph(through_tab, graph.graph_path("context_ov_through", l))
             p = SUMMARY / f"ov_sources_{STEM}.json"
             prev = json.loads(p.read_text()) if p.exists() else {}
             prev |= {str(k): v for k, v in summary.items()}
@@ -1291,6 +1396,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                 read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None, K_out[l - 1] if l > 0 else None, rd)
                 read_means(cols, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
                 read_means(cols, "pred", m["pred"], fired, None, None, rd)
+                cols |= ov_scols.pop(l)
                 write(cols, neuron_table("firings", l, site="ov"))
                 for site in oacc.sum:
                     oacc.sum[site].pop(l, None)
@@ -1299,21 +1405,17 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
         qsrc, qacc = qk_spec["src"], qk_spec["acc"]
         QW = qk_neurons.width(MODEL)
         summary = {M: v for M, v in qsrc.summary().items() if M in qk_layers}
-        for l in qk_layers:
-            n_row = qsrc.count[l * 4 * QW:(l + 1) * 4 * QW]
-            extra = {}
-            if args.docs is None:
-                read_means(extra, "card_write", qsrc.means(l, n_row, card=True)[n_row > 0].to(dev), n_row > 0, J_w[l], K_w[l], rd)
-                write(qsrc.table(l, extra), neuron_table("sources", l, site="qk"))
-            else:
-                qsrc.table(l, extra)
-        if args.docs is None:
+        if args.docs is not None:
+            for l in qk_layers:
+                qsrc.table(l)
+        else:
             p = SUMMARY / f"qk_sources_{STEM}.json"
             prev = json.loads(p.read_text()) if p.exists() else {}
             prev |= {str(k): v for k, v in summary.items()}
             p.write_text(json.dumps(dict(sorted(prev.items(), key=lambda kv: int(kv[0])))))
             for l in qk_layers:
                 cnt, scnt = qacc.count[l].cpu(), qacc.src_count[l].cpu()
+                n_row = qsrc.count[l * 4 * QW:(l + 1) * 4 * QW]
                 means = qacc.means(l) | {"write": qsrc.means(l, cnt)}
                 fired, sfired = cnt > 0, scnt > 0
                 m = {k: v[sfired if k == "src" else fired].to(dev) for k, v in means.items()}
@@ -1324,12 +1426,16 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                 read_means(rows, "attn", m["attn"], fired, J_w[l], K_w[l], rd)
                 read_means(rows, "write", m["write"], fired, J_w[l], K_w[l], rd)
                 read_means(rows, "pred", m["pred"], fired, None, None, rd)
+                read_means(rows, "card_write", qsrc.means(l, n_row, card=True)[n_row > 0].to(dev), n_row > 0,
+                           J_w[l], K_w[l], rd, only_r=True)
                 R_idx = qk_neurons.rows(MODEL, l) - l * 4 * QW
-                cols = neuron_keys(l, qk_neurons.width(MODEL, l), site="qk")
-                for s, side in enumerate("kq"):
-                    take = pa.array(R_idx[:, s].flatten().numpy())
-                    cols |= {f"{side}_{k}": v.take(take) for k, v in rows.items() if side == "q" or not k.startswith("src_")}
+                take_4w = pa.array(torch.cat([R_idx[:, 0].flatten(), R_idx[:, 1].flatten()]).numpy())
+                cols = qk_sided_keys(l, qk_neurons.width(MODEL, l), MODEL)
+                cols |= {k: v.take(take_4w) for k, v in rows.items()}
+                qcols, qgtab = qsrc.table(l)
+                cols |= qcols
                 write(cols, neuron_table("firings", l, site="qk"))
+                graph.write_graph(qgtab, graph.graph_path("context_qk", l))
                 for site in qacc.sum:
                     qacc.sum[site].pop(l, None)
 
@@ -1338,22 +1444,30 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
         summary = {l: matcher.summary(l) | {"sources": v} for l, v in ksrc.summary().items() if l in kq_layers}
         print("K/Q largest error:", max(v["sources"]["x"]["err"] for v in summary.values()), flush=True)
         if args.docs is None:
-            for site in "kq":
-                acc_s = kaccs[site]
-                for l in kq_layers:
+            for l in kq_layers:
+                g_parts = []
+                for site in "kq":
+                    acc_s = kaccs[site]
                     cnt = acc_s.count[l].cpu()
                     fired = cnt > 0
                     m = {k: v[fired].to(dev) for k, v in acc_s.means(l).items()}
+                    w_mean = ksrc.means(l, site, cnt)[fired].to(dev)
                     f = kq_neurons.width(MODEL, site, l)
                     cols = neuron_keys(l, f, site=site)
                     cols["n_firings"] = pa.array(cnt.to(torch.int16).numpy())
                     read_means(cols, "before", m["before"], fired, J_in[l] if l > 0 else None,
                                K_out[l - 1] if l > 0 else None, rd)
+                    read_means(cols, "write", w_mean, fired, J_w[l], K_w[l], rd)
                     read_means(cols, "pred", m["pred"], fired, None, None, rd)
-                    write(cols, neuron_table("firings", l, site=site))
                     doc_t, pos_t, _ = kq_tops[site, l]
-                    write(neuron_keys(l, f, site=site) | ksrc.table(l, site) | matcher.columns(site, l, doc_t, pos_t),
-                          neuron_table("sources", l, site=site))
+                    scols, sgtab = ksrc.table(l, site)
+                    cols |= scols | matcher.columns(site, l, doc_t, pos_t)
+                    write(cols, neuron_table("firings", l, site=site))
+                    g_parts.append(sgtab)
+                    g_parts.append(matcher.graph(site, l))
+                nonempty = [x for x in g_parts if x.num_rows > 0]
+                graph.write_graph(pa.concat_tables(nonempty) if nonempty else graph.empty_table(),
+                                  graph.graph_path("context_kq", l))
             p = SUMMARY / f"kq_sources_{STEM}.json"
             prev = json.loads(p.read_text()) if p.exists() else {}
             prev |= {str(k): v for k, v in summary.items()}
@@ -1362,6 +1476,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
             for l in kq_layers:
                 for site in "kq":
                     ksrc.table(l, site)
+                    matcher.graph(site, l)
                     matcher.columns(site, l, kq_tops[site, l][0], kq_tops[site, l][1])
 
 
@@ -1396,12 +1511,11 @@ def main() -> None:
         if args.docs is not None:
             for l in layers:
                 print(f"L{l}: {int((acc.count[l] > 0).sum())} poles with a firing in {args.docs} documents, {int(acc.count[l].sum())} firings")
-            source_tables(src, smoke=True)
+            source_smoke(src)
         else:
-            tables(acc, layers, args.device)
-            del acc
+            tables(acc, src, layers, args.device)
+            del acc, src
             gc.collect()
-            source_tables(src, smoke=False)
             for p in paths.values():
                 p.unlink(missing_ok=True)
         _PK_CACHE.clear()
@@ -1437,6 +1551,9 @@ def main() -> None:
         _PK_CACHE.clear()
     if args.docs is not None:
         print("smoke test done: no table written", flush=True)
+    else:
+        metadata.write_layers_table(MODEL)
+        metadata.write_manifest(MODEL)
 
 
 if __name__ == "__main__":

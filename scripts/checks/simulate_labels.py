@@ -75,8 +75,8 @@ def checked_poles() -> list[str]:
 def acts_rows(poles: list[str]) -> dict:
     out = {}
     for l in sorted({pole_key(p)[0] for p in poles}):
-        t = pq.read_table(neuron_table("acts", l), columns=["neuron", "pole", "act_top", "top_doc", "top_pos", "top_val"]).to_pylist()
-        by = {(r["neuron"], r["pole"]): r for r in t}
+        t = pq.read_table(neuron_table("acts", l), columns=["unit", "pole", "act_top", "top_doc", "top_pos", "top_val"]).to_pylist()
+        by = {(r["unit"], r["pole"]): r for r in t}
         for p in poles:
             L, n, s = pole_key(p)
             if L == l:
@@ -164,9 +164,9 @@ def controls(poles: list[str], rng) -> dict:
     """Per pole, the label of another firing pole of its layer, drawn at random."""
     out = {}
     for l in sorted({pole_key(p)[0] for p in poles}):
-        lab = {(r["neuron"], r["pole"]): r for r in pq.read_table(neuron_table("labels", l)).to_pylist()}
-        a = pq.read_table(neuron_table("acts", l), columns=["neuron", "pole", "act_top"]).to_pylist()
-        firing = [(r["neuron"], r["pole"]) for r in a if r["act_top"] >= labels.SILENT and lab[r["neuron"], r["pole"]]["fires"]]
+        lab = {(r["unit"], r["pole"]): r for r in pq.read_table(neuron_table("labels", l)).to_pylist()}
+        a = pq.read_table(neuron_table("acts", l), columns=["unit", "pole", "act_top"]).to_pylist()
+        firing = [(r["unit"], r["pole"]) for r in a if r["act_top"] >= labels.SILENT and lab[r["unit"], r["pole"]]["fires"]]
         for p in poles:
             L, n, s = pole_key(p)
             if L == l:

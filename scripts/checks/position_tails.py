@@ -35,7 +35,7 @@ from transformers import AutoModelForCausalLM
 
 from neuron_lens.estimator import layers, metric
 from neuron_lens.models import arch
-from neuron_lens.data.catalog import MODEL, tokenizer
+from neuron_lens.data.catalog import MODEL, tokenizer, write_table
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, ROOT
 from neuron_lens.estimator.transport import SKIP_FIRST, decoder_stack
@@ -136,7 +136,7 @@ def run(args):
         print(f"doc {i}: {time.time() - t0:.0f}s", flush=True)
         if time.time() - last > 120 or i == len(rows) - 1:
             OUT.mkdir(parents=True, exist_ok=True)
-            pq.write_table(pa.Table.from_pylist(done), PATH)
+            write_table(pa.Table.from_pylist(done), PATH)
             last = time.time()
 
 
