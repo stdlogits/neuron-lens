@@ -1,0 +1,8 @@
+head reads, stdlogits/sprout-1.1-btga-bgdn-micro: 224 heads in 16 layers, 48043 tokens; QK statistics over 63992 documents, 40172 tokens seen 10+ times as keys
+
+qk_self_S against duplicate-token heads (duplicate > 0.3, 1 heads): AUROC 0.99, Spearman with the duplicate score +0.51; qk_self_R 0.01 (from L0)
+
+by band: qk_ctx_rho mean (own / control head), share past +0.2 (own / control); qk_ov_rho mean (own / control), share past +0.2 and under −0.2 (own / control); ov_R_copy and ov_S_copy medians; qk_self_S and qk_self_R medians
+  L0-11: ctx +0.08/+0.08 (0.10/0.08)  align +0.016/+0.012 (+ 0.01/0.01, − 0.00/0.00)  copy R +0.43 S +0.85  self S +0.34 R +0.04
+  L12-15: ctx +0.11/+0.06 (0.20/0.04)  align +0.059/+0.023 (+ 0.09/0.02, − 0.00/0.00)  copy R +0.69 S +0.94  self S +0.27 R +0.09
+  L0-15: ctx +0.09/+0.07 (0.12/0.07)  align +0.027/+0.015 (+ 0.03/0.01, − 0.00/0.00)  copy R +0.48 S +0.89  self S +0.31 R +0.04

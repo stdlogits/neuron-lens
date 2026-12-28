@@ -41,6 +41,7 @@ import argparse
 import io
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyarrow as pa
@@ -103,7 +104,7 @@ def embedder(modality: str):
     return to_pixels
 
 
-def pngs(px: torch.Tensor) -> list[dict]:
+def pngs(px: torch.Tensor, pool: ThreadPoolExecutor | None = None) -> list[dict]:
     """Each pixel covector as a PNG, ± ``SHOW_SD`` standard deviations around grey (HF's image struct)."""
     from PIL import Image
     sd = px.flatten(1).std(1).clamp_min(1e-12)[:, None, None, None]
@@ -111,9 +112,10 @@ def pngs(px: torch.Tensor) -> list[dict]:
 
     def one(a):
         buf = io.BytesIO()
-        Image.fromarray(a).save(buf, format="PNG", optimize=True)
+        Image.fromarray(a).save(buf, format="PNG", compress_level=4)
         return {"bytes": buf.getvalue(), "path": None}
-    from concurrent.futures import ThreadPoolExecutor
+    if pool is not None:
+        return list(pool.map(one, img))
     with ThreadPoolExecutor(16) as ex:  # zlib releases the GIL: 30,720 patches a layer
         return list(ex.map(one, img))
 
@@ -188,49 +190,56 @@ def main() -> None:
         labels = [x.split(":", 1)[-1] for x in ex["labels"]]
         xm_path = MEDIA / "crossmodal_poles.pt"
         xm = torch.load(xm_path, weights_only=False).get(modality, {}) if xm_path.exists() else {}
-        for layer in range(lo, hi + 1):
-            t0 = time.perf_counter()
-            p = poles(MODEL, layer, lobe_signs(layer), dev)
-            wd, c = p["write"], p["cov"]  # c [2f, d]: the read covectors (in the residual's metric), + poles then −
-            f = wd.shape[1]
-            del p
-            coords = c @ S["K"][layer].float().to(dev)  # [2f, k]
-            cols = neuron_keys(layer, f)
-            n_rows, k_basis = coords.shape
-            offsets = pa.array(np.arange(0, (n_rows + 1) * k_basis, k_basis, dtype=np.int32), pa.int32())
-            cols["read_S_basis"] = pa.ListArray.from_arrays(
-                offsets, pa.array(coords.half().cpu().flatten().numpy(), pa.float16())
-            )
-            u = coords @ basis  # [2f, d]: the embedding covector each pole reads
-            if modality == "image":
-                cols["read_png"] = pa.array([x for s in range(0, 2 * f, 4096) for x in pngs(to_media(u[s:s + 4096]))],
-                                            pa.struct([("bytes", pa.binary()), ("path", pa.string())]))
-            else:
-                wave = to_media(u)
-                cols["read_wave"] = pa.FixedSizeListArray.from_arrays(pa.array(wave.half().cpu().flatten().numpy()), wave.shape[1])
-            r = layer_reads(wd, unembed, gamma, J[layer].float() if layer < L - 1 else None, k=TOP, kz=TOP, softcap=cap)
-            put(cols, "write_R", keep[torch.cat([r["ids"][1], r["ids"][-1]])], torch.cat([r["probs"][1], r["probs"][-1]]))
-            put(cols, "write_R_z", keep[torch.cat([r["zids"][1], r["zids"][-1]])], torch.cat([r["z"][1], r["z"][-1]]))
-            e = {p: ex["mean"][p] for p in (1, -1)}
-            lab = torch.cat([e[p]["labels"][layer] for p in (1, -1)]).long()  # [2f, 32]
-            cols["label"] = pa.array([labels[i] for i in lab[:, 0].tolist()])
-            cols["label_z"] = pa.array(torch.cat([e[p]["z"][layer][:, 0] for p in (1, -1)]).float().numpy())
-            cols["label_mean"] = pa.array(torch.cat([e[p]["mean"][layer][:, 0] for p in (1, -1)]).float().numpy())
-            cols["labels_str"] = pa.array([" | ".join(labels[i] for i in row[:8]) for row in lab.tolist()])
-            for k in ("sig", "stable"):
-                cols[k] = pa.array(torch.cat([e[p][k][layer] for p in (1, -1)]).numpy())
-            cols["auroc_heldout"] = pa.array(torch.cat([e[p]["auroc_heldout"][layer] for p in (1, -1)]).float().numpy())
-            tv = {p: ex["top_docs"][p] for p in (1, -1)}
-            cols["top_doc"] = fixed(torch.cat([tv[p][1][layer] for p in (1, -1)]).to(torch.int32))
-            cols["top_val"] = fixed(round_tf32(torch.cat([tv[p][0][layer] for p in (1, -1)]).float()))
-            for key, col in (("fire", "text_fire_rank"), ("s_read", "text_read_rank"), ("r_write", "text_write_rank")):
-                cols[col] = pa.array([xm.get((layer, n, p), {}).get(key, float("nan")) for p in (1, -1) for n in range(f)],
-                                     pa.float32())
-            tab = pa.table(cols)
-            if modality == "image":
-                tab = with_hf_image_metadata(tab, ("read_png",))
-            write_table(tab, catalog_dir() / "mlp_neurons" / modality / f"L{layer:02d}.parquet")
-            print(f"{time.strftime('%H:%M:%S')} {modality} L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
+        png_pool = ThreadPoolExecutor(16) if modality == "image" else None
+        try:
+            for layer in range(lo, hi + 1):
+                t0 = time.perf_counter()
+                p = poles(MODEL, layer, lobe_signs(layer), dev)
+                wd, c = p["write"], p["cov"]  # c [2f, d]: the read covectors (in the residual's metric), + poles then −
+                f = wd.shape[1]
+                del p
+                coords = c @ S["K"][layer].float().to(dev)  # [2f, k]
+                cols = neuron_keys(layer, f)
+                n_rows, k_basis = coords.shape
+                offsets = pa.array(np.arange(0, (n_rows + 1) * k_basis, k_basis, dtype=np.int32), pa.int32())
+                cols["read_S_basis"] = pa.ListArray.from_arrays(
+                    offsets, pa.array(coords.half().cpu().flatten().numpy(), pa.float16())
+                )
+                u = coords @ basis  # [2f, d]: the embedding covector each pole reads
+                if modality == "image":
+                    cols["read_png"] = pa.array(
+                        [x for s in range(0, 2 * f, 4096) for x in pngs(to_media(u[s:s + 4096]), pool=png_pool)],
+                        pa.struct([("bytes", pa.binary()), ("path", pa.string())]),
+                    )
+                else:
+                    wave = to_media(u)
+                    cols["read_wave"] = pa.FixedSizeListArray.from_arrays(pa.array(wave.half().cpu().flatten().numpy()), wave.shape[1])
+                r = layer_reads(wd, unembed, gamma, J[layer].float() if layer < L - 1 else None, k=TOP, kz=TOP, softcap=cap)
+                put(cols, "write_R", keep[torch.cat([r["ids"][1], r["ids"][-1]])], torch.cat([r["probs"][1], r["probs"][-1]]))
+                put(cols, "write_R_z", keep[torch.cat([r["zids"][1], r["zids"][-1]])], torch.cat([r["z"][1], r["z"][-1]]))
+                e = {p: ex["mean"][p] for p in (1, -1)}
+                lab = torch.cat([e[p]["labels"][layer] for p in (1, -1)]).long()  # [2f, 32]
+                cols["label"] = pa.array([labels[i] for i in lab[:, 0].tolist()])
+                cols["label_z"] = pa.array(torch.cat([e[p]["z"][layer][:, 0] for p in (1, -1)]).float().numpy())
+                cols["label_mean"] = pa.array(torch.cat([e[p]["mean"][layer][:, 0] for p in (1, -1)]).float().numpy())
+                cols["labels_str"] = pa.array([" | ".join(labels[i] for i in row[:8]) for row in lab.tolist()])
+                for k in ("sig", "stable"):
+                    cols[k] = pa.array(torch.cat([e[p][k][layer] for p in (1, -1)]).numpy())
+                cols["auroc_heldout"] = pa.array(torch.cat([e[p]["auroc_heldout"][layer] for p in (1, -1)]).float().numpy())
+                tv = {p: ex["top_docs"][p] for p in (1, -1)}
+                cols["top_doc"] = fixed(torch.cat([tv[p][1][layer] for p in (1, -1)]).to(torch.int32))
+                cols["top_val"] = fixed(round_tf32(torch.cat([tv[p][0][layer] for p in (1, -1)]).float()))
+                for key, col in (("fire", "text_fire_rank"), ("s_read", "text_read_rank"), ("r_write", "text_write_rank")):
+                    cols[col] = pa.array([xm.get((layer, n, p), {}).get(key, float("nan")) for p in (1, -1) for n in range(f)],
+                                         pa.float32())
+                tab = pa.table(cols)
+                if modality == "image":
+                    tab = with_hf_image_metadata(tab, ("read_png",))
+                write_table(tab, catalog_dir() / "mlp_neurons" / modality / f"L{layer:02d}.parquet")
+                print(f"{time.strftime('%H:%M:%S')} {modality} L{layer}: {2 * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
+        finally:
+            if png_pool is not None:
+                png_pool.shutdown(wait=True)
         print(f"{modality}: done in {time.perf_counter() - t_mod:.0f}s; write_R e.g. {v[int(keep[r['ids'][1][0, 0]])]!r}", flush=True)
     if args.layers is None and args.modality == "image,audio":
         summarize()

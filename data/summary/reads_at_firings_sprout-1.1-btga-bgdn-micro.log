@@ -1,0 +1,34 @@
+MLP neurons, stdlogits/sprout-1.1-btga-bgdn-micro: 212,992 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector          read_R          read_S         write_R         write_S    write_orth_R    write_orth_S
+L0-11              0.00            0.66            0.10     0.24 [0.23]     0.88 [0.74]     0.06 [0.09]     0.32 [0.28]     0.02 [0.07]     0.22 [0.21]
+L12-15             0.00            0.28            0.12     0.05 [0.07]     0.84 [0.61]     0.46 [0.33]     0.01 [0.04]     0.40 [0.28]     0.00 [0.02]
+L0-15              0.00            0.56            0.10     0.19 [0.19]     0.87 [0.71]     0.16 [0.15]     0.24 [0.22]     0.12 [0.12]     0.17 [0.16]
+
+OV neurons, stdlogits/sprout-1.1-btga-bgdn-micro: 65,536 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector         value_R         value_S          gate_R          gate_S         write_R         write_S  value_R_looked  value_S_looked  write_R_looked
+L0-11              0.00            0.33            0.10     0.16 [0.16]     0.50 [0.44]     0.04 [0.07]     0.36 [0.22]     0.01 [0.03]     0.00 [0.02]     0.12 [0.14]     0.55 [0.44]     0.07 [0.10]
+L12-15             0.00            0.18            0.15     0.45 [0.42]     0.60 [0.56]     0.08 [0.10]     0.04 [0.10]     0.51 [0.43]     0.00 [0.01]     0.44 [0.40]     0.65 [0.50]     0.37 [0.33]
+L0-15              0.00            0.29            0.12     0.24 [0.22]     0.52 [0.47]     0.05 [0.08]     0.28 [0.19]     0.14 [0.13]     0.00 [0.02]     0.20 [0.20]     0.57 [0.45]     0.14 [0.16]
+
+K neurons, stdlogits/sprout-1.1-btga-bgdn-micro: 65,536 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector          read_R          read_S         write_R
+L0-11              0.00            0.34            0.06     0.03 [0.06]     0.13 [0.13]     0.00 [0.01]
+L12-15             0.00            0.27            0.07     0.14 [0.14]     0.02 [0.05]     0.00 [0.02]
+L0-15              0.00            0.33            0.06     0.06 [0.08]     0.10 [0.11]     0.00 [0.01]
+
+Q neurons, stdlogits/sprout-1.1-btga-bgdn-micro: 65,536 poles; share of each band's poles (mean over layers) passing each test at a 5% false discovery rate; in brackets, the share past the 99% point of mismatched pairs net of theirs. Detectors: a third of top firings share a token.
+
+band             silent  token_detector   next_detector          read_R          read_S         write_R
+L0-11              0.00            0.42            0.10     0.06 [0.09]     0.15 [0.16]     0.00 [0.01]
+L12-15             0.00            0.28            0.10     0.19 [0.19]     0.06 [0.10]     0.04 [0.07]
+L0-15              0.00            0.39            0.10     0.09 [0.11]     0.13 [0.15]     0.01 [0.03]
+
+heads, stdlogits/sprout-1.1-btga-bgdn-micro: 224 heads in 16 layers; share of each band's heads passing each test at a 5% false discovery rate (BH over all heads); detectors: a third of firings share a query or attended token; pattern: prev > 0.5, self > 0.5, induction > 0.3, duplicate > 0.3
+
+band          ov_R    ov_copy       ov_S       qk_S    cur_det    src_det       mode    pattern   ov_R_p05  ov_copy_p05   ov_S_p05   qk_S_p05
+L0-11         0.00       0.00       0.00       0.00       0.42       0.32       0.48       0.32       0.09       0.10       0.05       0.04
+L12-15        0.00       0.00       0.00       0.00       0.27       0.36       0.39       0.25       0.27       0.12       0.05       0.11
+L0-15         0.00       0.00       0.00       0.00       0.38       0.33       0.46       0.30       0.13       0.11       0.05       0.06

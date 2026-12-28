@@ -1,0 +1,16 @@
+direct weight edges, stdlogits/sprout-1.1-btga-bgdn-nano: top 64 in and out per pole by |push| among |cos| >= 5.0/sqrt(d) = 0.147; residual RMS at the MLP input L0 0.1, L4 0.0, L8 0.0, L12 0.2, L15 0.8
+
+band     prev  rotated  edged  top|cos|  top push  in-edges  gap1  gap  pos   hubs | out-edged  out-edges  out gap
+  (prev, rotated: median of each pole's largest |cos| with the layer before's writes, and with them rotated at random; edged: share of poles with an in-edge; top |cos|, top push: medians of the strongest in-edge's; in-edges: median count above the floor, of k; gap1: share of strongest in-edges from the layer before; gap: median layer gap; pos: share of strongest in-edges that drive the pole; hubs: share of the band's in-list entries held by the 1% most-listed sources; out-: the same for out-lists)
+L0-11    0.111    0.112   0.11     0.162     1.069         0  0.64    1  0.84  0.11 |      0.21          0        1
+L12-15   0.110    0.112   0.17     0.168     1.305         0  0.55    1  0.74  0.14 |      0.16          0        1
+L0-15    0.111    0.112   0.13     0.164     1.145         0  0.61    1  0.81  0.13 |      0.20          0        1
+
+head weight edges (tail-matched floor): edged  median-edges  top-cos  top-push
+  attn_to_mlp          1.00            64   0.0751     1.126
+  mlp_to_attn_v        0.92            52   0.0491     0.862
+  mlp_to_attn_q        0.83            28   0.0757     0.987
+  mlp_to_attn_k        0.77            10   0.0717     0.839
+  attn_to_attn_v       0.73             3   0.0367     0.347
+  attn_to_attn_q       0.84             7   0.0421     0.437
+  attn_to_attn_k       0.81             6   0.0440     0.438

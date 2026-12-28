@@ -1,0 +1,6 @@
+OV neuron edges, stdlogits/sprout-1.1-btga-bgdn-pico: share of OV neuron poles with an edge, median top |cos|
+  mlp_to_ov_v      0.34   0.206
+  mlp_to_ov_g      0.11   0.201
+  ov_to_ov_v       0.24   0.212
+  ov_to_ov_g       0.15   0.210
+  ov_to_mlp        0.45   0.224

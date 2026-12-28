@@ -732,7 +732,8 @@ class ExpertAccumulator:
             experts.check_outputs(lay)
             module, scalar = projections.mlp_output(lay)
             out.append(projections.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
-            out += experts.Tap(lay.mlp, lambda rt, l=l, mlp=lay.mlp: self.out(l, mlp, rt), lambda shape, l=l: self.rows(l, shape)).hooks
+            out += experts.Tap(lay.mlp, lambda rt, l=l, mlp=lay.mlp: self.out(l, mlp, rt),
+                               lambda shape, l=l: self.rows(l, shape), compact=True).hooks
             out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar: self.mlp(l, o, s)))
         out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))
         return out

@@ -95,18 +95,12 @@ def named_poles() -> dict[tuple[int, int, int], str]:
 
 
 def _can_prefix_cache(model) -> bool:
-    """Whether ``model`` is a standard sequential decoder stack where layers ``0..l-1`` can be prefix-cached across
-    steering conditions (excludes BAR models like Sprout and Gemma 4 models with PLE or cross-layer KV sharing)."""
+    """Whether ``model`` is a sequential decoder stack whose layers ``0..l-1`` can be prefix-cached across
+    steering/ablation conditions (including Gemma 4 with PLE and cross-layer KV sharing; excludes BAR models
+    like Sprout whose ``readout_router`` consumes every intermediate block)."""
     if not isinstance(getattr(model, "layers", None), torch.nn.ModuleList):
         return False
     if hasattr(model, "readout_router") or getattr(model.config, "routing_block_size", 0):
-        return False
-    if getattr(model, "hidden_size_per_layer_input", 0):
-        return False
-    if getattr(model.config, "num_kv_shared_layers", 0):
-        return False
-    first_shared = getattr(model, "first_kv_shared_layer_idx", None)
-    if first_shared is not None and first_shared < len(model.layers):
         return False
     return True
 
@@ -123,12 +117,17 @@ class _SkipLayer(torch.nn.Module):
 
 
 def _forward_from(model, layer: int, input_ids: torch.Tensor, prefix_h: torch.Tensor | None,
-                  attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+                  attention_mask: torch.Tensor | None = None,
+                  shared_kv_states: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None) -> torch.Tensor:
     """Run ``model(input_ids=input_ids, ..., use_cache=False).last_hidden_state``, skipping ``layers[:layer]`` when
-    ``layer > 0`` and ``prefix_h`` (the cached input to ``layers[layer]`` at batch shape ``input_ids.shape[0]``) is given."""
-    kw = {"input_ids": input_ids, "use_cache": False}
+    ``layer > 0`` and ``prefix_h`` (the cached input to ``layers[layer]`` at batch shape ``input_ids.shape[0]``) is given.
+    For models with cross-layer KV sharing (e.g. Gemma 4), ``shared_kv_states`` seeds any ``store``-layer KV entries
+    produced before ``layer``."""
+    kw: dict = {"input_ids": input_ids, "use_cache": False}
     if attention_mask is not None:
         kw["attention_mask"] = attention_mask
+    if shared_kv_states:
+        kw["shared_kv_states"] = dict(shared_kv_states)
     if layer == 0 or prefix_h is None:
         return model(**kw).last_hidden_state
     mods = model.layers._modules
@@ -149,20 +148,25 @@ def _ablate_batch_forward(model, layer: int, clean_ids: torch.Tensor, clean_attn
                           offload_mgr=None) -> torch.Tensor:
     """Run clean (rows ``0..n-1``) and ablated (rows ``n..2n-1``) sequences for one ablation batch.
     When ``can_cache`` and ``layer > 0``, layers ``0..layer-1`` run once on the ``n`` clean rows, the
-    residual is duplicated ``[h, h]`` at ``layer``, and ``_forward_from(layer, ...)`` runs the rest."""
+    residual (and any Gemma 4 ``shared_kv_states``) is duplicated ``[h, h]`` at ``layer``, and
+    ``_forward_from(layer, ...)`` runs the rest."""
     n = len(clean_ids)
     ids_2x = torch.cat([clean_ids, clean_ids], dim=0)
     attn_2x = torch.cat([clean_attn, clean_attn], dim=0)
     rows = torch.arange(n, 2 * n, device=clean_ids.device)
     prefix_h = None
+    prefix_kv = None
     if can_cache and layer > 0:
-        cap: dict[str, torch.Tensor] = {}
+        cap: dict = {}
 
         class _StopPrefix(Exception):
             pass
 
         def _cap_and_stop(m, a, kw):
             cap["h"] = (a[0] if a else kw["hidden_states"]).detach()
+            skv = kw.get("shared_kv_states")
+            if skv:
+                cap["kv"] = {k: (ks.detach(), vs.detach()) for k, (ks, vs) in skv.items()}
             raise _StopPrefix
 
         ch = model.layers[layer].register_forward_pre_hook(_cap_and_stop, with_kwargs=True, prepend=True)
@@ -177,9 +181,11 @@ def _ablate_batch_forward(model, layer: int, clean_ids: torch.Tensor, clean_attn
                 offload_mgr.restore()
         h = cap["h"]
         prefix_h = torch.cat([h, h], dim=0)
+        if "kv" in cap:
+            prefix_kv = {k: (torch.cat([ks, ks], dim=0), torch.cat([vs, vs], dim=0)) for k, (ks, vs) in cap["kv"].items()}
     hooks = _ablation(model.layers[layer], rows, pos_t, neu_t)
     try:
-        return _forward_from(model, layer, ids_2x, prefix_h, attention_mask=attn_2x)
+        return _forward_from(model, layer, ids_2x, prefix_h, attention_mask=attn_2x, shared_kv_states=prefix_kv)
     finally:
         for h in hooks:
             h.remove()
@@ -187,17 +193,32 @@ def _ablate_batch_forward(model, layer: int, clean_ids: torch.Tensor, clean_attn
             offload_mgr.restore()
 
 
-def _capture_prefix(model, ctx: torch.Tensor, layers: list[int], offload_mgr=None) -> dict[int, torch.Tensor]:
-    """Capture the unsteered input tensor entering each layer in ``layers`` (all ``> 0``) on ``ctx``, stored on CPU."""
+def _capture_prefix(model, ctx: torch.Tensor, layers: list[int], offload_mgr=None,
+                    shared_kv_out: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] | None = None) -> dict[int, torch.Tensor]:
+    """Capture the unsteered input tensor entering each layer in ``layers`` (all ``> 0``) on ``ctx``, stored on CPU.
+    When ``shared_kv_out`` is provided, also records any Gemma 4 ``shared_kv_states`` present at each layer (sharing
+    CPU copies across layers that observe the same stored KV tensors)."""
     want = sorted({l for l in layers if l > 0})
     if not want:
         return {}
     cap: dict[int, torch.Tensor] = {}
+    kv_dedup: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _cap(m, a, kw, l: int) -> None:
+        cap[l] = (a[0] if a else kw["hidden_states"]).detach().cpu()
+        if shared_kv_out is not None:
+            skv = kw.get("shared_kv_states")
+            if skv:
+                snap: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+                for k, (ks, vs) in skv.items():
+                    key = (k, id(ks), id(vs))
+                    if key not in kv_dedup:
+                        kv_dedup[key] = (ks.detach().cpu(), vs.detach().cpu())
+                    snap[k] = kv_dedup[key]
+                shared_kv_out[l] = snap
+
     hooks = [
-        model.layers[l].register_forward_pre_hook(
-            lambda m, a, kw, l=l: cap.__setitem__(l, (a[0] if a else kw["hidden_states"]).detach().cpu()),
-            with_kwargs=True,
-        )
+        model.layers[l].register_forward_pre_hook(lambda m, a, kw, l=l: _cap(m, a, kw, l), with_kwargs=True)
         for l in want
     ]
     try:
@@ -240,6 +261,71 @@ def lsm_chunks(lm_head, h: torch.Tensor, chunk: int = 1024):
     """Log-softmax of ``lm_head(h)`` rows in fp32 (after Gemma's final softcap), ``chunk`` rows at a time."""
     for s in range(0, h.shape[0], chunk):
         yield s, torch.log_softmax(registry.cap(MODEL, lm_head(h[s:s + chunk]).float()), dim=-1)
+
+
+def _ablate_lsm_chunk_size(V: int) -> int:
+    """Vocab-bounded row chunk for streaming ablation log-softmax (``<= 256 MiB`` per chunk, ``>= 64`` rows)."""
+    return max(64, (256 << 20) // max(1, V * 4))
+
+
+def _ablate_accumulate_lsm(
+    lm_head,
+    h_clean: torch.Tensor,
+    h_abl: torch.Tensor,
+    lens: list[int],
+    key_ids: list[int],
+    nxt_toks: list[int],
+    sums_pos: torch.Tensor,
+    sums_win: torch.Tensor,
+    V: int,
+    *,
+    chunk: int | None = None,
+) -> torch.Tensor:
+    """Stream clean/ablated ``lm_head`` log-softmax in vocab-bounded chunks and accumulate ``sums_pos``,
+    ``sums_win`` in-place without materializing full ``lsm_all`` or ``diff_all`` buffers. Returns a CPU
+    ``[len(lens)]`` tensor of ``dlogp_next`` values (NaN where ``nxt_toks[r] < 0``)."""
+    dev = h_clean.device
+    n_tok = len(h_clean)
+    n_part = len(lens)
+    dlogp = torch.full((n_part,), float("nan"), dtype=torch.float32)
+    if n_tok == 0:
+        return dlogp
+    row_chunk = _ablate_lsm_chunk_size(V) if chunk is None else chunk
+    starts = [0] + list(itertools.accumulate(lens[:-1]))
+    starts_t = torch.tensor(starts, device=dev, dtype=torch.long)
+    lens_t = torch.tensor(lens, device=dev, dtype=torch.long)
+    key_t = torch.tensor(key_ids, device=dev, dtype=torch.long)
+    win_keys = key_t.repeat_interleave(lens_t)
+    nxt_t = torch.tensor(nxt_toks, device=dev, dtype=torch.long)
+    for c0 in range(0, n_tok, row_chunk):
+        c1 = min(c0 + row_chunk, n_tok)
+        diff = torch.log_softmax(registry.cap(MODEL, lm_head(h_clean[c0:c1]).float()), dim=-1)
+        lsm_a = torch.log_softmax(registry.cap(MODEL, lm_head(h_abl[c0:c1]).float()), dim=-1)
+        diff.sub_(lsm_a)
+        del lsm_a
+        sums_win.index_add_(0, win_keys[c0:c1], diff)
+        in_blk = (starts_t >= c0) & (starts_t < c1)
+        if in_blk.any():
+            r_idx = in_blk.nonzero(as_tuple=True)[0]
+            local_off = starts_t[r_idx] - c0
+            diff_pos_blk = diff[local_off]
+            sums_pos.index_add_(0, key_t[r_idx], diff_pos_blk)
+            has_nxt = nxt_t[r_idx] >= 0
+            if has_nxt.any():
+                r_nxt = r_idx[has_nxt]
+                vals = diff_pos_blk[has_nxt, nxt_t[r_nxt]].cpu()
+                dlogp[r_nxt.cpu()] = vals
+            del diff_pos_blk
+        del diff
+    return dlogp
+
+
+def _to_text_device(lm, model, device) -> None:
+    """Move only the text decoder stack and output head to ``device`` (leaving unused vision/audio towers on CPU)."""
+    model.to(device)
+    lm_head = lm.get_output_embeddings() if callable(getattr(lm, "get_output_embeddings", None)) else getattr(lm, "lm_head", None)
+    if lm_head is not None and lm_head is not model:
+        lm_head.to(device)
 
 
 def catalog_top(layers, f: int, k: int) -> dict:
@@ -437,7 +523,7 @@ def measure(args) -> None:
     model, lm_head = decoder_stack(lm), lm.get_output_embeddings()
     offload_mgr = _LayerOffload(lm, model, device, args.offload) if args.offload is not None else None
     if offload_mgr is None:
-        lm = lm.to(device)
+        _to_text_device(lm, model, device)
     NP = len(SIGNS)
     L, f = len(model.layers), experts.stack_width(model)  # a sparse layer's experts' neurons, then its shared expert's
     picks = sample_neurons(L, f, args.per_layer)
@@ -486,7 +572,12 @@ def measure(args) -> None:
     # Steering: conditions (pick, pole, dose), args.cond_batch per forward pass, one layer at a time.
     alpha, steer = out["alpha"], out["steer"]
     todo_steer = [l for l in range(L) if l not in out["done"]["steer"] and any(pl == l for pl, _ in picks)]
-    prefix_cache = _capture_prefix(model, ctx, todo_steer, offload_mgr) if (_can_prefix_cache(model) and todo_steer) else {}
+    prefix_kv: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+    prefix_cache = (
+        _capture_prefix(model, ctx, todo_steer, offload_mgr, shared_kv_out=prefix_kv)
+        if (_can_prefix_cache(model) and todo_steer)
+        else {}
+    )
     t0 = time.perf_counter()
     for layer in range(L):
         conds = [(i, p, di) for i, (l, n) in enumerate(picks) if l == layer
@@ -500,6 +591,12 @@ def measure(args) -> None:
             wd = _scaled(wd, norm_weight(post).float())
         base_h = prefix_cache.pop(layer, None)
         base_h_dev = None if base_h is None else base_h.to(device)
+        base_kv = prefix_kv.pop(layer, None)
+        base_kv_dev = (
+            None
+            if base_kv is None
+            else {k: (ks.to(device), vs.to(device)) for k, (ks, vs) in base_kv.items()}
+        )
         for s in range(0, len(conds), args.cond_batch):
             part = conds[s:s + args.cond_batch]
             # Row 0 is unsteered: the reference, at the same batch shape as the steered rows.
@@ -516,7 +613,13 @@ def measure(args) -> None:
             try:
                 with torch.inference_mode():
                     pref = None if base_h_dev is None else base_h_dev.repeat(len(delta), 1, 1)
-                    hs = _forward_from(model, layer, ctx.repeat(len(delta), 1), pref)[:, SKIP_FIRST:]
+                    pref_kv = (
+                        None
+                        if base_kv_dev is None
+                        else {k: (ks.repeat(len(delta), 1, 1, 1), vs.repeat(len(delta), 1, 1, 1))
+                              for k, (ks, vs) in base_kv_dev.items()}
+                    )
+                    hs = _forward_from(model, layer, ctx.repeat(len(delta), 1), pref, shared_kv_states=pref_kv)[:, SKIP_FIRST:]
                     hs = hs.reshape(len(delta), -1, hs.shape[-1])
                     mean = _steer_mean_lsm(lm_head, hs, V)
                     diff = (mean[1:] - mean[0]).half().cpu()
@@ -526,7 +629,7 @@ def measure(args) -> None:
                 hook.remove()
                 if offload_mgr is not None:
                     offload_mgr.restore()
-        del base_h_dev
+        del base_h_dev, base_kv_dev
         out["done"]["steer"].append(layer)
         checkpoint()
         print(f"{time.strftime('%H:%M:%S')} steer L{layer}: {len(conds)} conditions, "
@@ -574,31 +677,18 @@ def measure(args) -> None:
                 )
                 ends = [min(pos + 1 + WINDOW, len(seqs[r])) for r, (*_, pos) in enumerate(part)]
                 lens = [ends[r] - pos for r, (*_, pos) in enumerate(part)]
-                h_cat = torch.cat([hs[r, pos:ends[r]] for r, (*_, pos) in enumerate(part)] +
-                                  [hs[n_part + r, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
-                lsm_all = torch.empty((len(h_cat), V), device=device, dtype=torch.float32)
-                for off, lsm in lsm_chunks(lm_head, h_cat):
-                    lsm_all[off:off + len(lsm)] = lsm
-                n_tok = sum(lens)
-                diff_all = lsm_all[:n_tok] - lsm_all[n_tok:]
-                starts = [0] + list(itertools.accumulate(lens[:-1]))
-                starts_t = torch.tensor(starts, device=device, dtype=torch.long)
-                lens_t = torch.tensor(lens, device=device, dtype=torch.long)
+                h_clean = torch.cat([hs[r, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
+                h_abl = torch.cat([hs[n_part + r, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
+                del hs
                 key_ids = [pick_slot[i] * NP + p for i, p, *_ in part]
-                key_t = torch.tensor(key_ids, device=device, dtype=torch.long)
-                diff_pos = diff_all[starts_t]
-                sums_pos.index_add_(0, key_t, diff_pos)
-                sums_win.index_add_(0, key_t.repeat_interleave(lens_t), diff_all)
+                nxt_toks = [int(seqs[r][pos + 1]) if pos + 1 < len(seqs[r]) else -1 for r, (*_, pos) in enumerate(part)]
+                dlogp_vals = _ablate_accumulate_lsm(lm_head, h_clean, h_abl, lens, key_ids, nxt_toks, sums_pos, sums_win, V)
+                del h_clean, h_abl
                 for kid in key_ids:
                     counts[kid] += 1
-                has_next = [r for r, (*_, pos) in enumerate(part) if pos + 1 < len(seqs[r])]
-                if has_next:
-                    hn_t = torch.tensor(has_next, device=device, dtype=torch.long)
-                    nxt_tok = torch.tensor([int(seqs[r][part[r][4] + 1]) for r in has_next], device=device, dtype=torch.long)
-                    vals = diff_pos[hn_t, nxt_tok].cpu()
-                    for val_i, r in enumerate(has_next):
-                        i, p, j, _, _ = part[r]
-                        out["dlogp_next"][i, p, j] = vals[val_i]
+                for r, (i, p, j, _, _) in enumerate(part):
+                    if nxt_toks[r] >= 0:
+                        out["dlogp_next"][i, p, j] = dlogp_vals[r]
         for idx_p, i in enumerate(layer_picks):
             for p in range(NP):
                 kid = idx_p * NP + p

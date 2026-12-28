@@ -28,18 +28,22 @@ pass is cached in ``data/heads/<model>-seek-context.pt``. Summary in ``data/summ
     python scripts/checks/head_seek.py
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/head_seek.py
 """
+import argparse
 import json
 import time
 
 import pyarrow.parquet as pq
 import torch
+from transformers import AutoConfig, AutoModelForCausalLM
 
+from neuron_lens import device as dev_util
 from neuron_lens.estimator import lenses, metric
 from neuron_lens.models import geometry, plans, projections, registry
 from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, gridded, head_table, kept
 from neuron_lens.units.heads import norm_derivative, own_token_z, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.data.stats import auroc, centered_ranks, spearman
+from relp.adapters import decoder_stack
 from rslens.transport import SKIP_FIRST
 from neuron_lens.models.weights import tensors
 
@@ -48,6 +52,8 @@ TOKEN_Z = DATA / "heads" / f"{STEM}-token-z.pt"
 CACHE = DATA / "heads" / f"{STEM}-seek-context.pt"
 EVERY = 32
 BATCH = 16
+LENS_CHUNK = 8
+_HEAD_CHUNK_BYTES = 256 << 20
 TARGETS = ("lens", "final", "ctrl")
 READS = ("RS", "SS", "RR")
 EXAMPLES = {registry.QWEN: ((32, 9), (33, 21), (27, 7), (31, 30), (28, 23), (29, 11), (23, 4), (22, 23), (1, 28))}
@@ -61,8 +67,66 @@ def unembed(dev, rows=None) -> torch.Tensor:
     return W.float() * projections.final_scale(MODEL)
 
 
+def _head_chunk(hq: int, V: int, hd: int, budget_bytes: int = _HEAD_CHUNK_BYTES) -> int:
+    """Number of query heads per chunk so ``V * h_chunk * hd * 4 <= budget_bytes``."""
+    return max(1, min(hq, budget_bytes // max(1, V * hd * 4)))
+
+
+def _layer_diagonals(
+    side: dict[str, torch.Tensor],
+    qk: dict[str, torch.Tensor],
+    Aq: torch.Tensor,
+    Ak: torch.Tensor,
+    Rbar: torch.Tensor | None,
+    hq: int,
+    kvh: int,
+    hd: int,
+    budget_bytes: int = _HEAD_CHUNK_BYTES,
+) -> dict[str, torch.Tensor]:
+    """Compute ``RS``, ``SS``, ``RR`` per-token z ``[hq, V]`` (fp16 CPU) in bounded head chunks."""
+    V = side["S"].shape[0]
+    kv_rep = hq // kvh
+    h_chunk = _head_chunk(hq, V, hd, budget_bytes)
+    if h_chunk >= kv_rep:
+        h_chunk = (h_chunk // kv_rep) * kv_rep
+    Wq, Wk = qk["Wq"], qk["Wk"]
+    out = {name: torch.empty((hq, V), dtype=torch.float16) for name in READS}
+    for k_side in ("S", "R"):
+        names = [name for name in READS if name[1] == k_side]
+        kv_key: tuple[int, int] | None = None
+        kv_cache: torch.Tensor | None = None
+        h0 = 0
+        while h0 < hq:
+            h1 = min(h0 + h_chunk, hq)
+            if h_chunk < kv_rep:
+                h1 = min(h1, ((h0 // kv_rep) + 1) * kv_rep)
+            g0, g1 = h0 // kv_rep, (h1 - 1) // kv_rep + 1
+            if kv_key != (g0, g1):
+                kv_cache = None
+                Wk_blk = Wk[g0 * hd:g1 * hd]
+                kv_cache = torch.einsum("gij,vgj->vgi", Ak[g0:g1], (side[k_side] @ Wk_blk.T).view(V, g1 - g0, hd))
+                kv_key = (g0, g1)
+            if kv_rep == 1 or (g1 - g0 == 1 and h1 - h0 == 1):
+                Kv = kv_cache
+            else:
+                idx = torch.arange(h0, h1, device=kv_cache.device) // kv_rep - g0
+                Kv = kv_cache[:, idx, :]
+            K = torch.einsum("hij,vhj->vhi", Rbar[h0:h1], Kv) if Rbar is not None else Kv  # R̄ K
+            del Kv
+            for name in names:
+                Wq_blk = Wq[h0 * hd:h1 * hd]
+                Q = torch.einsum("hij,vhj->vhi", Aq[h0:h1], (side[name[0]] @ Wq_blk.T).view(V, h1 - h0, hd))
+                out[name][h0:h1] = own_token_z(K, Q).T.half().cpu()
+                del Q
+            del K
+            h0 = h1
+        del kv_cache
+    return out
+
+
 def diagonals(dev, tot: dict, extra: dict) -> dict:
     """``[L, H, V]`` per-token z of the three diagonals (NaN at L0, where there is no R-lens input)."""
+    dev_util.enable_tf32(dev)
     geo = geometry.layout(MODEL)
     L, H = len(geo), geometry.max_heads(MODEL)
     keep = kept()
@@ -72,163 +136,243 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
     E = (E - E.mean(0)).to(dev)
     Wu = unembed(dev, keep).to(dev)
     R_FIT, S_FIT = lenses.fits(MODEL)
-    K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT)
-    J_out_raw = lenses.raw_lens(MODEL, "R_out", R_FIT)
-    _, R_out_si = lenses.hess_pair(MODEL, "R_out", R_FIT)
     z = {k: torch.full((L, H, V), float("nan"), dtype=torch.float16) for k in READS}
-    for layer in range(1, L):
-        lay = geo[layer]
-        if lay.deltanet:
+    for c0 in range(1, L, LENS_CHUNK):
+        chunk = [l for l in range(c0, min(c0 + LENS_CHUNK, L)) if not geo[l].deltanet]
+        if not chunk:
             continue
-        hq, kvh, hd = lay.q_heads, lay.kv_heads, lay.head_dim
-        qk = projections.qk(MODEL, lay, dev)
-        Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer, :hq].float().to(dev),
-                             tot["q_m"][layer, :hq, :hd, :hd].float().to(dev),
-                             float(tot["n_q"]), qk["q_width"])
-        Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
-                             tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]), qk["k_width"])
-        off = tot["offset"][layer, :hq].float().to(dev)
-        inv = geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer) if extra.get("inv_freq") is not None else None
-        Rbar = (rope_mean(off, inv.to(dev), hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
-                if inv is not None else None)
-        s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector through read_metric
-        Jl = J_out_raw[layer - 1].to(dev)
-        G = metric.read_metric(MODEL, Jl, s2, R_out_si[layer - 1].to(dev))
-        unit = lambda X: X / X.norm(dim=1, keepdim=True)
-        side = {"S": unit(E @ K_out[layer - 1].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
-
-        def keys(U):
-            Kv = torch.einsum("gij,vgj->vgi", Ak, (U @ qk["Wk"].T).view(V, kvh, hd)).repeat_interleave(hq // kvh, dim=1)
-            return torch.einsum("hij,vhj->vhi", Rbar, Kv) if Rbar is not None else Kv  # R̄ K
-
-        for k_side in ("S", "R"):
-            K = keys(side[k_side])
+        prev = [l - 1 for l in chunk]
+        K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT, layers=prev)
+        J_out_raw = lenses.raw_lens(MODEL, "R_out", R_FIT, layers=prev)
+        _, R_out_si = lenses.hess_pair(MODEL, "R_out", R_FIT, layers=prev, hess_side="in")
+        for ci, layer in enumerate(chunk):
+            lay = geo[layer]
+            hq, kvh, hd = lay.q_heads, lay.kv_heads, lay.head_dim
+            qk = projections.qk(MODEL, lay, dev)
+            Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer, :hq].float().to(dev),
+                                 tot["q_m"][layer, :hq, :hd, :hd].float().to(dev),
+                                 float(tot["n_q"]), qk["q_width"])
+            Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
+                                 tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]), qk["k_width"])
+            off = tot["offset"][layer, :hq].float().to(dev)
+            inv = geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer) if extra.get("inv_freq") is not None else None
+            Rbar = (rope_mean(off, inv.to(dev), hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
+                    if inv is not None else None)
+            s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector through read_metric
+            Jl = J_out_raw[ci].to(dev)
+            G = metric.read_metric(MODEL, Jl, s2, R_out_si[ci].to(dev))
+            unit = lambda X: X / X.norm(dim=1, keepdim=True)
+            side = {"S": unit(E @ K_out[ci].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
+            del Jl, G, s2
+            got = _layer_diagonals(side, qk, Aq, Ak, Rbar, hq, kvh, hd)
             for name in READS:
-                if name[1] == k_side:
-                    Q = torch.einsum("hij,vhj->vhi", Aq, (side[name[0]] @ qk["Wq"].T).view(V, hq, hd))
-                    z[name][layer, :hq] = own_token_z(K, Q).T.half().cpu()
-                    del Q
-            del K
-        del side
-        print(f"{time.strftime('%H:%M:%S')} diagonals L{layer}", flush=True)
+                z[name][layer, :hq] = got[name]
+            del side, qk, Aq, Ak, Rbar, got
+            print(f"{time.strftime('%H:%M:%S')} diagonals L{layer}", flush=True)
+        del K_out, J_out_raw, R_out_si
     return z
 
 
-def context(dev) -> dict:
+def _to_text_device(lm, stack, dev) -> None:
+    """Move only the text decoder stack and output head to ``dev`` (leaving unused vision/audio towers on CPU)."""
+    stack.to(dev)
+    lm_head = lm.get_output_embeddings() if callable(getattr(lm, "get_output_embeddings", None)) else getattr(lm, "lm_head", None)
+    if lm_head is not None and lm_head is not stack:
+        lm_head.to(dev)
+
+
+def context(dev, offload: int | None = None) -> dict:
     """Per head and target: attention per matching key relative to uniform (``lift``) and the direct effect on the
     target's logit (``effect``), each a mean over the queries with an earlier copy of the target; ``n`` per layer."""
+    dev_util.enable_tf32(dev)
+    dev_t = torch.device(dev)
     saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
     seqs = doc_tokens(saved)
     docs = list(range(0, len(seqs), EVERY))
-    lm, stack = registry.load_model(MODEL, dev)
+    dt = registry.half_dtype(AutoConfig.from_pretrained(MODEL))
+    eager_impl = registry.attn_implementation(dt)
+    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=dt, attn_implementation=eager_impl).eval().requires_grad_(False)
+    stack = decoder_stack(lm)
     geo = geometry.layout(MODEL)
     L, H = len(geo), geometry.max_heads(MODEL)
-    keep = kept().to(dev)
-    Wu_full = unembed(dev).to(dev, torch.bfloat16)
+    pin = dev_t.type == "cuda" and torch.cuda.is_available()
+    # Keep W_O[l] and J[l] on CPU (pinned on CUDA) and stage only the active layer's tensors onto dev.
+    W_O_cpu: dict[int, torch.Tensor] = {}
+    for l, layer in enumerate(stack.layers):
+        if l == 0 or geo[l].deltanet:
+            continue
+        w = projections.head_write(layer).to(torch.bfloat16)  # × γ_post for Gemma 4
+        W_O_cpu[l] = w.pin_memory() if pin else w
+    offload_mgr = None
+    if offload is not None:
+        try:
+            from scripts.checks.causal_lens import _LayerOffload
+        except ImportError:
+            from causal_lens import _LayerOffload
+        offload_mgr = _LayerOffload(lm, stack, dev_t, offload)
+    else:
+        _to_text_device(lm, stack, dev_t)
+    keep = kept().to(dev_t)
+    Wu_full = unembed(dev_t).to(dev_t, torch.bfloat16)
     Wu_keep = Wu_full[keep]
     R_FIT, _ = lenses.fits(MODEL)
     J_out = lenses.conditioned_lens(MODEL, "R_out", R_FIT)
-    J = [None] + [J_out[l - 1].to(dev, torch.bfloat16) for l in range(1, L)]
+    J_cpu: list[torch.Tensor | None] = [None]
+    for l in range(1, L):
+        jl = J_out[l - 1].to(torch.bfloat16)
+        J_cpu.append(jl.pin_memory() if pin else jl)
+    del J_out
+    attn_cfgs = [stack.config]
+    seen_cfg = {id(stack.config)}
+    for lay in stack.layers:
+        sa = getattr(lay, "self_attn", None)
+        c = getattr(sa, "config", None)
+        if c is not None and id(c) not in seen_cfg:
+            seen_cfg.add(id(c))
+            attn_cfgs.append(c)
+    can_sdpa_pass1 = eager_impl == "eager" and all(hasattr(c, "_attn_implementation") for c in attn_cfgs)
     acc = {t: torch.zeros(L, H, dtype=torch.float64) for t in TARGETS}
     dla = {t: torch.zeros(L, H, dtype=torch.float64) for t in TARGETS}
     n = {t: torch.zeros(L, dtype=torch.float64) for t in TARGETS}
     ctx = {"on": False}
     gen = torch.Generator().manual_seed(0)
+    r_chunk = max(128, (256 << 20) // max(1, len(keep) * 2))
 
     def masks(y, ok):
         M = ctx["base"] & (ctx["ids"][:, None, :] == y[:, :, None]) & ok[:, :, None]  # [B, query, key]
         c = M.sum(-1)
         hit = c > 0
-        w = torch.where(hit, ctx["ar"].float()[None] / c.clamp_min(1), torch.zeros((), device=dev))  # keys 1..t over matches
+        w = torch.where(hit, ctx["ar"].float()[None] / c.clamp_min(1), torch.zeros((), device=dev_t))  # keys 1..t over matches
         return M.float(), w, hit, y
 
     def pre_layer(l):
         def f(m, args, kwargs):
             if not ctx["on"]:
                 return
-            if l == 0:
-                ctx[l] = None
-                return
             x = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]  # layer l − 1's output
             B, T, d = x.shape
-            lens = keep[((x.reshape(-1, d).to(torch.bfloat16) @ J[l].T) @ Wu_keep.T).argmax(-1)].view(B, T)
+            lens = torch.zeros((B, T), dtype=torch.long, device=dev_t)
+            if T > SKIP_FIRST:
+                J_l = J_cpu[l].to(dev_t, non_blocking=True)
+                h_q = x[:, SKIP_FIRST:].reshape(-1, d).to(torch.bfloat16) @ J_l.T
+                del J_l
+                argm = torch.empty(len(h_q), dtype=torch.long, device=dev_t)
+                for r0 in range(0, len(h_q), r_chunk):
+                    r1 = min(r0 + r_chunk, len(h_q))
+                    argm[r0:r1] = (h_q[r0:r1] @ Wu_keep.T).argmax(-1)
+                lens[:, SKIP_FIRST:] = keep[argm].view(B, T - SKIP_FIRST)
+                del h_q, argm
             ctx[l] = {"lens": masks(lens, ctx["q_ok"] & (lens != ctx["ids"])), "final": ctx["final"], "ctrl": ctx["ctrl"]}
         return f
 
     def attn(l):
         hq = geo[l].q_heads
         def f(m, args, out):
-            if not ctx["on"] or ctx[l] is None:
+            if not ctx["on"]:
+                return
+            cur = ctx.pop(l, None)
+            if cur is None:
                 return
             a = out[1].float()  # [B, hq, T, T]
             a = a / a[..., 1:].sum(-1, keepdim=True).clamp_min(1e-30)  # without the sink
             for t in TARGETS:
-                M, w, hit, _ = ctx[l][t]
+                M, w, hit, _ = cur[t]
                 acc[t][l, :hq] += (torch.einsum("bhtj,btj->bht", a, M) * w[:, None]).sum((0, 2)).cpu().double()
                 n[t][l] += float(hit.sum())
         return f
 
-    def o_proj(l, layer, W_O):
+    def o_proj(l, layer):
         hq = geo[l].q_heads
         def f(m, args, out):
-            if not ctx["on"] or ctx[l] is None:
+            if not ctx["on"] or ctx.get(l) is None:
+                return
+            cur = ctx[l]
+            if not any(cur[t][2].any() for t in TARGETS):
                 return
             z = args[0]  # [B, T, hq·hd]
             hd = z.shape[-1] // hq
             scale = projections.attn_scale(layer, out)  # [B, T]: the post-attention norm's scale (Gemma 4), else None
+            W_O_l = W_O_cpu[l].to(dev_t, non_blocking=True)
             for t in TARGETS:
-                _, _, hit, y = ctx[l][t]
-                e = ((Wu_full[y[hit]] @ W_O).view(-1, hq, hd) * z[hit].view(-1, hq, hd)).sum(-1).float()  # [queries, hq]
+                _, _, hit, y = cur[t]
+                if not hit.any():
+                    continue
+                e = ((Wu_full[y[hit]] @ W_O_l).view(-1, hq, hd) * z[hit].view(-1, hq, hd)).sum(-1).float()  # [queries, hq]
                 if scale is not None:
                     e = e * scale[hit][:, None]
                 dla[t][l, :hq] += e.sum(0).cpu().double()
+            del W_O_l
         return f
 
     hooks = []
     for l, layer in enumerate(stack.layers):
-        if geo[l].deltanet:
+        if l == 0 or geo[l].deltanet:
             continue
         hooks.append(layer.register_forward_pre_hook(pre_layer(l), with_kwargs=True))
         hooks.append(layer.self_attn.register_forward_hook(attn(l)))
-        W_O = projections.head_write(layer).to(dev, torch.bfloat16)  # × γ_post for Gemma 4
-        hooks.append(layer.self_attn.o_proj.register_forward_hook(o_proj(l, layer, W_O)))
+        hooks.append(layer.self_attn.o_proj.register_forward_hook(o_proj(l, layer)))
     t0 = time.perf_counter()
-    for s in range(0, len(docs), BATCH):
-        part = [seqs[i] for i in docs[s:s + BATCH]]
-        Tm = max(len(q) for q in part)
-        ids = torch.zeros(len(part), Tm, dtype=torch.long)
-        mask = torch.zeros_like(ids)
-        for r, q in enumerate(part):
-            ids[r, :len(q)], mask[r, :len(q)] = torch.as_tensor(q).long(), 1
-        ids, mask = ids.to(dev), mask.to(dev)
-        real = mask.bool()
-        ar = torch.arange(Tm, device=dev)
-        ctx["on"] = False
-        with torch.inference_mode():
-            hid = stack(input_ids=ids, attention_mask=mask).last_hidden_state
-            final = torch.stack([registry.logits(lm, hid[b]).argmax(-1) for b in range(len(part))])
-        q_ok = real & (ar >= SKIP_FIRST)
-        causal = (ar[None, :] <= ar[:, None] - 2) & (ar[None, :] >= 1)  # keys two or more back, past the sink
-        prev = torch.cat([torch.full_like(ids[:, :1], -1), ids[:, :-1]], 1)  # each key's previous token
-        ctx.update(ids=ids, ar=ar, q_ok=q_ok, base=causal[None] & real[:, None, :] & (prev[:, None, :] != ids[:, :, None]))
-        jr = (torch.rand(ids.shape, generator=gen).to(dev) * ar.clamp_min(1)).long().clamp(1, Tm - 1)
-        ctrl = ids.gather(1, jr)
-        ctx["final"] = masks(final, q_ok & (final != ids))
-        ctx["ctrl"] = masks(ctrl, q_ok & (ctrl != ids) & (ctrl != final))
-        ctx["on"] = True
-        with torch.inference_mode():
-            stack(input_ids=ids, attention_mask=mask)
-        if s // BATCH % 10 == 0:
-            print(f"{time.strftime('%H:%M:%S')} {s + len(part)}/{len(docs)} documents, {time.perf_counter() - t0:.0f}s", flush=True)
-    for h in hooks:
-        h.remove()
+    try:
+        for s in range(0, len(docs), BATCH):
+            part = [seqs[i] for i in docs[s:s + BATCH]]
+            Tm = max(len(q) for q in part)
+            ids = torch.zeros(len(part), Tm, dtype=torch.long)
+            mask = torch.zeros_like(ids)
+            for r, q in enumerate(part):
+                ids[r, :len(q)], mask[r, :len(q)] = torch.as_tensor(q).long(), 1
+            ids, mask = ids.to(dev_t), mask.to(dev_t)
+            real = mask.bool()
+            ar = torch.arange(Tm, device=dev_t)
+            ctx["on"] = False
+            if can_sdpa_pass1:
+                for c in attn_cfgs:
+                    c._attn_implementation = "sdpa"
+            try:
+                with torch.inference_mode():
+                    hid = stack(input_ids=ids, attention_mask=mask, use_cache=False, output_attentions=False).last_hidden_state
+                    final = torch.stack([registry.logits(lm, hid[b]).argmax(-1) for b in range(len(part))])
+                    del hid
+            finally:
+                if can_sdpa_pass1:
+                    for c in attn_cfgs:
+                        c._attn_implementation = eager_impl
+                if offload_mgr is not None:
+                    offload_mgr.restore()
+            q_ok = real & (ar >= SKIP_FIRST)
+            causal = (ar[None, :] <= ar[:, None] - 2) & (ar[None, :] >= 1)  # keys two or more back, past the sink
+            prev = torch.cat([torch.full_like(ids[:, :1], -1), ids[:, :-1]], 1)  # each key's previous token
+            ctx.update(ids=ids, ar=ar, q_ok=q_ok, base=causal[None] & real[:, None, :] & (prev[:, None, :] != ids[:, :, None]))
+            jr = (torch.rand(ids.shape, generator=gen).to(dev_t) * ar.clamp_min(1)).long().clamp(1, Tm - 1)
+            ctrl = ids.gather(1, jr)
+            ctx["final"] = masks(final, q_ok & (final != ids))
+            ctx["ctrl"] = masks(ctrl, q_ok & (ctrl != ids) & (ctrl != final))
+            ctx["on"] = True
+            try:
+                with torch.inference_mode():
+                    stack(input_ids=ids, attention_mask=mask, use_cache=False, output_attentions=False)
+            finally:
+                if offload_mgr is not None:
+                    offload_mgr.restore()
+            if s // BATCH % 10 == 0:
+                print(f"{time.strftime('%H:%M:%S')} {s + len(part)}/{len(docs)} documents, {time.perf_counter() - t0:.0f}s", flush=True)
+    finally:
+        for h in hooks:
+            h.remove()
+        if offload_mgr is not None:
+            offload_mgr.remove()
     return {"lift": {t: (acc[t] / n[t].clamp_min(1)[:, None]).float() for t in TARGETS},
             "effect": {t: (dla[t] / n[t].clamp_min(1)[:, None]).float() for t in TARGETS},
             "n": {t: n[t] for t in TARGETS}, "docs": docs}
 
 
 def main() -> None:
-    dev = "mps" if torch.backends.mps.is_available() else "cuda"
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--device", default=dev_util.default())
+    ap.add_argument("--offload", type=int, default=None,
+                    help="context pass: keep the first N layers on the device and stream the rest from CPU")
+    args = ap.parse_args()
+    dev = args.device
+    dev_util.enable_tf32(dev)
     saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
     tot, extra = saved["state"]["total"], saved["state"]["extra"]
     geo = geometry.layout(MODEL)
@@ -252,7 +396,7 @@ def main() -> None:
     docs = list(range(0, saved["meta"]["docs"], EVERY))
     cx = torch.load(CACHE, weights_only=False) if CACHE.exists() else None
     if cx is None or cx["docs"] != docs:
-        cx = context(dev)
+        cx = context(dev, offload=args.offload)
         CACHE.parent.mkdir(parents=True, exist_ok=True)
         torch.save(cx, CACHE)
     lift, eff = cx["lift"], cx["effect"]

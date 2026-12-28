@@ -1,0 +1,209 @@
+{
+ "model": "stdlogits/sprout-1.1-btga-bgdn-micro",
+ "dir": "sprout-1.1-btga-bgdn-micro",
+ "layers": 16,
+ "d_model": 1536,
+ "mlp_neurons": 6656,
+ "heads": 16,
+ "total_heads": 224,
+ "lenses": {
+  "text": {
+   "R_docs": 512,
+   "R": "0.00-0.09",
+   "R_mid": "0.09-0.28",
+   "R_target": 15,
+   "fit_dtype": "fp8",
+   "R_in": "0.03-0.16",
+   "R_attn": "0.01-0.10",
+   "corpus": "HuggingFaceFW/dclm_100BT-shuffled",
+   "revision": "2fa015e4044ec442a0734e89658cdcc538d10dd4",
+   "rows_sha": "ee387972dfd36b60",
+   "t_max": 384,
+   "seq_lens": [
+    128,
+    256,
+    384
+   ],
+   "HR_out": "0.04-0.49",
+   "HR_mid": "0.07-1.21",
+   "HR_in": "0.15-0.91",
+   "HR_attn": "0.03-1.02",
+   "S_docs": 512,
+   "S_mid": "0.02-0.04",
+   "S_out": "0.01-0.05",
+   "HS_mid": "0.05-0.69",
+   "HS_out": "0.06-0.36"
+  }
+ },
+ "scale": {
+  "docs": 512,
+  "split": "0.08-0.32"
+ },
+ "configs": [
+  [
+   "units",
+   "sprout-1.1-btga-bgdn-micro/units.parquet",
+   "unified lightweight catalog index across all sites in viewer-first column order (primary key, depth band, labels, depth-plan and top-8 previews, activity scalars with split next_mode/src_mode, silent flags, folded lineage parent_unit/parent_status/child_unit/child_status, and graph degrees/hubness with hub_ctx_out covering context_driven + context_through + context_feed)",
+   409824
+  ],
+  [
+   "graph",
+   "sprout-1.1-btga-bgdn-micro/graph/L*.parquet",
+   "unified inter-unit circuit graph coalesced into graph/L*.parquet (sorted by dst_site, mechanism, dst_layer, dst_unit, dst_pole, channel, rank_in, rank_out; tf32-in-fp32 value/aux; weight edges, bilinear M pairings, in-context RelP drivers, K/Q/QK \u2192 OV read-through and feeds, K\u2194Q matches, and co-firing lift)",
+   125545008
+  ],
+  [
+   "layers",
+   "sprout-1.1-btga-bgdn-micro/layers.parquet",
+   "per-layer geometry, basis kinds, reading plans, silent floors, residual RMS scales and BAR routing statistics",
+   16
+  ],
+  [
+   "docs",
+   "sprout-1.1-btga-bgdn-micro/docs.parquet",
+   "activation corpus document index (slice, line, token length)",
+   63992
+  ],
+  [
+   "mlp-neurons-acts",
+   "sprout-1.1-btga-bgdn-micro/mlp_neurons/acts/*.parquet",
+   "every pole's activation statistics and top firings",
+   212992
+  ],
+  [
+   "mlp-neurons-drivers",
+   "sprout-1.1-btga-bgdn-micro/mlp_neurons/drivers/*.parquet",
+   "every pole's 64 token drivers in real contexts",
+   212992
+  ],
+  [
+   "mlp-neurons-reads",
+   "sprout-1.1-btga-bgdn-micro/mlp_neurons/reads/*.parquet",
+   "every pole's weight-only reads through both lenses",
+   212992
+  ],
+  [
+   "mlp-neurons-firings",
+   "sprout-1.1-btga-bgdn-micro/mlp_neurons/firings/*.parquet",
+   "what the residual holds, what the MLP layer writes, what the model predicts, and aggregate RelP source shares (embedding, heads, MLPs, constant) at every pole's top firings",
+   212992
+  ],
+  [
+   "ov-neurons-acts",
+   "sprout-1.1-btga-bgdn-micro/ov_neurons/acts/*.parquet",
+   "every OV neuron pole's activation statistics, gate and top firings",
+   65536
+  ],
+  [
+   "ov-neurons-drivers",
+   "sprout-1.1-btga-bgdn-micro/ov_neurons/drivers/*.parquet",
+   "every OV neuron pole's 64 token drivers in real contexts",
+   65536
+  ],
+  [
+   "ov-neurons-reads",
+   "sprout-1.1-btga-bgdn-micro/ov_neurons/reads/*.parquet",
+   "every OV neuron pole's value, gate and write read through both lenses",
+   65536
+  ],
+  [
+   "ov-neurons-firings",
+   "sprout-1.1-btga-bgdn-micro/ov_neurons/firings/*.parquet",
+   "what the residual holds, what the attention layer writes, what the model predicts, aggregate RelP source shares, and looked-at positions and contexts at every OV neuron pole's top firings",
+   65536
+  ],
+  [
+   "k-neurons-acts",
+   "sprout-1.1-btga-bgdn-micro/k_neurons/acts/*.parquet",
+   "every K neuron pole's activation statistics and top firings",
+   65536
+  ],
+  [
+   "k-neurons-drivers",
+   "sprout-1.1-btga-bgdn-micro/k_neurons/drivers/*.parquet",
+   "every K neuron pole's 64 token drivers in real contexts",
+   65536
+  ],
+  [
+   "k-neurons-reads",
+   "sprout-1.1-btga-bgdn-micro/k_neurons/reads/*.parquet",
+   "every K neuron pole's key row read through both lenses, basis stats and \u03b2",
+   65536
+  ],
+  [
+   "k-neurons-firings",
+   "sprout-1.1-btga-bgdn-micro/k_neurons/firings/*.parquet",
+   "what the residual holds, what the key writes through W_O, what the model predicts, aggregate RelP source shares, and matched query positions and contexts at every K neuron pole's top firings",
+   65536
+  ],
+  [
+   "q-neurons-acts",
+   "sprout-1.1-btga-bgdn-micro/q_neurons/acts/*.parquet",
+   "every Q neuron pole's activation statistics and top firings",
+   65536
+  ],
+  [
+   "q-neurons-drivers",
+   "sprout-1.1-btga-bgdn-micro/q_neurons/drivers/*.parquet",
+   "every Q neuron pole's 64 token drivers in real contexts",
+   65536
+  ],
+  [
+   "q-neurons-reads",
+   "sprout-1.1-btga-bgdn-micro/q_neurons/reads/*.parquet",
+   "every Q neuron pole's query row read through both lenses and basis stats",
+   65536
+  ],
+  [
+   "q-neurons-firings",
+   "sprout-1.1-btga-bgdn-micro/q_neurons/firings/*.parquet",
+   "what the residual holds, what the query writes through W_O, what the model predicts, aggregate RelP source shares, and matched key positions and contexts at every Q neuron pole's top firings",
+   65536
+  ],
+  [
+   "heads-acts",
+   "sprout-1.1-btga-bgdn-micro/heads/acts.parquet",
+   "every head's output statistics, top firings and attention patterns",
+   224
+  ],
+  [
+   "heads-drivers",
+   "sprout-1.1-btga-bgdn-micro/heads/drivers.parquet",
+   "every head's 64 token drivers, as query and as key",
+   224
+  ],
+  [
+   "heads-reads",
+   "sprout-1.1-btga-bgdn-micro/heads/reads.parquet",
+   "every head's OV and QK circuits read per token",
+   224
+  ],
+  [
+   "heads-firings",
+   "sprout-1.1-btga-bgdn-micro/heads/firings.parquet",
+   "what the residual holds at the query and attended positions, what the whole attention layer writes, what the model predicts, and aggregate RelP source shares (value, query, key) at every head's top firings",
+   224
+  ],
+  [
+   "tokens-reads",
+   "sprout-1.1-btga-bgdn-micro/tokens/reads.parquet",
+   "every kept token's embedding and unembedding rows read end to end",
+   48043
+  ],
+  [
+   "tokens-units",
+   "sprout-1.1-btga-bgdn-micro/tokens/units.parquet",
+   "inverted token \u2192 units index partitioned per (token, role, site, rank) with token_str across 5 roles (write_R, write_R_z, read_S, read_R_z, drivers; default top_k = 32 per site; head/expert ov_R mapped to write_R_z)",
+   29895846
+  ]
+ ],
+ "docs": 63992,
+ "positions": 15560090,
+ "format_version": "4.0",
+ "kept": 48043,
+ "causal_picks": 512,
+ "held": {
+  "lenses": true,
+  "catalog": true
+ }
+}

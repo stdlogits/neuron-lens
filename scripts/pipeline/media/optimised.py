@@ -95,6 +95,67 @@ def normalize_wave(opt: torch.Tensor) -> torch.Tensor:
     return opt / opt.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
 
 
+class _Stop(Exception):
+    """Sentinel raised after capturing the deepest active layer's ``mlp.down_proj`` input."""
+
+
+class GroupCapture:
+    """Hooks only the active group's decoder layers and early-stops the decoder immediately after
+    capturing the deepest active layer's ``mlp.down_proj`` input."""
+
+    def __init__(self, layers_mod, group_poles: list[tuple[int, int, int]], dev: str | torch.device):
+        if not group_poles:
+            raise ValueError("group_poles must be non-empty")
+        self.layers_mod = layers_mod
+        self.dev = dev
+        self.by_layer: dict[int, list[int]] = {}
+        for k_idx, (L, _n, _p) in enumerate(group_poles):
+            self.by_layer.setdefault(L, []).append(k_idx)
+        self.active_layers = sorted(self.by_layer)
+        self.max_L = self.active_layers[-1]
+        self.idx = {L: torch.tensor([group_poles[i][1] for i in ix], device=dev) for L, ix in self.by_layer.items()}
+        order = torch.tensor([i for L in self.active_layers for i in self.by_layer[L]], device=dev)
+        self.inv = torch.empty_like(order)
+        self.inv[order] = torch.arange(len(group_poles), device=dev)
+        self.sign = torch.tensor([p for _, _, p in group_poles], dtype=torch.float32, device=dev)
+        self.caught: dict[int, torch.Tensor] = {}
+        self._hooks: list = []
+
+    def __enter__(self):
+        try:
+            for L in self.active_layers:
+                stop = (L == self.max_L)
+
+                def _hook(_m, a, L=L, stop=stop):
+                    self.caught[L] = a[0][..., self.idx[L]]
+                    if stop:
+                        raise _Stop
+
+                self._hooks.append(self.layers_mod[L].mlp.down_proj.register_forward_pre_hook(_hook))
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_exc):
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+        self.caught.clear()
+
+    def run(self, forward_fn, slot_mask: torch.Tensor) -> torch.Tensor:
+        self.caught.clear()
+        try:
+            forward_fn()
+        except _Stop:
+            pass
+        m = slot_mask.float()
+        m = m / m.sum(1, keepdim=True)
+        a = torch.cat([self.caught[L].float() for L in self.active_layers], -1)[..., self.inv]
+        self.caught.clear()
+        return (self.sign * a * m[..., None]).sum(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--modality", required=True, choices=("image", "audio"))
@@ -129,7 +190,7 @@ def main() -> None:
     P = len(poles)
     print(f"{modality}: {P} poles over {len(layers)} layers [{time.perf_counter() - t0:.0f}s]", flush=True)
 
-    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, attn_implementation="eager").to(dev).eval()
+    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).to(dev).eval()
     lm.requires_grad_(False)
     model = decoder_stack(lm)
     proc = AutoProcessor.from_pretrained(MODEL)
@@ -138,70 +199,58 @@ def main() -> None:
     fit, test = docs[:args.fit], docs[args.fit:]
     sid, key = slot_token(proc, modality), ("pixel_values" if modality == "image" else "input_features")
 
-    by_layer = {}
-    for i, (L, n, _, _, _) in enumerate(poles):
-        by_layer.setdefault(L, []).append(i)
-    idx = {L: torch.tensor([poles[i][1] for i in ix], device=dev) for L, ix in by_layer.items()}
-    caught = {}
-    hooks = [model.layers[L].mlp.down_proj.register_forward_pre_hook(lambda _m, a, L=L: caught.__setitem__(L, a[0][..., idx[L]]))
-             for L in by_layer]
-    order = torch.tensor([i for L in by_layer for i in by_layer[L]])
-    inv = torch.empty_like(order)
-    inv[order] = torch.arange(P)
-    sign = torch.tensor([p for _, _, p, _, _ in poles], dtype=torch.float32, device=dev)
-
-    def acts(slot_mask) -> torch.Tensor:  # [B, P]: each pole's signed activation, mean over the slots
-        m = slot_mask.float()
-        m = m / m.sum(1, keepdim=True)
-        a = torch.cat([caught[L].float() for L in by_layer], -1)[..., inv.to(dev)]
-        return (sign * a * m[..., None]).sum(1)
-
     def stack(batch):
         return {k: torch.cat([b[k] for b in batch]).to(dev) for k in batch[0]}
 
-    def run(batch, r=None):
+    def run(cap: GroupCapture, batch, r=None):
         inp = stack(batch)
         x = inp[key].float()
         inp[key] = (perturb(x, r, modality) if r is not None else x).to(torch.bfloat16)
-        lm.model(**inp, use_cache=False)
-        return acts(inp["input_ids"] == sid)
+        return cap.run(lambda: lm.model(**inp, use_cache=False), inp["input_ids"] == sid)
 
     opt = torch.zeros_like(r_lens)
     G = args.group
     for g0 in range(0, P, G):
         ps = list(range(g0, min(P, g0 + G)))
+        group_poles = [(poles[i][0], poles[i][1], poles[i][2]) for i in ps]
+        g = len(ps)
         r0 = r_lens[ps].to(dev)
         w, k = init_w(r0, modality)
         adam = torch.optim.Adam([w], lr=0.1)
-        for step in range(args.steps):
-            pick = np.random.default_rng(step + g0).choice(len(fit), 2, replace=False)
-            batch = [fit[j] for j in pick for _ in ps]
-            with torch.enable_grad():
-                m = run(batch, (k * torch.tanh(w)).repeat(2, 1))  # [2·G, P]
-                own = torch.tensor(ps * 2, device=dev)
-                loss = -m[torch.arange(len(own), device=dev), own].mean()
-                adam.zero_grad()
-                loss.backward()
-            adam.step()
+        own = torch.arange(g, device=dev).repeat(2)
+        rows = torch.arange(2 * g, device=dev)
+        with GroupCapture(model.layers, group_poles, dev) as cap:
+            for step in range(args.steps):
+                pick = np.random.default_rng(step + g0).choice(len(fit), 2, replace=False)
+                batch = [fit[j] for j in pick for _ in ps]
+                with torch.enable_grad():
+                    m = run(cap, batch, (k * torch.tanh(w)).repeat(2, 1))  # [2·g, g]
+                    loss = -m[rows, own].mean()
+                    adam.zero_grad()
+                    loss.backward()
+                adam.step()
         opt[ps] = (k * torch.tanh(w)).detach().cpu()
-        caught.clear()
         if g0 // G % 10 == 0:
             print(f"{time.strftime('%H:%M:%S')} {modality}: optimised {g0 + len(ps)}/{P} [{time.perf_counter() - t0:.0f}s]", flush=True)
 
     # Held out: each pole's gain from its optimised read and from its S-lens read.
     gain, gain_lens, base = (torch.zeros(P) for _ in range(3))
     with torch.no_grad():
-        for d in test:
-            base += run([d])[0].cpu() / len(test)
+        if P > 0:
+            all_poles = [(L, n, p) for L, n, p, _, _ in poles]
+            with GroupCapture(model.layers, all_poles, dev) as cap:
+                for d in test:
+                    base += run(cap, [d])[0].cpu() / len(test)
         for g0 in range(0, P, 32):
             ps = list(range(g0, min(P, g0 + 32)))
-            for d in test:
-                for r_all, out in ((opt, gain), (r_lens, gain_lens)):
-                    m = run([d] * len(ps), r_all[ps].to(dev))
-                    out[ps] += m[torch.arange(len(ps)), torch.tensor(ps)].cpu() / len(test)
+            group_poles = [(poles[i][0], poles[i][1], poles[i][2]) for i in ps]
+            diag = torch.arange(len(ps), device=dev)
+            with GroupCapture(model.layers, group_poles, dev) as cap:
+                for d in test:
+                    for r_all, out in ((opt, gain), (r_lens, gain_lens)):
+                        m = run(cap, [d] * len(ps), r_all[ps].to(dev))
+                        out[ps] += m[diag, diag].cpu() / len(test)
     gain, gain_lens = gain - base, gain_lens - base
-    for h in hooks:
-        h.remove()
     cols = {"site": pa.array(["mlp"] * P, pa.string()),
             "layer": pa.array([p[0] for p in poles], pa.int16()),
             "unit": pa.array([p[1] for p in poles], pa.int32()),

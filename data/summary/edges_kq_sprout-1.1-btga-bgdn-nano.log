@@ -1,0 +1,5 @@
+K and Q neuron edges, stdlogits/sprout-1.1-btga-bgdn-nano: share of poles with an edge, median top |cos|
+  mlp_to_k         0.19   0.165
+  mlp_to_q         0.24   0.166
+  ov_to_k          0.26   0.173
+  ov_to_q          0.30   0.171

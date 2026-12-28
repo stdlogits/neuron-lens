@@ -3767,3 +3767,284 @@ def test_r8_w1_activations_deferred_head_and_expert_outputs_parity_and_resume(mo
 
 
 
+
+
+# --------------------------------------------------------------------------- Round 9 Wave 1: media pipeline
+
+
+@pytest.mark.parametrize("n_docs", [50, 51])
+def test_media_activations_chunk_major_streaming_parity(tmp_path, n_docs):
+    """Chunk-major sequential ``ChunkStore`` + streaming ``TopDocsTracker`` + hoisted single-GEMM
+    ``compute_stats`` in ``scripts/pipeline/media/activations.py`` match the naive row-major
+    reference within <= 1e-4 across even/odd doc counts, non-divisible chunks, and multi-flush batches."""
+    mod = _load_script("media_activations_r9w1", "scripts/pipeline/media/activations.py")
+    rng = np.random.default_rng(123 + n_docs)
+    torch.manual_seed(456 + n_docs)
+
+    L, f = 3, 17
+    F = L * f  # 51 (not divisible by chunk=20)
+    chunk = 20
+    n_labels = 18
+    min_docs = 8
+    top_labels = 6
+    top_docs = 8
+
+    # Construct distinct continuous fp16 activations per stat so topk tie-breaks are unambiguous.
+    raw = {
+        s: (torch.randn(n_docs, F) * 2.0 + torch.linspace(-0.5, 0.5, F)).half()
+        for s in ("mean", "max", "min")
+    }
+    member = torch.zeros(n_docs, n_labels, dtype=torch.bool)
+    for j in range(n_labels):
+        # First 14 labels meet min_docs; last 4 are sparse (< min_docs) to test masking.
+        cnt = int(rng.integers(min_docs + 2, n_docs // 2)) if j < 14 else int(rng.integers(1, min_docs - 1))
+        rows = rng.choice(n_docs, cnt, replace=False)
+        member[rows, j] = True
+    perm = torch.from_numpy(np.random.default_rng(1).permutation(n_docs))
+    member_null = member[perm]
+
+    # --- Naive row-major reference (mirrors pre-R9 activations.py math verbatim) ---
+    ok = member.sum(0) >= min_docs
+    even = torch.arange(n_docs) % 2 == 0
+    odd = ~even
+    M_ref = member.float()
+    M_null_ref = member_null.float()
+    ref_stats = {}
+    for s in ("mean", "max", "min"):
+        poles = {"mean": (1, -1), "max": (1,), "min": (-1,)}[s]
+        A_full = raw[s].float()
+        mu, sd = A_full.mean(0), A_full.std(0).clamp_min(1e-6)
+
+        def z_of(Mm, rows=None):
+            Ms = Mm if rows is None else Mm[rows]
+            As = A_full if rows is None else A_full[rows]
+            return ((Ms.T @ As) / Ms.sum(0).clamp_min(1)[:, None] - mu) / sd
+
+        z = z_of(M_ref).masked_fill(~ok[:, None], float("nan"))
+        zn = z_of(M_null_ref).masked_fill(~ok[:, None], float("nan"))
+        ze = z_of(M_ref, even).masked_fill(~ok[:, None], float("nan"))
+        zo = z_of(M_ref, odd).masked_fill(~ok[:, None], float("nan"))
+        lmean = (M_ref.T @ A_full) / M_ref.sum(0).clamp_min(1)[:, None]
+        ref_stats[s] = {}
+        for p in poles:
+            tz, tl = (p * z).nan_to_num(float("-inf")).topk(top_labels, dim=0)
+            e5 = (p * ze).nan_to_num(float("-inf")).topk(5, dim=0).indices
+            o5 = (p * zo).nan_to_num(float("-inf")).topk(5, dim=0).indices
+            top_z = tz[0].reshape(L, f)
+            null_top = (p * zn).nan_to_num(float("-inf")).amax(0).reshape(L, f)
+            thresh = torch.nanquantile(null_top.float(), 0.99, dim=1)
+            entry = {
+                "labels": tl.T.short().reshape(L, f, -1),
+                "z": (p * tz).T.half().reshape(L, f, -1),
+                "mean": lmean.gather(0, tl).T.half().reshape(L, f, -1),
+                "stable": ((e5 == tl[0]).any(0) & (o5 == tl[0]).any(0)).reshape(L, f),
+                "sig": top_z > thresh[:, None],
+                "null_threshold": thresh,
+            }
+            if s == "mean":
+                top_e = (p * ze).nan_to_num(float("-inf")).argmax(0)
+                pos = member[odd][:, top_e]
+                entry["auroc_heldout"] = mod.auroc_rows(p * A_full[odd], pos).float().reshape(L, f).half()
+            ref_stats[s][p] = entry
+
+    ref_top_docs = {}
+    A_mean = raw["mean"].float()
+    for p in (1, -1):
+        v, ix = (p * A_mean).topk(top_docs, dim=0)
+        ref_top_docs[p] = ((p * v).T.half().reshape(L, f, -1), ix.T.int().reshape(L, f, -1))
+
+    # --- Optimized chunk-major + streaming top_docs + hoisted single-GEMM path ---
+    tracker = mod.TopDocsTracker(F, top_docs)
+    stores = {
+        s: mod.ChunkStore(
+            tmp_path / f"{s}.fp16",
+            n_docs,
+            F,
+            chunk=chunk,
+            flush_docs=13,  # non-divisible by both batch=7 and n_docs
+            on_flush=(lambda blk, r0: tracker.update(blk, r0, "cpu", chunk)) if s == "mean" else None,
+        )
+        for s in ("mean", "max", "min")
+    }
+    for start in range(0, n_docs, 7):
+        end = min(n_docs, start + 7)
+        for s in ("mean", "max", "min"):
+            stores[s].append(raw[s][start:end])
+    for store in stores.values():
+        store.finish_writes()
+        assert store._stage is None  # staging RAM released prior to stats pass
+
+    got_stats = mod.compute_stats(
+        stores, member, member_null, L, f, min_docs, top_labels, chunk, "cpu", modality="test", log=False
+    )
+    got_top_docs = tracker.finalize(L, f)
+
+    # All temp slab files must be unlinked as each stat finishes.
+    for s in ("mean", "max", "min"):
+        assert not (tmp_path / f"{s}.fp16").exists()
+
+    for s in ("mean", "max", "min"):
+        for p, ref_e in ref_stats[s].items():
+            got_e = got_stats[s][p]
+            assert torch.equal(got_e["labels"], ref_e["labels"]), f"{s}/{p} labels mismatch"
+            assert torch.equal(got_e["stable"], ref_e["stable"]), f"{s}/{p} stable mismatch"
+            assert torch.equal(got_e["sig"], ref_e["sig"]), f"{s}/{p} sig mismatch"
+            assert torch.allclose(got_e["z"].float(), ref_e["z"].float(), atol=1e-4, rtol=1e-4)
+            assert torch.allclose(got_e["mean"].float(), ref_e["mean"].float(), atol=1e-4, rtol=1e-4)
+            assert torch.allclose(got_e["null_threshold"], ref_e["null_threshold"], atol=1e-4, rtol=1e-4)
+            if "auroc_heldout" in ref_e:
+                assert torch.allclose(
+                    got_e["auroc_heldout"].float(), ref_e["auroc_heldout"].float(), atol=1e-4, rtol=1e-4
+                )
+
+    for p in (1, -1):
+        got_v, got_i = got_top_docs[p]
+        ref_v, ref_i = ref_top_docs[p]
+        assert torch.equal(got_v, ref_v), f"top_docs vals mismatch for pole {p}"
+        assert torch.equal(got_i, ref_i), f"top_docs idxs mismatch for pole {p}"
+
+    # Verify raw media pool is freed in main() before compute_stats.
+    src = Path("scripts/pipeline/media/activations.py").read_text()
+    assert "del docs_all" in src and "del items" in src
+
+
+def test_media_optimised_early_stop_and_sdpa():
+    """``GroupCapture`` in ``scripts/pipeline/media/optimised.py`` halts decoder execution right after
+    ``max_L``, matches full-model forward activations and backward input gradients bit-for-bit, cleans
+    up all hooks (including on error), and ``optimised.py`` no longer passes ``attn_implementation="eager"``."""
+    mod = _load_script("media_optimised_r9w1", "scripts/pipeline/media/optimised.py")
+    src = Path("scripts/pipeline/media/optimised.py").read_text()
+    assert 'attn_implementation="eager"' not in src
+    assert "attn_implementation='eager'" not in src
+
+    torch.manual_seed(7)
+    n_layers, d_model, d_mlp, d_in = 6, 12, 16, 10
+    executed: list[int] = []
+
+    class _FakeMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = torch.nn.Linear(d_model, d_mlp, bias=False)
+            self.up_proj = torch.nn.Linear(d_model, d_mlp, bias=False)
+            self.down_proj = torch.nn.Linear(d_mlp, d_model, bias=False)
+
+        def forward(self, x):
+            return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self, idx: int):
+            super().__init__()
+            self.idx = idx
+            self.norm = torch.nn.LayerNorm(d_model)
+            self.mlp = _FakeMLP()
+
+        def forward(self, x):
+            executed.append(self.idx)
+            return x + self.mlp(self.norm(x))
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Linear(d_in, d_model, bias=False)
+            self.layers = torch.nn.ModuleList([_FakeLayer(i) for i in range(n_layers)])
+
+        def forward(self, x):
+            h = self.embed(x)
+            for layer in self.layers:
+                h = layer(h)
+            return h
+
+    model = _FakeModel().eval()
+    model.requires_grad_(False)
+
+    B, T = 4, 8
+    base_x = torch.rand(B, T, d_in)
+    slot_mask = torch.zeros(B, T, dtype=torch.bool)
+    slot_mask[:, 1:6] = True
+
+    # Test both a single-layer group (L=1) and a multi-layer mixed-order group (L=1 and L=3).
+    for group_poles, expected_max_L in (
+        ([(1, 2, 1), (1, 9, -1), (1, 0, 1)], 1),
+        ([(3, 4, -1), (1, 7, 1), (3, 1, 1), (1, 3, -1)], 3),
+    ):
+        g = len(group_poles)
+        w0 = torch.randn(g, d_in) * 0.3
+
+        # Full-model reference (hooks all layers, runs all 6 layers)
+        w_ref = w0.clone().requires_grad_(True)
+        x_ref = base_x.clone()
+        x_ref[:, :5] = (base_x[:, :5] + 0.08 * w_ref[:B, None] if g >= B else base_x[:, :5] + 0.08 * w_ref.mean(0))
+        ref_caught = {}
+        ref_hooks = [
+            model.layers[L].mlp.down_proj.register_forward_pre_hook(lambda _m, a, L=L: ref_caught.__setitem__(L, a[0]))
+            for L in range(n_layers)
+        ]
+        try:
+            executed.clear()
+            model(x_ref)
+            assert executed == list(range(n_layers))
+            m_mask = slot_mask.float() / slot_mask.float().sum(1, keepdim=True)
+            cols = [p * (ref_caught[L][..., u] * m_mask).sum(1) for L, u, p in group_poles]
+            m_ref = torch.stack(cols, dim=-1)
+            loss_ref = -m_ref.mean()
+            loss_ref.backward()
+        finally:
+            for h in ref_hooks:
+                h.remove()
+
+        # Early-stop GroupCapture path
+        w_opt = w0.clone().requires_grad_(True)
+        x_opt = base_x.clone()
+        x_opt[:, :5] = (base_x[:, :5] + 0.08 * w_opt[:B, None] if g >= B else base_x[:, :5] + 0.08 * w_opt.mean(0))
+        executed.clear()
+        with mod.GroupCapture(model.layers, group_poles, "cpu") as cap:
+            m_opt = cap.run(lambda: model(x_opt), slot_mask)
+            loss_opt = -m_opt.mean()
+            loss_opt.backward()
+
+        assert executed == list(range(expected_max_L + 1)), f"layers past {expected_max_L} executed: {executed}"
+        assert torch.allclose(m_opt, m_ref, atol=1e-6, rtol=0.0)
+        assert torch.allclose(w_opt.grad, w_ref.grad, atol=1e-6, rtol=0.0)
+        for layer in model.layers:
+            assert len(layer.mlp.down_proj._forward_pre_hooks) == 0
+
+    # Confirm hooks are cleaned up even if forward raises an unexpected error.
+    with pytest.raises(RuntimeError, match="boom"):
+        with mod.GroupCapture(model.layers, [(2, 1, 1)], "cpu") as cap:
+            def _boom():
+                raise RuntimeError("boom")
+            cap.run(_boom, slot_mask)
+    for layer in model.layers:
+        assert len(layer.mlp.down_proj._forward_pre_hooks) == 0
+
+
+def test_media_tables_pngs_pool_reuse_and_compress_level(monkeypatch):
+    """``pngs`` in ``scripts/pipeline/media/tables.py`` reuses a caller-supplied ``ThreadPoolExecutor``,
+    uses ``compress_level=4`` (no ``optimize=True``), and encodes lossless pixel-identical PNGs."""
+    from concurrent.futures import ThreadPoolExecutor
+    import io
+    from PIL import Image
+
+    mod = _load_script("media_tables_r9w1", "scripts/pipeline/media/tables.py")
+    src = Path("scripts/pipeline/media/tables.py").read_text()
+    assert "compress_level=4" in src
+    assert "optimize=True" not in src
+
+    torch.manual_seed(9)
+    px = torch.randn(12, 48, 48, 3)
+
+    # Expected uint8 pixel values (lossless PNG must decode identically).
+    sd = px.flatten(1).std(1).clamp_min(1e-12)[:, None, None, None]
+    expected_rgb = ((px / (mod.SHOW_SD * sd)).clamp(-1, 1) * 127.5 + 127.5).round().byte().numpy()
+
+    with ThreadPoolExecutor(4) as shared_pool:
+        created = []
+        orig_cls = mod.ThreadPoolExecutor
+        monkeypatch.setattr(mod, "ThreadPoolExecutor", lambda *a, **kw: created.append(1) or orig_cls(*a, **kw))
+        out1 = mod.pngs(px[:6], pool=shared_pool)
+        out2 = mod.pngs(px[6:], pool=shared_pool)
+        assert created == [], "pngs(pool=...) must reuse the caller's ThreadPoolExecutor"
+
+    decoded = np.stack([np.asarray(Image.open(io.BytesIO(item["bytes"]))) for item in out1 + out2])
+    assert np.array_equal(decoded, expected_rgb)
+    assert all(item["path"] is None for item in out1 + out2)

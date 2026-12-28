@@ -1047,6 +1047,9 @@ def _head_write_lengths(src: torch.Tensor, s2: torch.Tensor, h_out: torch.Tensor
     return out_top[l, :Hl].to(s2.device) * (met_f / raw_f)
 
 
+_HEAD_P1_R_BLK = 16384
+
+
 def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = None,
                        wnorm_cache: _WnormCache | None = None) -> dict:
     """Direct weight edges involving attention heads: ``attn -> MLP``, ``MLP -> attn`` and ``attn -> attn``,
@@ -1110,14 +1113,26 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
         del op
 
     # 1. attn -> MLP: heads of layer l <= m - par into poles of layer m.
+    use_bf16 = _use_bf16_gemm(dev)
+    r_blk = _HEAD_P1_R_BLK
     for m in range(par, L):
         _, _, read, s2 = poles(m, dev)  # [P·f, d]
+        read_g = read.to(torch.bfloat16) if use_bf16 else read
         in_m = _empty(P * f, k, dev)
         for l in range(m - par + 1):
             Hl, hd = geo[l].q_heads, geo[l].head_dim
             src = srcs[l].to(dev)  # [Hl, d, hd]
             unorm, p2 = _factor_stats(src, s2)
-            num = (read @ src.permute(1, 0, 2).reshape(d, Hl * hd)).view(P * f, Hl, hd).norm(dim=-1)  # [P·f, Hl]
+            src_g = src.permute(1, 0, 2).reshape(d, Hl * hd)
+            if use_bf16:
+                src_g = src_g.to(torch.bfloat16)
+            num = torch.empty((P * f, Hl), device=dev, dtype=torch.float32)
+            for r0 in range(0, P * f, r_blk):
+                r1 = min(r0 + r_blk, P * f)
+                prod = read_g[r0:r1] @ src_g
+                num[r0:r1] = (prod.float() if use_bf16 else prod).view(r1 - r0, Hl, hd).norm(dim=-1)
+                del prod
+            del src_g
             cos = num / unorm[None, :]
             fl = cos_floor(p2, 1.0, d, SIGMAS)[None, :]
             a_t = _head_write_lengths(src, s2, h_out, act_top, geo, l)
@@ -1141,7 +1156,7 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
             del s_, ids, push, cos
         else:
             n_in_head[m] = cpu(in_m)
-        del read, s2, in_m
+        del read, read_g, s2, in_m
 
     # Transition Phase 1 -> Phase 2: drop srcs[L-1] (unused in Phase 2); if any Phase 2 targets spilled to CPU,
     # evict srcs (each visited only once in Phase 2) and promote the highest-reuse late layers onto GPU.
@@ -1163,7 +1178,6 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
     # 2. MLP -> attn and attn -> attn: source layer l outer so write_poles(l) and srcs[l] are staged once,
     # and a single inner loop over m > l stages s2_ins[m] and recvs[m][c] at most once per (l, m) pair.
     tile = _tile(dev)
-    use_bf16 = _use_bf16_gemm(dev)
     for l in range(L - 1):
         w_l, act_l = write_poles(l, dev)
         out_l = {c: _empty(P * f, k, dev) for c in CHANNELS}

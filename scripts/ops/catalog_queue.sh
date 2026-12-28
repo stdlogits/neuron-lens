@@ -166,7 +166,7 @@ inputs() {  # inputs <model>: its chat slice (act_corpus.py; a provenance record
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb> <par_mult> <t_bytes> <is_bar> <sum_ov> <sum_k> <sum_q> <sum_qk> <n_ov_layers> <n_kq_layers> <n_qk_layers>"
+props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb> <par_mult> <t_bytes> <is_bar> <sum_ov> <sum_k> <sum_q> <sum_qk> <n_ov_layers> <n_kq_layers> <n_qk_layers> <vocab_size>"
     python - "$1" <<'EOF'
 import sys, torch
 from neuron_lens.models import anatomy, experts, geometry, registry
@@ -213,7 +213,7 @@ print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(ov_
       ungated_attn, int(bool(qk_ls)), int(bool(kq_ls)),
       int(bool(kq_neurons.fitted_layers(m))), n, d, mlp_w, registry.family(m), layer_mb, non_layer_mb, has_dn,
       firings_non_layer_mb, par_mult, t_bytes, int(registry.is_bar(m)),
-      sum_ov, sum_k, sum_q, sum_qk, len(ov_ls), len(kq_ls), len(qk_ls))
+      sum_ov, sum_k, sum_q, sum_qk, len(ov_ls), len(kq_ls), len(qk_ls), int(getattr(tc, "vocab_size", 0) or 0))
 EOF
 }
 ram_plan() {  # ram_plan <L> <d> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb> <host_ram_gb> [firings_non_layer_mb] [par_mult] [t_bytes] [is_bar] [sum_ov] [sum_k] [sum_q] [sum_qk] [n_ov_layers] [n_kq_layers] [n_qk_layers] [gated]: prints "<split_fit> <fgroups_lpg> <fused_lpg>"
@@ -514,7 +514,7 @@ for i in "${!specs[@]}"; do
     fi
     inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; failed=1; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
-    read -r sparse gated ungated_attn qk kq kq_fit n d mlp_w fam layer_mb non_layer_mb has_dn firings_non_layer_mb par_mult t_bytes is_bar sum_ov sum_k sum_q sum_qk n_ov_layers n_kq_layers n_qk_layers <<< "$(props "$m")"
+    read -r sparse gated ungated_attn qk kq kq_fit n d mlp_w fam layer_mb non_layer_mb has_dn firings_non_layer_mb par_mult t_bytes is_bar sum_ov sum_k sum_q sum_qk n_ov_layers n_kq_layers n_qk_layers vocab_size <<< "$(props "$m")"
     read -r plan_split_fit plan_fg_lpg plan_fused_lpg <<< "$(ram_plan "$n" "$d" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB" "$HOST_RAM_PER_GPU_GB" "$firings_non_layer_mb" "$par_mult" "$t_bytes" "$is_bar" "$sum_ov" "$sum_k" "$sum_q" "$sum_qk" "$n_ov_layers" "$n_kq_layers" "$n_qk_layers" "$gated")"
     CUR_FAM="$fam"
     gpu_free
@@ -886,6 +886,8 @@ for i in "${!specs[@]}"; do
     causal_flags=()
     if [ "$VRAM_GB" -le 28 ] || { [ "$VRAM_GB" -lt 100 ] && { [ "$sparse" = 1 ] || { [ "$n" -ge 60 ] && [ "$d" -ge 5120 ]; }; }; }; then
         causal_flags=(--cond-batch 4 --ctx-batch 16)
+    elif [ "$VRAM_GB" -le 48 ] && { [ "$vocab_size" -ge 200000 ] || [ "$VRAM_GB" -le 44 ]; }; then
+        causal_flags=(--cond-batch 8 --ctx-batch 32)
     elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2560 ]; then
         causal_flags=(--cond-batch 64 --ctx-batch 128)
     fi

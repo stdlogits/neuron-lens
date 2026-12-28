@@ -96,7 +96,7 @@ from neuron_lens.data.catalog import (
 )
 from neuron_lens.units.heads import norm_derivative
 from neuron_lens.units.heads import weights as head_weights
-from neuron_lens.units.mlp import orthogonal_write, poles, softcap
+from neuron_lens.units.mlp import orthogonal_write, poles, read_rows, softcap
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.units.readout import _linear_stats, rms_norm_columns, transport
 from neuron_lens.data.stats import bh, null_p
@@ -293,14 +293,18 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
     enough = n_ok >= MIN_FIRINGS
     live_cpu = live.cpu()
     chunk = _mean_z_chunk(tok.shape[1], table.shape[1])
+    n_rows = len(vecs)
+    perm_cpu = perm.cpu()
+    perm_dev = perm.to(dev)
     out = []
-    for v, live_v in ((vecs, live_cpu), (vecs[perm], live_cpu[perm])):
-        stat_gpu = torch.empty(len(v), device=dev, dtype=torch.float32)
-        for s in range(0, len(v), chunk):
-            e = min(s + chunk, len(v))
+    for idx_map, live_v in ((None, live_cpu), (perm_dev, live_cpu[perm_cpu])):
+        stat_gpu = torch.empty(n_rows, device=dev, dtype=torch.float32)
+        for s in range(0, n_rows, chunk):
+            e = min(s + chunk, n_rows)
             tt = t[s:e].to(dev, non_blocking=True)
             ok_c = ok[s:e].to(dev, non_blocking=True)
-            g = torch.einsum("ckd,cd->ck", table[tt], v[s:e]).float()
+            v_blk = vecs[s:e] if idx_map is None else vecs[idx_map[s:e]]
+            g = torch.einsum("ckd,cd->ck", table[tt], v_blk).float()
             if cap is not None:
                 g.div_(cap).tanh_().mul_(cap)
             stat_gpu[s:e] = (((g - mean[tt]) / std[tt]) * ok_c).sum(1)
@@ -490,30 +494,54 @@ def mlp(dev) -> tuple[list[str], dict]:
             drivers = column(pq.read_table(neuron_table("drivers", layer), columns=["drivers_ids"]), "drivers_ids").long()
             k_drv = torch.where(drivers >= 0, kidx[drivers.clamp_min(0)], -1)
             perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(P)])
-            p = poles(MODEL, layer, lobe_signs(layer), dev, J=J_mid[ci], sigma_in=R_mid_si[ci])  # as 08_reads.py
-            wd = p["write"]
-            j_out_l = J_out.get(layer)
-            r = rms_norm_columns(transport(wd, j_out_l), gamma, centre=CENTRE).T  # [f, d]
-            K = K_out[ci].to(dev)
-            PK = metric.polar(MODEL, K, S_out_so[ci].to(dev)) @ K  # as 08_reads.py: writes against the footprints' rotation
-            sw = wd.T @ PK
-            sw = sw / sw.norm(dim=1, keepdim=True).clamp_min(1e-30)
-            orth = orthogonal_write(wd, p["a"], p["b"], p["s2"])
-            ro = rms_norm_columns(transport(orth, j_out_l), gamma, centre=CENTRE).T
-            so = orth.T @ PK
-            so = so / so.norm(dim=1, keepdim=True).clamp_min(1e-30)
-            c = p["cov"]
-            rr = rms_norm_columns(transport(p["vec"].T, J_mid[ci]), gamma, centre=CENTRE).T
-            cs = c @ K_mid[ci].to(dev)
-            del p, K, PK
+            lobe = lobe_signs(layer)
+            p = poles(MODEL, layer, lobe, dev)  # as 08_reads.py: omit J so vec is built after writes & cov are freed
+            wd, a, b, cov, s2 = p["write"], p["a"], p["b"], p["cov"], p["s2"]
+            del p
             poled = lambda x: half(torch.cat([sg * x for sg in SIGNS]))  # a write's poles
             anti = SIGNS == (1, -1)
-            stats = {"write_R": mean_z(poled(r), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti),
-                     "write_S": mean_z(poled(sw), emb, k_cur, ok_cur, perm, antisymmetric=anti),
-                     "read_R": mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm, cap=CAP),
-                     "read_S": mean_z(half(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)), emb, k_cur, ok_cur, perm),
-                     "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti),
-                     "write_orth_S": mean_z(poled(so), emb, k_cur, ok_cur, perm, antisymmetric=anti)}
+            j_out_l = J_out.get(layer)
+            K = K_out[ci].to(dev)
+            PK = metric.polar(MODEL, K, S_out_so[ci].to(dev)) @ K  # as 08_reads.py: writes against the footprints' rotation
+            del K
+            stats = {}
+            r = rms_norm_columns(transport(wd, j_out_l), gamma, centre=CENTRE).T  # [f, d]
+            stats["write_R"] = mean_z(poled(r), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti)
+            del r
+            sw = wd.T @ PK
+            sw = sw / sw.norm(dim=1, keepdim=True).clamp_min(1e-30)
+            stats["write_S"] = mean_z(poled(sw), emb, k_cur, ok_cur, perm, antisymmetric=anti)
+            del sw
+            orth = orthogonal_write(wd, a, b, s2)
+            del wd
+            ro = rms_norm_columns(transport(orth, j_out_l), gamma, centre=CENTRE).T
+            stats["write_orth_R"] = mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti)
+            del ro
+            so = orth.T @ PK
+            del orth, PK
+            so = so / so.norm(dim=1, keepdim=True).clamp_min(1e-30)
+            stats["write_orth_S"] = mean_z(poled(so), emb, k_cur, ok_cur, perm, antisymmetric=anti)
+            del so
+            cs = cov @ K_mid[ci].to(dev)
+            del cov
+            stats["read_S"] = mean_z(half(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)), emb, k_cur, ok_cur, perm)
+            del cs
+            j_mid_l = J_mid[ci].to(dev)
+            G = metric.read_metric(MODEL, j_mid_l, s2, R_mid_si[ci].to(dev))
+            a_u = a / ((a @ G) * a).sum(1, keepdim=True).clamp_min(1e-30).sqrt()
+            if b is None:
+                rows = a_u
+            else:
+                b_u = b / ((b @ G) * b).sum(1, keepdim=True).clamp_min(1e-30).sqrt()
+                rows = read_rows(a_u, b_u, lobe)
+                del b_u
+            del a_u, a, b, s2
+            vec = metric.to_vector(rows, G)
+            del rows, G
+            rr = rms_norm_columns(transport(vec.T, j_mid_l), gamma, centre=CENTRE).T
+            del vec, j_mid_l
+            stats["read_R"] = mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm, cap=CAP)
+            del rr
             row = detectors(layer, fr)
             score(stats, row, silent, unit_q)
             per.append(row)

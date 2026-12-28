@@ -1374,56 +1374,59 @@ def expert_firings(args, docs: list[torch.Tensor]) -> None:
     docs = [docs[d] for d in u_docs]
     stack = load_fp32_stack(MODEL, args.device, offload=args.offload, cast=True if args.cast else None)
     acc = ExpertAccumulator(plans, E, stack.config.hidden_size, args.device, centred=geometry.centred(MODEL))
-    src = ExpertSources(stack, args.device, positions, first, E, batch_docs=args.batch_docs)
-    hooks = acc.hooks(stack) + src.hooks()
-    t0, tokens = time.perf_counter(), 0
-    batches = list(range(0, len(docs), args.batch_docs))
-    for i, a in enumerate(batches):
-        b = min(a + args.batch_docs, len(docs))
-        ids, mask = corpus.batch(docs[a:b])
-        T = ids.shape[1]
-        acc.begin(a, b, T)
-        src.locate(a, b, T)
-        with torch.inference_mode():
-            try:
-                stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device), use_cache=False)
-            finally:
-                restore_fp32(stack)
-        acc.flush()
-        src.split()
-        tokens += int(mask.sum())
-        if i % 20 == 0 or i + 1 == len(batches):
-            print(f"{time.strftime('%H:%M:%S')} experts batch {i + 1}/{len(batches)} ({len(docs)} docs), "
-                  f"{tokens / max(1e-6, time.perf_counter() - t0):.0f} tokens/s", flush=True)
-    for h in hooks:
-        h.remove()
-    remove_fp32(stack)
-    src.stack = src.flow = None
-    del stack
-    gc.collect()
-    dev_util.empty_cache(args.device)
-    summary = {}
-    for M in src.layers:
-        d = src.dense[M]
-        summary[M] = {"firings": int(d["n"][:E].sum())}
-        for c, name in enumerate(src.channels):
-            rows, n = slice(c * E, (c + 1) * E), d["n"][c * E:(c + 1) * E].sum().clamp_min(1)
-            summary[M][name] = {k: float(d[k][rows].sum() / n) for k in ("emb", "mlp", "const")} | {
-                "heads": float(d["heads"][rows].sum() / n.cpu())}
-        summary[M]["err"] = d["err"].item()
-    for M in list(summary)[::max(1, len(summary) // 8)]:
-        print(f"L{M}: {summary[M]}", flush=True)
-    print("largest error:", max(s["err"] for s in summary.values()), flush=True)
-    src_cols_by_layer = {}
-    for M in src.layers:
-        ecols, egtab = src.table(M)
-        src_cols_by_layer[M] = ecols
-        if args.docs is None:
-            graph.write_graph(egtab, graph.graph_path("context_experts", M))
-    if args.docs is not None:
-        return
-    (SUMMARY / f"expert_sources_{STEM}.json").write_text(json.dumps(summary))
-    expert_firings_table(acc, E, args.device, src_cols_by_layer=src_cols_by_layer)
+    try:
+        src = ExpertSources(stack, args.device, positions, first, E, batch_docs=args.batch_docs)
+        hooks = acc.hooks(stack) + src.hooks()
+        t0, tokens = time.perf_counter(), 0
+        batches = list(range(0, len(docs), args.batch_docs))
+        for i, a in enumerate(batches):
+            b = min(a + args.batch_docs, len(docs))
+            ids, mask = corpus.batch(docs[a:b])
+            T = ids.shape[1]
+            acc.begin(a, b, T)
+            src.locate(a, b, T)
+            with torch.inference_mode():
+                try:
+                    stack(input_ids=ids.to(args.device), attention_mask=mask.to(args.device), use_cache=False)
+                finally:
+                    restore_fp32(stack)
+            acc.flush()
+            src.split()
+            tokens += int(mask.sum())
+            if i % 20 == 0 or i + 1 == len(batches):
+                print(f"{time.strftime('%H:%M:%S')} experts batch {i + 1}/{len(batches)} ({len(docs)} docs), "
+                      f"{tokens / max(1e-6, time.perf_counter() - t0):.0f} tokens/s", flush=True)
+        for h in hooks:
+            h.remove()
+        remove_fp32(stack)
+        src.stack = src.flow = None
+        del stack
+        gc.collect()
+        dev_util.empty_cache(args.device)
+        summary = {}
+        for M in src.layers:
+            d = src.dense[M]
+            summary[M] = {"firings": int(d["n"][:E].sum())}
+            for c, name in enumerate(src.channels):
+                rows, n = slice(c * E, (c + 1) * E), d["n"][c * E:(c + 1) * E].sum().clamp_min(1)
+                summary[M][name] = {k: float(d[k][rows].sum() / n) for k in ("emb", "mlp", "const")} | {
+                    "heads": float(d["heads"][rows].sum() / n.cpu())}
+            summary[M]["err"] = d["err"].item()
+        for M in list(summary)[::max(1, len(summary) // 8)]:
+            print(f"L{M}: {summary[M]}", flush=True)
+        print("largest error:", max(s["err"] for s in summary.values()), flush=True)
+        src_cols_by_layer = {}
+        for M in src.layers:
+            ecols, egtab = src.table(M)
+            src_cols_by_layer[M] = ecols
+            if args.docs is None:
+                graph.write_graph(egtab, graph.graph_path("context_experts", M))
+        if args.docs is not None:
+            return
+        (SUMMARY / f"expert_sources_{STEM}.json").write_text(json.dumps(summary))
+        expert_firings_table(acc, E, args.device, src_cols_by_layer=src_cols_by_layer)
+    finally:
+        acc.close()
 
 
 def expert_firings_table(acc: ExpertAccumulator, E: int, dev, *, src_cols_by_layer: dict | None = None) -> None:
