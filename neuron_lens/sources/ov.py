@@ -1,6 +1,5 @@
 """OV neuron source decomposition and looked-at positions (``OVSources``)."""
 import bisect
-import functools
 import inspect
 import time
 from collections import Counter, defaultdict
@@ -27,13 +26,16 @@ from neuron_lens.data.catalog import (
     batch_contexts,
     column,
     fixed,
+    flat_doc_index,
     neuron_table,
     round_tf32,
     tokenizer,
+    vocab,
 )
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
 from neuron_lens.sources.heads import HeadSources, keep_top
 from neuron_lens.sources.stream import (
+    PIECE,
     RANK,
     RANK_WITH,
     ROWS,
@@ -142,7 +144,9 @@ class OVSources(HeadSources):
         g = geometry.layout(MODEL)[m]
         if g.deltanet:
             la = anatomy.module(lay, anatomy.parts(lay).mixer)
-            xn = _normed(_input_norm(lay), cap["y", m][bs])[0]
+            y_m = cap["y", m]
+            y_b = y_m if (len(bs) == y_m.shape[0] and bs[0] == 0 and bs[-1] == len(bs) - 1) else y_m[bs]
+            xn = _normed(_input_norm(lay), y_b)[0]
             return kq_neurons.attend_bgdn(la, xn) if g.bilinear else qk_neurons.unrolled(la, xn)
         return self.attend(m, bs, cap) if m in self.kq_layers else None
 
@@ -152,7 +156,9 @@ class OVSources(HeadSources):
             self.bases[m] = kq_neurons.basis(MODEL, m, self.dev)
         lay = self.flow.layers[m]
         ov_b = self.flow.ov_bases.get(m)
-        xn = _normed(_input_norm(lay), cap["y", m][bs])[0]
+        y_m = cap["y", m]
+        y_b = y_m if (len(bs) == y_m.shape[0] and bs[0] == 0 and bs[-1] == len(bs) - 1) else y_m[bs]
+        xn = _normed(_input_norm(lay), y_b)[0]
         cos, sin = kq_neurons.rope_tables(self.stack, m, xn)
         return kq_neurons.attend(attention(lay), xn, self.bases[m], ov_basis=ov_b, cos=cos, sin=sin)
 
@@ -162,9 +168,13 @@ class OVSources(HeadSources):
         ``bs``, its firings, the residual entering the mixer and the norm's scale."""
         if not len(at):
             return
-        b = torch.tensor(bs, device=self.dev)
-        y = cap["y", m][b]
-        yield torch.searchsorted(b, fb[at]), at, y, self.input_scale(y, m)
+        y_m = cap["y", m]
+        if len(bs) == y_m.shape[0] and bs[0] == 0 and bs[-1] == len(bs) - 1:
+            yield fb[at], at, y_m, self.input_scale(y_m, m)
+        else:
+            b = torch.tensor(bs, device=self.dev)
+            y = y_m[b]
+            yield torch.searchsorted(b, fb[at]), at, y, self.input_scale(y, m)
 
     def doc_reads(self, m: int, prep, bi: int | torch.Tensor, j: torch.Tensor, t: torch.Tensor,
                   y: torch.Tensor, inv: torch.Tensor) -> dict:
@@ -182,7 +192,8 @@ class OVSources(HeadSources):
         return self.neuron_reads(m, j, t, y, inv, pattern=pattern, state=state, bi=bi)
 
     def look(self, m: int, prep, bi: int | torch.Tensor, rows: torch.Tensor, t: torch.Tensor, rank: torch.Tensor,
-             reads: dict, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+             reads: dict, y: torch.Tensor, *, keep_idx: torch.Tensor | None = None,
+             doc_max_c: int | None = None, side_idx=None) -> tuple[torch.Tensor, torch.Tensor]:
         """At a batch's (``bi`` ``[F]``, ``y`` ``[B, T, d]``) or one document's (``bi: int``, ``y`` ``[T, d]``)
         firings (grid ``rows``, positions ``t``, ``rank`` among the row's top firings): what each looked at,
         ``(position, share)``, and the QK / K&Q neurons the firings split into sources read through."""
@@ -196,11 +207,37 @@ class OVSources(HeadSources):
             y_b = y
             bi_t = torch.full_like(t, bi) if isinstance(bi, int) else bi
             bi_prep = bi_t
-        T = y_b.shape[1]
-        dots = torch.empty(F_, T, device=dev, dtype=r_v.dtype)
-        for s in range(0, F_, 64):
-            e = min(s + 64, F_)
-            dots[s:e] = torch.bmm(y_b[bi_t[s:e]], r_v[s:e, :, None]).squeeze(-1)
+        B_y, T, d_y = y_b.shape
+        if F_ == 0:
+            dots = r_v.new_empty(0, T)
+        elif B_y == 1:
+            dots = r_v @ y_b[0].T
+        else:
+            # Group r_v by doc into [B, max_c, d] and bmm against y_b^T once (zero copy of y_b).
+            order = bi_t.argsort(stable=True)
+            bi_s = bi_t[order]
+            counts = torch.bincount(bi_s, minlength=B_y)
+            starts_b = counts.cumsum(0) - counts
+            pos_in_doc = torch.arange(F_, device=dev) - starts_b[bi_s]
+            max_c = doc_max_c if doc_max_c is not None else int(counts.max())
+            c_step = max(1, (32 * 2**20) // max(1, B_y * max(d_y, T)))
+            y_t = y_b.transpose(1, 2)
+            if max_c <= c_step:
+                R_pad = r_v.new_zeros(B_y, max_c, d_y)
+                R_pad[bi_s, pos_in_doc] = r_v[order]
+                D_pad = torch.bmm(R_pad, y_t)  # [B, max_c, T]
+                dots = torch.empty(F_, T, device=dev, dtype=r_v.dtype)
+                dots[order] = D_pad[bi_s, pos_in_doc]
+            else:
+                dots = torch.empty(F_, T, device=dev, dtype=r_v.dtype)
+                for c0 in range(0, max_c, c_step):
+                    c1 = min(c0 + c_step, max_c)
+                    m_c = (pos_in_doc >= c0) & (pos_in_doc < c1)
+                    R_pad = r_v.new_zeros(B_y, c1 - c0, d_y)
+                    b_c, p_c, o_c = bi_s[m_c], pos_in_doc[m_c] - c0, order[m_c]
+                    R_pad[b_c, p_c] = r_v[o_c]
+                    D_pad = torch.bmm(R_pad, y_t)
+                    dots[o_c] = D_pad[b_c, p_c]
         part = w_v * dots  # [F, T]: each position's share of the channel's mixed value
         part = part.masked_fill(torch.arange(T, device=dev)[None] > t[:, None], -torch.inf)
         part[:, 0] = torch.where(t > 0, -torch.inf, part[:, 0])  # past the first, as a head's
@@ -211,9 +248,14 @@ class OVSources(HeadSources):
         if "v_pos" in reads:
             self.v_pos.index_add_(0, rows, reads["v_pos"])
             self.v_tot.index_add_(0, rows, torch.ones_like(reads["v_pos"]))
-        keep = rank < N_CONTEXTS
-        if prep is not None and keep.any():
-            self.read_into(m, prep, bi_prep[keep], t[keep], rows[keep])
+        if prep is not None:
+            if keep_idx is not None:
+                if len(keep_idx):
+                    self.read_into(m, prep, bi_prep[keep_idx], t[keep_idx], rows[keep_idx])
+            else:
+                keep = rank < N_CONTEXTS
+                if keep.any():
+                    self.read_into(m, prep, bi_prep[keep], t[keep], rows[keep])
         return at, sh
 
     def read_into(self, m: int, prep, bi: torch.Tensor, t: torch.Tensor, rows: torch.Tensor) -> None:
@@ -350,13 +392,13 @@ class OVSources(HeadSources):
                 zero if beta is None else W.float() @ beta)
             if M in self.flow.ov_bases:
                 bov = self.flow.ov_bases[M]
-                w_row = bov["W"][h, ch]  # [F, hd]
                 if state is not None:
                     p_all, o_all, rv_all = state
                     p = p_all[bi, h, t, :T]
                     o = o_all[bi, t, h, ch]
                     rv = 1.0 if rv_all is None else rv_all[bi, :T, kv, 0]
                 else:
+                    w_row = bov["W"][h, ch]  # [F, hd]
                     xn = _normed(ln, y)[0]
                     m = _attention_map_batch(self.stack, M, xn)
                     bhk = bi * g.kv_heads + kv
@@ -367,21 +409,33 @@ class OVSources(HeadSources):
                         o_raw[s:e] = torch.einsum("ft,ftd->fd", p[s:e], m.vn[bhk[s:e], :T])
                     o = (w_row * (o_raw - bov["mu"][h])).sum(-1)
                     rv = 1.0 if m.rv is None else m.rv.view(B, T, g.kv_heads, 1)[bi, :T, kv, 0]
-                if qkv_mod is not None:
-                    Wv_all = qkv_mod.weight.view(g.kv_heads, 3, hd, -1)[:, 2].float()  # [G, hd, d]
-                    vb = None if qkv_mod.bias is None else qkv_mod.bias.view(g.kv_heads, 3, hd)[kv, 2].float()
-                else:
-                    Wv_all = v_mod.weight.view(g.kv_heads, hd, -1).float()  # [G, hd, d]
-                    vb = None if v_mod.bias is None else v_mod.bias.view(g.kv_heads, hd)[kv].float()
-                Wv = torch.empty(F_, Wv_all.shape[-1], device=self.dev, dtype=torch.float32)
-                w_chunk = max(1, (32 * 2**20) // max(1, hd * Wv_all.shape[-1]))
-                for s in range(0, F_, w_chunk):
-                    e = min(s + w_chunk, F_)
-                    Wv[s:e] = torch.bmm(w_row[s:e, None], Wv_all[kv[s:e]]).squeeze(1)
-                v_bias = zero if vb is None else (w_row * vb).sum(-1)
-                mu_term = -(w_row * bov["mu"][h]).sum(-1)
-                own_v = (mu_term + v_bias + (zero if beta is None else Wv @ beta)) / o
-                r_v, w_v = back(Wv), p * rv * inv_b / o[:, None]
+                syn_cache = getattr(self, "_ov_syn_cache", None)
+                if syn_cache is None:
+                    syn_cache = {}
+                    self._ov_syn_cache = syn_cache
+                cached = syn_cache.get(M)
+                if cached is None:
+                    if qkv_mod is not None:
+                        Wv_all = qkv_mod.weight.view(g.kv_heads, 3, hd, -1)[:, 2].float()  # [G, hd, d]
+                        vb_all = None if qkv_mod.bias is None else qkv_mod.bias.view(g.kv_heads, 3, hd)[:, 2].float()
+                    else:
+                        Wv_all = v_mod.weight.view(g.kv_heads, hd, -1).float()  # [G, hd, d]
+                        vb_all = None if v_mod.bias is None else v_mod.bias.view(g.kv_heads, hd).float()
+                    W_g = bov["W"].view(g.kv_heads, grp, hd, hd)
+                    Wv_basis = torch.einsum("grck,gkd->grcd", W_g, Wv_all).reshape(g.q_heads * hd, -1)
+                    v_bias_all = (torch.zeros(g.q_heads * hd, device=self.dev) if vb_all is None
+                                  else torch.einsum("grck,gk->grc", W_g, vb_all).reshape(-1))
+                    mu_term_all = -(bov["W"] * bov["mu"][:, None, :]).sum(-1).reshape(-1)
+                    own_num_all = mu_term_all + v_bias_all + (0.0 if beta is None else Wv_basis @ beta)
+                    r_v_all = back(Wv_basis)
+                    if flow.cast and len(self.layers) * r_v_all.numel() * 4 > 2**30:
+                        r_v_all = r_v_all.cpu()
+                    cached = (r_v_all, own_num_all)
+                    syn_cache[M] = cached
+                r_v_all, own_num_all = cached
+                r_v = r_v_all[n] if r_v_all.device == n.device else r_v_all[n.cpu()].to(self.dev, non_blocking=True)
+                own_v = own_num_all[n] / o
+                w_v = p * rv * inv_b / o[:, None]
                 return {"v": (r_v, w_v, own_v, torch.ones(F_, device=self.dev))}
             if state is not None:
                 p_all, o_all, rv_all = state
@@ -411,15 +465,17 @@ class OVSources(HeadSources):
     def split_rows(self, cap: dict, Ms: torch.Tensor, r: torch.Tensor, db: torch.Tensor,
                    fw: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
                    dense: tuple[torch.Tensor, torch.Tensor] | None = None,
-                   sparse: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None) -> dict:
+                   sparse: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+                   *, cpu_meta: dict | None = None, ragged: dict | None = None) -> dict:
         """A batch's read rows ``r`` ``[F, d]`` of the residual entering their layers ``Ms`` (sorted), weighted over their
         document's (``db``, in the batch) positions either densely (``dense = (idx, w [Fd, T])``, e.g. OV values) or
         sparsely (``sparse = (idx, pos [Fs, K], wt [Fs, K])``, e.g. 1-hot OV gates / K&Q neurons, or 4-tap QK neurons):
         ``emb``, ``const``, ``mlp`` ``[F]`` and ``heads`` ``[F, L·H]``, ``ntop`` and ``atop`` ``(ids, parts)`` ``[F, RANK]``,
-        and ``with`` ``(ids, lift)`` ``[F', RANK_WITH]``."""
+        and ``with`` ``(ids, lift)`` ``[F', RANK_WITH]``. Optional ``ragged`` merges ``HeadSources.prepare_batch`` into
+        the same layer-outer sweep so ``cap['z', l]``, ``cap['a', l]`` and ``layer_write(l)`` are loaded once."""
         flow, dev, f, P, H, W, sc = self.flow, self.dev, self.f, self.P, self.H, self.W, self.sc
         is_bar = flow.bar
-        F_, (B, T) = len(Ms), cap["emb"].shape[:2]
+        F_, (B, T, d_cap) = len(Ms), cap["emb"].shape
         step = max(1, ROWS // f)
         out = {"emb": torch.zeros(F_, device=dev), "const": torch.zeros(F_, device=dev),
                "heads": torch.zeros(F_, self.L * H, device=dev), "mlp": torch.zeros(F_, device=dev)}
@@ -449,46 +505,60 @@ class OVSources(HeadSources):
             d_idx, w_d = dense
             Ms_d, r_d, db_d = Ms[d_idx], r[d_idx], db[d_idx]
             Fd = len(d_idx)
-            order = db_d.argsort(stable=True)
-            ends = torch.bincount(db_d, minlength=B).cumsum(0).tolist()
-            listed = order.tolist()
-            by_doc = [(listed[a:z], order[a:z]) for a, z in zip([0, *ends[:-1]], ends)]
+            db_d_cpu = cpu_meta["db_d_cpu"] if (cpu_meta is not None and "db_d_cpu" in cpu_meta) else db_d.cpu()
+            order_cpu = db_d_cpu.argsort(stable=True)
+            ends = torch.bincount(db_d_cpu, minlength=B).cumsum(0).tolist()
+            listed = order_cpu.tolist()
+            order_dev = order_cpu.to(dev)
+            by_doc = [(listed[a:z], order_dev[a:z]) for a, z in zip([0, *ends[:-1]], ends)]
 
-            def mix_d(X, s, e, w_use=w_d, off=0):  # [e - s, ·]: dense rows s:e's weighted sums of X [B, T, ·]
+            def pack_d(s: int, e: int, w_use=w_d, off: int = 0):
+                """Precompute the per-span bmm/matmul packing plan once for reuse across z+/z- and Ap/An."""
                 n_rows = e - s
                 if n_rows == 0:
-                    return X.new_empty(0, X.shape[-1])
+                    return (0, n_rows)
                 spans = []
                 max_c = 0
                 for b, (rows_b, i_b) in enumerate(by_doc):
                     lo, hi = bisect.bisect_left(rows_b, s), bisect.bisect_left(rows_b, e)
                     if lo < hi:
-                        spans.append((b, i_b[lo:hi]))
+                        spans.append((b, rows_b[lo:hi], i_b[lo:hi]))
                         if hi - lo > max_c:
                             max_c = hi - lo
                 if len(spans) > 4 and B * max_c <= 4 * n_rows + 256:
                     W_pad = torch.zeros(B, max_c, T, device=dev)
-                    dst_r, src_b, src_k = [], [], []
-                    for b, idx_b in spans:
-                        c = len(idx_b)
+                    dst_l, sb_l, sk_l = [], [], []
+                    for b, rb_slice, idx_b in spans:
+                        c = len(rb_slice)
                         W_pad[b, :c] = w_use[idx_b - off]
-                        dst_r.append(idx_b - s)
-                        src_b.append(torch.full((c,), b, dtype=torch.long, device=dev))
-                        src_k.append(torch.arange(c, device=dev))
+                        dst_l.extend(x - s for x in rb_slice)
+                        sb_l.extend([b] * c)
+                        sk_l.extend(range(c))
+                    packed_idx = torch.tensor([dst_l, sb_l, sk_l], dtype=torch.long, device=dev)
+                    return (1, n_rows, W_pad, packed_idx[0], packed_idx[1], packed_idx[2])
+                return (2, n_rows, [(b, idx_b - s, w_use[idx_b - off]) for b, _, idx_b in spans])
+
+            def apply_d(plan, X: torch.Tensor) -> torch.Tensor:
+                kind = plan[0]
+                if kind == 0:
+                    return X.new_empty(0, X.shape[-1])
+                if kind == 1:
+                    _, n_rows, W_pad, dst_r, src_b, src_k = plan
                     Y_pad = torch.bmm(W_pad, X)  # [B, max_c, C] (zero copy of X!)
                     y = torch.empty(n_rows, X.shape[-1], device=dev)
-                    y[torch.cat(dst_r)] = Y_pad[torch.cat(src_b), torch.cat(src_k)]
+                    y[dst_r] = Y_pad[src_b, src_k]
                     return y
+                _, n_rows, span_w = plan
                 y = torch.empty(n_rows, X.shape[-1], device=dev)
-                for b, idx_b in spans:
-                    y[idx_b - s] = w_use[idx_b - off] @ X[b]
+                for b, dst_b, wb in span_w:
+                    y[dst_b] = wb @ X[b]
                 return y
 
             if is_bar:
                 w_d_emb = w_d * bar_rw_dense(Ms_d, db_d, 0, 0)
-                out["emb"][d_idx] = (r_d * mix_d(cap["emb"], 0, Fd, w_d_emb, 0)).sum(-1)
+                out["emb"][d_idx] = (r_d * apply_d(pack_d(0, Fd, w_d_emb, 0), cap["emb"])).sum(-1)
             else:
-                out["emb"][d_idx] = (r_d * mix_d(cap["emb"], 0, Fd)).sum(-1) * sc[Ms_d]
+                out["emb"][d_idx] = (r_d * apply_d(pack_d(0, Fd), cap["emb"])).sum(-1) * sc[Ms_d]
             out["const"][d_idx] = (r_d * flow.bias_in[Ms_d]).sum(-1) * w_d.sum(-1)
 
         sparse_list = [] if sparse is None else ([sparse] if isinstance(sparse, tuple) else list(sparse))
@@ -511,78 +581,156 @@ class OVSources(HeadSources):
                 out["const"][s_idx] = (r_s * flow.bias_in[Ms_s]).sum(-1) * wt_s.sum(-1)
             sparse_infos.append((s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0))
 
-        starts, geo = [0, *flow.head_end[:-1]], geometry.layout(MODEL)
+        # Optional ragged head-sources state merged into the same layer-outer sweep
+        if ragged is not None:
+            r_N_it = ragged["N_it"]
+            r_it_M_py = ragged["it_M_py"]
+            r_it_starts, r_it_ends = ragged["it_starts_py"], ragged["it_ends_py"]
+            r_R, r_pos, r_doc = ragged["R_flat"], ragged["pos_flat"], ragged["doc_flat"]
+            r_item, r_Mflat, r_it_M = ragged["item_flat"], ragged["M_flat"], ragged["it_M"]
+            r_emb = torch.zeros(r_N_it, device=dev)
+            r_et = (r_R * cap["emb"][r_doc, r_pos]).sum(-1)
+            r_et = r_et * (rw_a_all[r_Mflat, r_doc, r_pos, 0] if is_bar else sc[r_Mflat])
+            r_emb.index_add_(0, r_item, r_et)
+            r_Rsum = torch.zeros(r_N_it, d_cap, device=dev).index_add_(0, r_item, r_R)
+            r_const = (r_Rsum * flow.bias_in[r_it_M]).sum(-1)
+            del r_Rsum, r_et
+            r_mlp = torch.zeros(r_N_it, device=dev)
+            r_heads = torch.zeros(r_N_it, self.L * H, device=dev)
+            r_nid = torch.full((r_N_it, RANK), -1, dtype=torch.long, device=dev)
+            r_nval = torch.zeros(r_N_it, RANK, device=dev)
+            r_aid = torch.full((r_N_it, RANK), -1, dtype=torch.long, device=dev) if W else None
+            r_aval = torch.zeros(r_N_it, RANK, device=dev) if W else None
+        else:
+            r_N_it = 0
+
+        starts = [0, *flow.head_end[:-1]]
         f_arange = torch.arange(f, device=dev)
-        max_M = int(Ms.max())
-        l_grid = torch.arange(max_M, device=dev)
-        od_all = torch.searchsorted(Ms_d, l_grid, right=True).tolist() if dense is not None else None
-        os_all_list = [torch.searchsorted(info[3], l_grid, right=True).tolist() for info in sparse_infos]
-        w0_all = torch.searchsorted(Mw, l_grid, right=True).tolist()
+        if cpu_meta is not None:
+            max_M = cpu_meta["max_M"]
+            od_all = cpu_meta["od_all"]
+            os_all_list = cpu_meta["os_all_list"]
+            w0_all = cpu_meta["w0_all"]
+        else:
+            max_M = max(int(Ms.max()) if F_ else 0, int(Mw.max()) if len(Mw) else 0,
+                        ragged["max_M"] if ragged is not None else 0)
+            l_grid = torch.arange(max_M, device=dev)
+            od_all = torch.searchsorted(Ms_d, l_grid, right=True).tolist() if dense is not None else None
+            os_all_list = [torch.searchsorted(info[3], l_grid, right=True).tolist() for info in sparse_infos]
+            w0_all = torch.searchsorted(Mw, l_grid, right=True).tolist()
+
+        cached_d_plan = None  # (od, plan) reused across layers when not is_bar and od is unchanged
         for l in range(max_M):
             a0, a1 = starts[l], flow.head_end[l]
             slot_l = flow.bar_slot(l) if is_bar else -1
+            od = od_all[l] if dense is not None else 0
+            r_it0 = bisect.bisect_right(r_it_M_py, l) if ragged is not None else 0
+            need_d_l = dense is not None and od < Fd
+            need_s_l = any(os_all[l] < info[6] for info, os_all in zip(sparse_infos, os_all_list))
+            need_r_l = ragged is not None and r_it0 < r_N_it
+
             w_d_l = None
-            if is_bar and dense is not None and od_all[l] < Fd:
-                w_d_l = w_d[od_all[l]:] * bar_rw_dense(Ms_d, db_d, slot_l, od_all[l])
+            if is_bar and need_d_l:
+                w_d_l = w_d[od:] * bar_rw_dense(Ms_d, db_d, slot_l, od)
             w_s_l_list = [
                 (info[2][os_all[l]:] * bar_rw_sparse(info[3], info[5], info[1], slot_l, os_all[l]))
                 if (is_bar and os_all[l] < info[6]) else None
                 for info, os_all in zip(sparse_infos, os_all_list)
             ]
-            z = cap["z", l] * (cap["attn", l][..., None] if ("attn", l) in cap else 1)
-            if dense is not None:
-                od = od_all[l]
-                if od < Fd:
+
+            plan_z = None
+            if need_d_l or need_s_l or need_r_l:
+                w_h = flow.all_heads[:, a0:a1]
+                z = cap["z", l] * (cap["attn", l][..., None] if ("attn", l) in cap else 1)
+                has_ov_l = bool(W and ov_neurons.has_ov(MODEL, l))
+                ids_ov = (l * 2 * W + torch.arange(a1 - a0, device=dev)) if has_ov_l else None
+                if need_d_l:
                     kd = flow.attn_gains[l] if is_bar else (sc[Ms_d[od:]] / sc[l])[:, None]
-                    rw = (r_d[od:] @ flow.all_heads[:, a0:a1]) * kd
-                    w_use, w_off = (w_d_l, od) if is_bar else (w_d, 0)
-                    pp, pn = rw * mix_d(z.clamp_min(0), od, Fd, w_use, w_off), rw * mix_d(z.clamp_max(0), od, Fd, w_use, w_off)
+                    rw = (r_d[od:] @ w_h) * kd
+                    if is_bar:
+                        plan_z = pack_d(od, Fd, w_d_l, od)
+                    elif cached_d_plan is not None and cached_d_plan[0] == od:
+                        plan_z = cached_d_plan[1]
+                    else:
+                        plan_z = pack_d(od, Fd, w_d, 0)
+                        cached_d_plan = (od, plan_z)
+                    pp, pn = rw * apply_d(plan_z, z.clamp_min(0)), rw * apply_d(plan_z, z.clamp_max(0))
                     di = d_idx[od:]
                     out["heads"][di] = out["heads"][di].index_add(1, flow.head_of[a0:a1], pp + pn)
-                    if ov_neurons.has_ov(MODEL, l):
-                        ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
-                        aid[di], aval[di] = keep_top(aid[di], aval[di], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
+                    if has_ov_l:
+                        aid[di], aval[di] = keep_top(aid[di], aval[di], torch.cat([ids_ov, ids_ov + W]), torch.cat([pp, pn], 1), RANK)
                     if l in flow.ov_mu_post1:
                         kd_s = kd if is_bar else kd[:, 0]
-                        out["const"][di] += (r_d[od:] @ flow.ov_mu_post1[l]) * mix_d(cap["attn", l][..., None], od, Fd, w_use, w_off)[:, 0] * kd_s
-            for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
-                os_ = os_all[l]
-                if os_ < Fs:
-                    ks = flow.attn_gains[l] if is_bar else (sc[Ms_s[os_:]] / sc[l])[:, None]
-                    rw = (r_s[os_:] @ flow.all_heads[:, a0:a1]) * ks
-                    si = s_idx[os_:]
-                    if Ks == 1:
-                        zt = z[db_s[os_:], p0[os_:]]
-                        w0_use = w_s_l[:, 0] if is_bar else w0[os_:]
-                        each = rw * (zt * w0_use[:, None])
-                        out["heads"][si] = out["heads"][si].index_add(1, flow.head_of[a0:a1], each)
-                        if ov_neurons.has_ov(MODEL, l):
-                            ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
-                            ov_ids = ids[None] + W * (zt < 0)
-                            aid[si], aval[si] = keep_top(aid[si], aval[si], ov_ids, each, RANK)
-                        if l in flow.ov_mu_post1:
-                            ks_s = ks if is_bar else ks[:, 0]
-                            out["const"][si] += (r_s[os_:] @ flow.ov_mu_post1[l]) * cap["attn", l][db_s[os_:], p0[os_:]] * w0_use * ks_s
-                    else:
-                        zp = torch.zeros_like(rw)
-                        zn = torch.zeros_like(rw)
-                        wt_use = w_s_l if is_bar else wt_s[os_:]
-                        for tap in range(Ks):
-                            zt = z[db_s[os_:], pos_s[os_:, tap]]
-                            wt_t = wt_use[:, tap:tap + 1]
-                            zp += wt_t * zt.clamp_min(0)
-                            zn += wt_t * zt.clamp_max(0)
-                        pp, pn = rw * zp, rw * zn
-                        out["heads"][si] = out["heads"][si].index_add(1, flow.head_of[a0:a1], pp + pn)
-                        if ov_neurons.has_ov(MODEL, l):
-                            ids = l * 2 * W + torch.arange(a1 - a0, device=dev)
-                            aid[si], aval[si] = keep_top(aid[si], aval[si], torch.cat([ids, ids + W]), torch.cat([pp, pn], 1), RANK)
-                        if l in flow.ov_mu_post1:
-                            att = cap["attn", l]
-                            aw = sum(att[db_s[os_:], pos_s[os_:, tap]] * wt_use[:, tap] for tap in range(Ks))
-                            ks_s = ks if is_bar else ks[:, 0]
-                            out["const"][si] += (r_s[os_:] @ flow.ov_mu_post1[l]) * aw * ks_s
-            del z
+                        out["const"][di] += (r_d[od:] @ flow.ov_mu_post1[l]) * apply_d(plan_z, cap["attn", l][..., None])[:, 0] * kd_s
+                for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
+                    os_ = os_all[l]
+                    if os_ < Fs:
+                        ks = flow.attn_gains[l] if is_bar else (sc[Ms_s[os_:]] / sc[l])[:, None]
+                        rw = (r_s[os_:] @ w_h) * ks
+                        si = s_idx[os_:]
+                        if Ks == 1:
+                            zt = z[db_s[os_:], p0[os_:]]
+                            w0_use = w_s_l[:, 0] if is_bar else w0[os_:]
+                            each = rw * (zt * w0_use[:, None])
+                            out["heads"][si] = out["heads"][si].index_add(1, flow.head_of[a0:a1], each)
+                            if has_ov_l:
+                                ov_ids = ids_ov[None] + W * (zt < 0)
+                                aid[si], aval[si] = keep_top(aid[si], aval[si], ov_ids, each, RANK)
+                            if l in flow.ov_mu_post1:
+                                ks_s = ks if is_bar else ks[:, 0]
+                                out["const"][si] += (r_s[os_:] @ flow.ov_mu_post1[l]) * cap["attn", l][db_s[os_:], p0[os_:]] * w0_use * ks_s
+                        else:
+                            zp = torch.zeros_like(rw)
+                            zn = torch.zeros_like(rw)
+                            wt_use = w_s_l if is_bar else wt_s[os_:]
+                            for tap in range(Ks):
+                                zt = z[db_s[os_:], pos_s[os_:, tap]]
+                                wt_t = wt_use[:, tap:tap + 1]
+                                zp += wt_t * zt.clamp_min(0)
+                                zn += wt_t * zt.clamp_max(0)
+                            pp, pn = rw * zp, rw * zn
+                            out["heads"][si] = out["heads"][si].index_add(1, flow.head_of[a0:a1], pp + pn)
+                            if has_ov_l:
+                                aid[si], aval[si] = keep_top(aid[si], aval[si], torch.cat([ids_ov, ids_ov + W]), torch.cat([pp, pn], 1), RANK)
+                            if l in flow.ov_mu_post1:
+                                att = cap["attn", l]
+                                aw = sum(att[db_s[os_:], pos_s[os_:, tap]] * wt_use[:, tap] for tap in range(Ks))
+                                ks_s = ks if is_bar else ks[:, 0]
+                                out["const"][si] += (r_s[os_:] @ flow.ov_mu_post1[l]) * aw * ks_s
+                if need_r_l:
+                    C_l = a1 - a0
+                    has_mu_l = l in flow.ov_mu_post1
+                    h_it_step = max(1, (16 * 2**20) // max(1, C_l))
+                    h_row_step = max(1, PIECE // max(1, C_l))
+                    for ia in range(r_it0, r_N_it, h_it_step):
+                        ib = min(ia + h_it_step, r_N_it)
+                        ra, rb = r_it_starts[ia], r_it_ends[ib - 1]
+                        n_it = ib - ia
+                        if has_ov_l:
+                            ov_p = torch.zeros(n_it, C_l, device=dev)
+                            ov_n = torch.zeros(n_it, C_l, device=dev)
+                        else:
+                            h_buf = torch.zeros(n_it, C_l, device=dev)
+                        for s in range(ra, rb, h_row_step):
+                            e = min(s + h_row_step, rb)
+                            loc_it = r_item[s:e] - ia
+                            ds_s, ps_s = r_doc[s:e], r_pos[s:e]
+                            sc_a = (rw_a_all[r_Mflat[s:e], ds_s, ps_s, slot_l] * flow.attn_gains[l]) if is_bar else (sc[r_Mflat[s:e]] / sc[l])
+                            z_raw = z[ds_s, ps_s]
+                            z_s = z_raw * sc_a[:, None]
+                            each_h = (r_R[s:e] @ w_h) * z_s
+                            if has_ov_l:
+                                ov_p.index_add_(0, loc_it, each_h.where(z_raw > 0, 0.0))
+                                ov_n.index_add_(0, loc_it, each_h.where(z_raw < 0, 0.0))
+                            else:
+                                h_buf.index_add_(0, loc_it, each_h)
+                            if has_mu_l:
+                                r_const.index_add_(0, r_item[s:e], (r_R[s:e] @ flow.ov_mu_post1[l]) * cap["attn", l][ds_s, ps_s] * sc_a)
+                        if has_ov_l:
+                            h_buf = ov_p + ov_n
+                            r_aid[ia:ib], r_aval[ia:ib] = keep_top(r_aid[ia:ib], r_aval[ia:ib], torch.cat([ids_ov, ids_ov + W]), torch.cat([ov_p, ov_n], 1), RANK)
+                        r_heads[ia:ib].index_add_(1, flow.head_of[a0:a1], h_buf)
+                del z, w_h
 
             # Fires-with at layer l
             w0_idx = w0_all[l]
@@ -595,33 +743,34 @@ class OVSources(HeadSources):
                 E, I, k_ex = picked.r.E, picked.r.I, exp_u.shape[1]
                 i_range = torch.arange(I, device=dev)
                 if w0_idx < len(Mw):
-                    flat_w = dw[w0_idx:] * T + tw[w0_idx:]
-                    Nw = len(flat_w)
-                    exp_w = exp_u[flat_w]
-                    col_w = (exp_w[:, :, None] * I + i_range).view(Nw, k_ex * I)
-                    act_w = act_u[flat_w].view(Nw, k_ex * I)
-                    if sh_u is not None:
-                        col_w = torch.cat([col_w, torch.arange(E * I, f, device=dev).expand(Nw, -1)], 1)
-                        act_w = torch.cat([act_w, sh_u[flat_w]], 1)
-                    if P == 2:
-                        neg_w = act_w < 0
-                        th_w = torch.where(neg_w, tn[col_w], tp[col_w])
-                        fires_w = (act_w.abs() >= th_w) & (th_w > 0)
-                        ir_w = torch.where(neg_w, irn[col_w], irp[col_w])
-                        pid_w = l * P * f + col_w + f * neg_w.long()
-                    else:
-                        th_w = tp[col_w]
-                        fires_w = (act_w >= th_w) & (th_w > 0)
-                        ir_w = irp[col_w]
-                        pid_w = l * P * f + col_w
-                    wid[w0_idx:], wl[w0_idx:] = keep_top(wid[w0_idx:], wl[w0_idx:], pid_w, torch.where(fires_w, ir_w, 0.0), RANK_WITH)
-                need_sparse = any(os_all[l] < info[6] for info, os_all in zip(sparse_infos, os_all_list))
-                need_dense = dense is not None and od < Fd
-                w_down = experts.down_fp32(flow.layers[l], r.device) if (need_sparse or need_dense) else None
+                    fw_step = max(1, (16 * 2**20) // max(1, k_ex * I + (0 if sh_u is None else sh_u.shape[1])))
+                    for s in range(w0_idx, len(Mw), fw_step):
+                        e = min(s + fw_step, len(Mw))
+                        flat_w = dw[s:e] * T + tw[s:e]
+                        Nw = e - s
+                        exp_w = exp_u[flat_w]
+                        col_w = (exp_w[:, :, None] * I + i_range).view(Nw, k_ex * I)
+                        act_w = act_u[flat_w].view(Nw, k_ex * I)
+                        if sh_u is not None:
+                            col_w = torch.cat([col_w, torch.arange(E * I, f, device=dev).expand(Nw, -1)], 1)
+                            act_w = torch.cat([act_w, sh_u[flat_w]], 1)
+                        if P == 2:
+                            neg_w = act_w < 0
+                            th_w = torch.where(neg_w, tn[col_w], tp[col_w])
+                            fires_w = (act_w.abs() >= th_w) & (th_w > 0)
+                            ir_w = torch.where(neg_w, irn[col_w], irp[col_w])
+                            pid_w = l * P * f + col_w + f * neg_w.long()
+                        else:
+                            th_w = tp[col_w]
+                            fires_w = (act_w >= th_w) & (th_w > 0)
+                            ir_w = irp[col_w]
+                            pid_w = l * P * f + col_w
+                        wid[s:e], wl[s:e] = keep_top(wid[s:e], wl[s:e], pid_w, torch.where(fires_w, ir_w, 0.0), RANK_WITH)
+                w_down = experts.down_fp32(flow.layers[l], r.device) if (need_s_l or need_d_l or need_r_l) else None
                 # Sparse-row MLP decomposition using active experts only (never materializes [B, T, E·I])
-                if need_sparse:
+                if need_s_l:
                     ms_l = cap.get(("mlp", l))
-                    for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all in zip(sparse_infos, os_all_list):
+                    for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
                         os_ = os_all[l]
                         if os_ >= Fs:
                             continue
@@ -630,11 +779,12 @@ class OVSources(HeadSources):
                             e = min(s + s_step, Fs)
                             N = e - s
                             si = s_idx[s:e]
-                            ks = (sc[Ms_s[s:e]] / sc[l])[:, None]
+                            ks = flow.mlp_gains[l] if is_bar else (sc[Ms_s[s:e]] / sc[l])[:, None]
                             if Ks == 1:
                                 flat_p = db_s[s:e] * T + p0[s:e]
                                 exp = exp_u[flat_p]
-                                r_sc = r_s[s:e] * (ks * w0[s:e][:, None] * (ms_l[db_s[s:e], p0[s:e]][:, None] if ms_l is not None else 1.0))
+                                w0_use = w_s_l[s - os_:e - os_, 0] if is_bar else w0[s:e]
+                                r_sc = r_s[s:e] * (ks * w0_use[:, None] * (ms_l[db_s[s:e], p0[s:e]][:, None] if ms_l is not None else 1.0))
                                 dots, sh_dots = experts.active_write_reads(flow.layers[l], r_sc, exp, w_down=w_down)
                                 act_p = act_u[flat_p]
                                 col = (exp[:, :, None] * I + i_range).view(N, k_ex * I)
@@ -650,9 +800,10 @@ class OVSources(HeadSources):
                                 nid[si], nval[si] = keep_top(nid[si], nval[si], pid, contrib, RANK)
                             else:
                                 parts = torch.zeros(N, P * f, device=dev)
+                                wt_use = w_s_l[s - os_:e - os_] if is_bar else wt_s[s:e]
                                 for tap in range(Ks):
                                     pt = pos_s[s:e, tap]
-                                    wt_t = wt_s[s:e, tap]
+                                    wt_t = wt_use[:, tap]
                                     flat_p = db_s[s:e] * T + pt
                                     exp = exp_u[flat_p]
                                     r_sc = r_s[s:e] * (ks * wt_t[:, None] * (ms_l[db_s[s:e], pt][:, None] if ms_l is not None else 1.0))
@@ -671,38 +822,94 @@ class OVSources(HeadSources):
                                 out["mlp"][si] += parts.sum(1)
                                 ids = l * P * f + torch.arange(P * f, device=dev)
                                 nid[si], nval[si] = keep_top(nid[si], nval[si], ids, parts, RANK)
-                if need_dense:
-                    # One document at a time: materializes [T, f] (~134 MB on 35B-A3B) instead of [B, T, f] × 3 (~6.5 GB).
+                if need_d_l:
+                    # Group active rows by doc on CPU (zero GPU sync) and call layer_write_reads ONCE per outer chunk,
+                    # then materialize only [T, f] (~134 MB on 35B-A3B) per doc while slicing into rn_chunk.
                     ids = l * P * f + torch.arange(P * f, device=dev)
                     ms_l = cap.get(("mlp", l))
-                    db_act = db_d[od:Fd]
-                    for b_i in db_act.unique().tolist():
-                        loc = (db_act == b_i).nonzero().squeeze(1) + od
-                        sl = slice(b_i * T, (b_i + 1) * T)
-                        A_b = torch.zeros(T, f, device=dev)
-                        col_b = (exp_u[sl, :, None] * I + i_range).view(T, k_ex * I)
-                        A_b.scatter_add_(1, col_b, act_u[sl].view(T, k_ex * I))
-                        if sh_u is not None:
-                            A_b[:, E * I:] = sh_u[sl]
-                        if ms_l is not None:
-                            A_b.mul_(ms_l[b_i, :, None])
-                        Ap_b, An_b = A_b.clamp_min(0), A_b.clamp_max(0)
-                        del A_b
-                        for c0 in range(0, len(loc), step):
-                            sub = loc[c0:c0 + step]
-                            di = d_idx[sub]
-                            rn = experts.layer_write_reads(flow.layers[l], r_d[sub], w_down=w_down) * (sc[Ms_d[sub]] / sc[l])[:, None]
-                            wb = w_d[sub]
-                            pp, pn = rn * (wb @ Ap_b), rn * (wb @ An_b)
-                            parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
-                            out["mlp"][di] += parts.sum(1)
-                            nid[di], nval[di] = keep_top(nid[di], nval[di], ids, parts, RANK)
-                        del Ap_b, An_b
+                    doc_spans = []
+                    off_i = 0
+                    for b_i, (rows_b, i_b) in enumerate(by_doc):
+                        lo = bisect.bisect_left(rows_b, od)
+                        if lo < len(rows_b):
+                            loc_b = i_b[lo:]
+                            n_b = len(loc_b)
+                            doc_spans.append((b_i, off_i, off_i + n_b, loc_b))
+                            off_i += n_b
+                    if doc_spans:
+                        all_loc = torch.cat([s[3] for s in doc_spans])
+                        for c0 in range(0, off_i, step):
+                            c1 = min(c0 + step, off_i)
+                            chunk_loc = all_loc[c0:c1]
+                            ks = flow.mlp_gains[l] if is_bar else (sc[Ms_d[chunk_loc]] / sc[l])[:, None]
+                            rn_chunk = experts.layer_write_reads(flow.layers[l], r_d[chunk_loc], w_down=w_down) * ks
+                            for b_i, s_i, e_i, _ in doc_spans:
+                                if e_i <= c0 or s_i >= c1:
+                                    continue
+                                o0, o1 = max(c0, s_i), min(c1, e_i)
+                                sub = all_loc[o0:o1]
+                                di = d_idx[sub]
+                                sl = slice(b_i * T, (b_i + 1) * T)
+                                A_b = torch.zeros(T, f, device=dev)
+                                col_b = (exp_u[sl, :, None] * I + i_range).view(T, k_ex * I)
+                                A_b.scatter_add_(1, col_b, act_u[sl].view(T, k_ex * I))
+                                if sh_u is not None:
+                                    A_b[:, E * I:] = sh_u[sl]
+                                if ms_l is not None:
+                                    A_b.mul_(ms_l[b_i, :, None])
+                                Ap_b, An_b = A_b.clamp_min(0), A_b.clamp_max(0)
+                                del A_b
+                                rn = rn_chunk[o0 - c0:o1 - c0]
+                                wb = w_d_l[sub - od] if is_bar else w_d[sub]
+                                pp, pn = rn * (wb @ Ap_b), rn * (wb @ An_b)
+                                parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
+                                out["mlp"][di] += parts.sum(1)
+                                nid[di], nval[di] = keep_top(nid[di], nval[di], ids, parts, RANK)
+                                del Ap_b, An_b
+                            del rn_chunk
+                if need_r_l:
+                    ms_l = cap.get(("mlp", l))
+                    it_step = max(1, (16 * 2**20) // max(1, P * f))
+                    sp_chunk = max(1, (16 * 2**20) // max(1, k_ex * I))
+                    ids_l = l * P * f + torch.arange(P * f, device=dev)
+                    for ia in range(r_it0, r_N_it, it_step):
+                        ib = min(ia + it_step, r_N_it)
+                        ra, rb = r_it_starts[ia], r_it_ends[ib - 1]
+                        n_it = ib - ia
+                        buf = torch.zeros(n_it, P * f, device=dev)
+                        for s in range(ra, rb, sp_chunk):
+                            e = min(s + sp_chunk, rb)
+                            N = e - s
+                            loc_it = r_item[s:e] - ia
+                            ds_s, ps_s = r_doc[s:e], r_pos[s:e]
+                            flat_p = ds_s * T + ps_s
+                            exp = exp_u[flat_p]
+                            sc_m = (rw_a_all[r_Mflat[s:e], ds_s, ps_s, slot_l] * flow.mlp_gains[l]) if is_bar else (sc[r_Mflat[s:e]] / sc[l])
+                            if ms_l is not None:
+                                sc_m = sc_m * ms_l[ds_s, ps_s]
+                            R_l = r_R[s:e] * sc_m[:, None]
+                            dots, sh_dots = experts.active_write_reads(flow.layers[l], R_l, exp, w_down=w_down)
+                            act_p = act_u[flat_p]
+                            col = (exp[:, :, None] * I + i_range).view(N, k_ex * I)
+                            val = (dots * act_p).view(N, k_ex * I)
+                            act_f = act_p.view(N, k_ex * I)
+                            idx_p = col + (f * (act_f < 0).long() if P == 2 else 0)
+                            buf.view(-1).index_add_(0, (loc_it[:, None] * (P * f) + idx_p).reshape(-1), val.reshape(-1))
+                            if sh_u is not None:
+                                sh_a = sh_u[flat_p]
+                                sh_c = sh_dots * sh_a
+                                if P == 1:
+                                    buf[:, E * I:].index_add_(0, loc_it, sh_c)
+                                else:
+                                    buf[:, E * I:f].index_add_(0, loc_it, sh_c.where(sh_a > 0, 0.0))
+                                    buf[:, f + E * I:].index_add_(0, loc_it, sh_c.where(sh_a < 0, 0.0))
+                        r_mlp[ia:ib] += buf.sum(1)
+                        r_nid[ia:ib], r_nval[ia:ib] = keep_top(r_nid[ia:ib], r_nval[ia:ib], ids_l, buf, RANK)
+                        del buf
                 del w_down
                 continue
 
             # Dense model MLP at layer l (hoist write matrix once per layer for cast=True stacks)
-            w_l = flow.layer_write(l, dev)
             a = cap["a", l]
             for s in range(w0_idx, len(Mw), step):
                 e = min(s + step, len(Mw))
@@ -719,61 +926,95 @@ class OVSources(HeadSources):
                     pid = l * P * f + f_arange
                 wid[s:e], wl[s:e] = keep_top(wid[s:e], wl[s:e], pid, lift, RANK_WITH)
 
-            ms_l = cap.get(("mlp", l))
-            for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
-                os_ = os_all[l]
-                if os_ >= Fs:
-                    continue
-                ids = l * P * f + torch.arange(P * f, device=dev)
-                for s in range(os_, Fs, step):
-                    e = min(s + step, Fs)
-                    si = s_idx[s:e]
-                    ks = flow.mlp_gains[l] if is_bar else (sc[Ms_s[s:e]] / sc[l])[:, None]
-                    rn = flow.layer_reads(r_s[s:e], l, write=w_l) * ks
-                    if Ks == 1:
-                        at_s = a[db_s[s:e], p0[s:e]]
-                        if ms_l is not None:
-                            at_s = at_s * ms_l[db_s[s:e], p0[s:e]][:, None]
-                        w0_use = w_s_l[s - os_:e - os_, 0] if is_bar else w0[s:e]
-                        parts = rn * (at_s * w0_use[:, None])
-                        out["mlp"][si] += parts.sum(1)
-                        pid = l * P * f + f_arange + (f * (at_s < 0).long() if P == 2 else 0)
-                        nid[si], nval[si] = keep_top(nid[si], nval[si], pid, parts, RANK)
-                    else:
-                        ap_s = torch.zeros_like(rn)
-                        an_s = torch.zeros_like(rn)
-                        wt_use = w_s_l[s - os_:e - os_] if is_bar else wt_s[s:e]
-                        for tap in range(Ks):
-                            pt = pos_s[s:e, tap]
-                            at_t = a[db_s[s:e], pt]
+            if need_s_l or need_d_l or need_r_l:
+                w_l = flow.layer_write(l, dev)
+                ms_l = cap.get(("mlp", l))
+                ids_pf = l * P * f + torch.arange(P * f, device=dev)
+                for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
+                    os_ = os_all[l]
+                    if os_ >= Fs:
+                        continue
+                    for s in range(os_, Fs, step):
+                        e = min(s + step, Fs)
+                        si = s_idx[s:e]
+                        ks = flow.mlp_gains[l] if is_bar else (sc[Ms_s[s:e]] / sc[l])[:, None]
+                        rn = flow.layer_reads(r_s[s:e], l, write=w_l) * ks
+                        if Ks == 1:
+                            at_s = a[db_s[s:e], p0[s:e]]
                             if ms_l is not None:
-                                at_t = at_t * ms_l[db_s[s:e], pt][:, None]
-                            wt_t = wt_use[:, tap:tap + 1]
-                            ap_s += wt_t * at_t.clamp_min(0)
-                            an_s += wt_t * at_t.clamp_max(0)
-                        pp, pn = rn * ap_s, rn * an_s
-                        parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
-                        out["mlp"][si] += parts.sum(1)
-                        nid[si], nval[si] = keep_top(nid[si], nval[si], ids, parts, RANK)
+                                at_s = at_s * ms_l[db_s[s:e], p0[s:e]][:, None]
+                            w0_use = w_s_l[s - os_:e - os_, 0] if is_bar else w0[s:e]
+                            parts = rn * (at_s * w0_use[:, None])
+                            out["mlp"][si] += parts.sum(1)
+                            pid = l * P * f + f_arange + (f * (at_s < 0).long() if P == 2 else 0)
+                            nid[si], nval[si] = keep_top(nid[si], nval[si], pid, parts, RANK)
+                        else:
+                            ap_s = torch.zeros_like(rn)
+                            an_s = torch.zeros_like(rn)
+                            wt_use = w_s_l[s - os_:e - os_] if is_bar else wt_s[s:e]
+                            for tap in range(Ks):
+                                pt = pos_s[s:e, tap]
+                                at_t = a[db_s[s:e], pt]
+                                if ms_l is not None:
+                                    at_t = at_t * ms_l[db_s[s:e], pt][:, None]
+                                wt_t = wt_use[:, tap:tap + 1]
+                                ap_s += wt_t * at_t.clamp_min(0)
+                                an_s += wt_t * at_t.clamp_max(0)
+                            pp, pn = rn * ap_s, rn * an_s
+                            parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
+                            out["mlp"][si] += parts.sum(1)
+                            nid[si], nval[si] = keep_top(nid[si], nval[si], ids_pf, parts, RANK)
 
-            if dense is not None and od < Fd:
-                A = a * ms_l[..., None] if ms_l is not None else a
-                Ap, An = A.clamp_min(0), A.clamp_max(0)
-                del A
-                ids = l * P * f + torch.arange(P * f, device=dev)
-                w_use, w_off = (w_d_l, od) if is_bar else (w_d, 0)
-                for s in range(od, Fd, step):
-                    e = min(s + step, Fd)
-                    di = d_idx[s:e]
-                    kd = flow.mlp_gains[l] if is_bar else (sc[Ms_d[s:e]] / sc[l])[:, None]
-                    rn = flow.layer_reads(r_d[s:e], l, write=w_l) * kd
-                    pp, pn = rn * mix_d(Ap, s, e, w_use, w_off), rn * mix_d(An, s, e, w_use, w_off)
-                    parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
-                    out["mlp"][di] += parts.sum(1)
-                    nid[di], nval[di] = keep_top(nid[di], nval[di], ids, parts, RANK)
-                del Ap, An
-            del a, w_l
-        return out | {"ntop": (nid, nval), "atop": (aid, aval), "with": (wid, wl)}
+                if need_d_l:
+                    A = a * ms_l[..., None] if ms_l is not None else a
+                    Ap, An = A.clamp_min(0), A.clamp_max(0)
+                    del A
+                    w_use, w_off = (w_d_l, od) if is_bar else (w_d, 0)
+                    for s in range(od, Fd, step):
+                        e = min(s + step, Fd)
+                        di = d_idx[s:e]
+                        kd = flow.mlp_gains[l] if is_bar else (sc[Ms_d[s:e]] / sc[l])[:, None]
+                        rn = flow.layer_reads(r_d[s:e], l, write=w_l) * kd
+                        plan_m = plan_z if (s == od and e == Fd and plan_z is not None) else pack_d(s, e, w_use, w_off)
+                        pp, pn = rn * apply_d(plan_m, Ap), rn * apply_d(plan_m, An)
+                        parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
+                        out["mlp"][di] += parts.sum(1)
+                        nid[di], nval[di] = keep_top(nid[di], nval[di], ids_pf, parts, RANK)
+                    del Ap, An
+
+                if need_r_l:
+                    it_step = max(1, (16 * 2**20) // max(1, P * f))
+                    row_step = max(1, PIECE // max(1, f))
+                    for ia in range(r_it0, r_N_it, it_step):
+                        ib = min(ia + it_step, r_N_it)
+                        ra, rb = r_it_starts[ia], r_it_ends[ib - 1]
+                        n_it = ib - ia
+                        buf = torch.zeros(n_it, P * f, device=dev)
+                        for s in range(ra, rb, row_step):
+                            e = min(s + row_step, rb)
+                            loc_it = r_item[s:e] - ia
+                            ds_s, ps_s = r_doc[s:e], r_pos[s:e]
+                            sc_m = (rw_a_all[r_Mflat[s:e], ds_s, ps_s, slot_l] * flow.mlp_gains[l]) if is_bar else (sc[r_Mflat[s:e]] / sc[l])
+                            if ms_l is not None:
+                                sc_m = sc_m * ms_l[ds_s, ps_s]
+                            a_raw = a[ds_s, ps_s]
+                            a_s = a_raw * sc_m[:, None]
+                            each_m = flow.layer_reads(r_R[s:e], l, write=w_l) * a_s
+                            if P == 1:
+                                buf.index_add_(0, loc_it, each_m)
+                            else:
+                                buf[:, :f].index_add_(0, loc_it, each_m.where(a_raw > 0, 0.0))
+                                buf[:, f:].index_add_(0, loc_it, each_m.where(a_raw < 0, 0.0))
+                        r_mlp[ia:ib] += buf.sum(1)
+                        r_nid[ia:ib], r_nval[ia:ib] = keep_top(r_nid[ia:ib], r_nval[ia:ib], ids_pf, buf, RANK)
+                        del buf
+                del w_l
+            del a
+        res = out | {"ntop": (nid, nval), "atop": (aid, aval), "with": (wid, wl)}
+        if ragged is not None:
+            res["ragged"] = {"emb": r_emb, "const": r_const, "heads": r_heads, "mlp": r_mlp,
+                             "ntop": (r_nid, r_nval), "atop": (r_aid, r_aval)}
+        return res
 
     @torch.inference_mode()
     def run(self, docs: list[torch.Tensor], batch_docs: int = 8, acc=None,
@@ -1032,26 +1273,40 @@ class OVSources(HeadSources):
         for x in hooks:
             x.remove()
 
+    def _flat_docs(self) -> tuple[np.ndarray, np.ndarray]:
+        docs = self.docs or []
+        if getattr(self, "_flat_docs_src", None) is not docs:
+            self._flat_docs_cache = flat_doc_index(docs)
+            self._flat_docs_src = docs
+        return self._flat_docs_cache
+
     def looked_columns(self, doc: torch.Tensor, pos: torch.Tensor, sp: torch.Tensor, share: torch.Tensor, prefix: str = "") -> dict:
         """``src_pos`` (int16), ``src_share`` (tf32-rounded float32), ``src_tokens``, ``src_contexts`` (native
         ``list<string>``) from the acts table's ``top_doc`` and ``top_pos`` and each top firing's looked-at position
         ``sp`` and share (``[rows, TOP]``)."""
         cols = {f"{prefix}src_pos": fixed(sp.to(torch.int16)), f"{prefix}src_share": fixed(round_tf32(share))}
         docs = self.docs or []
-        tok = tokenizer()
-        dec = functools.cache(lambda i: tok.decode([i]))
-        doc, pos, sp = doc.tolist(), pos.tolist(), sp.tolist()
-        cols[f"{prefix}src_tokens"] = pa.array([" | ".join(f"{dec(x)!r}×{c}" for x, c in Counter(
-            int(docs[d][s_]) for d, s_ in zip(dr, sr) if s_ >= 0).most_common(5)) for dr, sr in zip(doc, sp)])
-        entries, counts = [], []
         n_docs = len(docs)
-        for dr, pr, sr in zip(doc, pos, sp):
+        flat_np, start_np = self._flat_docs()
+        v = vocab()
+        doc_np, sp_np = doc.cpu().numpy(), sp.cpu().numpy()
+        valid = (sp_np >= 0) & (doc_np >= 0) & (doc_np < n_docs)
+        tok_ids = np.full(sp_np.shape, -1, dtype=np.int64)
+        if valid.any():
+            tok_ids[valid] = flat_np[start_np[doc_np[valid]] + sp_np[valid]]
+        cols[f"{prefix}src_tokens"] = pa.array([
+            " | ".join(f"{v[x]!r}×{c}" for x, c in Counter(x for x in row if x >= 0).most_common(5))
+            for row in tok_ids.tolist()
+        ])
+        tok = tokenizer()
+        entries, counts = [], []
+        for dr, pr, sr in zip(doc[:, :N_CONTEXTS].tolist(), pos[:, :N_CONTEXTS].tolist(), sp[:, :N_CONTEXTS].tolist()):
             n0 = len(entries)
-            for d, p, s_ in zip(dr[:N_CONTEXTS], pr[:N_CONTEXTS], sr[:N_CONTEXTS]):
+            for d, p, s_ in zip(dr, pr, sr):
                 if 0 <= d < n_docs:
                     entries.append((d, p, s_ if s_ >= 0 else None))
             counts.append(len(entries) - n0)
-        dec_ctx = batch_contexts(tok, docs, entries)
+        dec_ctx = batch_contexts(tok, docs, entries, flat_docs=(flat_np, start_np))
         ctxs, off = [], 0
         for c in counts:
             ctxs.append(dec_ctx[off:off + c])

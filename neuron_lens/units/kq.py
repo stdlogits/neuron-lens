@@ -452,14 +452,14 @@ def bgdn_ov_drivers(s: DeltaKQState, bi: torch.Tensor, t: torch.Tensor, v: torch
     wu = gam * un.u[bi, v, :, ch]  # [F, T]
     Kh = s.K[bi, :, h]  # [F, T, dk]
     gate = un.gate[bi, t, v, ch]  # [F]
-    # Exact slot vector S_t[:, v, ch] = Σ_{r≤t} Γ_tr K(r) u_r[v, ch] -> [F, dk]
-    S_vec = torch.einsum("fr,frj->fj", wu, Kh)
+    # Exact slot vector by pole: S_t[:, v, ch] = S_pos + S_neg (eliminates 1 of 3 Kh einsums).
+    S_pos = torch.einsum("fr,frj->fj", wu, Kh.clamp_min(0))
+    S_neg = torch.einsum("fr,frj->fj", wu, Kh.clamp_max(0))
+    S_vec = S_pos + S_neg
     # Q neuron parts: Q_i(t) * (M_h[i] · S_vec) * gate
     MS = torch.einsum("fij,fj->fi", s.M[h], S_vec)
     qp = s.Q[bi, t, h] * MS * gate[:, None]
     # K neuron parts by pole: q_rot[t, j] * Σ_{r≤t} Γ_tr K_{j,±}(r) u_r * gate
-    S_pos = torch.einsum("fr,frj->fj", wu, Kh.clamp_min(0))
-    S_neg = torch.einsum("fr,frj->fj", wu, Kh.clamp_max(0))
     qr = s.q_rot[bi, t, h] * gate[:, None]  # [F, dk]
     kp = torch.stack([qr * S_pos, qr * S_neg], dim=1)
     return qp, kp
@@ -718,23 +718,35 @@ def k_feeds(s: State, bi, t, g, c, lens: torch.Tensor | None = None) -> torch.Te
     neurons of every query head reading ``g``, summed over the later queries ``u`` (masked past ``lens`` when provided):
     ``Σ_u σ_ch(u) p_u,slot λ_c(u, slot) (K_c(t) − K̄_c(u)) (v_slot,ch − ō_ch(u))``. For shifted leading channels
     (``c < s.shift``), the key produced at token ``t`` occupies key slot ``t + 1`` (empty when ``t + 1 == len``)."""
-    T = s.K.shape[1]
+    T, hd = s.K.shape[1], s.o.shape[-1]
+    F_ = len(bi)
+    if F_ == 0:
+        return s.o.new_empty(0, s.rep, hd)
     hs = g[:, None] * s.rep + torch.arange(s.rep, device=g.device)  # [F, rep]
     b2 = bi[:, None]
     is_prev = (c < s.shift) if s.shift > 0 else torch.zeros_like(c, dtype=torch.bool)
     slot = torch.where(is_prev, t + 1, t)
     lim = T if lens is None else lens[bi]
-    valid = slot < lim
     slot_c = slot.clamp_max(T - 1)
     w = s.p[b2, hs, :, slot_c[:, None]] * lam_at(s, bi, slot_c, g, c) * (
         s.K_raw[bi, t, g, c][:, None] - s.Kbar[bi, :, g, c])[:, None]
     if lens is not None:
         w = w * (torch.arange(T, device=g.device)[None, None, :] < lens[bi][:, None, None])
-    if not valid.all():
-        w = w * valid[:, None, None]
-    gate = 1.0 if s.sg is None else s.sg[b2, :, hs]  # [F, rep, T, hd]
+    if s.shift > 0 or lens is not None:
+        w = w * (slot < lim)[:, None, None]
     v_slot = s.v[b2, slot_c[:, None], hs].unsqueeze(2) if s.v_per_head else s.v[bi, slot_c, g][:, None, None]
-    return torch.einsum("fru,frud->frd", w, gate * (v_slot - s.o[b2, :, hs]))
+    o_t = s.o.transpose(1, 2)  # [B, H, T, hd] (view)
+    sg_t = None if s.sg is None else s.sg.transpose(1, 2)  # [B, H, T, hd] (view)
+    chunk = max(1, (16 * 2**20) // max(1, s.rep * T * hd))
+    out = s.o.new_empty(F_, s.rep, hd)
+    for s0 in range(0, F_, chunk):
+        s1 = min(s0 + chunk, F_)
+        b_c, hs_c = b2[s0:s1], hs[s0:s1]
+        diff = v_slot[s0:s1] - o_t[b_c, hs_c]  # [c, rep, T, hd]
+        if sg_t is not None:
+            diff = diff * sg_t[b_c, hs_c]
+        out[s0:s1] = torch.einsum("fru,frud->frd", w[s0:s1], diff)
+    return out
 
 
 def ov_drivers(s: State, bi, t, h, ch, *, return_k_mean: bool = False):

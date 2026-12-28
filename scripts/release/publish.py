@@ -336,7 +336,7 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
                 nonlocal d
                 jac, split = _stream_mean_and_split(r_sums[(t_name, 0)], r_sums[(t_name, 1)], r_weights)
                 d = int(next(iter(jac.values())).shape[-1])
-                want = r_meta["model_layers"] - (t_name == "out" and not r_meta.get("bar", False))
+                want = r_meta["model_layers"] - (t_name == "out" and not (is_bar or r_meta.get("bar", False) or registry.is_daughter(model)))
                 for layer in range(len(jac), want):
                     jac[layer] = torch.eye(d)
                 for layer in range(min(r_source, len(jac))):
@@ -378,7 +378,7 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
                     extra_meta={"target_layer": target},
                 )
         copy_fit = FITS / f"copy-{stem}-L{n_layers}-{corpus}.pt"
-        if sub == "" and copy_fit.exists():
+        if "r" in sides and sub == "" and copy_fit.exists():
             from neuron_lens.models.custom.daughter.reads import CopyAccumulator
             cf = torch.load(copy_fit, weights_only=False, map_location="cpu")
             cacc = CopyAccumulator.from_state(cf["state"])
@@ -390,6 +390,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
                 "split_half": {f"{k}_{t}": [round(x, 4) for x in cacc.split_half(k, t)]
                                for k in ("copy_gate", "copy_lag", "vocab_pre", "logp") for t in ("mid", "out")},
             }, out / "copy-lens" / "lens.pt")
+        elif "r" in sides and sub == "" and registry.is_daughter(model):
+            carry(model, ["copy-lens/lens.pt"], out)
         if "s" in sides and fit["s"].exists():
             s = torch.load(fit["s"], weights_only=False, map_location="cpu", mmap=True)
             s_meta, s_state = s["meta"], s["state"]
@@ -584,15 +586,17 @@ def geometry(model: str) -> dict:
 
 
 def record(model: str, lenses: dict | None = None, scale: dict | None = None, catalog: dict | None = None,
-           held: dict | None = None) -> dict:
-    """Merge into the model's release record (``data/summary/release_<model>.json``) over its geometry, write it and
-    return it: ``lenses``, ``write_lenses``' facts by modality (a side fitted here replaces the record's; a carried
-    side keeps the facts the record had); ``scale``, ``write_cov``'s (the same); ``catalog``, ``catalog_facts``';
-    ``held``, whether its home holds its lenses and its catalog (``hub_facts``), which the cards list."""
+           held: dict | None = None, *, write: bool = True, base: dict | None = None) -> dict:
+    """Merge into the model's release record (``data/summary/release_<model>.json``) over its geometry, write it
+    (when ``write=True``) and return it: ``lenses``, ``write_lenses``' facts by modality (a side fitted here replaces
+    the record's; a carried side keeps the facts the record had); ``scale``, ``write_cov``'s (the same); ``catalog``,
+    ``catalog_facts``'; ``held``, whether its home holds its lenses and its catalog (``hub_facts``), which the cards
+    list."""
     path = SUMMARY / f"release_{registry.stem(model)}.json"
-    facts = (json.loads(path.read_text()) if path.exists() else {}) | geometry(model)
+    seed = dict(base) if base is not None else (json.loads(path.read_text()) if path.exists() else {})
+    facts = seed | geometry(model)
     if lenses:
-        prev = facts.get("lenses", {})
+        prev = {k: dict(v) for k, v in facts.get("lenses", {}).items()}
         for k, v in lenses.items():
             prev[k] = {
                 x: y for x, y in prev.get(k, {}).items()
@@ -609,7 +613,8 @@ def record(model: str, lenses: dict | None = None, scale: dict | None = None, ca
         facts |= catalog
     if held:
         facts["held"] = facts.get("held", {}) | held
-    path.write_text(json.dumps(facts, indent=1) + "\n")
+    if write:
+        path.write_text(json.dumps(facts, indent=1) + "\n")
     return facts
 
 
@@ -675,7 +680,7 @@ def catalog_facts(model: str, root: str, fs, causal: Path | None = None) -> dict
     return facts
 
 
-def hub_facts(model: str) -> dict:
+def hub_facts(model: str, *, write: bool = True) -> dict:
     """The model's record with its text lenses', scale's and catalog's facts read from its home on the Hub, where the
     boxes send them: the lenses' from their provenance, without their matrices."""
     lens_repo, dataset, branch = homes(model)
@@ -691,7 +696,8 @@ def hub_facts(model: str) -> dict:
     except Exception:  # a family repo not made yet
         held = False
     return record(model, lenses={"text": r | s} if r or s else None, scale=scale or None,
-                  catalog=catalog_facts(model, root, fs) if held else None, held={"lenses": bool(r or s), "catalog": held})
+                  catalog=catalog_facts(model, root, fs) if held else None, held={"lenses": bool(r or s), "catalog": held},
+                  write=write)
 
 
 def remote_changes(repo: str, repo_type: str, built: list[str], stale: list[str], root: Path, stem: str, branch: str | None) -> None:
@@ -830,9 +836,9 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     facts = write_lenses(model, out, sides=lens_sides, carry_media=False) if lens_sides else {}
     scale = write_cov(model, out) if "cov" in sides else {}
     has_kq = write_kq_basis(model, out) if "kq" in sides else False
-    has_ov = write_ov_basis(model, out) if "kq" in sides or "ov" in sides else False
+    has_ov = write_ov_basis(model, out) if "ov" in sides else False
     pats = (["r-lens/**", "*/r-lens/**"] if "r" in sides and any(out.glob("**/r-lens/*")) else []) + \
-           (["copy-lens/**"] if (out / "copy-lens").exists() else []) + \
+           (["copy-lens/**"] if "r" in sides and (out / "copy-lens").exists() else []) + \
            (["s-lens/**", "*/s-lens/**"] if "s" in sides and any(out.glob("**/s-lens/*")) else []) + \
            (["cov.pt"] if "cov" in sides and (out / "cov.pt").exists() else []) + \
            (["kq-basis.pt"] if has_kq else []) + \
@@ -937,9 +943,11 @@ def main() -> None:
     branch = args.branch or home
     api = HfApi()
 
+    write_rec = not args.dry_run
+    overrides: dict[str, dict] = {}
     for m in FAMILY_MODELS[fam] if args.hub_facts else ():  # one model at a time: the Hub rate-limits file reads
         if m == MODEL or (SUMMARY / f"release_{registry.stem(m)}.json").exists():
-            hub_facts(m)
+            overrides[m] = hub_facts(m, write=write_rec)
 
     # The model's lens files, then the catalog's, staged as the repos lay them out.
     lens_root, data_root = DATA / "release" / fam / "lenses", DATA / "release" / fam / "catalog"
@@ -948,14 +956,16 @@ def main() -> None:
     if not args.from_branch:
         if sides:
             shutil.rmtree(lens_root / stem, ignore_errors=True)
-            record(MODEL, lenses=write_lenses(MODEL, lens_root / stem, sides=sides))
+            overrides[MODEL] = record(MODEL, lenses=write_lenses(MODEL, lens_root / stem, sides=sides),
+                                      write=write_rec, base=overrides.get(MODEL))
         if parts & {"lenses", "cov"}:
             if sc := write_cov(MODEL, lens_root / stem):
-                record(MODEL, scale=sc)
+                overrides[MODEL] = record(MODEL, scale=sc, write=write_rec, base=overrides.get(MODEL))
         has_kq = write_kq_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq"} else False
-        has_ov = write_ov_basis(MODEL, lens_root / stem) if parts & {"lenses", "kq", "ov"} else False
+        has_ov = write_ov_basis(MODEL, lens_root / stem) if parts & {"lenses", "ov"} else False
         lens_files = ([f"{stem}/**"] if "lenses" in parts else
                       ([f"{stem}/r-lens/**", f"{stem}/*/r-lens/**"] if "r" in parts else []) +
+                      ([f"{stem}/copy-lens/**"] if "r" in parts and (lens_root / stem / "copy-lens").exists() else []) +
                       ([f"{stem}/s-lens/**", f"{stem}/*/s-lens/**"] if "s" in parts else []) +
                       ([f"{stem}/cov.pt"] if "cov" in parts and (lens_root / stem / "cov.pt").exists() else []) +
                       ([f"{stem}/kq-basis.pt"] if has_kq else []) +
@@ -966,11 +976,13 @@ def main() -> None:
         r = side_facts(fs, lroot, "r")
         s = side_facts(fs, lroot, "s")
         sc = cov_facts(fs, f"{lroot}/cov.pt")
-        record(MODEL, lenses={"text": r | s} if r or s else None, scale=sc or None)
+        overrides[MODEL] = record(MODEL, lenses={"text": r | s} if r or s else None, scale=sc or None,
+                                  write=write_rec, base=overrides.get(MODEL))
     built = []
     if "catalog" in parts:
         if args.from_branch:
-            record(MODEL, catalog=catalog_facts(MODEL, f"datasets/{dataset}@{args.from_branch}/{stem}", HfFileSystem()))
+            overrides[MODEL] = record(MODEL, catalog=catalog_facts(MODEL, f"datasets/{dataset}@{args.from_branch}/{stem}", HfFileSystem()),
+                                      write=write_rec, base=overrides.get(MODEL))
         else:
             base = catalog_dir(MODEL)
             if (base / "graph").is_dir() and any((base / "graph").glob("*_L*.parquet")):
@@ -989,14 +1001,19 @@ def main() -> None:
             shutil.rmtree(data_root / stem, ignore_errors=True)
             for src, rel in files:
                 link(src, data_root / stem / rel)
-            record(MODEL, catalog=catalog_facts(MODEL, str(data_root / stem), LocalFileSystem(),
-                                                causal=data_root / stem / "causal" / "causal.pt"))
+            overrides[MODEL] = record(MODEL, catalog=catalog_facts(MODEL, str(data_root / stem), LocalFileSystem(),
+                                                                   causal=data_root / stem / "causal" / "causal.pt"),
+                                      write=write_rec, base=overrides.get(MODEL))
             built = [f"{stem}/{rel}" for _, rel in files]
     if not parts and not args.hub_facts:
-        record(MODEL)  # its geometry, for a model new to the cards
-    f = family_facts(fam)
+        overrides[MODEL] = record(MODEL, write=write_rec, base=overrides.get(MODEL))  # its geometry, for a model new to the cards
+    disk_f = family_facts(fam)
     sent = ({"lenses"} if parts & {"lenses", "r", "s", "cov", "kq", "ov"} else set()) | ({"catalog"} if "catalog" in parts else set())
+    if sent and MODEL not in overrides and MODEL not in disk_f:
+        overrides[MODEL] = record(MODEL, write=write_rec, base=overrides.get(MODEL))
+    f = {m: overrides[m] if m in overrides else disk_f[m] for m in FAMILY_MODELS[fam] if m in overrides or m in disk_f}
     if sent:  # what this run sends, its home holds once it is done
+        f[MODEL] = dict(f[MODEL])
         f[MODEL]["held"] = f[MODEL].get("held", {}) | dict.fromkeys(sent, True)
     f_lens, f_cat = on_card(f, "lenses"), on_card(f, "catalog")
     if not f_lens:
@@ -1023,8 +1040,15 @@ def main() -> None:
             for repo, kind, part in ((lens_repo, "model", "lenses"), (dataset, "dataset", "catalog")):
                 if part in parts:
                     copy_branch(repo, kind, stem, args.from_branch, branch, dry_run=True)
-        elif built:
-            remote_changes(dataset, "dataset", built, stale, data_root, stem, branch)
+        else:
+            if lens_files:
+                staged_lens = [p.relative_to(lens_root).as_posix()
+                               for p in sorted((lens_root / stem).rglob("*")) if p.is_file()] if (lens_root / stem).is_dir() else []
+                built_lens = sorted(filter_repo_objects(staged_lens, allow_patterns=lens_files))
+                lens_stale = ["figures/*"] + ([f"{stem}/**"] if "lenses" in parts else [])
+                remote_changes(lens_repo, "model", built_lens, lens_stale, lens_root, stem, branch)
+            if built:
+                remote_changes(dataset, "dataset", built, stale, data_root, stem, branch)
         return
     for repo, kind in ((lens_repo, "model"), (dataset, "dataset"))[:2 if with_catalog else 1]:
         api.create_repo(repo, repo_type=kind, private=True, exist_ok=True)

@@ -57,8 +57,16 @@ import time
 import torch
 import torch.nn.functional as F
 
+from relp.kernels import cuda as cuda_kernels, mps as mps_kernels
 from relp.layers import delta_pattern_prefix, delta_pattern_suffix_key
-from relp.rules import attention
+from relp.layers.deltanet import (
+    _conv_eager,
+    _decay_mask,
+    _l2,
+    _unit_tril_inv,
+    promote_work_dtype,
+)
+from relp.rules import attention, delta_parts
 
 from neuron_lens import device as dev_util
 from neuron_lens.models import anatomy, experts, geometry, projections, registry
@@ -85,6 +93,21 @@ SLICES = {"free": 4, "prompted": 2, "dialogue": 2} if registry.is_daughter(MODEL
 SEQ = min(128, getattr(registry.text_config(MODEL), "max_position_embeddings", 128))  # the documents' length: full-length ones are typical text
 AT, AFTER = 24, 16
 MERGE_EVERY = 4  # batches buffered before merging MLP top-k (cuts large-table topk work 4×)
+
+
+def _merge_every(device, batch: int, bpb: int) -> int:
+    """Size ``pending`` merge cadence from post-allocation free device memory so buffering never OOMs."""
+    target_every = min(32, max(MERGE_EVERY, 256 // max(1, batch))) if batch <= 16 else MERGE_EVERY
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        free_b, _ = torch.cuda.mem_get_info(dev)
+        budget = max(0, min(2 * 2**30, int(0.15 * free_b)))
+    elif dev.type == "mps":
+        total_b = dev_util.total_memory(dev) or 2**30
+        budget = max(0, min(2**30, int(0.10 * total_b)))
+    else:
+        budget = 2**30
+    return max(1, min(target_every, budget // max(1, bpb)))
 
 
 def put_drivers(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
@@ -188,6 +211,140 @@ def restore_cache(cache, snap: list, batch: int) -> None:
                 layer.cumulative_length = entry[3]
 
 
+def _delta_suffix_key_with_qk(pre: dict, x_suf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact ``delta_pattern_suffix_key`` that also returns unrouted ``(qn_raw, kn_raw)`` ``[DB, S, kd]``
+    so bGDN K/Q drivers share ``q_proj``/``k_proj``/``conv1d``/``silu``/``L2`` with ``delta_hook``."""
+    spec = pre["spec"]
+    work = promote_work_dtype(x_suf.dtype)
+    D, hk, P, dk = (int(s) for s in pre["kh_p"].shape)
+    DB, S = int(x_suf.shape[0]), int(x_suf.shape[1])
+    B = DB // D
+    hv = spec.num_v_heads
+    rep = hv // hk
+    kd = hk * dk
+    wc_qk = pre["wc_qk"]
+    mixed_s = F.linear(x_suf, pre["w_qk"].to(x_suf.dtype)).to(work)  # [DB, S, 2*kd]
+    tail = pre["conv_tail"]
+    c_s = _conv_eager(mixed_s, wc_qk, tail if int(tail.shape[1]) > 0 else None)
+    q0_s, k0_s = F.silu(c_s).split([kd, kd], dim=-1)
+    qn_raw = _l2(q0_s.view(DB, S, hk, dk), spec.eps)[0]
+    kn_raw = _l2(k0_s.view(DB, S, hk, dk), spec.eps)[0]
+    qn_s = qn_raw if spec.B is None else torch.einsum("bthk,hke->bthe", qn_raw, spec.B.to(work))
+    qh_s = (qn_s * (dk ** -0.5)).transpose(1, 2)  # [DB, Hk, S, dk]
+    kh_s = kn_raw.transpose(1, 2)
+    beta_s = (spec.beta_scale * torch.sigmoid(F.linear(x_suf, spec.w_b.to(x_suf.dtype)).to(work))).transpose(1, 2)
+    g_s = (
+        -spec.A_log.to(work).exp()
+        * F.softplus(F.linear(x_suf, spec.w_a.to(x_suf.dtype)).to(work) + spec.dt_bias.to(work))
+    ).transpose(1, 2)
+    gc_p = pre["gc_p"][:, None].expand(D, B, hv, P).reshape(DB, hv, P)
+    gc_s = gc_p[..., -1:] + g_s.cumsum(dim=-1)
+    gam_ss, strict_ss = _decay_mask(gc_s, gc_s, 0)
+    kk_ss = (kh_s @ kh_s.mT).repeat_interleave(rep, dim=1)
+    L_ss = torch.eye(S, device=x_suf.device, dtype=work) + beta_s[..., None] * (kk_ss * gam_ss * strict_ss)
+    Linv_ss = _unit_tril_inv(L_ss)
+    W_as = (qh_s[:, :, 1:] @ kh_s.mT).repeat_interleave(rep, dim=1) * gam_ss[:, :, 1:]  # [DB, Hv, S-1, S]
+    M_as = W_as @ Linv_ss
+    A_as = M_as * beta_s[:, :, None, :]
+    kh_p_t = pre["kh_p"].mT  # [D, Hk, dk, P]
+    qh_d = qh_s[:, :, 1:].view(D, B, hk, S - 1, dk).transpose(1, 2).reshape(D, hk, B * (S - 1), dk)
+    kh_d = kh_s.view(D, B, hk, S, dk).transpose(1, 2).reshape(D, hk, B * S, dk)
+    qk_ap = (qh_d @ kh_p_t).view(D, hk, B, S - 1, P).transpose(1, 2).reshape(DB, hk, S - 1, P)
+    kk_sp = (kh_d @ kh_p_t).view(D, hk, B, S, P).transpose(1, 2).reshape(DB, hk, S, P)
+    gam_sp = (gc_s[..., :, None] - gc_p[..., None, :]).exp()  # [DB, Hv, S, P]
+    L_sp = beta_s[..., None] * (kk_sp.repeat_interleave(rep, dim=1) * gam_sp)
+    W_ap = qk_ap.repeat_interleave(rep, dim=1) * gam_sp[:, :, 1:]
+    rhs = (W_ap - M_as @ L_sp).view(D, B, hv, S - 1, P).transpose(1, 2).reshape(D, hv, B * (S - 1), P)
+    A_ap = (rhs @ pre["Linv_beta_p"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
+    key = (A_as[..., 0].abs() / (A_ap.abs().sum(dim=-1) + A_as.abs().sum(dim=-1)).clamp_min(1e-30)).mean(dim=-1)
+    return key, qn_raw.reshape(DB, S, kd), kn_raw.reshape(DB, S, kd)
+
+
+def _delta_suffix_key_from_proj(
+    pre: dict,
+    qh_s: torch.Tensor,
+    kh_s: torch.Tensor,
+    beta_s: torch.Tensor,
+    g_s: torch.Tensor,
+) -> torch.Tensor:
+    """Exact ``delta_pattern_suffix_key`` given precomputed ``(qh_s, kh_s, beta_s, g_s)`` from ``qk_hook``."""
+    spec = pre["spec"]
+    work = pre["kh_p"].dtype
+    qh_s, kh_s, beta_s, g_s = qh_s.to(work), kh_s.to(work), beta_s.to(work), g_s.to(work)
+    D, hk, P, dk = (int(s) for s in pre["kh_p"].shape)
+    DB, _, S, _ = (int(s) for s in qh_s.shape)
+    B = DB // D
+    hv = spec.num_v_heads
+    rep = hv // hk
+    gc_p = pre["gc_p"][:, None].expand(D, B, hv, P).reshape(DB, hv, P)
+    gc_s = gc_p[..., -1:] + g_s.cumsum(dim=-1)
+    gam_ss, strict_ss = _decay_mask(gc_s, gc_s, 0)
+    kk_ss = (kh_s @ kh_s.mT).repeat_interleave(rep, dim=1)
+    L_ss = torch.eye(S, device=qh_s.device, dtype=work) + beta_s[..., None] * (kk_ss * gam_ss * strict_ss)
+    Linv_ss = _unit_tril_inv(L_ss)
+    W_as = (qh_s[:, :, 1:] @ kh_s.mT).repeat_interleave(rep, dim=1) * gam_ss[:, :, 1:]  # [DB, Hv, S-1, S]
+    M_as = W_as @ Linv_ss
+    A_as = M_as * beta_s[:, :, None, :]
+    kh_p_t = pre["kh_p"].mT  # [D, Hk, dk, P]
+    qh_d = qh_s[:, :, 1:].view(D, B, hk, S - 1, dk).transpose(1, 2).reshape(D, hk, B * (S - 1), dk)
+    kh_d = kh_s.view(D, B, hk, S, dk).transpose(1, 2).reshape(D, hk, B * S, dk)
+    qk_ap = (qh_d @ kh_p_t).view(D, hk, B, S - 1, P).transpose(1, 2).reshape(DB, hk, S - 1, P)
+    kk_sp = (kh_d @ kh_p_t).view(D, hk, B, S, P).transpose(1, 2).reshape(DB, hk, S, P)
+    gam_sp = (gc_s[..., :, None] - gc_p[..., None, :]).exp()  # [DB, Hv, S, P]
+    L_sp = beta_s[..., None] * (kk_sp.repeat_interleave(rep, dim=1) * gam_sp)
+    W_ap = qk_ap.repeat_interleave(rep, dim=1) * gam_sp[:, :, 1:]
+    rhs = (W_ap - M_as @ L_sp).view(D, B, hv, S - 1, P).transpose(1, 2).reshape(D, hv, B * (S - 1), P)
+    A_ap = (rhs @ pre["Linv_beta_p"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
+    return (A_as[..., 0].abs() / (A_ap.abs().sum(dim=-1) + A_as.abs().sum(dim=-1)).clamp_min(1e-30)).mean(dim=-1)
+
+
+def _qk_sides_with_proj(la, x: torch.Tensor, state: tuple) -> tuple[dict, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Exact ``qk_neurons.sides(la, x, state=state)`` that also returns ``(qh_s, kh_s, beta_s, g_s)``
+    so ``delta_hook`` skips redundant QKV/conv/L2/beta/g projections on standard GDN layers."""
+    w = delta_parts(la)
+    hk, hv, dk, dv = la.num_k_heads, la.num_v_heads, la.head_k_dim, la.head_v_dim
+    C, rep = hk * dk, hv // hk
+    B, T = x.shape[:2]
+    xf = x.float()
+    mixed = F.linear(xf, w.qkv.float())  # [B, T, 2C + Hv·dv]
+    cw = la.conv1d.weight.float()
+    if xf.is_cuda and cuda_kernels.available():
+        tail = state[1].float().transpose(1, 2)
+        c = cuda_kernels.causal_conv1d_ntc(mixed, cw.squeeze(1), tail)
+    else:
+        mt = mixed.transpose(1, 2)
+        t0 = state[1].float()
+        if t0.shape[0] != B:
+            t0 = t0.repeat_interleave(B // t0.shape[0], 0)
+        c = F.conv1d(torch.cat([t0, mt], -1), cw, groups=cw.shape[0]).transpose(1, 2)
+    a = F.silu(c)
+    qn = _l2(a[..., :C].reshape(B, T, hk, dk))[0]
+    q_use = qn if w.B is None else torch.einsum("bthk,hke->bthe", qn, w.B.float())
+    q = q_use * (dk ** -0.5)
+    k = _l2(a[..., C:2 * C].reshape(B, T, hk, dk))[0]
+    v = a[..., 2 * C:].reshape(B, T, hv, dv)
+    beta = w.beta * F.linear(xf, w.b.float()).sigmoid()  # [B, T, Hv]
+    g = -la.A_log.float().exp() * F.softplus(F.linear(xf, w.a.float()) + la.dt_bias.float())
+    z_pre = F.linear(xf, w.z.float()).reshape(B, T, hv, dv)
+    gate = w.norm.weight.float() * (torch.sigmoid(z_pre) if w.gate_act == "sigmoid" else F.silu(z_pre))
+    eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
+    if xf.is_cuda and cuda_kernels.available():
+        rule = cuda_kernels.delta_sides
+    elif xf.is_mps and mps_kernels.available() and mps_kernels.supports_delta_sides(dk, dv):
+        rule = mps_kernels.delta_sides
+    else:
+        rule = qk_neurons._rule
+    s0 = state[0]
+    if s0 is not None and rule is qk_neurons._rule and s0.shape[0] != B:
+        s0 = s0.repeat_interleave(B // s0.shape[0], 0)
+    _, read, _, _, _ = rule(k, q, v, beta, g.exp(), gate, eps, s0, False, False)
+    read = read * q.reshape(B, T, C).sign()
+    bk = beta.view(B, T, hk, rep).mean(-1).repeat_interleave(dk, -1)
+    sides = {"key": bk * k.reshape(B, T, C), "read": read}
+    proj = (q.transpose(1, 2), k.transpose(1, 2), beta.transpose(1, 2), g.transpose(1, 2))
+    return sides, proj
+
+
 def pole_drivers(a: torch.Tensor) -> dict[str, torch.Tensor]:
     """A pass's neuron activations from the token on, ``[D, B, 1 + AFTER, f]``, reduced as the drivers
     rank them and averaged over the documents: at the token, and summed over it and the 16 after."""
@@ -222,10 +379,13 @@ def expert_drivers(mlp, r: experts.Routed, D: int, B: int) -> tuple[torch.Tensor
     """``[E, B]`` each: every expert's output norm and routing weight at the token's position, averaged over the
     documents (0 where the token doesn't route to it), from a sparse MLP's pass (rows document-major)."""
     Tp = r.n // (D * B)
-    at = (r.rows % Tp == 0).nonzero().squeeze(1)
-    e, key = r.expert[at], (r.rows[at] // Tp) % B * r.E + r.expert[at]
-    norm = experts.outputs(mlp, e, r.act[at], norms=True)
-    out = [torch.zeros(B * r.E, device=norm.device).index_add_(0, key, v).view(B, r.E).T / D for v in (norm, r.weight[at])]
+    row_at = ((r.rows // Tp) % B).masked_fill(r.rows % Tp != 0, B)
+    key = row_at * r.E + r.expert
+    norm = experts.outputs(mlp, r.expert, r.act, norms=True)
+    out = [
+        torch.zeros((B + 1) * r.E, device=norm.device, dtype=v.dtype).index_add_(0, key, v).view(B + 1, r.E)[:B].T / D
+        for v in (norm, r.weight)
+    ]
     return out[0], out[1]
 
 
@@ -279,7 +439,9 @@ def main() -> None:
             + ((("x_out", (len(xl), E, TOP)), ("x_route", (len(xl), E, TOP))) if xl else ())}
     best_ids = {k: torch.zeros(v.shape, dtype=torch.int32, device=dev) for k, v in best.items()}
     cur, stash = {}, {}
-    pending_mlp: dict[tuple[str, int], list[tuple[torch.Tensor, torch.Tensor]]] = {}
+    bpb = (len(layers) * f + len(al) * fa + len(ql) * (2 * fq) + len(kl) * (fk + fqq)) * 2 * args.batch * 4
+    merge_every = _merge_every(dev, args.batch, bpb)
+    pending: dict[tuple[str, int, tuple[int, ...]], list[tuple[torch.Tensor, torch.Tensor]]] = {}
 
     def merge(key: str, l, val: torch.Tensor, ids: torch.Tensor) -> None:  # val [rows, B]; l indexes best[key]
         cur_b = best[key][l]
@@ -287,38 +449,34 @@ def main() -> None:
         best_ids[key][l] = torch.cat([best_ids[key][l], ids.expand_as(val)], -1).gather(-1, j)
         best[key][l] = v
 
-    def flush_mlp(slot: tuple[str, int] | None = None) -> None:
-        slots = [slot] if slot is not None else list(pending_mlp)
+    def flush_pending(slot: tuple[str, int, tuple[int, ...]] | None = None) -> None:
+        slots = [slot] if slot is not None else list(pending)
         for k in slots:
-            buf = pending_mlp.get(k)
+            buf = pending.get(k)
             if not buf:
                 continue
-            key, row = k
-            vt = torch.cat([x[0] for x in buf], 0).T.contiguous()  # [f, B_buf]
-            ids = torch.cat([x[1] for x in buf], 0)  # [B_buf]
+            key, row, sg = k
+            vt = (buf[0][0] if len(buf) == 1 else torch.cat([x[0] for x in buf], 0)).T.contiguous()  # [rows, B_buf]
+            ids = buf[0][1] if len(buf) == 1 else torch.cat([x[1] for x in buf], 0)  # [B_buf]
             buf.clear()
-            for p, sign in enumerate(signs):
+            for p, sign in enumerate(sg):
                 merge(key, (row, p, slice(0, vt.shape[0])), vt if sign == 1 else -vt, ids)
 
     def drivers(l: int, reduced: dict, site: str = "mlp") -> None:
         ids = cur["ids_i32"]
         if site == "mlp":
-            row = nl[l]
-            for key, v in reduced.items():
-                slot = (key, row)
-                buf = pending_mlp.setdefault(slot, [])
-                buf.append((v, ids))
-                if len(buf) >= MERGE_EVERY:
-                    flush_mlp(slot)
-            return
-        row, pre, sg = {
-            "ov": (al.get(l), "ov_", (1, -1)),
-            "qk": (ql.get(l), "qk_", (1, -1)), "k": (kl.get(l), "k_", (1, -1)), "q": (kl.get(l), "q_", (1, -1)),
-        }[site]
+            row, pre, sg = nl[l], "", signs
+        else:
+            row, pre, sg = {
+                "ov": (al.get(l), "ov_", (1, -1)),
+                "qk": (ql.get(l), "qk_", (1, -1)), "k": (kl.get(l), "k_", (1, -1)), "q": (kl.get(l), "q_", (1, -1)),
+            }[site]
         for key, v in reduced.items():
-            vt = v.T.contiguous()
-            for p, sign in enumerate(sg):
-                merge(pre + key, (row, p, slice(0, vt.shape[0])), vt if sign == 1 else -vt, ids)
+            slot = (pre + key, row, sg)
+            buf = pending.setdefault(slot, [])
+            buf.append((v, ids))
+            if len(buf) >= merge_every:
+                flush_pending(slot)
 
     def out_hook(l: int):
         if l in al and ov_neurons.fitted(MODEL, l):
@@ -376,15 +534,20 @@ def main() -> None:
     prefix_dn = {}  # a DeltaNet layer's cached prefix state over the D documents
     prefix_q = {}  # ... and where the prefix leaves its memory and convolution, for the QK neurons
     prefix_bgdn_kq = {}  # ... and the prefix conv tail for bilinear GDN K/Q neurons
+    shared_gdn_proj: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-    def qk_hook(l: int):
+    def qk_hook(l: int, *, share_gdn_qk: bool = False):
         def hook(m, a, kw):
             x = a[0] if a else kw["hidden_states"]
             if cur.get("prefix"):
                 prefix_q[l] = qk_neurons.sides(m, x, final=True)["state"]
                 return
             w = qk_neurons.width(MODEL, l)
-            s = qk_neurons.sides(m, x, state=prefix_q[l])  # document-major broadcast in delta_sides/conv1d
+            if share_gdn_qk:
+                s, proj = _qk_sides_with_proj(m, x, state=prefix_q[l])
+                shared_gdn_proj[l] = proj
+            else:
+                s = qk_neurons.sides(m, x, state=prefix_q[l])  # document-major broadcast in delta_sides/conv1d
             act = torch.cat([F.pad(s[k], (0, fq - w)) for k in ("key", "read")], -1)  # [D·B, 1 + AFTER, 2 fq]
             drivers(l, pole_drivers(act.unflatten(0, (D, -1))), "qk")
         return hook
@@ -425,24 +588,39 @@ def main() -> None:
             drivers(l, pole_drivers(a.unflatten(0, (D, -1))), side)
         return hook
 
-    def delta_hook(l: int):
+    def delta_hook(l: int, *, share_bgdn_kq: bool = False, share_gdn_qk: bool = False):
         def hook(m, x, kw, out):
             x = x[0] if x else kw["hidden_states"]
             if cur.get("prefix"):
                 prefix_dn[l] = delta_pattern_prefix(m, x)
                 return
-            key = delta_pattern_suffix_key(m, prefix_dn[l], x)
+            if share_bgdn_kq:
+                key, aq, ak = _delta_suffix_key_with_qk(prefix_dn[l], x)
+                drivers(l, pole_drivers(ak.unflatten(0, (D, -1))), "k")
+                drivers(l, pole_drivers(aq.unflatten(0, (D, -1))), "q")
+            elif share_gdn_qk:
+                proj = shared_gdn_proj.pop(l, None)
+                key = _delta_suffix_key_from_proj(prefix_dn[l], *proj) if proj is not None else delta_pattern_suffix_key(m, prefix_dn[l], x)
+            else:
+                key = delta_pattern_suffix_key(m, prefix_dn[l], x)
             head_stats(l, out[0] if isinstance(out, tuple) else out, key)
         return hook
     order = token_order()[:args.tokens]
     t0 = time.time()
     with torch.inference_mode():
         for l, m in enumerate(model.layers):  # a DeltaNet's mixer keeps its input over the prefix
+            is_bgdn_kl = (l in kl and geo[l].deltanet)
+            share_bgdn = bool(heads and anatomy.parts(m).deltanet and is_bgdn_kl)
+            share_gdn_qk = bool(heads and anatomy.parts(m).deltanet and l in ql)
             if heads and anatomy.parts(m).deltanet:
-                anatomy.module(m, anatomy.parts(m).mixer).register_forward_hook(delta_hook(l), with_kwargs=True)
+                anatomy.module(m, anatomy.parts(m).mixer).register_forward_hook(
+                    delta_hook(l, share_bgdn_kq=share_bgdn, share_gdn_qk=share_gdn_qk), with_kwargs=True
+                )
             if l in ql:
-                anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(qk_hook(l), with_kwargs=True)
-            if l in kl and geo[l].deltanet:
+                anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(
+                    qk_hook(l, share_gdn_qk=share_gdn_qk), with_kwargs=True
+                )
+            if is_bgdn_kl and not share_bgdn:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(bgdn_kq_hook(l), with_kwargs=True)
         cur["prefix"] = True
         prefix = model(input_ids=docs[:, :AT], use_cache=True).past_key_values
@@ -477,10 +655,13 @@ def main() -> None:
             model.layers[max_layer].register_forward_hook(_halt)
 
         def run_model(**kw):
+            shared_gdn_proj.clear()
             try:
                 model(**kw)
             except _Stop:
                 pass
+            finally:
+                shared_gdn_proj.clear()
 
         full_cache = copy.deepcopy(prefix)
         repeat(full_cache, args.batch)
@@ -495,7 +676,7 @@ def main() -> None:
                 restore_cache(full_cache, snap, args.batch)
                 run_model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
-                flush_mlp()
+                flush_pending()
                 del full_cache, snap
                 dev_util.empty_cache(dev)
                 batch = docs[:, None, AT:].repeat(1, len(ids), 1)
@@ -506,7 +687,7 @@ def main() -> None:
                 del cache
             if (i // args.batch) % 100 == 0:
                 print(f"{time.strftime('%H:%M:%S')} {i + len(ids)}/{len(order)} tokens, {time.time() - t0:.0f}s", flush=True)
-        flush_mlp()
+        flush_pending()
 
     for l in layers:
         cols = neuron_keys(l, f)

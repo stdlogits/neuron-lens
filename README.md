@@ -5,9 +5,10 @@ several open model families three ways: from their weights alone, through two Ja
 tokens of real text; and from the exact tokens that drive them. Two models are read in the most depth,
 [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) (442,368 neurons, 1,152 heads) and
 [Gemma 4 12B](https://huggingface.co/google/gemma-4-12B) (737,280 neurons, 768 heads), which also takes images and sound.
-The rest of Qwen3 and Qwen3.5, OLMo 3 7B and its post-training checkpoints, Olmicro and Pythia run through the same stages, to
-see what changes with size, architecture and training. The result is a public catalog, the lenses that produced it, and
-measurements of how far each way of reading goes.
+The rest of Qwen3 and Qwen3.5, OLMo 3 7B and its post-training checkpoints, Olmo Hybrid, Olmicro, Pythia, Sprout 1.1
+(16-layer BAR hybrids), and Daughter (EIM1) run through the same stages, to see what changes with size, architecture and
+training. The result is a public v4.0 catalog, the lenses that produced it, and measurements of how far each way of
+reading goes.
 
 Use it to find out what a neuron or attention head does, find the units behind a concept or a behaviour, label neurons
 automatically, read a direction from the weights without running the model, or run the same pipeline on another model.
@@ -19,21 +20,28 @@ automatically, read a direction from the weights without running the model, or r
   [Qwen3.5](https://huggingface.co/stdlogits/rs-lenses-qwen3.5),
   [Gemma 4](https://huggingface.co/stdlogits/rs-lenses-gemma-4),
   [OLMo 3](https://huggingface.co/stdlogits/rs-lenses-olmo-3),
+  [Olmo Hybrid](https://huggingface.co/stdlogits/rs-lenses-olmo-hybrid),
   [Olmicro](https://huggingface.co/stdlogits/rs-lenses-olmicro),
-  [Olmo Hybrid](https://huggingface.co/stdlogits/rs-lenses-olmo-hybrid) and
-  [Pythia](https://huggingface.co/stdlogits/rs-lenses-pythia). Each model's R-lens, S-lens and residual scale; for
-  Gemma 4, its S-lens fitted on images and on sound too.
+  [Pythia](https://huggingface.co/stdlogits/rs-lenses-pythia),
+  [Sprout 1.1](https://huggingface.co/stdlogits/rs-lenses-sprout-1.1) and
+  [Daughter (EIM1)](https://huggingface.co/stdlogits/rs-lenses-daughter). Each model's R-lens, S-lens, streaming
+  within-document Hessians (`{r,s}-lens/hess.pt`), full residual covariance (`cov.pt`), and synthetic ICA bases
+  (`{kq,ov}-basis.pt`, where fitted); for Gemma 4, its media lenses fitted on images and sound; for Daughter, its
+  copy-head R-lens (`copy-lens/lens.pt`).
 - **Catalog:** a dataset per family, `stdlogits/neuron-lens-<family>`:
   [Qwen3](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3),
   [Qwen3.5](https://huggingface.co/datasets/stdlogits/neuron-lens-qwen3.5),
   [Gemma 4](https://huggingface.co/datasets/stdlogits/neuron-lens-gemma-4),
   [OLMo 3](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-3),
+  [Olmo Hybrid](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-hybrid),
   [Olmicro](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro),
-  [Olmo Hybrid](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-hybrid) and
-  [Pythia](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia). Every neuron's and head's reads, activation
-  statistics and token drivers; what the residual holds where each unit fires, what drives it and how units are wired;
-  every kept token read end to end; the OV neurons and QK neurons of Qwen3.5, Olmicro and Olmo Hybrid; the experts of
-  the 30B-A3B and 35B-A3B; and labels in words.
+  [Pythia](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia),
+  [Sprout 1.1](https://huggingface.co/datasets/stdlogits/neuron-lens-sprout-1.1) and
+  [Daughter (EIM1)](https://huggingface.co/datasets/stdlogits/neuron-lens-daughter). Every unit's reads, activation
+  statistics, token drivers, and firing reads; the unified all-sites index (`units.parquet`), inter-unit circuit graph
+  (`graph/L*.parquet`), inverted token index (`tokens/units.parquet`), per-layer metadata (`layers.parquet`), and
+  `manifest.json`; every kept token read end to end (`tokens/reads.parquet`); OV, QK, K and Q mixer units; the experts
+  of the 30B-A3B and 35B-A3B; and labels in words.
 - Qwen3's two repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the
   old names point to every family's. Each repo holds its current release only; the 2.x release is no longer hosted.
 - **Browse it:** [neuron-lens.com](https://neuron-lens.com), or from an AI assistant through its MCP server,
@@ -48,16 +56,19 @@ automatically, read a direction from the weights without running the model, or r
 | OLMo 3 | 7B: the base ([Olmo-3-1025-7B](https://huggingface.co/allenai/Olmo-3-1025-7B)), Instruct-SFT, Instruct-DPO, Instruct, Think-SFT, Think-DPO, Think | the Instruct's, which the others take |
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every MLP neuron, OV neuron, QK neuron and head |
 | Olmo Hybrid | 7B: the base ([Olmo-Hybrid-7B](https://huggingface.co/allenai/Olmo-Hybrid-7B)), Instruct-SFT, Instruct-DPO, Think-SFT | Instruct-DPO's, which the others take |
-| Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B | none |
+| Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B, 12B | none |
+| Sprout 1.1 | `btga-bgdn-{pico,nano,micro}` (266M, 538M, 903M) and `tga-micro` (898M), 16-layer BAR hybrids | every MLP, OV, QK, K, Q neuron and head |
+| Daughter (EIM1) | 639K character-level Chinese poetry transformer (2 layers, shifted half-keys, copy head) | every MLP, synthetic OV, K, Q neuron and head (by Gemini 4 Neon) |
 
-The labels are Claude Haiku 5.5's.
+The labels are Claude Haiku 5.5's (Gemini 4 Neon for Daughter).
 
 **New since 2.x:** the R-lens of record ends at the penultimate layer (finding 30); read rows reach the R-lens through
-its polar factor in the residual's metric (finding 29); every family's lenses take the same 128-token documents (finding
-33); gated attention's output channels and a Gated DeltaNet's key channels are catalogued as units, OV neurons and QK
-neurons (findings 31 and 34); every kept token has its own reads (finding 28); and labels cover Qwen3.5, Gemma 4's IT
-and OLMo 3 too, with bases and checkpoints taking their sibling's where post-training keeps the MLP neurons (finding
-32).
+its polar factor in the residual's metric (finding 29); text lenses take 512 DCLM documents stratified across 128, 256
+and 384 tokens (128-character generated poems for Daughter; finding 33); gated attention's output channels and a Gated
+DeltaNet's key channels are catalogued as units, OV neurons and QK neurons (findings 31 and 34), alongside synthetic ICA
+OV/K/Q bases and Sprout 1.1's natural K/Q neurons; every kept token has its own reads (finding 28); and labels cover
+Qwen3.5, Gemma 4's IT and OLMo 3 too, with bases and checkpoints taking their sibling's where post-training keeps the
+MLP neurons (finding 32).
 
 By [@_a9lim](https://x.com/_a9lim) and [@treetowntree](https://x.com/treetowntree).
 [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) raised the question of what MLPs add beyond
@@ -128,13 +139,15 @@ contexts it was fitted on.
 | J / R | `J_L = mean_t Σ_{t'≥t} ∂h_T(t')/∂h_L(t)`, `T` the last layer (J) or the one before it (R) | `W_U` | what `h` makes the model say later (true / RelP derivatives) |
 | K / S | `K_L = mean_t Σ_{s≤t} ∂h_L(t)/∂e(s)` | `W_E` | which input tokens put `h` there (true / RelP derivatives) |
 
-For each model, both lenses are fitted on the same 1,000 documents of
-[DCLM](https://huggingface.co/datasets/HuggingFaceFW/dclm_100BT-shuffled), 128 tokens each for every family (a lens
-moves with its documents' length, finding 33), at 11-16 s per document per lens on one H100; Gemma 4's S-lens is also
-fitted on images (COCO) and sounds (ESC-50). Fitting needs no training objective: each is an average of exact
-linearizations. Reads are scale-free (the final norm removes a vector's size), so they describe directions, not effect
-sizes. Beside the lenses, each model has its residual's scale per coordinate (`scale.pt`): a unit's read row is a
-covector, and it reaches the R-lens through that metric (finding 29).
+For each text model, both lenses are fitted on the same 512 documents of
+[DCLM](https://huggingface.co/datasets/HuggingFaceFW/dclm_100BT-shuffled) stratified across 128, 256 and 384 tokens
+(128-character generated poems for Daughter; a lens moves with its documents' length, finding 33), at 11-16 s per
+document per lens on one H100; Gemma 4's S-lens is also fitted on images (COCO) and sounds (ESC-50). Fitting needs no training objective: each is an average of exact
+linearizations. Reads are scale-free (the final norm removes a vector's size), so they describe directions, not effect sizes. Beside
+the raw lenses, each model has its residual's full covariance (`cov.pt`) and streaming within-document U-statistic
+Hessians (`r-lens/hess.pt`, `s-lens/hess.pt`), powering the zero-tuning canonical readout law (finding 29): two-sided
+`trace_floor` conditioning for natural-handed reads, and Hessian-floored `read_metric` / `polar` conversions for
+cross-handed reads (`R-in`, `S-out`).
 
 ## The catalog
 
@@ -191,20 +204,37 @@ Olmicro-275M's `L7 qk440` writes its slot just after a modal verb (*will*, *woul
 QK neuron's write is whatever its slot holds, so what it writes comes from its firings, through an exact split of
 each read over the positions that wrote the slot.
 
-**Tokens.** Every S-lens's map from the embeddings to the penultimate layer, where the R-lens ends, is its model's token
-map up to the last block. Each kept token's embedding row is read forward through it (what the token leads the model to
-say) and its unembedding row back (which input tokens make the model say it): in Qwen3-1.7B, ` Paris` → France, 巴黎,
-French, Jean, and ` king` ← kingdom, lord, throne, royal (finding 28).
+**K and Q neurons.** Softmax attention layers lack a canonical key/query basis on standard transformers, so per-head
+block-split RoPE/NoPE `logcosh` FastICA bases (`kq-basis.pt`, or shifted/unshifted halves on Daughter) define synthetic
+**K** and **Q** neurons (`k_neurons/`, `q_neurons/`). On Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` across all 16 layers;
+`tga-micro` on its 4 TGA layers), per-head bilinear QK and QK-SiLU make K and Q channels natural units with no ICA basis
+needed. Ungated softmax attention layers likewise receive per-head synthetic ICA OV bases (`ov-basis.pt`).
 
-MLP neurons, OV neurons, QK neurons and heads get the same tables, one row per pole or per head (a QK neuron's with
-every column twice, `k_*` and `q_*`): `reads` (weight-only lens
-reads), `acts` (activation statistics and top firings), `drivers` (exact token drivers), `firings` (what the residual
-holds, what the layer writes and what the model predicts where a unit fires), `sources` (what drives a unit when it
-fires, and what fires with it), `edges` (the strongest direct weight edges) and `labels` (Claude Haiku 5.5's labels in
-words, with `labelled_on` naming the model whose evidence was labelled). Tokens get `tokens/reads`; Qwen3's and
-Qwen3.5's pruned pairs and their bases add `lineage` (in Qwen3.5 for OV and QK neurons too, a QK neuron's
-not sided); Gemma 4 adds `image`, `audio` and their optimised inputs. Each family's dataset card documents every
-column.
+**Tokens.** Every S-lens's map from the embeddings to the penultimate layer, where the R-lens ends (or the final readout
+on BAR models and Daughter), is its model's token map up to the last block. Each kept token's embedding row is read
+forward through it (what the token leads the model to say) and its unembedding row back (which input tokens make the
+model say it): in Qwen3-1.7B, ` Paris` → France, 巴黎, French, Jean, and ` king` ← kingdom, lord, throne, royal (finding
+28). `tokens/units.parquet` inverts every unit site's token lists into a single `token → units` index across five roles
+(`write_R`, `write_R_z`, `read_S`, `read_R_z`, `drivers`).
+
+**Catalog v4.0 layout.** Every unit table starts with the canonical 4-column primary key `(site, layer, unit, pole)`
+(`pole` is `+1`/`−1` for signed `mlp`, `ov`, `qk`, `k`, `q`, and `0` for unsigned `head`, `expert`, `shared_expert`):
+
+- **Top-level index, graph and metadata:** `units.parquet` (default viewer config `units`: lightweight all-sites index
+  with labels, depth-plan and top-8 previews, activity scalars, `silent` flags, folded lineage, and graph degrees/hubness),
+  `graph/L<m>.parquet` (unified 14-column inter-unit circuit graph replacing earlier separate `edges/` and `sources/`
+  tables — direct `weight` edges, `bilinear_M` K↔Q pairings, exact RelP `context_driven` drivers, intra-layer
+  `context_through` and `context_feed`, `context_match` K↔Q matches, and `context_with` co-firing lift),
+  `tokens/units.parquet`, `layers.parquet` (per-layer geometry, basis kinds, reading plans, silent floors, residual RMS
+  scales and BAR routing stats), `manifest.json`, and `docs.parquet`.
+- **Per-site tables:** `mlp_neurons/`, `ov_neurons/`, `qk_neurons/` (long format with `side = "k" | "q"` rows in `acts`,
+  `drivers`, `reads`, and `firings`; one row per slot pole in `labels` and `lineage`), `k_neurons/`, `q_neurons/`,
+  `heads/`, and `experts/`. Each holds `reads` (weight-only lens reads), `acts` (activation statistics, top firings, and
+  multi-token `peak_ngrams`), `drivers` (exact token drivers), `firings` (what the residual holds, what the layer writes,
+  what the model predicts, and folded aggregate RelP source shares), and `labels` (with `labelled_on` naming the model
+  whose evidence was labelled). Qwen3's and Qwen3.5's pruned pairs and their bases add `lineage`; Gemma 4 adds `image`,
+  `audio` and their optimised inputs; Daughter adds `copy_reads`, `descriptors/features.parquet`, and `tokens/glosses.parquet`.
+  Each family's dataset card documents every column.
 
 **Which read to use where.** No single read works at every depth. Each model's *reading plan* names the most coherent
 read at each depth, and its edges cut the *depth bands* (findings [§8](docs/findings/reading-neurons.md#8-what-each-read-names-and-which-read-to-use-where)),
@@ -266,8 +296,9 @@ so the penultimate lens is the lens of record for every model ([§30](docs/findi
 **33. Document length.** A lens moves with the length of the documents it is fitted on, beyond its sampling error: a
 softmax model's (Qwen3-0.6B) more than a DeltaNet hybrid's (Qwen3.5-0.8B), where the change sits in the late softmax
 layers. Reads keep their meaning: at 128 tokens against 512 the 0.8B's top eight tokens are reordered with up to three
-swapped, and in Qwen3.5's 0.8B, 2B and 4B the steering check moves by under 0.02 from L4. Every family's lenses take the
-same 128-token documents ([§33](docs/findings/lenses.md#33-document-length)).
+swapped, and in Qwen3.5's 0.8B, 2B and 4B the steering check moves by under 0.02 from L4. Text lenses default to 512
+documents stratified across 128, 256 and 384 tokens (128-character generated poems for Daughter; earlier 3.x fits used
+1,000 128-token documents; [§33](docs/findings/lenses.md#33-document-length)).
 
 ### II. Reading an MLP neuron from its weights
 
@@ -506,12 +537,13 @@ reads are Han, against 10-16% after post-training and 0-3% up to the last block)
 **29. The residual's metric.** A unit's read row is a covector, what it applies to the residual; the R-lens transports
 vectors, and fed a covector it treats the raw basis as if every coordinate had the same unit. They don't: Gemma 4's
 coordinate scales span 80-1,600× by layer (Qwen3-8B's 3-6×), so raw reads land on a few low-variance coordinates and
-their hub tokens. Taken in the residual's metric (the row times the residual's scale per coordinate, `scale.pt`), Gemma
-4's input reads name the exact drivers for 29% of poles, against 2%. The catalog goes one step further, to the R-lens's
-polar factor in that metric (`S # Q⁻¹`), which whitens a read under the lens it is read through: over every Qwen3-8B
-pole, under the whole-model lens, the share of input reads naming the exact drivers rises from 0.18 to 0.25, most early
-(0.04 to 0.11 at L0-L3). A vector set against the S-lens's footprints goes through the S-lens's polar factor the same
-way ([§29](docs/findings/metric.md#29-the-residuals-metric)).
+their hub tokens. Taken in the residual's metric (from the full residual covariance `cov.pt`, superseding 3.x's
+diagonal `scale.pt`), Gemma 4's input reads name the exact drivers for 29% of poles, against 2%. The catalog goes one
+step further, to the R-lens's Hessian-floored polar factor in that metric (`read_metric`, using `cov.pt` and
+`r-lens/hess.pt`), which whitens a read under the lens it is read through without hand-tuned floor constants: over every
+Qwen3-8B pole, under the whole-model lens, the share of input reads naming the exact drivers rises from 0.18 to 0.25,
+most early (0.04 to 0.11 at L0-L3). A vector set against the S-lens's footprints goes through the S-lens's
+Hessian-floored embedding-Gram polar whitener (`s-lens/hess.pt`) the same way ([§29](docs/findings/metric.md#29-the-residuals-metric)).
 
 ### IX. OV neurons and QK neurons
 
@@ -551,7 +583,8 @@ repositories, under the same section numbers:
 
 - Two models read in depth, the rest through the same stages; labels for the models in the table above, Pythia and
   the two mixtures of experts (Qwen3-30B-A3B, Qwen3.5-35B-A3B) unlabelled. One lens corpus for text (English-heavy web text), COCO photos and ESC-50 sounds for Gemma 4's media
-  lenses; lenses averaged over 128-token documents, which a lens depends on (finding 33).
+  lenses; text lenses averaged over 512 documents stratified across 128, 256 and 384 tokens (128-character poems for
+  Daughter), which a lens depends on (finding 33).
 - The R-lens ends at the penultimate layer, so the last block's units read with the logit lens (finding 30).
 - Activations are bf16 passes over documents of up to 256 tokens; the exact drivers match an fp32 rerun through L9 on
   Qwen3-8B, and later layers are unchecked.
@@ -596,27 +629,33 @@ scores = (E - E.mean(0)) @ (c @ K[L])          # token v: c · K_L (W_E[v] − m
 print(tok.convert_ids_to_tokens(scores.topk(8).indices))   # the catalog also masks rare tokens
 ```
 
-Query the catalog (one layer of MLP neuron reads is about 100 MB):
+Query the catalog (one layer of MLP neuron reads is about 100 MB; every unit table keys on `(site, layer, unit, pole)`):
 
 ```python
 import pandas as pd
 
 base = "hf://datasets/stdlogits/neuron-lens-qwen3/qwen3-8b"
 reads = pd.read_parquet(f"{base}/mlp_neurons/reads/L08.parquet")
-reads.query("neuron == 344 and pole == 1")[["write_R_str", "read_R_str", "read_S_str"]]
+reads.query("unit == 344 and pole == 1")[["write_R_str", "read_R_str", "read_S_str"]]
 
 labels = pd.read_parquet(f"{base}/mlp_neurons/labels/L08.parquet")
-labels.query("neuron == 344 and pole == 1")[["fires", "fires_conf", "writes", "writes_conf", "labelled_on"]]
+labels.query("unit == 344 and pole == 1")[["fires", "fires_conf", "writes", "writes_conf", "labelled_on"]]
 
-heads = pd.read_parquet(f"{base}/heads/reads.parquet").merge(pd.read_parquet(f"{base}/heads/acts.parquet"))
-heads.query("layer == 20 and head == 17")[["ov_R_str", "qk_S_str", "duplicate", "contexts"]]
+heads = pd.read_parquet(f"{base}/heads/reads.parquet").merge(
+    pd.read_parquet(f"{base}/heads/acts.parquet"), on=["site", "layer", "unit", "pole", "kv_head"])
+heads.query("layer == 20 and unit == 17")[["ov_R_str", "qk_S_str", "duplicate", "contexts"]]
+
+# Lightweight all-sites index, circuit graph, and inverted token -> units index:
+units = pd.read_parquet(f"{base}/units.parquet")
+edges_in = pd.read_parquet(f"{base}/graph/L08.parquet").query("dst_site == 'mlp' and dst_unit == 344 and dst_pole == 1")
+tok_units = pd.read_parquet(f"{base}/tokens/units.parquet").query("token_str == ' Paris' and role == 'write_R_z'")
 ```
 
 An OV neuron of Qwen3.5-2B, and a token's reads end to end in Qwen3-1.7B:
 
 ```python
 ov = pd.read_parquet("hf://datasets/stdlogits/neuron-lens-qwen3.5/qwen3.5-2b/ov_neurons/reads/L03.parquet")
-ov.query("neuron == 165 and pole == 1")[["head", "channel", "value_S_str", "gate_S_str", "write_R_str"]]
+ov.query("unit == 165 and pole == 1")[["head", "channel", "value_S_str", "gate_S_str", "write_R_str"]]
 
 tokens = pd.read_parquet("hf://datasets/stdlogits/neuron-lens-qwen3/qwen3-1.7b/tokens/reads.parquet")
 tokens.query("token_str == ' Paris'")[["write_R_z_str", "read_S_z_str"]]
@@ -668,20 +707,21 @@ Qwen3-8B's unless marked; Gemma 4's lens fits take about 1.5× as long.
 
 | script | what | cost |
 |---|---|---|
-| `pipeline/lens_corpus.py` | the lens corpus: the first 1,000 rows of DCLM-shuffled at a pinned revision | minutes |
-| `pipeline/fit_lenses.py` | fit the R-lens, S-lens or covariance (`--lens R\|S\|cov`, or joint `cov,R,S`, and for Gemma 4 `--modality image\|audio`); the R-lens ends at the penultimate layer unless `--layers` sets another target; resumable, shardable across GPUs, detachable | ~3 h per text lens on one H100; 45-90 min per media lens |
+| `pipeline/lens_corpus.py` | the lens corpus: the first 1,000 rows of DCLM-shuffled at a pinned revision (text lenses default to 512 documents stratified across 128, 256 and 384 tokens; 128-character generated poems for Daughter) | minutes |
+| `pipeline/fit_lenses.py` | fit the R-lens, S-lens, streaming U-statistic Hessians (`{r,s}-lens/hess.pt`), and residual covariance (`cov.pt`) (`--lens R\|S\|cov`, or joint `cov,R,S`, and for Gemma 4 `--modality image\|audio`); the R-lens ends at the penultimate layer (or final readout on BAR / Daughter) unless `--layers` sets another target; resumable, shardable across GPUs, detachable | ~3 h per text lens on one H100; 45-90 min per media lens |
 | `pipeline/act_corpus.py` | the activation corpora: web (held out from the lens), Chinese, Python, chat | minutes |
 | `pipeline/token_counts.py` | token counts over the activation corpora, which set the kept tokens | minutes |
 | `pipeline/export_rlens.py` | export a whole-model R-lens fit to a Drowse home | minutes |
 | `pipeline/fit_bases.py` | fit ICA synthetic channel bases (`--sides k,q,ov`) for ungated softmax layers | minutes |
-| `pipeline/activations.py` | one pass for every MLP neuron and head (`--site mlp,ov,qk,k,q`): statistics, top firings, attention patterns, position 0 | ~70 min on an RTX 4090 |
-| `pipeline/firings.py` | one pass over every unit's top firings (`--parts mlp,heads,ov,qk,kq,experts`): the residual, the layer's output and the model's prediction there (`firings`), and what drives each unit (`sources`) | ~2 h for Gemma 4 on an H100 |
-| `pipeline/drivers.py` | every kept token swept through 8 real documents: MLP neuron, head, OV neuron, QK neuron and synthetic K/Q drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
+| `pipeline/activations.py` | one pass for every MLP neuron, head, and mixer unit (`--site mlp,ov,qk,k,q`): statistics, top firings, `peak_ngrams`, attention patterns, position 0 | ~70 min on an RTX 4090 |
+| `pipeline/firings.py` | one pass over every unit's top firings (`--parts mlp,heads,ov,qk,kq,experts`): firing-averaged reads and folded aggregate RelP source shares (`firings`), plus in-context graph parts (`context_*` for `graph/L*.parquet`) | ~2 h for Gemma 4 on an H100 |
+| `pipeline/drivers.py` | every kept token swept through 8 real documents: MLP neuron, head, OV neuron, QK neuron and K/Q drivers | 12 min (Qwen3-8B), 24 min (Gemma 4) on an H100 |
 | `pipeline/reads.py` | weight-only reads of every unit through both lenses | 5-7 min on an H100, ~10 min per side on a Mac |
 | `checks/reads_at_firings.py` | each read scored against the tokens around a unit's firings (findings §8) | |
-| `pipeline/edges.py` | every unit's strongest direct weight edges (`--site ov`, `--site qk`, `--site experts`) | minutes |
+| `pipeline/edges.py` | every unit's strongest direct weight edges (`--site mlp`, `ov`, `qk`, `kq`, `experts`; `--site kq` also writes `bilinear_M` graph parts) into graph parts | minutes |
 | `pipeline/tokens.py` | every kept token's embedding and unembedding rows read end to end (`tokens/reads`) | |
-| `pipeline/labels.py` | a label for every MLP neuron, OV neuron, QK neuron and head by Claude Haiku 5.5 (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and the heads' blind check | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its OV neurons (Batch API) |
+| `pipeline/labels.py` | labels for every MLP, OV, QK, K, Q neuron, head and expert (`cards`, `pilot`, `submit`, `collect`, `shards`; `inherit` for a base or checkpoint), and blind checks | ~$34 for Qwen3-8B, ~$70 for Gemma 4 12B, ~$50 for Qwen3.5-9B with its OV neurons (Batch API) |
+| `pipeline/index.py` | coalesce `graph/L*.parquet`, build `units.parquet` and `tokens/units.parquet`, and write `layers.parquet` and `manifest.json` | minutes |
 | `pipeline/media/activations.py` | Gemma 4: every pole's activation over the labelled images and sounds; its exemplars | 25-40 min per modality on an H100, and 220 GB of RAM for the images |
 | `pipeline/media/tables.py` | Gemma 4: the per-layer image and audio tables | ~15 min on an H100 |
 | `pipeline/media/optimised.py` | Gemma 4: the optimised patches and sounds | ~25 min per modality on an H100 |
@@ -712,13 +752,14 @@ python scripts/pipeline/reads.py
 python scripts/checks/reads_at_firings.py
 python scripts/pipeline/edges.py
 python scripts/pipeline/tokens.py
+python scripts/pipeline/index.py
 python scripts/pipeline/media/activations.py --modalities audio --batch 32   # then image: one at a time
 python scripts/checks/crossmodal.py
 python scripts/pipeline/media/tables.py
 python scripts/pipeline/media/optimised.py --modality image                  # and audio
 python scripts/checks/head_media.py
 python scripts/checks/causal_lens.py measure --per-layer 24
-python scripts/checks/causal_lens.py score --lenses logit,hub
+python scripts/checks/causal_lens.py score --lenses logit,record
 python scripts/pipeline/figures.py && python scripts/release/publish.py --dry-run   # the family's cards; then without --dry-run
 ```
 
@@ -757,4 +798,5 @@ Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/mlp344`), and t
 ## License
 
 The code, docs and lenses are [MIT](LICENSE). The catalog on the Hugging Face Hub is
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); the models are Apache 2.0.
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The upstream models are Apache 2.0 except Sprout 1.1 (MIT)
+and Daughter (whose upstream model page states no license).

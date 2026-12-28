@@ -154,16 +154,15 @@ class DaughterAttention(nn.Module):
         prev_tail = None
         if past_key_values is not None and seen > 0 and self.key_shift_dims:
             tails = getattr(past_key_values, "_daughter_k_tails", None)
-            if tails is not None and self.layer_idx in tails:
-                prev_tail = tails[self.layer_idx]
-                if prev_tail.shape[0] != B:
+            if tails is not None:
+                prev_tail = tails.get((self.layer_idx, seen))
+                if prev_tail is not None and prev_tail.shape[0] != B:
                     prev_tail = prev_tail.repeat_interleave(B // prev_tail.shape[0], dim=0)
         k = shift_keys(k_raw, self.key_shift_dims, prev_tail)
         if past_key_values is not None and self.key_shift_dims:
             if not hasattr(past_key_values, "_daughter_k_tails"):
                 past_key_values._daughter_k_tails = {}
-            if seen == 0:  # keep the prefix's last unshifted key tail for suffix continuations (07_drivers.py)
-                past_key_values._daughter_k_tails[self.layer_idx] = k_raw[:, -1:, :, :self.key_shift_dims].detach()
+            past_key_values._daughter_k_tails[(self.layer_idx, seen + T)] = k_raw[:, -1:, :, :self.key_shift_dims].detach()
 
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)  # [B, H, T, hd]
         if past_key_values is not None:

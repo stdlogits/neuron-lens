@@ -293,8 +293,10 @@ worker() {
         exec 8>&-
         [ -n "$spec" ] || break
         echo "$(date '+%F %T') [GPU $gpu] claimed $spec"
+        local default_tw=$(( OMP_NUM_THREADS < 16 ? OMP_NUM_THREADS : 16 ))
+        [ "$default_tw" -lt 1 ] && default_tw=1
         if ! CUDA_VISIBLE_DEVICES="$gpu" NGPU=1 SKIP_GPU_FREE=1 NO_WAIT_UPLOADS=1 \
-            TABLE_WORKERS="${TABLE_WORKERS:-4}" FIRINGS_SAVE_MINUTES="${FIRINGS_SAVE_MINUTES:-0}" \
+            TABLE_WORKERS="${TABLE_WORKERS:-$default_tw}" FIRINGS_SAVE_MINUTES="${FIRINGS_SAVE_MINUTES:-0}" \
             bash scripts/ops/catalog_queue.sh "$spec" >> "logs/worker_gpu${gpu}.log" 2>&1; then
             echo "$(date '+%F %T') [GPU $gpu] FAILED $spec (see logs/worker_gpu${gpu}.log)"
             w_fail=1

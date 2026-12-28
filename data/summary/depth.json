@@ -567,6 +567,110 @@
    }
   ]
  },
+ "sprout-1.1-btga-bgdn-pico": {
+  "plan": {
+   "layers": 16,
+   "s_last": 15,
+   "assoc_last": 15,
+   "write_edge": 0,
+   "late": 12,
+   "heads_early": 3,
+   "heads_late": 12,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "ov_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 11
+   },
+   {
+    "role": "motor",
+    "first": 12,
+    "last": 15
+   }
+  ]
+ },
+ "sprout-1.1-btga-bgdn-nano": {
+  "plan": {
+   "layers": 16,
+   "s_last": 15,
+   "assoc_last": 15,
+   "write_edge": 0,
+   "late": 12,
+   "heads_early": 3,
+   "heads_late": 12,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "ov_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 11
+   },
+   {
+    "role": "motor",
+    "first": 12,
+    "last": 15
+   }
+  ]
+ },
+ "sprout-1.1-btga-bgdn-micro": {
+  "plan": {
+   "layers": 16,
+   "s_last": 15,
+   "assoc_last": 15,
+   "write_edge": 0,
+   "late": 12,
+   "heads_early": 3,
+   "heads_late": 12,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "ov_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 11
+   },
+   {
+    "role": "motor",
+    "first": 12,
+    "last": 15
+   }
+  ]
+ },
+ "sprout-1.1-tga-micro": {
+  "plan": {
+   "layers": 16,
+   "s_last": 15,
+   "assoc_last": 15,
+   "write_edge": 0,
+   "late": 12,
+   "heads_early": 3,
+   "heads_late": 12,
+   "s_read": "read_S",
+   "heads_early_read": "ov_S",
+   "ov_s_last": null
+  },
+  "bands": [
+   {
+    "role": "sensory",
+    "first": 0,
+    "last": 11
+   },
+   {
+    "role": "motor",
+    "first": 12,
+    "last": 15
+   }
+  ]
+ },
  "olmo-3-1025-7b": {
   "plan": {
    "layers": 32,

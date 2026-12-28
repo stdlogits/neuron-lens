@@ -17,7 +17,9 @@ strictly respecting document boundaries) by enrichment lift ``(c_top / n_fired) 
 from __future__ import annotations
 
 import math
+import os
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -144,9 +146,31 @@ def _extract_unit_cands(val: np.ndarray, doc: np.ndarray, pos: np.ndarray,
     return pole_out, cand_sets
 
 
+def _default_workers(max_workers: int | None = None) -> int:
+    if max_workers is not None:
+        return max(1, int(max_workers))
+    return min(8, os.cpu_count() or 1)
+
+
+def _count_pat_chunk(pat: tuple[int, ...], ok: np.ndarray, seg: np.ndarray, halo: int,
+                     arr: np.ndarray | None, v_stride: int) -> tuple[tuple[int, ...], int, np.ndarray | None]:
+    n_ok = int(len(ok))
+    if arr is None or n_ok == 0:
+        return pat, n_ok, None
+    base = ok + halo
+    packed = _pack([seg[base - lag] for lag in pat], v_stride)
+    idx = np.searchsorted(arr, packed)
+    in_b = idx < len(arr)
+    idx_c = np.where(in_b, idx, 0)
+    hit = in_b & (arr[idx_c] == packed)
+    cnt = np.bincount(idx_c[hit], minlength=len(arr)) if hit.any() else None
+    return pat, n_ok, cnt
+
+
 def corpus_counts(flat_np: np.ndarray, start_np: np.ndarray,
                   cand_sets: dict[tuple[int, ...], set], v_stride: int,
-                  chunk_tokens: int = 2_000_000) -> tuple[dict[tuple[int, ...], dict], dict[tuple[int, ...], int]]:
+                  chunk_tokens: int = 2_000_000, *,
+                  max_workers: int | None = None) -> tuple[dict[tuple[int, ...], dict], dict[tuple[int, ...], int]]:
     """Exact corpus occurrence counts for ``cand_sets`` in one bounded-memory chunked scan of ``flat_np``,
     strictly respecting document boundaries ``start_np``. Returns ``(counts_by_pat, total_valid_by_pat)``."""
     use_int64 = v_stride <= MAX_INT64_TRIGRAM_VOCAB
@@ -187,42 +211,49 @@ def corpus_counts(flat_np: np.ndarray, start_np: np.ndarray,
     for pat in PATTERNS:
         total_valid[pat] = 0
 
-    # Precompute boundary offsets per chunk using searchsorted on starts
-    for s0 in range(0, n_toks, chunk_tokens):
-        s1 = min(s0 + chunk_tokens, n_toks)
-        m = s1 - s0
-        dist = np.full(m, 3, dtype=np.int8)
-        # Mark positions 0, 1, 2 of any doc starting in [max(0, s0 - 2), s1)
-        lo_d = int(np.searchsorted(starts, max(0, s0 - 2), side="left"))
-        hi_d = int(np.searchsorted(starts, s1, side="left"))
-        for ds in starts[lo_d:hi_d].tolist():
-            for lag in range(3):
-                p = ds + lag - s0
-                if 0 <= p < m and lag < dist[p]:
-                    dist[p] = lag
-        # Ensure global positions 0, 1, 2 never underflow even if starts[0] != 0
-        for p_glob in range(min(3, s1)):
-            if p_glob >= s0 and p_glob < dist[p_glob - s0]:
-                dist[p_glob - s0] = p_glob
+    # Precompute boundary offsets per chunk using searchsorted on starts; thread-parallelize across the 5 patterns
+    n_workers = min(len(PATTERNS), _default_workers(max_workers))
+    pool = ThreadPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
+    try:
+        for s0 in range(0, n_toks, chunk_tokens):
+            s1 = min(s0 + chunk_tokens, n_toks)
+            m = s1 - s0
+            dist = np.full(m, 3, dtype=np.int8)
+            # Mark positions 0, 1, 2 of any doc starting in [max(0, s0 - 2), s1)
+            lo_d = int(np.searchsorted(starts, max(0, s0 - 2), side="left"))
+            hi_d = int(np.searchsorted(starts, s1, side="left"))
+            for ds in starts[lo_d:hi_d].tolist():
+                for lag in range(3):
+                    p = ds + lag - s0
+                    if 0 <= p < m and lag < dist[p]:
+                        dist[p] = lag
+            # Ensure global positions 0, 1, 2 never underflow even if starts[0] != 0
+            for p_glob in range(min(3, s1)):
+                if p_glob >= s0 and p_glob < dist[p_glob - s0]:
+                    dist[p_glob - s0] = p_glob
 
-        # Slice flat_np with 3-token left halo so [s0 - lag : s1 - lag] is a cheap view
-        halo = min(3, s0)
-        seg = flat_np[s0 - halo:s1].astype(np.int64, copy=False)
-        for pat in PATTERNS:
-            need = max(pat)
-            ok = np.flatnonzero(dist >= need)
-            total_valid[pat] += int(len(ok))
-            arr = sorted_cands.get(pat)
-            if arr is None or len(ok) == 0:
-                continue
-            base = ok + halo
-            packed = _pack([seg[base - lag] for lag in pat], v_stride)
-            idx = np.searchsorted(arr, packed)
-            in_b = idx < len(arr)
-            idx_c = np.where(in_b, idx, 0)
-            hit = in_b & (arr[idx_c] == packed)
-            if hit.any():
-                cand_cnts[pat] += np.bincount(idx_c[hit], minlength=len(arr))
+            # Slice flat_np with 3-token left halo so [s0 - lag : s1 - lag] is a cheap view
+            halo = min(3, s0)
+            seg = flat_np[s0 - halo:s1].astype(np.int64, copy=False)
+            ok_by_need = {need: np.flatnonzero(dist >= need) for need in (1, 2, 3)}
+            if pool is not None:
+                futs = [
+                    pool.submit(_count_pat_chunk, pat, ok_by_need[max(pat)], seg, halo, sorted_cands.get(pat), v_stride)
+                    for pat in PATTERNS
+                ]
+                results = [f.result() for f in futs]
+            else:
+                results = [
+                    _count_pat_chunk(pat, ok_by_need[max(pat)], seg, halo, sorted_cands.get(pat), v_stride)
+                    for pat in PATTERNS
+                ]
+            for pat, n_ok, cnt in results:
+                total_valid[pat] += n_ok
+                if cnt is not None:
+                    cand_cnts[pat] += cnt
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     for pat in PATTERNS:
         arr = sorted_cands.get(pat)
@@ -304,6 +335,71 @@ def format_layer(pole_cands: list, corp_counts: dict, total_valid: dict,
     return texts, modes, lifts
 
 
+def mine_multi(site_specs: dict[str, tuple[dict, list[int], list[tuple[int, np.ndarray]]]],
+               vocab: int, *, max_workers: int | None = None) -> dict[str, dict]:
+    """Mine candidate multi-token triggers across multiple sites sharing a corpus in ONE scan.
+
+    ``site_specs`` maps ``site -> (saved, layer_indices, widths)``. Sites sharing the same token stream
+    (checked by length/equality) share one ``corpus_counts`` pass; any site with a different stream runs its own.
+    Returns ``{site: {"per_layer": {li: pole_cands}, "corp": corp_counts, "total": total_valid, "v_stride": v_stride}}``.
+    """
+    if not site_specs:
+        return {}
+    n_workers = _default_workers(max_workers)
+    # Group sites that share the exact same corpus tokens & doc_start so each distinct corpus is scanned once.
+    groups: list[tuple[np.ndarray, np.ndarray, list[str]]] = []
+    for site, (saved, _, _) in site_specs.items():
+        flat_np = saved["tokens"].numpy()
+        start_np = saved["doc_start"].numpy()
+        matched = False
+        for g_flat, g_start, g_sites in groups:
+            same = (
+                (flat_np.ctypes.data == g_flat.ctypes.data and flat_np.shape == g_flat.shape and
+                 start_np.ctypes.data == g_start.ctypes.data and start_np.shape == g_start.shape)
+                or (flat_np.shape == g_flat.shape and start_np.shape == g_start.shape and
+                    np.array_equal(flat_np, g_flat) and np.array_equal(start_np, g_start))
+            )
+            if same:
+                g_sites.append(site)
+                matched = True
+                break
+        if not matched:
+            groups.append((flat_np, start_np, [site]))
+
+    out: dict[str, dict] = {}
+    for flat_np, start_np, g_sites in groups:
+        v_stride = max(int(vocab), int(flat_np.max()) + 1 if len(flat_np) else 1)
+        per_site_layers: dict[str, dict] = {site: {} for site in g_sites}
+        all_cands: dict[tuple[int, ...], set] = {pat: set() for pat in PATTERNS}
+        tasks = [
+            (site, li, site_specs[site][0]["state"]["top"], own)
+            for site in g_sites
+            for li, (_, own) in zip(site_specs[site][1], site_specs[site][2])
+        ]
+
+        def _run_extract(task):
+            site, li, top, own = task
+            val = top["val"][li][..., own].numpy()
+            doc = top["doc"][li][..., own].numpy()
+            pos = top["pos"][li][..., own].numpy()
+            pc, cs = _extract_unit_cands(val, doc, pos, flat_np, start_np, v_stride)
+            return site, li, pc, cs
+
+        if n_workers > 1 and len(tasks) > 1:
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
+                extracted = list(pool.map(_run_extract, tasks))
+        else:
+            extracted = [_run_extract(t) for t in tasks]
+        for site, li, pc, cs in extracted:
+            per_site_layers[site][li] = pc
+            for pat in PATTERNS:
+                all_cands[pat].update(cs[pat])
+        corp, total = corpus_counts(flat_np, start_np, all_cands, v_stride, max_workers=n_workers)
+        for site in g_sites:
+            out[site] = {"per_layer": per_site_layers[site], "corp": corp, "total": total, "v_stride": v_stride}
+    return out
+
+
 def mine_pass(saved: dict, layer_indices: list[int], widths: list[tuple[int, np.ndarray]],
               vocab: int) -> dict:
     """Mine candidate multi-token triggers across all layers of an ``06_activations.py`` pass with ONE corpus scan.
@@ -311,19 +407,4 @@ def mine_pass(saved: dict, layer_indices: list[int], widths: list[tuple[int, np.
     ``widths`` is ``[(f, own_idx_np), ...]`` matching ``layer_indices``. Returns a compact dict
     ``{"per_layer": {li: pole_cands}, "corp": corp_counts, "total": total_valid, "v_stride": vocab}``.
     """
-    flat_np = saved["tokens"].numpy()
-    start_np = saved["doc_start"].numpy()
-    top = saved["state"]["top"]
-    v_stride = max(int(vocab), int(flat_np.max()) + 1 if len(flat_np) else 1)
-    per_layer = {}
-    all_cands: dict[tuple[int, ...], set] = {pat: set() for pat in PATTERNS}
-    for li, (_, own) in zip(layer_indices, widths):
-        val = top["val"][li][..., own].numpy()
-        doc = top["doc"][li][..., own].numpy()
-        pos = top["pos"][li][..., own].numpy()
-        pc, cs = _extract_unit_cands(val, doc, pos, flat_np, start_np, v_stride)
-        per_layer[li] = pc
-        for pat in PATTERNS:
-            all_cands[pat].update(cs[pat])
-    corp, total = corpus_counts(flat_np, start_np, all_cands, v_stride)
-    return {"per_layer": per_layer, "corp": corp, "total": total, "v_stride": v_stride}
+    return mine_multi({"_": (saved, layer_indices, widths)}, vocab)["_"]

@@ -16,6 +16,13 @@ class Fp32Cast:
         self.stack, self.dev, self.offload = stack, torch.device(dev), offload
         self.active: int | None = None
         self.only: set[int] | None = None  # the active layer's upcast tensors (ids), where only some are
+        self.prefetch_stream = (
+            torch.cuda.Stream(device=self.dev)
+            if (self.dev.type == "cuda" and offload is not None and offload < len(stack.layers))
+            else None
+        )
+        self._prefetched_layer: int | None = None
+        self._prefetched: dict[int, torch.Tensor] = {}
         for child in stack.children():
             if child is not stack.layers:
                 child.to(self.dev)
@@ -39,16 +46,82 @@ class Fp32Cast:
             self.hooks.append(lay.register_forward_hook(lambda m, a, o, i=i: self.exit(i)))
         stack._fp32_cast = self
 
-    def enter(self, i: int, only: set[int] | None = None) -> None:
-        """Upcast layer ``i``, or only its tensors whose ids are in ``only``."""
+    def _clear_prefetch(self) -> None:
+        if self._prefetched:
+            if self.prefetch_stream is not None:
+                torch.cuda.current_stream(self.dev).wait_stream(self.prefetch_stream)
+            self._prefetched.clear()
+        self._prefetched_layer = None
+
+    def _prefetch(self, j: int) -> None:
+        """Asynchronously stage offloaded layer ``j``'s half weights onto ``self.dev`` on ``self.prefetch_stream``."""
+        if self.prefetch_stream is None or j >= len(self.saved) or j < self.offload:
+            return
+        if self._prefetched_layer == j:
+            return
+        self._clear_prefetch()
+        staged: dict[int, torch.Tensor] = {}
+        try:
+            with torch.cuda.stream(self.prefetch_stream):
+                for t, orig in self.saved[j]:
+                    if orig.device != self.dev:
+                        staged[id(t)] = orig.to(device=self.dev, non_blocking=True)
+        except Exception:
+            staged.clear()
+            raise
+        self._prefetched = staged
+        self._prefetched_layer = j
+
+    def enter(self, i: int, only: set[int] | None = None, *, prefetch: bool = True) -> None:
+        """Upcast layer ``i``, or only its tensors whose ids are in ``only``. On CUDA with offloaded layers,
+        consumes any 1-layer-ahead staged half weights from ``prefetch_stream`` and launches async H2D prefetch
+        for layer ``i + 1`` when running a full-layer sequential pass."""
         if self.active == i and self.only is None:
             return
         if self.active is not None and self.active != i:
             self.exit(self.active)
-        for t, orig in self.saved[i]:
-            if (only is None or id(t) in only) and (orig.dtype != torch.float32 or orig.device != self.dev):
-                t.data = orig.to(device=self.dev, dtype=torch.float32, non_blocking=True)
-        self.active, self.only = i, only
+        staged: dict[int, torch.Tensor] | None = None
+        cur_stream = None
+        if self._prefetched_layer == i:
+            if self.prefetch_stream is not None:
+                cur_stream = torch.cuda.current_stream(self.dev)
+                cur_stream.wait_stream(self.prefetch_stream)
+            staged = self._prefetched
+            self._prefetched = {}
+            self._prefetched_layer = None
+        elif self._prefetched_layer is not None:
+            self._clear_prefetch()
+        try:
+            for t, orig in self.saved[i]:
+                if only is not None and id(t) not in only:
+                    continue
+                if staged is not None and id(t) in staged:
+                    s = staged.pop(id(t))
+                    if cur_stream is not None:
+                        s.record_stream(cur_stream)
+                    t.data = s if s.dtype == torch.float32 else s.to(dtype=torch.float32)
+                    del s
+                elif orig.dtype != torch.float32 or orig.device != self.dev:
+                    t.data = orig.to(device=self.dev, dtype=torch.float32, non_blocking=True)
+            if staged:
+                if cur_stream is not None:
+                    for s in staged.values():
+                        s.record_stream(cur_stream)
+                staged.clear()
+            self.active, self.only = i, only
+            if prefetch and only is None and self.prefetch_stream is not None:
+                self._prefetch(i + 1)
+        except Exception:
+            for t, orig in self.saved[i]:
+                t.data = orig
+            self.active = self.only = None
+            if staged:
+                if cur_stream is not None:
+                    for s in staged.values():
+                        s.record_stream(cur_stream)
+                staged.clear()
+            self._clear_prefetch()
+            raise
 
     def exit(self, i: int) -> None:
         if self.active != i:
@@ -63,6 +136,7 @@ class Fp32Cast:
     def restore(self) -> None:
         if self.active is not None:
             self.exit(self.active)
+        self._clear_prefetch()
 
     def remove(self) -> None:
         self.restore()
@@ -81,7 +155,7 @@ def fp32_layer(stack, i: int, parts: tuple = ()):
         yield
         return
     mods = [m for m in parts if m is not None]
-    c.enter(i, {id(t) for m in mods for t in (*m.parameters(), *m.buffers())} if mods else None)
+    c.enter(i, {id(t) for m in mods for t in (*m.parameters(), *m.buffers())} if mods else None, prefetch=False)
     try:
         yield
     finally:

@@ -21,6 +21,7 @@ from neuron_lens.sources.stream import (
     SHARES,
     Held,
     Stream,
+    _D2HStage,
     acts_column,
     make_cap,
 )
@@ -73,7 +74,23 @@ class Sources:
                           "emb": torch.zeros(rows, device=dev), "mlp": torch.zeros(rows, device=dev),
                           "const": torch.zeros(rows, device=dev), "n": torch.zeros(rows, device=dev),
                           "err": torch.zeros((), device=dev)} for l in layers}
+        self.n_cpu = {l: torch.zeros(rows) for l in layers}
+        self._stage = _D2HStage(dev)
         self.at, self.pending = None, {}
+
+    def _d2h(self) -> _D2HStage:
+        st = getattr(self, "_stage", None)
+        if st is None:
+            st = self._stage = _D2HStage(self.dev)
+        return st
+
+    def _n_cpu(self, M: int) -> torch.Tensor:
+        nc = getattr(self, "n_cpu", None)
+        if nc is None:
+            nc = self.n_cpu = {l: d["n"].cpu().clone() for l, d in self.dense.items()}
+        elif M not in nc:
+            nc[M] = self.dense[M]["n"].cpu().clone()
+        return nc[M]
 
     def hooks(self) -> list:
         return self.flow.hooks(self.cap, lambda h: h[self.at],
@@ -97,24 +114,26 @@ class Sources:
 
     @torch.inference_mode()
     def split(self) -> None:
-        if self.flow.sparse:
-            self._split_sparse()
-        elif self.flow.all_neurons is None:
-            self._split_dense_cast()
-        else:
-            for M, (row, u, lo) in self.pending.items():
-                step = max(1, PIECE // max(1, M * self.f))  # firings at a time (each one's split is its own)
-                for i in range(0, len(row), step):
-                    self.layer(M, row[i:i + step], u[i:i + step], torch.arange(lo + i, lo + min(i + step, len(row))))
-        self.cap.clear()
+        st = self._d2h()
+        try:
+            if self.flow.sparse:
+                self._split_sparse()
+            else:
+                self._split_dense()
+            st.drain()
+        except Exception:
+            st.reset()
+            raise
+        finally:
+            self.cap.clear()
         for M, (row, _, lo) in self.pending.items():
-            self.held[M].finish(lo, lo + len(row), self.dense[M]["n"], self.rate_cpu, self.rate_floor)
+            self.held[M].finish(lo, lo + len(row), self._n_cpu(M), self.rate_cpu, self.rate_floor)
 
     def _collect_base(self) -> list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Run ``self.base(M, ...)`` in VRAM-bounded chunks for every pending layer ``M``, accumulating
-        heads/emb/const/ov into ``self.dense``/``self.held`` and returning ``(M, r_gpu, u, r_eff, non_n)``
-        for layers ``M > 0``."""
-        dev = self.dev
+        heads/emb/const/ov into ``self.dense``/``self.held`` (staging CPU transfers asynchronously via ``_D2HStage``)
+        and returning ``(M, r_gpu, u, r_eff, non_n)`` for layers ``M > 0``."""
+        dev, st = self.dev, self._d2h()
         entries = []
         for M in sorted(self.pending):
             row, u, lo = self.pending[M]
@@ -122,6 +141,7 @@ class Sources:
                 continue
             r_gpu = row.long()
             d = self.dense[M]
+            n_cpu = self._n_cpu(M)
             nh = M + (not self.flow.parallel)
             end = int(self.flow.head_end[nh - 1]) if nh and len(self.flow.head_end) else 1
             bstep = max(1, PIECE // max(1, end))
@@ -129,14 +149,21 @@ class Sources:
             for s in range(0, len(r_gpu), bstep):
                 e = min(s + bstep, len(r_gpu))
                 rs = r_gpu[s:e]
+                r_cpu = self.held[M].row[lo + s:lo + e]
                 base = self.base(M, rs, u[s:e])
-                d["heads"].index_add_(0, rs if self.heads_dev == dev else rs.cpu(),
-                                      base["heads"] if self.heads_dev == dev else base["heads"].cpu())
+                if self.heads_dev == dev:
+                    d["heads"].index_add_(0, rs, base["heads"])
+                else:
+                    h_cpu = st.copy(base["heads"], torch.float32)
+                    st.add(d["heads"].index_add_, 0, r_cpu, h_cpu)
                 d["emb"].index_add_(0, rs, base["emb"])
                 d["const"].index_add_(0, rs, base["const"])
                 d["n"].index_add_(0, rs, torch.ones(len(rs), device=dev))
+                n_cpu.index_add_(0, r_cpu, torch.ones(len(r_cpu)))
                 if base["ov"] is not None:
-                    self.held[M].put(torch.arange(lo + s, lo + e), "ov", *base["ov"])
+                    ov_ids, ov_vals = base["ov"]
+                    st.add(self.held[M].put, torch.arange(lo + s, lo + e), "ov",
+                           st.copy(ov_ids, torch.int32), st.copy(ov_vals, torch.float32))
                 non_s = base["emb"] + base["const"] + base["heads"].sum(1)
                 if M == 0:
                     d["err"] = torch.maximum(d["err"], (non_s - 1).abs().amax())
@@ -147,10 +174,11 @@ class Sources:
                 entries.append((M, r_gpu, u, torch.cat(r_parts), torch.cat(non_parts)))
         return entries
 
-    def _split_dense_cast(self) -> None:
-        """Layer-outer dense split for ``cast=True`` stacks (where ``all_neurons is None``, e.g. Gemma 4 12B and
-        Qwen3-14B): upcasts each upstream layer's ``down_proj`` ONCE per batch instead of O(L²) times."""
-        cap, dev, f, P = self.cap, self.dev, self.f, self.P
+    def _split_dense(self) -> None:
+        """Layer-outer dense split for both regular and ``cast=True`` stacks: sweeps each upstream layer ``l`` ONCE per
+        batch (zero O(L²) ``cap['a', l][u]`` concatenations, single upcast on cast stacks, and unique-position
+        ``fires_with`` merged per unique position ``U`` instead of per firing)."""
+        cap, dev, f, P, st = self.cap, self.dev, self.f, self.P, self._d2h()
         entries = self._collect_base()
         if not entries:
             return
@@ -159,9 +187,11 @@ class Sources:
         N_tot = len(all_r)
         max_M = entries[-1][0]
         slices_M = []
+        by_M = {}
         pos0 = 0
-        for M, r_gpu, _, _, non_n in entries:
+        for M, r_gpu, u_m, _, non_n in entries:
             slices_M.append((M, pos0, pos0 + len(r_gpu), r_gpu, non_n))
+            by_M[M] = (u_m, self.pending[M][2], len(r_gpu))
             pos0 += len(r_gpu)
         has_scalars = bool((self.flow.scalars[:max_M] != 1.0).any())
         is_bar = self.flow.bar
@@ -181,8 +211,10 @@ class Sources:
         drv_abs = torch.full((N_tot, RANK), -1.0, device=dev)
         drv_val = torch.zeros(N_tot, RANK, device=dev)
         drv_pid = torch.full((N_tot, RANK), -1, dtype=torch.int32, device=dev)
-        wit_lift = torch.zeros(N_tot, RANK_WITH, device=dev)
-        wit_pid = torch.full((N_tot, RANK_WITH), -1, dtype=torch.int32, device=dev)
+        U_tot = cap["emb"].shape[0]
+        wit_lift_u = torch.zeros(U_tot, RANK_WITH, device=dev)
+        wit_pid_u = torch.full((U_tot, RANK_WITH), -1, dtype=torch.int32, device=dev)
+        wstep = max(1, (16 * 2**20) // RANK_WITH)
         step = max(1, PIECE // max(1, f))
         ei = 0
         for l in range(max_M):
@@ -195,7 +227,7 @@ class Sources:
             a_all = cap["a", l]
             ms_l = cap.get(("mlp", l))
             U = len(a_all)
-            # Fires-with at layer l: computed once per unique position U.
+            # Fires-with at layer l: computed and merged once per unique position U.
             tp, irp = self.thresh_pos[l * f:(l + 1) * f], self.inv_rate_pos[l * f:(l + 1) * f]
             if U:
                 if P == 2:
@@ -210,6 +242,18 @@ class Sources:
                 kw = min(RANK_WITH, f)
                 wl_u, wj_u = torch.where(fires_u, ir_u, 0.0).topk(kw, dim=1)
                 wp_u = (l * P * f + wj_u + (f * neg_u.gather(1, wj_u).long() if neg_u is not None else 0)).int()
+                ml = torch.cat([wit_lift_u, wl_u], 1)
+                mp_w = torch.cat([wit_pid_u, wp_u], 1)
+                wit_lift_u, best_iw = ml.topk(RANK_WITH, dim=1)
+                wit_pid_u = mp_w.gather(1, best_iw)
+                target_M = l + 1
+                if target_M in by_M:
+                    u_m, lo_m, n_m = by_M[target_M]
+                    pid_u_clean = torch.where(wit_lift_u > 0, wit_pid_u, -1)
+                    for ws in range(0, n_m, wstep):
+                        we = min(ws + wstep, n_m)
+                        st.add(self.held[target_M].put, torch.arange(lo_m + ws, lo_m + we), "with",
+                               st.copy(pid_u_clean[u_m[ws:we]], torch.int32))
             kl = min(RANK, f)
             for s in range(offset, N_tot, step):
                 e = min(s + step, N_tot)
@@ -236,12 +280,6 @@ class Sources:
                 drv_abs[s:e] = best_a
                 drv_val[s:e] = mv.gather(1, best_i)
                 drv_pid[s:e] = mp.gather(1, best_i)
-                if U:
-                    ml = torch.cat([wit_lift[s:e], wl_u[u_s]], 1)
-                    mp_w = torch.cat([wit_pid[s:e], wp_u[u_s]], 1)
-                    best_l, best_iw = ml.topk(RANK_WITH, dim=1)
-                    wit_lift[s:e] = best_l
-                    wit_pid[s:e] = mp_w.gather(1, best_iw)
             del w_l
         for M, a_m, b_m, r_gpu, non_n in slices_M:
             d = self.dense[M]
@@ -249,8 +287,8 @@ class Sources:
             d["mlp"].index_add_(0, r_gpu, nm)
             d["err"] = torch.maximum(d["err"], (non_n + nm - 1).abs().amax())
             idx = torch.arange(self.pending[M][2], self.pending[M][2] + len(r_gpu))
-            self.held[M].put(idx, "driven", drv_pid[a_m:b_m], drv_val[a_m:b_m])
-            self.held[M].put(idx, "with", torch.where(wit_lift[a_m:b_m] > 0, wit_pid[a_m:b_m], -1))
+            st.add(self.held[M].put, idx, "driven",
+                   st.copy(drv_pid[a_m:b_m], torch.int32), st.copy(drv_val[a_m:b_m], torch.float32))
 
     def base(self, M: int, row: torch.Tensor, u: torch.Tensor) -> dict:
         """``Stream.neuron_base`` for the rows ``row`` of layer ``M``'s table firing at ``u``: a pole's read."""
@@ -260,7 +298,7 @@ class Sources:
         """Active-expert sparse split: sweeps upstream layers ``l = 0..max(M)-1`` once across all target layers in the
         batch, multiplying only the ``k`` routed experts (plus shared expert) at each firing and streaming top-``RANK``
         ``driven`` and top-``RANK_WITH`` ``fires-with`` without materializing dense ``[N, M·f]`` tensors."""
-        cap, dev, f, P = self.cap, self.dev, self.f, self.P
+        cap, dev, f, P, st = self.cap, self.dev, self.f, self.P, self._d2h()
         entries = self._collect_base()
         if not entries:
             return
@@ -269,9 +307,11 @@ class Sources:
         N_tot = len(all_r)
         max_M = entries[-1][0]
         slices_M = []
+        by_M = {}
         pos0 = 0
-        for M, r_gpu, _, _, non_n in entries:
+        for M, r_gpu, u_m, _, non_n in entries:
             slices_M.append((M, pos0, pos0 + len(r_gpu), r_gpu, non_n))
+            by_M[M] = (u_m, self.pending[M][2], len(r_gpu))
             pos0 += len(r_gpu)
         has_scalars = bool((self.flow.scalars[:max_M] != 1.0).any())
         is_bar = self.flow.bar
@@ -291,8 +331,10 @@ class Sources:
         drv_abs = torch.full((N_tot, RANK), -1.0, device=dev)
         drv_val = torch.zeros(N_tot, RANK, device=dev)
         drv_pid = torch.full((N_tot, RANK), -1, dtype=torch.int32, device=dev)
-        wit_lift = torch.zeros(N_tot, RANK_WITH, device=dev)
-        wit_pid = torch.full((N_tot, RANK_WITH), -1, dtype=torch.int32, device=dev)
+        U_tot = cap["emb"].shape[0]
+        wit_lift_u = torch.zeros(U_tot, RANK_WITH, device=dev)
+        wit_pid_u = torch.full((U_tot, RANK_WITH), -1, dtype=torch.int32, device=dev)
+        wstep = max(1, (16 * 2**20) // RANK_WITH)
         ei = 0
         for l in range(max_M):
             while ei < len(slices_M) and slices_M[ei][0] <= l:
@@ -356,8 +398,7 @@ class Sources:
                 drv_val[s:e] = mv.gather(1, best_i)
                 drv_pid[s:e] = mp.gather(1, best_i)
             del w_down
-            u = all_u[offset:]
-            # Fires-with at layer l: computed once over unique positions U, then merged into active firings.
+            # Fires-with at layer l: computed and merged once over unique positions U.
             col_u = (exp_u[:, :, None] * I + i_range).view(U, k * I)
             act_uf = act_u.view(U, k * I)
             if sh_u is not None:
@@ -382,11 +423,18 @@ class Sources:
                 wl_u, wj_u = torch.where(fires_u, ir_u, 0.0).topk(kw, dim=1)
                 wc_u = col_u.gather(1, wj_u)
                 wp_u = (l * P * f + wc_u + (f * neg_u.gather(1, wj_u).long() if neg_u is not None else 0)).int()
-                ml = torch.cat([wit_lift[offset:], wl_u[u]], 1)
-                mp = torch.cat([wit_pid[offset:], wp_u[u]], 1)
-                best_l, best_i = ml.topk(RANK_WITH, dim=1)
-                wit_lift[offset:] = best_l
-                wit_pid[offset:] = mp.gather(1, best_i)
+                ml = torch.cat([wit_lift_u, wl_u], 1)
+                mp = torch.cat([wit_pid_u, wp_u], 1)
+                wit_lift_u, best_i = ml.topk(RANK_WITH, dim=1)
+                wit_pid_u = mp.gather(1, best_i)
+                target_M = l + 1
+                if target_M in by_M:
+                    u_m, lo_m, n_m = by_M[target_M]
+                    pid_u_clean = torch.where(wit_lift_u > 0, wit_pid_u, -1)
+                    for ws in range(0, n_m, wstep):
+                        we = min(ws + wstep, n_m)
+                        st.add(self.held[target_M].put, torch.arange(lo_m + ws, lo_m + we), "with",
+                               st.copy(pid_u_clean[u_m[ws:we]], torch.int32))
         for M, a_m, b_m, r_gpu, non_n in slices_M:
             d = self.dense[M]
             nm = nsum[a_m:b_m]
@@ -394,8 +442,7 @@ class Sources:
             d["err"] = torch.maximum(d["err"], (non_n + nm - 1).abs().amax())
             dp, dv = drv_pid[a_m:b_m], drv_val[a_m:b_m]
             idx = torch.arange(self.pending[M][2], self.pending[M][2] + len(r_gpu))
-            self.held[M].put(idx, "driven", dp, dv)
-            self.held[M].put(idx, "with", torch.where(wit_lift[a_m:b_m] > 0, wit_pid[a_m:b_m], -1))
+            st.add(self.held[M].put, idx, "driven", st.copy(dp, torch.int32), st.copy(dv, torch.float32))
 
     def _col_to_pid(self, col: torch.Tensor, neg: torch.Tensor | None) -> torch.Tensor:
         f = self.f
@@ -416,6 +463,7 @@ class Sources:
         d["mlp"].index_add_(0, r_gpu, nsum)
         d["const"].index_add_(0, r_gpu, s["const"])
         d["n"].index_add_(0, r_gpu, torch.ones(len(r_gpu), device=self.dev))
+        self._n_cpu(M).index_add_(0, r_gpu.cpu(), torch.ones(len(r_gpu)))
         d["err"] = torch.maximum(d["err"], (s["emb"] + s["const"] + s["heads"].sum(1) + nsum - 1).abs().amax())
         if s["ov"] is not None:
             self.held[M].put(idx, "ov", *s["ov"])
@@ -448,12 +496,14 @@ class Sources:
 
     def load(self, state: dict) -> None:
         self.dense = {}
+        self.n_cpu = {}
         for l, d in state["dense"].items():
             self.dense[l] = {
                 "heads": d["heads"].to(self.heads_dev),
                 "emb": d["emb"].to(self.dev), "mlp": d["mlp"].to(self.dev),
                 "const": d["const"].to(self.dev), "n": d["n"].to(self.dev), "err": d["err"].to(self.dev),
             }
+            self.n_cpu[l] = d["n"].cpu().clone()
         self.held = state["held"]
 
     def table(self, M: int) -> tuple[dict, pa.Table]:
@@ -523,6 +573,7 @@ class ExpertSources(Sources):
         self.dense = {l: {"heads": torch.zeros(2 * E, nh(l) * self.H), "emb": torch.zeros(2 * E, device=dev),
                           "mlp": torch.zeros(2 * E, device=dev), "const": torch.zeros(2 * E, device=dev),
                           "n": torch.zeros(2 * E, device=dev), "err": torch.zeros((), device=dev)} for l in self.layers}
+        self.n_cpu = {l: torch.zeros(2 * E) for l in self.layers}
 
     def base(self, M: int, row: torch.Tensor, u: torch.Tensor) -> dict:
         flow, E = self.flow, self.E

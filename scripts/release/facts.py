@@ -74,7 +74,24 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
                        "16-layer Block Attention Residual (BAR) hybrids interleaving 3 Gated DeltaNet layers with 1 Token-Gated Attention layer"}
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
               "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU", "sprout-1.1": "SiLU"}
+MODEL_LICENSE: dict[str, str | None] = {
+    "qwen3": "Apache 2.0",
+    "qwen3.5": "Apache 2.0",
+    "gemma-4": "Apache 2.0",
+    "olmo-3": "Apache 2.0",
+    "olmo-hybrid": "Apache 2.0",
+    "olmicro": "Apache 2.0",
+    "pythia": "Apache 2.0",
+    "sprout-1.1": "MIT",
+    "daughter": None,
+}
 LABELLER = {"daughter": "Gemini 4 Neon"}
+
+
+def model_license_note(fam: str) -> str:
+    """Parenthetical upstream model license clause for family cards."""
+    lic = MODEL_LICENSE.get(fam, "Apache 2.0")
+    return f"({lic})" if lic else "(the upstream model page states no license)"
 
 
 def labeller(fam: str) -> str:
@@ -278,22 +295,27 @@ def split_name(stem: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", stem).strip("_")
 
 
-def table_config_name(config: str) -> str:
-    """Canonical kebab-case table config name."""
-    return config.replace("_", "-")
+def table_config_name(config: str, stem: str | None = None) -> str:
+    """Canonical kebab-case table config name (stripping any legacy ``<stem>-`` prefix when ``stem`` is given)."""
+    c = config.replace("_", "-")
+    if stem:
+        prefix = f"{stem.replace('_', '-')}-"
+        if c.startswith(prefix):
+            return c[len(prefix):]
+    return c
 
 
 def labelled(x: dict) -> list[str]:
     """The folders (MLP neurons, OV neurons, QK neurons, heads, experts) the model's catalog has labels for, from its
     record's configs."""
-    names = {table_config_name(c) for c, *_ in x.get("configs", [])}
+    names = {table_config_name(c, x.get("dir")) for c, *_ in x.get("configs", [])}
     return [s for s in ("mlp_neurons", "ov_neurons", "qk_neurons", "k_neurons", "q_neurons", "heads", "experts")
             if f"{s.replace('_', '-')}-labels" in names]
 
 
 def media_tables(f: dict) -> bool:
     """Whether a catalog among ``f``'s holds Gemma 4's image and sound tables (``scripts/pipeline/media/tables.py``)."""
-    return any(table_config_name(c) == "mlp-neurons-image"
+    return any(table_config_name(c, x.get("dir")) == "mlp-neurons-image"
                for x in f.values() for c, *_ in x.get("configs", []))
 
 
@@ -301,7 +323,7 @@ def media_split(f: dict, part: str) -> tuple[list[str], list[str]]:
     """Gemma 4's models whose home holds media ``part`` (``lenses``: image lens facts in the record; ``catalog``: image
     tables among its configs), and those whose home doesn't."""
     has = ((lambda x: bool(x.get("lenses", {}).get("image"))) if part == "lenses" else
-           (lambda x: any(table_config_name(c) == "mlp-neurons-image" for c, *_ in x.get("configs", []))))
+           (lambda x: any(table_config_name(c, x.get("dir")) == "mlp-neurons-image" for c, *_ in x.get("configs", []))))
     return [m for m, x in f.items() if has(x)], [m for m, x in f.items() if not has(x)]
 
 
@@ -328,7 +350,8 @@ def media_r(f: dict) -> bool:
 
 def config_rows(x: dict, config: str) -> int | None:
     want = table_config_name(config)
-    return next((rows for c, _, _, rows in x.get("configs", []) if table_config_name(c) == want), None)
+    stem = x.get("dir")
+    return next((rows for c, _, _, rows in x.get("configs", []) if table_config_name(c, stem) == want), None)
 
 
 def whole_r(t: dict, layers: int, model: str | None = None) -> bool:
@@ -419,9 +442,13 @@ def plan_text(m: str) -> str:
     p = plans.plan(m)
     if p is None:
         return ""
-    inp = (f"the input read is `{p.s_read}` through L{p.s_last}, then `read_R`" if p.s_last >= 0 else
-           "the input read is `read_R` at every depth")
-    inp += f", which often names an associated concept through L{p.assoc_last}"
+    if p.s_last >= p.layers - 1:
+        inp = f"the input read is `{p.s_read}` at every depth"
+    elif p.s_last >= 0:
+        inp = (f"the input read is `{p.s_read}` through L{p.s_last}, then `read_R`"
+               f", which often names an associated concept through L{p.assoc_last}")
+    else:
+        inp = f"the input read is `read_R` at every depth, which often names an associated concept through L{p.assoc_last}"
     write = ("the write read is `write_R` at every depth" + (f", which steering follows less closely before L{p.write_edge}"
                                                              if p.write_edge else "") + f"; from L{p.late} writes often name the next word")
     gated = any(lay.gated for lay in geometry.layout(m))

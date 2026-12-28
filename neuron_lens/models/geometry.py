@@ -24,7 +24,7 @@ class Layer:
     gate_own: bool = False  # a gated attention's gate has its own projection (Olmicro's attn_gate), not q_proj's rows
     qk_silu: bool = False  # SiLU applied to Q and K before RMSNorm (Sprout TGA / bTGA)
     bilinear: bool = False  # per-head bilinear QK routing matrix B_h on normalized Q (Sprout bTGA / bGDN)
-    gate_act: str = "silu"  # DeltaNet output gate activation ("silu" or Sprout's "sigmoid")
+    gate_act: str = ""  # output gate activation ("" when ungated, "sigmoid" for gated attention / Sprout, "silu" for standard DeltaNet)
 
     @property
     def kd(self) -> int:
@@ -87,10 +87,12 @@ def layout(model_id: str) -> list[Layer]:
             out.append(Layer(h, h, hd, False, kind, prefix, i))
             continue
         own = gate_proj(mix) is not None
-        hq = mix.q_proj.out_features // (hd * (2 if is_gated(mix) and not own else 1))
+        gated = is_gated(mix)
+        hq = mix.q_proj.out_features // (hd * (2 if gated and not own else 1))
         out.append(Layer(hq, mix.k_proj.out_features // hd, hd, getattr(mix, "v_proj", None) is None, kind, prefix, i,
-                         gated=is_gated(mix), gate_own=own, qk_silu=bool(getattr(mix, "qk_silu", False)),
-                         bilinear=getattr(mix, "qk_bilinear", None) is not None))
+                         gated=gated, gate_own=own, qk_silu=bool(getattr(mix, "qk_silu", False)),
+                         bilinear=getattr(mix, "qk_bilinear", None) is not None,
+                         gate_act="sigmoid" if gated else ""))
     return out
 
 

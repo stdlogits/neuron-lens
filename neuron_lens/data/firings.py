@@ -69,6 +69,8 @@ def weights(lay, dev=None) -> dict:
     gate = gate_p.to(dev, torch.float32, non_blocking=True)
     norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]).to(dev), is_centred(norm_m)
     w = projections.mlp_write(lay).to(dev).T
+    if hasattr(lay, "mlp_gain"):
+        w = w * lay.mlp_gain().detach().to(dev, torch.float32).reshape(())
     dot = lambda a, b: (a * b).sum(1)
     rg = gate * norm
     gm = rg.mean(1) if centred else torch.zeros(len(rg), device=dev)
@@ -124,20 +126,68 @@ def _sparse_weights(lay, p, dev=None) -> dict:
             "centred": False, "rho": rho, **{k: torch.cat(v) for k, v in acc.items()}}
 
 
-class Accumulator:
-    """Running sums ``[rows, d]`` per site and layer (``rows`` a layer's poles, ``P·f``), on the CPU; ``hooks`` adds to them
-    during a forward pass. Between ``begin`` and ``flush``, documents ``a..b`` are rows ``0..`` of the batch."""
+def _flush_cpu_buf(buf: list[tuple[str, int, torch.Tensor, torch.Tensor]],
+                   sums: dict[str, dict[int, torch.Tensor]],
+                   dev: torch.device,
+                   pin_cache: dict[str, torch.Tensor]) -> None:
+    """Copy buffered ``(r, v)`` pairs from ``dev`` to CPU and accumulate into ``sums``.
+    On CUDA, stages every copy into reusable pinned host slabs with ``non_blocking=True`` and executes a single
+    ``torch.cuda.synchronize(dev)`` before scattering on CPU."""
+    if dev.type == "cuda":
+        total_r = sum(r.numel() for _, _, r, _ in buf)
+        total_v = sum(v.numel() for _, _, _, v in buf)
+        pin_r = pin_cache.get("r")
+        if pin_r is None or pin_r.numel() < total_r:
+            pin_r = torch.empty(max(total_r, 1), dtype=torch.long, pin_memory=True)
+            pin_cache["r"] = pin_r
+        pin_v = pin_cache.get("v")
+        if pin_v is None or pin_v.numel() < total_v:
+            pin_v = torch.empty(max(total_v, 1), dtype=torch.float32, pin_memory=True)
+            pin_cache["v"] = pin_v
+        staged = []
+        off_r = off_v = 0
+        for site, l, r, v in buf:
+            nr, nv = r.numel(), v.numel()
+            r_cpu = pin_r[off_r:off_r + nr].view(r.shape)
+            v_cpu = pin_v[off_v:off_v + nv].view(v.shape)
+            r_cpu.copy_(r.long() if r.dtype != torch.long else r, non_blocking=True)
+            v_cpu.copy_(v.float() if v.dtype != torch.float32 else v, non_blocking=True)
+            staged.append((site, l, r_cpu, v_cpu))
+            off_r += nr
+            off_v += nv
+        torch.cuda.synchronize(dev)
+        for site, l, r_cpu, v_cpu in staged:
+            sums[site][l].index_add_(0, r_cpu, v_cpu)
+    else:
+        for site, l, r, v in buf:
+            sums[site][l].index_add_(0, r.cpu(), v.cpu())
 
-    def __init__(self, plan: dict[int, tuple], rows: int, d: int, device):
+
+class Accumulator:
+    """Running sums ``[rows, d]`` per site and layer (``rows`` a layer's poles, ``P·f``), kept on-device when fitting
+    within ``vram_budget`` (mirroring ``HeadAccumulator``) and flushed to CPU on demand or at read-out; ``hooks`` adds
+    to them during a forward pass. Between ``begin`` and ``flush``, documents ``a..b`` are rows ``0..`` of the batch."""
+
+    def __init__(self, plan: dict[int, tuple], rows: int, d: int, device, vram_budget: int = 2 * 2**30):
         self.plan = {l: tuple(t.to(device) for t in p) for l, p in plan.items()}
         self.doc_cpu = {l: p[0].cpu() for l, p in plan.items()}
         self.layers = sorted(plan)
         self.dev = torch.device(device)
-        self.sum = {site: {l: torch.zeros(rows, d) for l in self.layers} for site in SITES}
+        total_bytes = len(self.layers) * rows * d * 4 * len(SITES)
+        if _dev.is_accel(self.dev):
+            limit = vram_budget
+            if self.dev.type == "cuda":
+                avail = torch.cuda.mem_get_info(self.dev)[0]
+                limit = min(limit, int(avail * 0.25))
+            self.sum_dev = self.dev if total_bytes <= limit else torch.device("cpu")
+        else:
+            self.sum_dev = torch.device("cpu")
+        self.sum = {site: {l: torch.zeros(rows, d, device=self.sum_dev) for l in self.layers} for site in SITES}
         self.count = {l: torch.zeros(rows, device=self.dev) for l in self.layers}
         self.gain = {l: torch.zeros(rows, 2, device=self.dev) for l in self.layers}  # parallel, orthogonal, summed
         self.scale, self.weights, self.map, self.batch = {}, {}, {}, {}
         self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
+        self._pin_cache: dict[str, torch.Tensor] = {}
         self.a = self.b = 0
 
     def begin(self, a: int, b: int) -> None:
@@ -150,12 +200,23 @@ class Accumulator:
             self.batch[l] = (doc[lo:hi] - a, pos[lo:hi], row[lo:hi].long())
 
     def flush(self) -> None:
-        """Transfer a batch's buffered site contributions to CPU once, avoiding mid-pass GPU→CPU syncs."""
+        """Accumulate a batch's buffered site contributions into ``self.sum`` (on-device when resident, else one
+        batched pinned-CPU transfer with a single CUDA sync)."""
         if not self._buf:
             return
-        for site, l, r, v in self._buf:
-            self.sum[site][l].index_add_(0, r.cpu(), v.cpu())
+        if self.sum_dev == self.dev:
+            for site, l, r, v in self._buf:
+                self.sum[site][l].index_add_(0, r, v)
+        else:
+            _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache)
         self._buf.clear()
+
+    def to_cpu(self) -> None:
+        """Move any GPU-resident ``sum`` buffers to CPU."""
+        if self.sum_dev.type == "cpu":
+            return
+        self.sum = {site: {l: v.cpu() for l, v in d.items()} for site, d in self.sum.items()}
+        self.sum_dev = torch.device("cpu")
 
     def before(self, l: int, x: torch.Tensor) -> None:
         bi, p, r = self.batch[l]
@@ -195,7 +256,9 @@ class Accumulator:
         bi, p, r = self.batch[l]
         if not len(r):
             return
-        v = out[bi, p].float() * (1 if scalar is None else scalar.float().reshape(()))
+        v = out[bi, p].float()
+        if scalar is not None:
+            v = v * (scalar.to(device=v.device, dtype=torch.float32).reshape(()) if torch.is_tensor(scalar) else float(scalar))
         if self.weights[l]["centred"]:
             v = v - v.mean(-1, keepdim=True)
         self._buf.append(("mlp", l, r, v * self.scale[l]))
@@ -218,16 +281,17 @@ class Accumulator:
         for l in self.layers:
             lay = stack.layers[l]
             module, scalar = projections.mlp_output(lay)
+            gain = lay.mlp_gain().detach().to(self.dev, torch.float32) if hasattr(lay, "mlp_gain") else scalar
             self.weights[l] = weights(lay, self.dev)
             out.append(projections.mid_point(lay).register_forward_pre_hook(lambda m, a, l=l: self.before(l, a[0])))
-            out.append(module.register_forward_hook(lambda m, a, o, l=l, s=scalar, lay=lay: self.mlp(l, o, s, projections.mlp_scale(lay, a[0]))))
+            out.append(module.register_forward_hook(lambda m, a, o, l=l, s=gain, lay=lay: self.mlp(l, o, s, projections.mlp_scale(lay, a[0]))))
         out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))
         return out
 
     def means(self, l: int) -> dict[str, torch.Tensor]:
-        """The layer's means ``[P·f, d]`` (zero rows for poles without a firing)."""
+        """The layer's means ``[P·f, d]`` on CPU (zero rows for poles without a firing)."""
         n = self.count[l].cpu().clamp_min(1)[:, None]
-        return {site: self.sum[site][l] / n for site in SITES}
+        return {site: self.sum[site][l].cpu() / n for site in SITES}
 
     def gains(self, l: int) -> torch.Tensor:
         """``[P·f, 2]``: the layer's ``parallel`` and ``orthogonal``, each pole's mean over its firings (NaN without any)."""
@@ -235,11 +299,12 @@ class Accumulator:
         return torch.where(cnt > 0, g.T / cnt.clamp_min(1), torch.tensor(float("nan"))).T
 
     def state(self) -> dict:
-        return {"sum": self.sum, "count": {l: v.cpu() for l, v in self.count.items()},
+        return {"sum": {site: {l: v.cpu() for l, v in d.items()} for site, d in self.sum.items()},
+                "count": {l: v.cpu() for l, v in self.count.items()},
                 "gain": {l: v.cpu() for l, v in self.gain.items()}}
 
     def load(self, state: dict) -> None:
-        self.sum = state["sum"]
+        self.sum = {site: {l: v.to(self.sum_dev) for l, v in d.items()} for site, d in state["sum"].items()}
         self.count = {l: v.to(self.dev) for l, v in state["count"].items()}
         self.gain = {l: v.to(self.dev) for l, v in state["gain"].items()}
 
@@ -271,6 +336,7 @@ class HeadAccumulator:
         self.src_count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.scale, self.batch = {}, {}
         self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
+        self._pin_cache: dict[str, torch.Tensor] = {}
 
     def begin(self, a: int, b: int) -> None:
         self.batch = {}
@@ -298,9 +364,11 @@ class HeadAccumulator:
     def flush(self) -> None:
         if not self._buf:
             return
-        on_dev = self.sum_dev == self.dev
-        for site, l, r, v in self._buf:
-            self.sum[site][l].index_add_(0, r if on_dev else r.cpu(), v if on_dev else v.cpu())
+        if self.sum_dev == self.dev:
+            for site, l, r, v in self._buf:
+                self.sum[site][l].index_add_(0, r, v)
+        else:
+            _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache)
         self._buf.clear()
 
     def _norm_vec(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -325,12 +393,14 @@ class HeadAccumulator:
             self._buf.append(("src", l, r, vs * ok[:, None]))
             self.src_count[l].index_add_(0, r, ok.float())
 
-    def attn(self, l: int, out) -> None:
+    def attn(self, l: int, out, scalar=None) -> None:
         bi, p, _, r = self.batch[l]
         if not len(r) or "attn" not in self.sites:
             return
         t = out[0] if isinstance(out, tuple) else out
         v = t[bi, p].float()
+        if scalar is not None:
+            v = v * (scalar.to(device=v.device, dtype=torch.float32).reshape(()) if torch.is_tensor(scalar) else float(scalar))
         if self.centred:
             v = v - v.mean(-1, keepdim=True)
         self._buf.append(("attn", l, r, v * self.scale[l]))
@@ -360,7 +430,8 @@ class HeadAccumulator:
                 out.append(lay.register_forward_pre_hook(
                     lambda m, a, kw, l=l: self.before_and_src(l, a[0] if a else kw["hidden_states"]), with_kwargs=True))
             attn_mod = anatomy.module(lay, parts.post1) if parts.post1 is not None else anatomy.module(lay, parts.mixer)
-            out.append(attn_mod.register_forward_hook(lambda m, a, o, l=l: self.attn(l, o)))
+            gain = lay.attn_gain().detach().to(self.dev, torch.float32) if hasattr(lay, "attn_gain") else None
+            out.append(attn_mod.register_forward_hook(lambda m, a, o, l=l, s=gain: self.attn(l, o, s)))
         out.append(final_norm(stack).register_forward_pre_hook(lambda m, a: self.pred(a[0])))
         return out
 
@@ -386,6 +457,7 @@ class ExpertAccumulator:
         self.count = {l: torch.zeros(E, device=self.dev) for l in self.layers}
         self.scale, self.batch, self.T = {}, {}, 0
         self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
+        self._pin_cache: dict[str, torch.Tensor] = {}
 
     def begin(self, a: int, b: int, T: int) -> None:
         self.batch, self._buf, self.T = {}, [], T
@@ -395,8 +467,9 @@ class ExpertAccumulator:
             self.batch[l] = (doc[lo:hi].long() - a, pos[lo:hi].long(), row[lo:hi].long())
 
     def flush(self) -> None:
-        for site, l, r, v in self._buf:
-            self.sum[site][l].index_add_(0, r.cpu(), v.cpu())
+        if not self._buf:
+            return
+        _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache)
         self._buf.clear()
 
     def _norm(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

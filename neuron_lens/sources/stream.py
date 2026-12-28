@@ -654,59 +654,178 @@ def split(rg: torch.Tensor, ru: torch.Tensor | None, x: torch.Tensor, inv: torch
             "mlp": downs(r_eff) * acts, "ov": ov(each, z) if ov else None}
 
 
-def merged(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_ids: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Entries ``(row, id, value)``, flat: the unique ``(row, id)`` with their values summed."""
+_RANK_GPU_MIN = 65_536  # entries above which unique/argsort rank-aggregation auto-offloads to CUDA
+
+
+def _rank_device(device: torch.device | str | None, n_elems: int) -> torch.device:
+    """Resolve device for post-forward rank aggregation: honor explicit ``device`` (returning CPU for non-CUDA
+    devices or unavailable CUDA), or auto-select CUDA when available and ``n_elems >= _RANK_GPU_MIN``."""
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and torch.cuda.is_available():
+            return dev
+        return torch.device("cpu")
+    if torch.cuda.is_available() and n_elems >= _RANK_GPU_MIN:
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def _run_rank(fn: Callable[[torch.device], tuple[torch.Tensor, ...]], n_elems: int,
+              device: torch.device | str | None = None) -> tuple[torch.Tensor, ...]:
+    """Run rank aggregation ``fn(dev)`` on ``_rank_device``, falling back cleanly to CPU on CUDA OOM."""
+    dev = _rank_device(device, n_elems)
+    if dev.type == "cuda":
+        oom = False
+        try:
+            return tuple(t.cpu() for t in fn(dev))
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            oom = True
+        if oom:
+            torch.cuda.empty_cache()
+    return tuple(t.cpu() for t in fn(torch.device("cpu")))
+
+
+def _merged_on(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_ids: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     key = rows.long() * n_ids + ids.long()
     uniq, inv = key.unique(return_inverse=True)
-    total = torch.zeros(len(uniq), dtype=vals.dtype).index_add_(0, inv, vals)
+    total = torch.zeros(len(uniq), dtype=vals.dtype, device=uniq.device).index_add_(0, inv, vals)
     return uniq // n_ids, uniq % n_ids, total
 
 
-def top_by_row(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_rows: int, k: int,
-               score: torch.Tensor | None = None, *extras: torch.Tensor) -> tuple[torch.Tensor, ...]:
-    """``([n_rows, k] ids, vals, *extras)``: each row's ``k`` entries by largest ``score`` (default ``|vals|``),
-    ``−1`` and NaN where it has fewer."""
+def _top_by_row_on(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_rows: int, k: int,
+                   score: torch.Tensor | None = None, *extras: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    dev = rows.device
+    if len(rows) == 0:
+        out_i = torch.full((n_rows, k), -1, dtype=ids.dtype, device=dev)
+        return (out_i, *(torch.full((n_rows, k), float("nan"), dtype=arr.dtype, device=dev) for arr in (vals, *extras)))
     score = vals.abs() if score is None else score
     first = score.argsort(descending=True, stable=True)
     order = first[rows[first].argsort(stable=True)]
     r = rows[order]
     counts = torch.bincount(r, minlength=n_rows)
-    rank = torch.arange(len(r)) - (counts.cumsum(0)[r] - counts[r])
+    rank = torch.arange(len(r), device=dev) - (counts.cumsum(0)[r] - counts[r])
     keep = rank < k
     rk, rnk, ord_k = r[keep], rank[keep], order[keep]
-    out_i = torch.full((n_rows, k), -1, dtype=ids.dtype)
+    out_i = torch.full((n_rows, k), -1, dtype=ids.dtype, device=dev)
     out_i[rk, rnk] = ids[ord_k]
     outs = [out_i]
     for arr in (vals, *extras):
-        out_v = torch.full((n_rows, k), float("nan"), dtype=arr.dtype)
+        out_v = torch.full((n_rows, k), float("nan"), dtype=arr.dtype, device=dev)
         out_v[rk, rnk] = arr[ord_k]
         outs.append(out_v)
     return tuple(outs)
 
 
-def mean_top(entries: list, n: torch.Tensor, n_ids: int, row0: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+def merged(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_ids: int, *,
+           device: torch.device | str | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Entries ``(row, id, value)``, flat: the unique ``(row, id)`` with their values summed (returned on CPU)."""
+    if len(rows) == 0:
+        return torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long), torch.empty(0, dtype=vals.dtype)
+
+    def _work(dev: torch.device):
+        return _merged_on(rows.to(dev), ids.to(dev), vals.to(dev), n_ids)
+
+    return _run_rank(_work, len(rows), device)
+
+
+def merged_mean_top_with_counts(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n: torch.Tensor,
+                                n_ids: int, n_rows: int, k: int = TOP, *,
+                                device: torch.device | str | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-``unique`` grouped mean and hit-rate top-``k`` per row: ``(top_ids, top_mean, top_hit_rate)`` on CPU,
+    scatters both ``sum_val`` and ``count`` from one ``unique(return_inverse=True, return_counts=True)``."""
+    if len(rows) == 0:
+        return (torch.full((n_rows, k), -1, dtype=torch.long),
+                torch.full((n_rows, k), float("nan"), dtype=vals.dtype),
+                torch.full((n_rows, k), float("nan"), dtype=vals.dtype))
+
+    def _work(dev: torch.device):
+        r_d, i_d, v_d, n_d = rows.to(dev), ids.to(dev), vals.to(dev), n.to(dev)
+        key = r_d.long() * n_ids + i_d.long()
+        uniq, inv, cnt = key.unique(return_inverse=True, return_counts=True)
+        sum_v = torch.zeros(len(uniq), dtype=v_d.dtype, device=dev).index_add_(0, inv, v_d)
+        u_rows, u_ids = uniq // n_ids, uniq % n_ids
+        denom = n_d[u_rows]
+        mean_v = sum_v / denom
+        hit = cnt.to(v_d.dtype) / denom
+        return _top_by_row_on(u_rows, u_ids, mean_v, n_rows, k, mean_v, hit)
+
+    return _run_rank(_work, len(rows), device)
+
+
+def top_by_row(rows: torch.Tensor, ids: torch.Tensor, vals: torch.Tensor, n_rows: int, k: int,
+               score: torch.Tensor | None = None, *extras: torch.Tensor,
+               device: torch.device | str | None = None) -> tuple[torch.Tensor, ...]:
+    """``([n_rows, k] ids, vals, *extras)``: each row's ``k`` entries by largest ``score`` (default ``|vals|``),
+    ``−1`` and NaN where it has fewer (returned on CPU)."""
+    if len(rows) == 0:
+        return (torch.full((n_rows, k), -1, dtype=ids.dtype),
+                *(torch.full((n_rows, k), float("nan"), dtype=arr.dtype) for arr in (vals, *extras)))
+
+    def _work(dev: torch.device):
+        s_d = None if score is None else score.to(dev)
+        ex_d = tuple(e.to(dev) for e in extras)
+        return _top_by_row_on(rows.to(dev), ids.to(dev), vals.to(dev), n_rows, k, s_d, *ex_d)
+
+    return _run_rank(_work, len(rows), device)
+
+
+def mean_top(entries: list, n: torch.Tensor, n_ids: int, row0: int = 0, *,
+             device: torch.device | str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """``([rows, TOP] ids, mean parts)``: each row's ``TOP`` largest |mean part| over its firings, from entries ``(rows [N],
     ids [N, k], parts [N, k])`` (rows counted from ``row0``, ids below ``n_ids``, ``−1`` none); ``n`` ``[rows]`` the firings a
     row has."""
     if not entries:
         return torch.full((len(n), TOP), -1), torch.full((len(n), TOP), float("nan"))
-    r = torch.cat([x[0].long()[:, None].expand_as(x[1]).flatten() for x in entries]) - row0
-    ids, vals = torch.cat([x[1].flatten() for x in entries]), torch.cat([x[2].flatten() for x in entries])
-    keep = ids >= 0
-    rows, uids, total = merged(r[keep], ids[keep], vals[keep], n_ids)
-    return top_by_row(rows, uids, total / n[rows], len(n), TOP)
+    r = torch.cat([(x[0].long() - row0)[:, None].expand_as(x[1]).flatten() for x in entries])
+    ids = torch.cat([x[1].flatten() for x in entries])
+    vals = torch.cat([x[2].flatten() for x in entries])
+    if len(ids) == 0:
+        return torch.full((len(n), TOP), -1), torch.full((len(n), TOP), float("nan"))
+
+    def _work(dev: torch.device):
+        r_d = r.to(dev)
+        i_d = ids.to(dev)
+        v_d = vals.to(dev)
+        keep = i_d >= 0
+        rows, uids, total = _merged_on(r_d[keep], i_d[keep], v_d[keep], n_ids)
+        if len(rows) == 0:
+            return (torch.full((len(n), TOP), -1, dtype=torch.long, device=dev),
+                    torch.full((len(n), TOP), float("nan"), dtype=v_d.dtype, device=dev))
+        n_d = n.to(dev)
+        return _top_by_row_on(rows, uids, total / n_d[rows], len(n), TOP)
+
+    return _run_rank(_work, len(ids), device)
 
 
 def fires_with(r: torch.Tensor, ids: torch.Tensor, n: torch.Tensor, rate: torch.Tensor, floor: float, n_ids: int,
-               n_rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+               n_rows: int, *, device: torch.device | str | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(ids, lift, co)``, ``[n_rows, TOP]``, from the (row, pole) pairs that fired together; ``n`` ``[n_rows]`` the firings a row
     has. A pole must fire at two of a row's firings, or at its one."""
-    rows, uids, total = merged(r, ids, torch.ones(len(ids)), n_ids)
-    enough = total >= torch.minimum(n[rows], torch.tensor(2.0))
-    rows, uids, total = rows[enough], uids[enough], total[enough]
-    co = total / n[rows]
-    lift = co / rate[uids].clamp_min(floor)
-    return top_by_row(rows, uids, lift, n_rows, TOP, lift, co)
+    if len(ids) == 0:
+        return (torch.full((n_rows, TOP), -1, dtype=torch.long),
+                torch.full((n_rows, TOP), float("nan")),
+                torch.full((n_rows, TOP), float("nan")))
+
+    def _work(dev: torch.device):
+        r_d, i_d = r.to(dev), ids.to(dev)
+        key = r_d.long() * n_ids + i_d.long()
+        uniq, counts = key.unique(return_counts=True)
+        rows, uids = uniq // n_ids, uniq % n_ids
+        total = counts.float()
+        n_d = n.to(dev)
+        enough = total >= n_d[rows].clamp_max(2.0)
+        rows, uids, total = rows[enough], uids[enough], total[enough]
+        if len(rows) == 0:
+            return (torch.full((n_rows, TOP), -1, dtype=torch.long, device=dev),
+                    torch.full((n_rows, TOP), float("nan"), device=dev),
+                    torch.full((n_rows, TOP), float("nan"), device=dev))
+        co = total / n_d[rows]
+        lift = co / rate.to(dev)[uids].clamp_min(floor)
+        return _top_by_row_on(rows, uids, lift, n_rows, TOP, lift, co)
+
+    return _run_rank(_work, len(ids), device)
 
 
 def by_id(ids: torch.Tensor, vals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -730,6 +849,75 @@ def ranked(ids: torch.Tensor, score: torch.Tensor, *vals: torch.Tensor) -> tuple
     return tuple(torch.nn.functional.pad(x, (0, pad), value=-1 if i == 0 else float("nan")) for i, x in enumerate(out))
 
 
+HELD_FLUSH_ROWS = 1024  # finished rows buffered before running batched _reduce (amortizes GPU/CPU sort overhead)
+
+
+class _D2HStage:
+    """Batch CUDA→CPU copies into reusable pinned host slabs so a GPU loop issues async ``non_blocking=True``
+    copies and drains every pending CPU scatter with a single ``torch.cuda.synchronize``."""
+
+    def __init__(self, dev, max_bytes: int = 256 * 2**20):
+        self.dev = torch.device(dev)
+        self.cuda = self.dev.type == "cuda"
+        self.max_bytes = max_bytes
+        self._slabs: dict[torch.dtype, list[torch.Tensor]] = {}
+        self._cursor: dict[torch.dtype, tuple[int, int]] = {}
+        self._ops: list[tuple] = []
+        self._bytes = 0
+
+    def _alloc(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        n = 1
+        for s in shape:
+            n *= s
+        if n == 0:
+            return torch.empty(shape, dtype=dtype)
+        slabs = self._slabs.setdefault(dtype, [])
+        si, off = self._cursor.get(dtype, (0, 0))
+        while si < len(slabs) and off + n > slabs[si].numel():
+            si += 1
+            off = 0
+        if si >= len(slabs):
+            cap = max(n, (16 * 2**20) // torch.empty((), dtype=dtype).element_size())
+            slabs.append(torch.empty(cap, dtype=dtype, pin_memory=self.cuda))
+        buf = slabs[si][off:off + n].view(shape)
+        self._cursor[dtype] = (si, off + n)
+        self._bytes += n * buf.element_size()
+        return buf
+
+    def copy(self, t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+        dt = t.dtype if dtype is None else dtype
+        if not self.cuda or t.device.type != "cuda":
+            return t.to(device="cpu", dtype=dt)
+        src = t if t.dtype == dt else t.to(dtype=dt)
+        dst = self._alloc(tuple(src.shape), dt)
+        dst.copy_(src, non_blocking=True)
+        return dst
+
+    def add(self, fn, *args) -> None:
+        self._ops.append((fn, args))
+        if self.cuda and self._bytes >= self.max_bytes:
+            self.drain()
+
+    def drain(self) -> None:
+        if not self._ops:
+            return
+        if self.cuda:
+            torch.cuda.synchronize(self.dev)
+        ops = self._ops
+        self._ops = []
+        try:
+            for fn, args in ops:
+                fn(*args)
+        finally:
+            self._cursor.clear()
+            self._bytes = 0
+
+    def reset(self) -> None:
+        self._ops.clear()
+        self._cursor.clear()
+        self._bytes = 0
+
+
 class Held:
     """A layer's candidate lists at each planned firing, held until the row's last planned firing is in, then reduced to
     the row's ``TOP`` (``finish``) and their slots reused: a pass holds the rows in flight, not every firing's lists, which
@@ -737,7 +925,8 @@ class Held:
     ranked by the mean), ``ov`` (OV neuron poles, the same) and ``with`` (the poles firing there, counted, ranked
     by lift). ``rows``: each planned firing's row, in the plan's order, the order firings arrive in."""
 
-    def __init__(self, rows: torch.Tensor, n_rows: int, ov: bool):
+    def __init__(self, rows: torch.Tensor, n_rows: int, ov: bool, *,
+                 flush_rows: int = HELD_FLUSH_ROWS, device: torch.device | str | None = None):
         rows = rows.long().cpu()
         self.row, F = rows, len(rows)
         count = torch.bincount(rows, minlength=n_rows)
@@ -750,16 +939,62 @@ class Held:
         self.widths = {"driven": RANK, "with": RANK_WITH} | ({"ov": RANK} if ov else {})
         self.chunk = min(max(F // 16, 256), 2**14)
         self.pool, self.free = [], torch.zeros(0, dtype=torch.long)
-        self.out = {k: (torch.full((n_rows, TOP), -1, dtype=torch.int32), torch.full((n_rows, TOP), float("nan")))
-                    for k in self.widths if k != "with"}
-        self.out["with"] = (torch.full((n_rows, TOP), -1, dtype=torch.int32), torch.full((n_rows, TOP), float("nan")),
-                            torch.full((n_rows, TOP), float("nan")))
-        self.done = torch.zeros(n_rows, dtype=torch.bool)
+        self._out = {k: (torch.full((n_rows, TOP), -1, dtype=torch.int32), torch.full((n_rows, TOP), float("nan")))
+                     for k in self.widths if k != "with"}
+        self._out["with"] = (torch.full((n_rows, TOP), -1, dtype=torch.int32), torch.full((n_rows, TOP), float("nan")),
+                             torch.full((n_rows, TOP), float("nan")))
+        self._done = torch.zeros(n_rows, dtype=torch.bool)
+        self._flush_rows = max(1, int(flush_rows))
+        self._rank_dev = device
+        self._pending_rows: list[torch.Tensor] = []
+        self._pending_n: list[torch.Tensor] = []
+        self._pending_count: int = 0
+        self._pending_rate: torch.Tensor | None = None
+        self._pending_floor: float = 0.0
+
+    @property
+    def out(self) -> dict:
+        self._flush_pending()
+        return self._out
+
+    @property
+    def done(self) -> torch.Tensor:
+        self._flush_pending()
+        return self._done
+
+    def __getstate__(self) -> dict:
+        self._flush_pending()
+        return self.__dict__.copy()
+
+    def __setstate__(self, state: dict) -> None:
+        if "out" in state and "_out" not in state:
+            state["_out"] = state.pop("out")
+        if "done" in state and "_done" not in state:
+            state["_done"] = state.pop("done")
+        state.setdefault("_flush_rows", HELD_FLUSH_ROWS)
+        state.setdefault("_rank_dev", None)
+        state.setdefault("_pending_rows", [])
+        state.setdefault("_pending_n", [])
+        state.setdefault("_pending_count", 0)
+        state.setdefault("_pending_rate", None)
+        state.setdefault("_pending_floor", 0.0)
+        self.__dict__.update(state)
+
+    def state(self) -> dict:
+        """Flushed checkpoint state for this ``Held`` buffer."""
+        self._flush_pending()
+        return self.__getstate__()
+
+    def load(self, state: dict) -> None:
+        """Restore ``Held`` state after flushing any buffered rows."""
+        self._flush_pending()
+        self.__setstate__(dict(state))
 
     @torch.inference_mode()  # the pool is made in a pass's, and reduced in and after it
     def put(self, idx: torch.Tensor, kind: str, ids: torch.Tensor, vals: torch.Tensor | None = None) -> None:
         """Firings ``idx`` (plan indices) hold ``ids`` ``[n, ≤ width]`` (−1 none) and, but for ``with``, their ``vals``."""
-        idx, ids = idx.cpu(), ids.int().cpu()
+        idx = idx if idx.device.type == "cpu" else idx.cpu()
+        ids = ids if (ids.device.type == "cpu" and ids.dtype == torch.int32) else ids.to(device="cpu", dtype=torch.int32)
         new = idx[self.slot[idx] < 0]
         while len(self.free) < len(new):
             c, C = len(self.pool), self.chunk
@@ -769,7 +1004,8 @@ class Held:
         if len(new):
             self.slot[new], self.free = self.free[len(self.free) - len(new):], self.free[:len(self.free) - len(new)]
         s, w = self.slot[idx], ids.shape[1]
-        vals = None if vals is None else vals.float().cpu()
+        if vals is not None:
+            vals = vals if (vals.device.type == "cpu" and vals.dtype == torch.float32) else vals.to(device="cpu", dtype=torch.float32)
         for c in (s // self.chunk).unique().tolist():
             m = s // self.chunk == c
             o = s[m] % self.chunk
@@ -801,15 +1037,21 @@ class Held:
         n = n[:, None].float()
         for kind in self.widths:
             ids, vals = self._gather(s, kind)
-            u, tot = by_id(ids, torch.ones(ids.shape) if vals is None else vals)
-            if kind == "with":  # a pole must fire at two of a row's firings, or at its one (``fires_with``)
-                co = tot / n
-                lift = co / rate[u.clamp_min(0).long()].clamp_min(floor)
-                out = ranked(u, torch.where((u >= 0) & (tot >= n.clamp_max(2)), lift, -torch.inf), lift, co)
-            else:
-                mean = tot / n
-                out = ranked(u, torch.where(u >= 0, mean.abs(), -torch.inf), mean)
-            for t, x in zip(self.out[kind], out):
+
+            def _work(dev: torch.device, _ids=ids, _vals=vals, _kind=kind):
+                ids_d = _ids.to(dev)
+                vals_d = torch.ones(ids_d.shape, dtype=torch.float32, device=dev) if _vals is None else _vals.to(dev)
+                n_d = n.to(dev)
+                u, tot = by_id(ids_d, vals_d)
+                if _kind == "with":  # a pole must fire at two of a row's firings, or at its one (``fires_with``)
+                    co = tot / n_d
+                    lift = co / rate.to(dev)[u.clamp_min(0).long()].clamp_min(floor)
+                    return ranked(u, torch.where((u >= 0) & (tot >= n_d.clamp_max(2)), lift, -torch.inf), lift, co)
+                mean = tot / n_d
+                return ranked(u, torch.where(u >= 0, mean.abs(), -torch.inf), mean)
+
+            out = _run_rank(_work, ids.numel(), self._rank_dev)
+            for t, x in zip(self._out[kind], out):
                 t[rows] = x.to(t.dtype)
         held = s[s >= 0]
         for c in (held // self.chunk).unique().tolist():
@@ -818,20 +1060,46 @@ class Held:
                 pi[o] = -1
         self.free = torch.cat([self.free, held])
         self.slot[fi[fi >= 0]] = -1
-        self.done[rows] = True
+        self._done[rows] = True
+
+    def _flush_pending(self) -> None:
+        """Reduce any finished rows buffered by ``finish`` and release their slots."""
+        if not self._pending_rows:
+            return
+        rows = self._pending_rows[0] if len(self._pending_rows) == 1 else torch.cat(self._pending_rows)
+        n = self._pending_n[0] if len(self._pending_n) == 1 else torch.cat(self._pending_n)
+        rate, floor = self._pending_rate, self._pending_floor
+        self._pending_rows.clear()
+        self._pending_n.clear()
+        self._pending_count = 0
+        self._pending_rate = None
+        self._pending_floor = 0.0
+        self._reduce(rows, n, rate, floor)
 
     def finish(self, lo: int, hi: int, n: torch.Tensor, rate: torch.Tensor, floor: float) -> None:
-        """After firings ``lo..hi`` of the plan are in: the rows whose last they held. ``n``: every row's firings so far,
-        ``rate`` every pole's (flat, by pole id), ``floor`` the least."""
+        """After firings ``lo..hi`` of the plan are in: buffer the rows whose last they held, reducing in batches of
+        ``_flush_rows`` (default 1024) so ``by_id`` + ``ranked`` amortize cleanly onto CUDA."""
         r = self.row[lo:hi]
         rows = r[self.last[r] == torch.arange(lo, hi)]
-        self._reduce(rows, n[rows.to(n.device)].cpu(), rate, floor)
+        if not len(rows):
+            return
+        if self._pending_rows and (self._pending_rate is not rate or self._pending_floor != floor):
+            self._flush_pending()
+        self._pending_rows.append(rows)
+        self._pending_n.append(n[rows] if n.device.type == "cpu" else n[rows.to(n.device)].cpu())
+        self._pending_count += len(rows)
+        self._pending_rate = rate
+        self._pending_floor = floor
+        if self._pending_count >= self._flush_rows:
+            self._flush_pending()
 
     def flush(self, n: torch.Tensor, rate: torch.Tensor, floor: float) -> None:
-        """The rows left in flight (a pass short of their last firing's document): their lists from the firings they had."""
+        """Flush buffered finished rows and any rows still in flight (a pass short of their last firing's document)."""
+        self._flush_pending()
         arrived = (torch.where(self.firings >= 0, self.slot[self.firings.clamp_min(0)], -1) >= 0).any(1)
-        rows = (arrived & ~self.done).nonzero().squeeze(1)
-        self._reduce(rows, n[rows.to(n.device)].cpu(), rate, floor)
+        rows = (arrived & ~self._done).nonzero().squeeze(1)
+        n_rows = n[rows] if n.device.type == "cpu" else n[rows.to(n.device)].cpu()
+        self._reduce(rows, n_rows, rate, floor)
 
 
 def acts_column(layer: int, name: str) -> torch.Tensor:

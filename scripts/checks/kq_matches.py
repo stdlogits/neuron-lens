@@ -24,9 +24,13 @@ from neuron_lens.data.catalog import MODEL, column, documents, neuron_table
 from neuron_lens.paths import SUMMARY
 
 
-def rates(tok, q, k):
-    """Per pair (query position q, key position k, both into tok): the four kinds, as booleans."""
-    return {"same": tok[k] == tok[q], "induction": (k >= 1) & (tok[np.maximum(k - 1, 0)] == tok[q]),
+def rates(tok, q, k, k_local=None):
+    """Per pair (query position q, key position k, both into tok): the four kinds, as booleans.
+    ``k_local`` is the key's within-document position (defaults to ``k`` for single-document arrays);
+    ``induction`` requires ``k_local >= 1`` so a match at local position 0 in document ``d > 0`` never
+    reads the last token of document ``d - 1``."""
+    kl = k if k_local is None else k_local
+    return {"same": tok[k] == tok[q], "induction": (kl >= 1) & (tok[np.maximum(k - 1, 0)] == tok[q]),
             "previous": k == q - 1, "near": (q - k >= 1) & (q - k <= 3)}
 
 
@@ -47,10 +51,10 @@ def main() -> None:
             d, p, mp = doc[ok], pos[ok].astype(np.int64), m[ok].astype(np.int64)
             q, k = (p, mp) if side == "q" else (mp, p)  # the query's and the key's positions
             base = start[d]
-            r = rates(flat, base + q, base + k)
+            r = rates(flat, base + q, base + k, k_local=k)
             ctrl_k = 1 + (rng.random(len(q)) * np.maximum(q - 1, 1)).astype(np.int64)  # a random earlier key, past the first
             has = q >= 2
-            c = rates(flat, base + q, base + ctrl_k)
+            c = rates(flat, base + q, base + ctrl_k, k_local=ctrl_k)
             out[layer][side] = {"firings": int(ok.sum()), "median_distance": float(np.median(q - k)),
                                 **{kind: float(v.mean()) for kind, v in r.items()},
                                 **{f"{kind}_control": float(v[has].mean()) for kind, v in c.items()}}

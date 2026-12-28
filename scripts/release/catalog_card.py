@@ -31,8 +31,9 @@ def _model_table_paths(x: dict) -> list[tuple[str, str]]:
     """Return deduplicated ``(canonical_config, glob)`` entries for one model release record."""
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
+    stem = x.get("dir")
     for c, glob, *_ in x.get("configs", []):
-        cfg = table_config_name(c)
+        cfg = table_config_name(c, stem)
         if cfg not in seen:
             seen.add(cfg)
             out.append((cfg, glob))
@@ -84,7 +85,12 @@ def catalog_models_table(fam: str, f: dict) -> str:
         if "configs" not in x:
             continue
         L = x["layers"]
-        neurons = f"{L} × {x['experts']} × {x['expert_width']:,}" if "experts" in x else f"{L} × {x['mlp_neurons']:,}"
+        if "experts" in x:
+            shared = x["mlp_neurons"] - x["experts"] * x["expert_width"]
+            neurons = (f"{L} × ({x['experts']} × {x['expert_width']:,} + {shared:,})"
+                       if shared > 0 else f"{L} × {x['experts']} × {x['expert_width']:,}")
+        else:
+            neurons = f"{L} × {x['mlp_neurons']:,}"
         poles = geometry.n_poles(m) * L * x["mlp_neurons"]
         heads = f"{x['total_heads']:,}" if "total_heads" in x else f"{L} × {x['heads']}"
         lab = ", ".join(labelled(x)) or "–"
@@ -131,20 +137,27 @@ def tables_table(fam: str, f: dict) -> str:
     if fam in DELTANET:
         but = {s: "" if any(config_rows(x, f"{s}-neurons-lineage") for x in f.values()) else " but `lineage`"
                for s in ("ov", "qk")}
-        extra.append("`ov-neurons-<table>`: a gated mixer's output channels, OV neurons, with every MLP neuron table"
-                     f"{but['ov']} (below)")
+        has_syn_ov = any(
+            (config_rows(x, "ov-neurons-acts") or 0) > sum(
+                2 * g.q_heads * g.head_dim for g in geometry.layout(m) if g.gated or g.deltanet
+            )
+            for m, x in f.items()
+        )
+        ov_desc = ("a gated mixer's output channels (plus synthetic ICA channels on ungated softmax layers, `ov-basis.pt`), "
+                   if has_syn_ov else "a gated mixer's output channels, ")
+        extra.append(f"`ov-neurons-<table>`: {ov_desc}OV neurons, with every MLP neuron table{but['ov']} (below)")
         if any(config_rows(x, "qk-neurons-acts") for x in f.values()):
             extra.append("`qk-neurons-<table>`: a Gated DeltaNet's key and query channels, QK neurons, with every "
                          f"MLP neuron table{but['qk']} — long-format `side: \"k\" | \"q\"` rows in `acts`, `drivers`, "
                          "`reads`, `firings`, and one row per slot pole in `labels` and `lineage` (below)")
     elif any(config_rows(x, "ov-neurons-acts") for x in f.values()):
-        extra.append("`ov-neurons-<table>`: synthetic OV neurons in ICA bases fitted on each head's outputs (`ov-basis.pt`)")
-    if any(config_rows(x, "k-neurons-acts") for x in f.values()):
+        extra.append("`ov-neurons-<table>`: synthetic OV neurons in ICA bases fitted on each head's outputs (`ov-basis.pt`, below)")
+    if any(config_rows(x, "k-neurons-acts") or config_rows(x, "q-neurons-acts") for x in f.values()):
         from neuron_lens.units import kq as kq_neurons
         if any(kq_neurons.fitted_layers(m) for m in f):
-            extra.append("`k-neurons-<table>`, `q-neurons-<table>`: synthetic K and Q neurons in ICA bases fitted per side (`kq-basis.pt`)")
+            extra.append("`k-neurons-<table>`, `q-neurons-<table>`: synthetic K and Q neurons in ICA bases fitted per side (`kq-basis.pt`, below)")
         else:
-            extra.append("`k-neurons-<table>`, `q-neurons-<table>`: natural per-channel K and Q neurons (no ICA basis needed)")
+            extra.append("`k-neurons-<table>`, `q-neurons-<table>`: natural per-channel K and Q neurons (no ICA basis needed, below)")
     if sparse(f):
         extra.append("`experts-<table>`: a sparse model's experts, with every head table but `reads`' parts that are a "
                      "head's own, and `experts-shared` (below)")
@@ -219,8 +232,9 @@ def conventions_text(fam: str, f: dict) -> str:
                    "within it, and the head tables list the heads that exist. An OV neuron `n = h · d_head + c` is "
                    "coordinate `n` of the output projection's input, the gate applied, channel `c` of head `h` (`ov` in a "
                    "unit's name: `L3 ov165 +`)." + {
-                       "olmo-hybrid": " Its attention layers have no output gate, so its OV neurons are its DeltaNet "
-                                      "layers' channels. Its DeltaNet layers norm their sublayers' inputs, as Qwen3.5's do; its "
+                       "olmo-hybrid": " Its DeltaNet layers have natural gated OV channels, while its ungated softmax "
+                                      "attention layers use per-head synthetic ICA OV bases (`ov-basis.pt`) and K/Q ICA "
+                                      "bases (`kq-basis.pt`). Its DeltaNet layers norm their sublayers' inputs, as Qwen3.5's do; its "
                                       "attention layers norm their outputs, as OLMo 3's do, so there an MLP neuron reads the residual "
                                       "itself, through its raw gate and up rows, and its write passes the post-feedforward "
                                       "norm's weight. The base model has no chat template: its chat slice is plain `User:` / "
@@ -260,7 +274,7 @@ def conventions_text(fam: str, f: dict) -> str:
                    "no RoPE, no q/k norms), 128 ungated ReLU neurons per layer (one pole each), embeddings and unembedding "
                    "factored through a frozen `[128, 384]` `descriptors` matrix (96 semantic/grammatical + 32 Mandarin "
                    "phonology features), and an output pointer/copy head sharing a joint softmax with `unembed`. Its "
-                   "R-lens is fitted to the whole model (`L2`, which beats penultimate `L1` on steering: r 1.00 vs 0.92), "
+                   "R-lens is fitted to the final layer (`L2`, which beats `L1` alone on steering: r 1.00 vs 0.92), "
                    "paired with a dedicated copy-head R-lens (`copy_gate`, `copy_lag`, `logp`) and descriptor readouts in "
                    "`copy_reads` and `descriptors/features.parquet`. Fitted and evaluated on in-distribution 128-character "
                    "poems (`free`, `prompted`, `dialogue` slices; 383/384 vocabulary characters seen 5+ times).")
@@ -358,24 +372,18 @@ saved in `rs-lenses-daughter` as `kq-basis.pt` and `ov-basis.pt`):
   contexts); bilinear `M` pairings, exact RelP drivers, attention matches, and `context_feed` into OV neurons live in `graph`.
 """
     if fam not in DELTANET:
-        has_kq = any(config_rows(x, "k-neurons-acts") for x in f.values())
-        kq_bullet = (
-            "\n- **Synthetic K and Q neurons (`k-neurons-<table>`, `q-neurons-<table>`):** per-head `logcosh` FastICA bases "
-            "fitted on unrotated keys and queries (`kq-basis.pt`), with `reads` (`beta`, `live`/`stability`/`kurtosis`/`skew`), "
-            "`acts`, `drivers`, and `firings` (with `write_R`/`write_S` via `feeds_ov @ W_O`, folded aggregate source shares, and `match_*` contexts); "
-            "weight edges, bilinear `M` pairings, RelP drivers, matches and OV feeds live in `graph`."
-            if has_kq else "")
         return f"""
-## Synthetic OV neurons{', K and Q neurons' if has_kq else ''}
+## Synthetic OV neurons
 
 Ungated softmax attention heads lack a canonical channel basis, so we fit a per-head `logcosh` FastICA basis on their
-pre-`o_proj` outputs `o` (`scripts/pipeline/fit_bases.py --sides {'k,q,' if has_kq else ''}ov`, saved in `{public(fam)[0]}` as `ov-basis.pt`):
+pre-`o_proj` outputs `o` (`scripts/pipeline/fit_bases.py --sides ov`, saved in `{public(fam)[0]}` as `ov-basis.pt`):
 
 - **Synthetic OV neurons (`ov-neurons-<table>`):** one fused ICA basis per head fitted on `o`, so each channel's value
   activation passes unchanged through the attention weights to its output activation and writes `W_O a_c` into the
   residual (with `+` and `−` poles, oriented by positive skew and ordered by split-half stability). Every MLP neuron
-  table has an `ov_neurons` twin (`reads`, `acts`, `drivers`, `firings`); `neg_lobe` and `top_gate` are always present
-  in `acts` (`NaN` on ungated synthetic-OV layers).{kq_bullet}
+  table has an `ov_neurons` twin (`reads`, `acts`, `drivers`, `firings`, and `labels` where labelled); `neg_lobe` and
+  `top_gate` are always present in `acts` (`NaN` on ungated synthetic-OV layers), and `value_R` is read through the
+  R-lens from L1 (empty at L0).
 """
     m, j = pick(fam, "reads_at_firings", f)
     census = ""
@@ -391,22 +399,52 @@ pre-`o_proj` outputs `o` (`scripts/pipeline/fit_bases.py --sides {'k,q,' if has_
     lineage_doc = ("\n- **`lineage`:** a pruned model's OV neurons and their parents' (Sizes and lineage, below),\n"
                    "  with the MLP neurons' columns: each pole's counterpart is the same-index pole, and `parent_by` names its\n"
                    "  rows that match their counterparts best (`value`, `gate`, `write`).") if lineage else ""
+    is_bar = fam == "sprout-1.1"
+    has_syn_ov = any(
+        (config_rows(x, "ov-neurons-acts") or 0) > sum(
+            2 * g.q_heads * g.head_dim for g in geometry.layout(m_) if g.gated or g.deltanet
+        )
+        for m_, x in f.items()
+    )
+    mixer_examples = {
+        "sprout-1.1": "Sprout 1.1's Token-Gated Attention and Gated DeltaNet, both with `sigmoid(z)` output gates",
+        "olmo-hybrid": "Olmo Hybrid's Gated DeltaNet layers, paired with per-head synthetic ICA OV bases (`ov-basis.pt`) on its ungated softmax attention layers" if has_syn_ov else "Olmo Hybrid's Gated DeltaNet layers",
+        "olmicro": "Olmicro's gated attention and Gated DeltaNet layers",
+    }.get(fam, "Qwen3.5's gated attention and Gated DeltaNet")
+    write_loc = "at layer `L`'s cell accumulator after the mixer (`r-lens/attn.pt`, `s-lens/mid.pt`)" if is_bar else "at the MLP input"
+    input_loc = (
+        "at layer `L`'s mixer input (`attn_router` output), through `r-lens/in.pt` as a vector in the metric (populated "
+        "at all layers including L0 via `R_in[0]`) and through the S-lens (`s-lens/out.pt` at `L − 1`, or the embeddings at L0)"
+        if is_bar else
+        "at the attention's input, through the R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens"
+    )
+    dn_gate_note = (
+        "On Sprout 1.1's DeltaNet layers, `value` takes each pole's empirical sign of `v = SiLU(conv(W_v x))` at its "
+        "top firings (`firings`' `v_pos_share >= 0.5`, handling signed `A` and negative-`A` heads); the output gate is "
+        "`sigmoid(z)` (strictly positive, with no negative lobe)."
+        if is_bar else
+        "On DeltaNet layers, `value` takes each pole's empirical sign of `v = SiLU(conv(W_v x))` at its top firings "
+        "(`firings`' `v_pos_share >= 0.5`, handling signed `A` and negative-`A` heads) and `gate` flips for poles "
+        "riding `silu(z)`'s negative lobe (`acts`' `neg_lobe > 0.5`)."
+    )
+    syn_ov_note = (
+        " On ungated softmax attention layers with fitted synthetic ICA bases (`ov-basis.pt`), `gate_R`/`gate_S` are "
+        "empty and `neg_lobe`/`top_gate` are `NaN`."
+        if has_syn_ov else ""
+    )
     return f"""
 ## OV neurons
 
-Where a head's output is gated elementwise (Qwen3.5's gated attention and Gated DeltaNet), each output channel is a unit
+Where a head's output is gated elementwise ({mixer_examples}), each output channel is a unit
 with an MLP neuron's symmetry: its activation is the output projection's input, the gate applied, with a + and a − pole
 (§31). Heads are to OV neurons as experts are to MLP neurons: the head holds what its channels share (its pattern, its QK
 reads, the gate's shared direction). {twins} an OV neuron twin,
 `ov-neurons-<table>`, keyed `(site, layer, unit, pole)` with `head` and `channel` beside them.
 
 - **`reads`:** `write_R`, `write_S`, the channel's column of the output projection on the pole's sign, read as an
-  MLP neuron's write at the MLP input; `value_R`, `value_S`, its value row (what the channel carries from the positions its
-  head attends to) at the attention's input, through the R-lens as a vector in the metric (from L1; empty at L0) and
-  through the S-lens; `gate_R`, `gate_S`, the gate row's own part (its head's shared direction projected out), the same
-  way: when the channel opens. On DeltaNet layers, `value` takes each pole's empirical sign of `v = SiLU(conv(W_v x))` at
-  its top firings (`firings`' `v_pos_share >= 0.5`, handling signed `A` and negative-`A` heads) and `gate` flips for poles
-  riding `silu(z)`'s negative lobe (`acts`' `neg_lobe > 0.5`). Also `w_norm`, `null_share`, `vocab_skew`, `vocab_kurt` as
+  MLP neuron's write {write_loc}; `value_R`, `value_S`, its value row (what the channel carries from the positions its
+  head attends to) {input_loc}; `gate_R`, `gate_S`, the gate row's own part (its head's shared direction projected out), the same
+  way: when the channel opens. {dn_gate_note}{syn_ov_note} Also `w_norm`, `null_share`, `vocab_skew`, `vocab_kurt` as
   an MLP neuron's; `gate_shared`, the gate row's cosine with its head's shared direction; `cos_write_value` (positive where
   the channel writes toward what it carries, a copy), `cos_write_gate`, and `v_lag` / `v_tap` (the lag and L1 share of a
   DeltaNet channel's largest convolution tap; −1 and NaN on softmax attention layers). A DeltaNet channel's value row is its
@@ -432,7 +470,14 @@ def qk_neurons_text(fam: str, f: dict) -> str:
                "  MLP neurons' columns, not sided (a slot is kept or cut whole): each pole's counterpart is the same-index pole,\n"
                "  and `parent_by` names its rows that match their counterparts best (`key`, `query`).\n"
                if any(config_rows(x, "qk-neurons-lineage") for x in f.values()) else "")
-    return """
+    read_loc = (
+        "at layer `L`'s mixer input (`attn_router` output) through `r-lens/in.pt` as a vector in the metric "
+        "(populated at all layers including L0 via `R_in[0]`) and through the S-lens (`s-lens/out.pt` at `L − 1`, "
+        "or the embeddings at L0)"
+        if fam == "sprout-1.1" else
+        "at the layer's input through the R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens"
+    )
+    return f"""
 ## QK neurons
 
 A Gated DeltaNet layer keeps a memory per key head, a row (a *slot*) per key channel: at each token the key's channel
@@ -450,10 +495,9 @@ slot pole (`2f` rows/layer, without `side`). A QK neuron has no fixed write: its
 it writes comes from its firings. Full-attention layers have none.
 
 - **`reads`:** `read_R`, `read_S` (each with `_z`) for each `side` (`"k"` or `"q"`): the side's row of the mixer's input
-  projection, with the convolution's taps summed (a token held over the window), on the pole's sign, read at the layer's
-  input through the R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens. `lag` (lag of the
-  side's largest tap, 0 the token itself), `tap` (that tap's share of the taps' absolute sum), and `cos_key_query` (the
-  key and query rows' cosine).
+  projection, with the convolution's taps summed (a token held over the window), on the pole's sign, read {read_loc}.
+  `lag` (lag of the side's largest tap, 0 the token itself), `tap` (that tap's share of the taps' absolute sum), and
+  `cos_key_query` (the key and query rows' cosine).
 - **`acts`:** per `side`, activation statistics and top firings as an MLP neuron's (without `neg_lobe`), with `top_side_val`
   holding `β̄` on `side="k"` rows (write strength) and `q̂_c` on `side="q"` rows (query strength) at each top firing.
 - **`drivers`:** per `side`, 64 token drivers (`drivers`) and their summed form over the positions after (`drivers_sum`),
@@ -465,6 +509,72 @@ it writes comes from its firings. Full-attention layers have none.
   list `src_contexts`). All unit-to-unit links — direct weight edges into `k`/`q`, in-context RelP drivers, co-firing
   poles, and `context_through`/`context_feed` links into OV neurons — live in `graph`.
 """ + lineage
+
+
+def kq_neurons_text(fam: str, f: dict) -> str:
+    """Document ``k_neurons`` and ``q_neurons`` for every family that has them (excluding Daughter, which covers them
+    together with synthetic OV neurons in ``ov_neurons_text``)."""
+    if fam == "daughter" or not any(
+        config_rows(x, "k-neurons-acts") or config_rows(x, "q-neurons-acts") for x in f.values()
+    ):
+        return ""
+    from neuron_lens.units import kq as kq_neurons
+    fitted = any(kq_neurons.fitted_layers(m) for m in f)
+    is_bar = fam == "sprout-1.1"
+    if is_bar:
+        intro = (
+            "Sprout 1.1's bilinear and Token-Gated Attention layers carry natural per-channel **K** and **Q** neurons "
+            "(`k-neurons-<table>`, `q-neurons-<table>`, keyed `(site, layer, unit, pole)` with `head` and `channel`; "
+            "no ICA basis needed). In `sprout-1.1-btga-bgdn-{pico,nano,micro}`, per-head bilinear QK matrices `B_h` "
+            "decouple keys and queries on **all 16 layers** (12 bGDN + 4 bTGA); in `sprout-1.1-tga-micro`, natural K "
+            "and Q neurons cover the 4 TGA layers while the 12 Gated DeltaNet layers carry `qk_neurons`."
+        )
+        read_loc = (
+            "at layer `L`'s mixer input (`attn_router` output) through `r-lens/in.pt` as a vector in the metric "
+            "(populated at all layers including L0 via `R_in[0]`) and through the S-lens (`s-lens/out.pt` at `L − 1`, "
+            "or the embeddings at L0)"
+        )
+        write_loc = "through `W_O` (`r-lens/attn.pt` / `s-lens/mid.pt`)"
+    elif fitted:
+        scope = (
+            "On this hybrid family's softmax attention layers (complementing `qk_neurons` on Gated DeltaNet layers), "
+            if fam in DELTANET else
+            "On softmax attention layers, "
+        )
+        intro = (
+            f"{scope}keys and queries lack a canonical channel basis, so per-head `logcosh` FastICA bases are fitted "
+            f"separately on each side (`scripts/pipeline/fit_bases.py --sides k,q`, saved in `{public(fam)[0]}` as "
+            "`kq-basis.pt`; block-split between rotary RoPE and free NoPE coordinates where RoPE is present). "
+            "Each key channel is a **K neuron** (`k-neurons-<table>`, `site=\"k\"`) and each query channel is a "
+            "**Q neuron** (`q-neurons-<table>`, `site=\"q\"`), keyed `(site, layer, unit, pole)` with `head` and "
+            "`channel`, oriented by positive skew and ordered by split-half stability."
+        )
+        read_loc = "at the attention's input through the R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens"
+        write_loc = "through `W_O` (`r-lens/mid.pt` / `s-lens/mid.pt`)"
+    else:
+        intro = (
+            "Natural per-channel **K** and **Q** neurons (`k-neurons-<table>`, `q-neurons-<table>`, keyed "
+            "`(site, layer, unit, pole)` with `head` and `channel`; no ICA basis needed)."
+        )
+        read_loc = "at the attention's input through the R-lens as a vector in the metric (from L1; empty at L0) and through the S-lens"
+        write_loc = "through `W_O`"
+    return f"""
+## K and Q neurons
+
+{intro}
+
+- **`reads`:** `read_R`, `read_S` (each with `_z`), the key or query row on the pole's sign read {read_loc}; basis
+  statistics (`live`, `stability`, `kurtosis`, `skew`, `rotary`), plus `beta` on K neurons (the average query's pull
+  on the key channel, signed by the pole).
+- **`acts`:** activation statistics and top firings as an MLP neuron's (without `neg_lobe`).
+- **`drivers`:** 64 exact token drivers (`drivers`) and their summed form over the 16 positions after (`drivers_sum`).
+- **`firings`:** firing-averaged reads (`before_R`, `before_S`, `write_R`/`write_S` via `feeds_ov @ W_O` {write_loc},
+  and `pred`, each with `_z`), folded aggregate RelP source shares (`emb_share`, `head_share`, `mlp_share`,
+  `const_share`, `n_contexts`), and in-context attention match metadata (`match_pos`, `match_head` on K, `match_share`,
+  `self_share`, `match_tokens`, native list `match_contexts`). All unit-to-unit links — direct `weight` edges,
+  `bilinear_M` K↔Q pairings, `context_driven` drivers, `context_match` K↔Q matches, and `context_through`/`context_feed`
+  into OV neurons — live in `graph`.
+"""
 
 
 def experts_text(f: dict) -> str:
@@ -535,20 +645,37 @@ def heads_text(fam: str, f: dict) -> str:
                   "firings they rarely tell it from its neighbours; they remain reads of what each head does (§11).")
         if fam == "qwen3":
             census += "\n\n![What each head's reads name](figures/14_head_census.png)"
+    is_bar = fam == "sprout-1.1"
+    dn_r_loc = "the R-lens at `attn_router` (`r-lens/in.pt`, populated from L0)" if is_bar else "from L1 the R-lens at `L − 1`'s output"
     deltanet = ("\n| `gate_S`, `gate_R` | a gated head's shared gate direction, the mean of its channels' unit gate rows: what "
                 "opens the head's output (`_neg`: closes it) |\n| `beta_S`, `beta_R`, `decay_S`, `decay_R` | a Gated DeltaNet "
                 "head's write-strength row (what makes it write its value into its memory harder) and decay row (what makes "
-                "its memory forget faster; `_neg`: slower), through the S-lens and from L1 the R-lens at `L − 1`'s output |"
+                f"its memory forget faster; `_neg`: slower), through the S-lens and {dn_r_loc} |"
                 if fam in DELTANET else "")
     deltanet_qk = (" A Gated DeltaNet head's OV map runs through its value rows with the convolution's taps summed and its "
                    "output gate averaged over positions, and its QK map is `q̂ · k̂` through its key head, without RoPE; "
                    "its mixing matrix also carries the decay and the delta rule's corrections, which a token map leaves out."
                    if fam in DELTANET else "")
+    head_io = (
+        "A head reads token `v` at layer `L`'s `attn_router` input (`R_in[L]` via `r-lens/in.pt`, and `S_out[L − 1]` via "
+        "`s-lens/out.pt`, or the embedding at L0) and writes into layer `L`'s cell accumulator after the mixer "
+        "(`R_attn[L]` via `r-lens/attn.pt`, `s-lens/mid.pt`)."
+        if is_bar else
+        f"A head reads token `v` as its S-lens footprint at layer `L − 1`'s output (the embedding at L0) and writes into "
+        f"layer `L`'s MLP input{' (in Pythia, its output)' if fam == 'pythia' else ''}."
+    )
+    qk_self_r_desc = (
+        "the same with the query the R-lens direction at layer `L`'s `attn_router` (`r-lens/in.pt`) that promotes the "
+        "token, as a vector through the Hessian-floored R-lens read metric: where a position about to say it ranks "
+        "earlier copies of it (populated at all layers including L0 via `R_in[0]`)"
+        if is_bar else
+        "the same with the query the R-lens direction at `L − 1`'s output that promotes the token, as a vector through "
+        "the Hessian-floored R-lens read metric: where a position about to say it ranks earlier copies of it (from L1; empty at L0)"
+    )
     return f"""
 ## Heads
 
-A head reads token `v` as its S-lens footprint at layer `L − 1`'s output (the embedding at L0) and writes into layer
-`L`'s MLP input{' (in Pythia, its output)' if fam == 'pythia' else ''}. Its OV circuit maps what it reads to what it
+{head_io} Its OV circuit maps what it reads to what it
 writes, and its QK circuit decides where it reads, both over the whole vocabulary (§10).
 
 ### `heads-reads`: weight-only reads, per token
@@ -559,7 +686,7 @@ writes, and its QK circuit decides where it reads, both over the whole vocabular
 | `ov_S`, `ov_S_neg` | the same against the S-lens's footprints, through the lens's polar factor: whether the write makes the residual look as if `v` were there |
 | `qk_S`, `qk_S_neg` | each key token's z over the vocabulary under the head's mean query: what it attends to and avoids, whatever the query |
 | `qk_self_S` | each token's z in its own row of the QK map, its footprint as the query too: where a position holding the token ranks earlier copies of it among the keys |
-| `qk_self_R` | the same with the query the R-lens direction at `L − 1`'s output that promotes the token, as a vector through the Hessian-floored R-lens read metric: where a position about to say it ranks earlier copies of it (from L1; empty at L0) |
+| `qk_self_R` | {qk_self_r_desc} |
 | `ov_R_copy`, `ov_S_copy` | Elhage et al.'s copying score Σλ/Σ\\|λ\\| of each OV map: +1 copies what it reads, −1 suppresses it |
 | `qk_self_S_med`, `qk_self_R_med` | each diagonal's median z over tokens: duplicate-token heads score high on `qk_self_S_med`; late heads that look up what is about to be said on `qk_self_R_med`, copy suppressors among them where `ov_R_copy` is negative |
 | `qk_ctx_rho` | Spearman over tokens between `qk_S` and the attention each token receives in context |
@@ -598,18 +725,28 @@ and in-context drivers live in `graph`.{census}
 """
 
 
-def tokens_text(f: dict) -> str:
+def tokens_text(fam: str, f: dict) -> str:
     if not any(config_rows(x, "tokens-reads") for x in f.values()):
         return ""
-    return """
+    target_desc = (
+        "the final readout (`readout_router`, `n − 1`)"
+        if fam == "sprout-1.1" else
+        "the final layer's output (`n − 1`)"
+        if fam == "daughter" else
+        "the penultimate layer's output (`n − 2`)"
+    )
+    covector_loc = (
+        "the final readout" if fam in ("sprout-1.1", "daughter") else "the penultimate layer"
+    )
+    return f"""
 ## Tokens
 
 ### `tokens-reads`: every kept token, end to end
 
-The S-lens's map from the embeddings to the penultimate layer's output, where the R-lens ends, is the end-to-end token
+The S-lens's map from the embeddings to {target_desc}, where the R-lens ends, is the end-to-end token
 map `T` (§28). Per kept token (`token`, `token_str`, `count` in the activation corpora): `write_R`, what the token makes
 the model say, here and later (its centred embedding row through `T`, read by the final norm and the unembedding), and
-`read_S`, which input tokens make the model say it (its unembedding covector at the penultimate layer pulled back through
+`read_S`, which input tokens make the model say it (its unembedding covector at {covector_loc} pulled back through
 `T`, against the centred embeddings), each with `_z` over every kept token.
 
 ### `tokens-units`: inverted token → units index
@@ -618,8 +755,10 @@ the model say, here and later (its centred embedding row through `T`, read by th
 `(token, token_str, role, site, rank, layer, unit, pole, value)`, partitioned per `(token, role, site, rank)` across 5
 roles: `write_R`, `write_R_z`, `read_S`, `read_R_z`, and `drivers` (default `top_k = 32` units per token per role per
 site across `mlp`, `ov`, `qk`, `k`, `q`, `head`, `expert`, so rare sites aren't crowded out by MLP neurons; `head` and
-`expert` `ov_R` z-scores map to `write_R_z`). Enables instant `token → units → graph → token` queries by `token_str` or
-`token` without scanning per-layer shards.
+`expert` `ov_R` z-scores map to `write_R_z`). For `qk` neurons, input roles (`read_S`, `read_R_z`, `drivers`) index the
+key side (`side="k"` from `reads`/`drivers`), while write roles (`write_R`, `write_R_z`) index the query side's firing
+writes (`side="q"` from `firings`). Enables instant `token → units → graph → token` queries by `token_str` or `token`
+without scanning per-layer shards.
 """
 
 
@@ -788,6 +927,21 @@ is labelled from its own cards, and the other three take its labels row for row.
 
 Olmicro's base models from {sizes[0]} to {sizes[-1]}, catalogued and labelled alike, each size from its own cards.
 """
+    if fam == "sprout-1.1":
+        return """
+## The Sprout 1.1 ladder and variants
+
+Sprout 1.1 pairs a width ladder of 16-layer Block Attention Residual (BAR, cell size 4) hybrids — 12 Gated DeltaNet
+layers interleaved 3:1 with 4 NoPE Token-Gated Attention layers, all with `QK-SiLU` and `sigmoid` output gates — with a
+controlled bilinear-vs-standard QK comparison at the `micro` width:
+
+- **Width ladder (`btga-bgdn-{pico,nano,micro}`):** `pico` (`d = 768`, 266M), `nano` (`d = 1152`, 538M), and `micro`
+  (`d = 1536`, 903M). Per-head bilinear QK matrices (`qᵀ B_h k`) on every layer decouple keys and queries into natural
+  per-channel `k_neurons` and `q_neurons` across all 16 layers alongside natural `ov_neurons`, with no ICA bases needed.
+- **`btga-bgdn-micro` vs `tga-micro`:** `sprout-1.1-tga-micro` shares the `micro` width (`d = 1536`, 898M) and BAR
+  routing, keeping natural `k_neurons` and `q_neurons` on its 4 unsplit TGA layers while using standard Gated DeltaNet
+  (`qk_neurons`) on its 12 DeltaNet layers.
+"""
     return ""
 
 
@@ -804,8 +958,28 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     media = gemma and media_tables(cat)  # the image and sound tables, when its catalog holds them
     docs = " or ".join(sorted({f"{x['docs']:,} documents, {x['positions']:,} positions" for x in cat.values() if "docs" in x})) or "–"
     poles = "one pole each" if fam in ("pythia", "daughter") else "two poles each"
-    units = (f"MLP neurons ({poles}), attention heads and OV neurons (the output channels of the gated mixers, "
-             "two poles each)" if fam in DELTANET else f"MLP neurons ({poles}) and attention heads")
+    has_ov = fam in DELTANET or any(config_rows(x, "ov-neurons-acts") for x in cat.values())
+    has_syn_ov = has_ov and any(
+        (config_rows(x, "ov-neurons-acts") or 0) > sum(
+            2 * g.q_heads * g.head_dim for g in geometry.layout(m) if g.gated or g.deltanet
+        )
+        for m, x in cat.items()
+    )
+    has_qk = any(config_rows(x, "qk-neurons-acts") for x in cat.values())
+    has_kq = any(config_rows(x, "k-neurons-acts") or config_rows(x, "q-neurons-acts") for x in cat.values())
+    unit_parts = [f"MLP neurons ({poles})", "attention heads"]
+    if fam in DELTANET:
+        if has_syn_ov:
+            unit_parts.append("OV neurons (gated mixer channels and synthetic ICA channels on ungated softmax layers, two poles each)")
+        else:
+            unit_parts.append("OV neurons (the output channels of the gated mixers, two poles each)")
+    elif has_ov:
+        unit_parts.append("synthetic OV neurons (per-head ICA output channels, two poles each)")
+    if has_qk:
+        unit_parts.append("QK neurons (Gated DeltaNet memory slots)")
+    if has_kq:
+        unit_parts.append("K and Q neurons" if fam == "sprout-1.1" else "synthetic K and Q neurons")
+    units = listing(unit_parts)
     media_intro = ("\n\nGemma 4 takes images and sound too, so each of its neurons is also read through lenses fitted on images "
                    "and sounds, and against labelled images and sounds." + media_whose(f, "catalog")) if media else ""
     causal = (f"{x['causal_picks']:,} of {name(lead)}'s MLP neurons" if "causal_picks" in x else "32 random MLP neurons a layer")
@@ -821,10 +995,16 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
     ov_l = gated_ov[-1] if gated_ov else x["layers"] - 5
     ov_load = (f'\nov = pd.read_parquet(f"{{base}}/ov_neurons/reads/L{ov_l:02d}.parquet")\n'
                'ov.query("head == 0 and pole == 1")[["channel", "value_S_str", "gate_S_str", "write_R_str"]]') if fam in DELTANET else ""
-    if fam in DELTANET and config_rows(x, "qk-neurons-acts"):
+    if fam in DELTANET and config_rows(x, "qk-neurons-acts") and qk_neurons.layers(lead):
         ql = max(qk_neurons.layers(lead))
         ov_load += (f'\nqk = pd.read_parquet(f"{{base}}/qk_neurons/firings/L{ql:02d}.parquet")\n'
                     'qk.query("head == 0 and pole == 1 and side == \'q\'")[["channel", "card_write_R_str", "src_contexts"]]')
+    if config_rows(x, "k-neurons-acts"):
+        from neuron_lens.units import kq as kq_neurons
+        kl_list = kq_neurons.layers(lead)
+        kl = kl_list[-1] if kl_list else mid
+        ov_load += (f'\nk = pd.read_parquet(f"{{base}}/k_neurons/reads/L{kl:02d}.parquet")\n'
+                    'k.query("head == 0 and pole == 1")[["channel", "read_S_str", "read_R_str", "beta"]]')
     limits_media = ("\n- Media labels name what a whole image or sound is about, not each patch or frame; media reads lose "
                     "fidelity with depth (§16).") if media else ""
     limits_ov = ("\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
@@ -833,6 +1013,111 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
                    "together, and only about one in seven was rated clean blind (§34).") if fam in DELTANET else ""
     media_lic = (" The media documents' labels and captions come from their source datasets, under those datasets' terms "
                  "(some non-commercial); the images and sounds themselves are only linked.") if media else ""
+    dtype = {"daughter": "fp32", "pythia": "fp16"}.get(fam, "bf16")
+    acts_corpus = (
+        "Over every document of three slices of 128-character generated Chinese poems, in fp32: `free`, `prompted`, "
+        "and `dialogue` (`docs.parquet`)."
+        if fam == "daughter" else
+        f"Over every document of four slices, up to 256 tokens each, in {dtype}: DCLM held out from the lens corpus, "
+        "FineWeb-2 Chinese, codeparrot Python, and UltraChat dialogues (`docs.parquet`)."
+    )
+    drivers_corpus = (
+        "Every kept character at position 24 of 8 generated Chinese poems (`free`, `prompted`, and `dialogue`), "
+        "averaged over them, in fp32: `drivers` are the 64 characters with the largest activation at the character "
+        "itself, `drivers_sum` summed over it and the 16 positions after. Values are times the pole's sign (§7)."
+        if fam == "daughter" else
+        f"Every kept token at position 24 of 8 real documents (4 web, 2 code, 2 chat), averaged over them, {dtype}: "
+        "`drivers` are the 64 tokens with the largest activation at the token itself, `drivers_sum` summed over it "
+        "and the 16 positions after. Values are times the pole's sign (§7)."
+    )
+    causal_ctx = "16 64-character generated Chinese poetry contexts" if fam == "daughter" else "16 64-token DCLM contexts"
+    causal_dtype = dtype
+    limits_corpus = (
+        "- One model; the text and copy-head lenses are fitted on 128-character Chinese poems generated by "
+        "`Sauers/daughter-eim1`.\n"
+        "- Activation statistics come from fp32 passes over 128-character generated Chinese poems (`free`, `prompted`, "
+        "and `dialogue`); top firings are one per document."
+        if fam == "daughter" else
+        f"- One family; the text lenses are fitted on English-heavy web text"
+        f"{', the media lenses on COCO photos and ESC-50 sounds' if media else ''}.\n"
+        f"- Activation statistics come from {dtype} passes over documents of up to 256 tokens; top firings are one per document."
+    )
+    ungated = fam in ("pythia", "daughter")
+    lens_sites_desc = (
+        "Because Sprout 1.1 uses Block Attention Residuals (BAR), the R-lens records four sites per layer "
+        "(`out`, `mid`, `in`, `attn`) and the S-lens two (`mid`, `out`)."
+        if fam == "sprout-1.1" else
+        "Because Pythia uses parallel attention and MLP blocks, both sublayers read the same block input "
+        "(`mid[L]`, equal to `out[L − 1]`) and both write to layer `L`'s output (`out[L]`). `out` reads MLP outputs, "
+        "attention outputs and the next layer's inputs; `mid` reads MLP inputs (the shared block input)."
+        if fam == "pythia" else
+        "Each is fitted at two points of every layer: `out`, the layer's output, and `mid`, its MLP input (after "
+        "attention). `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs."
+    )
+    mlp_read_what = (
+        "an MLP neuron's read direction (single input projection row; `+1` pole only)"
+        if ungated else
+        "an MLP neuron's read direction `â ± b̂`"
+    )
+    mlp_read_where = (
+        "layer `L`'s `mlp_router` output" if fam == "sprout-1.1" else
+        "layer `L`'s shared block input (`mid`)" if fam == "pythia" else
+        "layer `L`'s MLP input"
+    )
+    head_write_where = (
+        "layer `L`'s cell accumulator after the mixer" if fam == "sprout-1.1" else
+        "layer `L`'s output (beside the MLP's write)" if fam == "pythia" else
+        "layer `L`'s MLP input"
+    )
+    ov_lens_rows = ""
+    if has_ov:
+        ov_in_where = "layer `L`'s `attn_router` output" if fam == "sprout-1.1" else "layer `L − 1`'s output"
+        if fam in DELTANET:
+            ov_lens_rows = (
+                f"\n| an OV neuron's value and gate rows | {ov_in_where} | `value_R`, `gate_R` | `value_S`, `gate_S` |"
+                f"\n| an OV neuron's write | {head_write_where} | `write_R` | `write_S` |"
+            )
+        else:
+            ov_lens_rows = (
+                f"\n| a synthetic OV neuron's value row | {ov_in_where} | `value_R` | `value_S` |"
+                f"\n| a synthetic OV neuron's write | {head_write_where} | `write_R` | `write_S` |"
+            )
+    mlp_write_of = "the write `w` (`+W_down[:, n]`, `+1` pole only)" if ungated else "the write `w` (`±W_down[:, n]`)"
+    mlp_read_r_of = (
+        "the single input projection row `â` (`+1` pole only, ungated) as a vector through the Hessian-floored "
+        "R-lens read metric, `L (Lᵀ Q L + ν̄_R I)^−½ Lᵀ â` (§29)"
+        if ungated else
+        "the read direction as a vector through the Hessian-floored R-lens read metric, "
+        "`L (Lᵀ Q L + ν̄_R I)^−½ Lᵀ (â ± b̂)` (§29)"
+    )
+    mlp_reads_note = (
+        "Each MLP is ungated (`+1` pole only, no `â ± b̂` gate/up pair): `â` is the neuron's single input projection "
+        "row times the MLP input norm's weight (a covector at unit length in the residual's metric), read on its "
+        "positive side alone; `cos_gate_up` and `cos_write_up` are NaN, and `cos_write_gate` is the cosine in the "
+        "metric of the write with `â` (§6). Also per row: `w_norm`, `null_share` (the share of the write in the "
+        "bottom 1% of singular directions of `W_U diag(γ)`, where entropy neurons write; Stolfo et al. 2024) and "
+        "`vocab_skew`, `vocab_kurt` of `W_U · norm(w)` (Gurnee et al. 2024's prediction and suppression neurons)."
+        if ungated else
+        "`â` and `b̂` are the neuron's gate and up rows times the MLP input norm's weight (covectors, what the "
+        "activation applies to the residual), at unit length in the residual's metric: `â ± b̂` is a heuristic "
+        "direction for each pole; a pole whose top firings ride the activation's negative lobe (`acts`' `neg_lobe` "
+        "past a half; §7) reads the up row alone, `∓b̂`, because the activation is nearly flat there. Also per row: "
+        "`w_norm`, `cos_gate_up`, `cos_write_gate`, `cos_write_up` (the cosine in the metric of the pole's write with "
+        "the gate and up rows, each on the side its firings sit, positive where it writes toward them; §6), "
+        "`null_share` (the share of the write in the bottom 1% of singular directions of `W_U diag(γ)`, where entropy "
+        "neurons write; Stolfo et al. 2024) and `vocab_skew`, `vocab_kurt` of `W_U · norm(w)` (Gurnee et al. 2024's "
+        "prediction and suppression neurons)."
+    )
+    lic_corpora = (
+        "Its `contexts` quote short excerpts of 128-character Chinese poems generated by "
+        "[`Sauers/daughter-eim1`](https://huggingface.co/Sauers/daughter-eim1) (`free`, `prompted`, and `dialogue` slices)."
+        if fam == "daughter" else
+        "Its `contexts` quote short excerpts of the activation corpora, which keep their own terms:\n"
+        "[DCLM](https://huggingface.co/datasets/HuggingFaceFW/dclm_100BT-shuffled) (CC BY 4.0),\n"
+        "[FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) (ODC-By 1.0),\n"
+        "[codeparrot-clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean) (code from public GitHub repositories,\n"
+        f"under their licenses) and [UltraChat-200k](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) (MIT).{media_lic}"
+    )
     return f"""---
 license: cc-by-4.0
 pretty_name: neuron-lens ({TITLE[fam]})
@@ -878,14 +1163,14 @@ The lenses are {repo_link(lrepo)} at revision `{lens_rev}`. Code, methods and fi
 - The **S-lens** reads which input tokens put a vector there: token `v` scores `c · K_L (W_E[v] − mean(W_E))`, with
   `K_L` the averaged Jacobian from the embeddings to layer `L`.
 
-{"Because Sprout 1.1 uses Block Attention Residuals (BAR), the R-lens records four sites per layer (`out`, `mid`, `in`, `attn`) and the S-lens two (`mid`, `out`)." if fam == 'sprout-1.1' else "Each is fitted at two points of every layer: `out`, the layer's output, and `mid`, its MLP input (after attention). `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs."}{" Gemma 4's image and audio lenses are fitted the same way on images and sounds." if media else ""}
+{lens_sites_desc}{" Gemma 4's image and audio lenses are fitted the same way on images and sounds." if media else ""}
 
 | what | where it is | R-lens read | S-lens read |
 |---|---|---|---|
 | an MLP neuron's write | {"layer `L`'s cell accumulator after the MLP" if fam == 'sprout-1.1' else "layer `L`'s output"} | `write_R` | `write_S` |
-| an MLP neuron's read direction `â ± b̂` | {"layer `L`'s `mlp_router` output" if fam == 'sprout-1.1' else "layer `L`'s MLP input"} | `read_R` | `read_S` |
+| {mlp_read_what} | {mlp_read_where} | `read_R` | `read_S` |
 | what a head reads | {"layer `L`'s `attn_router` output" if fam == 'sprout-1.1' else "layer `L − 1`'s output"} | a late query (`qk_self_R`) | the token's footprint (keys and values of `ov_*`, `qk_*`) |
-| what a head writes | {"layer `L`'s cell accumulator after the mixer" if fam == 'sprout-1.1' else "layer `L`'s MLP input"} | `ov_R` | `ov_S` |{chr(10) + f"| an OV neuron's value and gate rows | {'layer `L`' + chr(39) + 's `attn_router` output' if fam == 'sprout-1.1' else 'layer `L − 1`' + chr(39) + 's output'} | `value_R`, `gate_R` | `value_S`, `gate_S` |" + chr(10) + f"| an OV neuron's write | {'layer `L`' + chr(39) + 's cell accumulator after the mixer' if fam == 'sprout-1.1' else 'layer `L`' + chr(39) + 's MLP input'} | `write_R` | `write_S` |" if fam in DELTANET else ''}
+| what a head writes | {head_write_where} | `ov_R` | `ov_S` |{ov_lens_rows}
 
 ## Which read to use where
 
@@ -907,25 +1192,17 @@ Plans are priors: a description weighs a unit's reads, contexts and drivers toge
 
 | columns | read | of |
 |---|---|---|
-| `write_R`, `write_R_z` | the R-lens, `softmax(W_U · norm(J^out_L w))`; `_val` are probabilities (the logit lens from the penultimate layer on) | the write `w` (`±W_down[:, n]`) |
+| `write_R`, `write_R_z` | the R-lens, `softmax(W_U · norm(J^out_L w))`; `_val` are probabilities {'(to the readout router\'s output across all layers)' if fam == 'sprout-1.1' else '(to the final layer\'s output)' if fam == 'daughter' else '(the logit lens from the penultimate layer on)'} | {mlp_write_of} |
 | `write_S`, `write_S_z` | against the S-lens's footprints at the layer's output, through the embedding-Gram polar whitener `(K Γ_E Kᵀ + ν̄_S I)^−½` (with Hessian noise floor `ν̄_S` from `s-lens/hess.pt`): input tokens whose footprint the write imitates | the write |
 | `write_orth_R`, `write_orth_S`, each with `_z` | the same two lenses | the write with its components along the read rows removed (oblique, in the metric): what it adds beyond anything it reads (§6; the idea is [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty)'s) |
-| `read_R`, `read_R_z` | the R-lens from the MLP input: what the residual says when it drives the pole | the read direction as a vector through the Hessian-floored R-lens read metric, `L (Lᵀ Q L + ν̄_R I)^−½ Lᵀ (â ± b̂)` (§29) |
+| `read_R`, `read_R_z` | the R-lens from the MLP input: what the residual says when it drives the pole | {mlp_read_r_of} |
 | `read_S`, `read_S_z` | the S-lens to the MLP input: input tokens that drive the pole | the read direction |
 
-`â` and `b̂` are the neuron's gate and up rows times the MLP input norm's weight (covectors, what the activation applies to
-the residual), at unit length in the residual's metric: `â ± b̂` is a heuristic direction for each pole; a pole whose top
-firings ride the activation's negative lobe (`acts`' `neg_lobe` past a half; §7) reads the up row alone, `∓b̂`, because the
-activation is nearly flat there. Also per row: `w_norm`, `cos_gate_up`, `cos_write_gate`, `cos_write_up` (the cosine in
-the metric of the pole's write with the gate and up rows, each on the side its firings sit, positive where it writes
-toward them; §6), `null_share` (the share of the write in the bottom 1% of singular directions of `W_U diag(γ)`, where
-entropy neurons write; Stolfo et al. 2024) and `vocab_skew`, `vocab_kurt` of `W_U · norm(w)` (Gurnee et al. 2024's
-prediction and suppression neurons).{chr(10) + chr(10) + '![Read signal by rank](figures/12_rank_depth.png)' if fam == 'qwen3' else ''}
+{mlp_reads_note}{chr(10) + chr(10) + '![Read signal by rank](figures/12_rank_depth.png)' if fam == 'qwen3' else ''}
 
 ### `mlp-neurons-acts`: activation statistics
 
-Over every document of four slices, up to 256 tokens each, in bf16: DCLM held out from the lens corpus, FineWeb-2
-Chinese, codeparrot Python, and UltraChat dialogues (`docs.parquet`).
+{acts_corpus}
 
 - `act_top`: the median of the {TYPICAL} top firings, the pole's typical high activation; `act_max`.
 - `rate`: the share of positions past `act_top / 4`, from exact counts on a quarter-octave grid (linear between its
@@ -936,16 +1213,17 @@ Chinese, codeparrot Python, and UltraChat dialogues (`docs.parquet`).
   `peak_ngrams` (top multi-token triggers ending at or preceding the firings — bigrams, 1- and 2-skip bigrams,
   preceding bigrams and trigrams — ranked by count and corpus enrichment lift) and the
   first 5 `contexts`; `cur_mode`, `next_mode`, `ngram_mode` (and `ngram_lift`), the share of the firings on the most
-  common peak token, next token, or multi-token trigger. A pole with `act_top` under 0.05 is near-silent.
+  common peak token, next token, or multi-token trigger. A pole with `act_top` below its layer's `silent_floor`
+  (`0.05` on pre-norm MLP/OV layers, or `0.05 × min(1, median(act_top))` on post-norm/peri-norm layers and non-MLP/OV
+  sites; recorded per layer in `layers.parquet`'s `silent_floor_*` and pre-evaluated in `units.parquet`'s `silent`) is
+  near-silent.
 - `first_max`, `first_tokens`, `first_chat`: the first position (left out above, where the attention sink forms), where
   activations depend on the token alone: the largest over every kept token, the 3 tokens that reach it, and the value on
   the chat transcript's opening token (§2).{chr(10) + chr(10) + '![Activation scale and quiet poles by layer](figures/06_activations.png)' if fam == 'qwen3' else ''}
 
 ### `mlp-neurons-drivers`: exact token drivers
 
-Every kept token at position 24 of 8 real documents (4 web, 2 code, 2 chat), averaged over them, bf16: `drivers` are the
-64 tokens with the largest activation at the token itself, `drivers_sum` summed over it and the 16 positions after.
-Values are times the pole's sign (§7).{chr(10) + chr(10) + '![Which reads name the exact drivers](figures/11_drivers.png)' if fam == 'qwen3' else ''}
+{drivers_corpus}{chr(10) + chr(10) + '![Which reads name the exact drivers](figures/11_drivers.png)' if fam == 'qwen3' else ''}
 {labels_text(fam, f)}
 ### `mlp-neurons-firings`: reads at the firings and aggregate source shares
 
@@ -987,13 +1265,13 @@ How each site maps into `units.parquet`'s shared columns:
 
 | `site` | `in_S_str` / `in_R_str` | `aux_str` | `out_R_str` / `out_S_str` | `drivers_str` | `peak_tokens` | `next_mode` / `src_mode` | `label_in` / `label_aux` / `label_out` |
 |---|---|---|---|---|---|---|---|
-| `mlp` | `read_S` / `read_R` | *(empty)* | `write_R` / `write_S` | `drivers` | peak tokens | `next_mode` / `NaN` | `fires` / *(empty)* / `writes` |
+| `mlp` | `read_S` (or `read_S_z` when planned) / `read_R` | *(empty)* | `write_R` / `write_S` | `drivers` | peak tokens | `next_mode` / `NaN` | `fires` / *(empty)* / `writes` |
 | `ov` | `value_S` / `value_R` | `gate_R` (or `gate_S`) | `write_R` / `write_S` | `drivers` | peak tokens | `next_mode` / `NaN` | `fires` / `attends` / `writes` |
 | `qk` | key `read_S` / `read_R` | query `read_R` (or `read_S`) | query firing `write_R` / `write_S` | key `drivers` | key peak tokens | key `next_mode` / `NaN` | `key` / `query` / `writes` |
 | `k` | `read_S` / `read_R` | *(empty)* | firing `write_R` / `write_S` | `drivers` | peak tokens | `next_mode` / `NaN` | `fires` / *(empty)* / `matched` |
 | `q` | `read_S` / `read_R` | *(empty)* | firing `write_R` / `write_S` | `drivers` | peak tokens | `next_mode` / `NaN` | `fires` / `attends` / *(empty)* |
-| `head` | `qk_S` / *(empty)* | *(empty)* | `ov_R` / `ov_S` | `drivers` (query) | query peak tokens | `NaN` / `src_mode` (attended) | `fires` / `attends` / `writes` |
-| `expert` | `router_S` / `router_R` | *(empty)* | `ov_R` / `ov_S` | `drivers` (output) | peak tokens | `next_mode` / `NaN` | `fires` / `routed` / `writes` |
+| `head` | `qk_S` / `qk_self_R` | *(empty)* | `ov_R` / `ov_S` | `drivers` (query) | query peak tokens | `NaN` / `src_mode` (attended) | `fires` / `attends` / `writes` |
+| `expert` | `router_S` (or `router_S_z` when planned) / `router_R` | *(empty)* | `ov_R` / `ov_S` | `drivers` (output) | peak tokens | `next_mode` / `NaN` | `fires` / `routed` / `writes` |
 
 ### `graph`: unified inter-unit circuit graph
 
@@ -1033,7 +1311,7 @@ K/Q/QK → OV read-through and feeds, K↔Q attention matches, and co-firing lif
     matched it.
   - `context_with`: earlier MLP neuron poles active at `act_top / 4` or more at the destination unit's first 5 firings;
     `value` is `lift` over overall `rate`, `aux` is co-firing rate `co`.
-{ov_neurons_text(fam, f)}{qk_neurons_text(fam, f)}{experts_text(f)}{heads_text(fam, f)}{tokens_text(f)}{media_text(fam, f)}
+{ov_neurons_text(fam, f)}{qk_neurons_text(fam, f)}{kq_neurons_text(fam, f)}{experts_text(f)}{heads_text(fam, f)}{tokens_text(fam, f)}{media_text(fam, f)}
 ## Plain files & metadata
 
 Per model folder:
@@ -1041,9 +1319,10 @@ Per model folder:
 - `units.parquet` (`units`): unified lightweight index across all sites (activity scalars, `silent` flags, top-8 previews,
   labels, and graph degrees/reverse hubness).
 - `layers.parquet` (`layers`): one row per decoder layer with geometry (`layer_type`, `deltanet`, `gated`, `bilinear`,
-  `sparse`, `parallel`, head counts and dims, `mlp_width`, `n_experts`), unit widths and basis kinds (`ov_basis_kind`,
-  `kq_basis_kind`, `rotary_dims`), `depth_band`, reading plan (`plan_*`), `silent_floor_mlp`/`silent_floor_ov`, measured
-  residual RMS scales (`rms_in`, `rms_mid`, `attn_scale`, `mlp_scale`, `layer_scalar`), and BAR routing stats
+  `sparse`, `parallel`, `gate_act`, head counts and dims, `mlp_width`, `n_experts`), unit widths and basis kinds
+  (`ov_basis_kind`, `kq_basis_kind`, `rotary_dims`), `depth_band`, reading plan (`plan_*`), per-site silent floors
+  (`silent_floor_mlp`, `silent_floor_ov`, `silent_floor_qk_k`, `silent_floor_qk_q`, `silent_floor_k`, `silent_floor_q`),
+  measured residual RMS scales (`rms_in`, `rms_mid`, `attn_scale`, `mlp_scale`, `layer_scalar`), and BAR routing stats
   (`bar_attn_gain`, `bar_mlp_gain`, `bar_rw_attn`, `bar_rw_mlp`).
 - `manifest.json`: self-contained model and format v4.0 metadata (geometry, depth bands, lens provenance, sites,
   encoding, graph codebook, and table inventory).
@@ -1052,12 +1331,12 @@ Per model folder:
   here.
 - `token_counts.pt`: `counts[v]`, how often token `v` occurs in the activation corpora (`by_slice` per slice).
 - `causal/causal.pt`: the causal sample (§3), {causal}, 32 random per layer and named ones. Per neuron and
-  pole: `steer` `[neuron, pole, dose, vocab]`, the mean change in log-probs over positions 16-63 of 16 64-token DCLM
-  contexts (`contexts`) when the write is added there at 1× and 4× `alpha` (the pole's `act_top`); `ablate_pos` and
+  pole: `steer` `[neuron, pole, dose, vocab]`, the mean change in log-probs over positions 16-63 of {causal_ctx}
+  (`contexts`) when the write is added there at 1× and 4× `alpha` (the pole's `act_top`); `ablate_pos` and
   `ablate_win`, clean − ablated log-probs with the neuron zeroed at its peak in its first 8 top documents, at that
   position and summed over the next 8; `top_doc` (rows of `docs.parquet`) and `top_pos`, where each of those ablations
   was made (−1 where the pole never fired); `dlogp_next`, the next token's change per document; `fired`, the activation
-  there. Every input is in the file, so it can be re-measured from it alone. bf16; weak effects differ by device (§3).{media_files}
+  there. Every input is in the file, so it can be re-measured from it alone. {causal_dtype}; weak effects differ by device (§3).{media_files}
 {particulars_catalog(fam, f)}
 ## Loading
 
@@ -1089,7 +1368,7 @@ SELECT tu.site, tu.rank, u.unit_id, u.depth_band, tu.value, u.plan_in_str, u.pla
 FROM read_parquet('hf://datasets/{dset}/{x['dir']}/tokens/units.parquet') tu
 JOIN read_parquet('hf://datasets/{dset}/{x['dir']}/units.parquet') u
   ON u.site = tu.site AND u.layer = tu.layer AND u.unit = tu.unit AND u.pole = tu.pole
-WHERE tu.token_str = ' Paris' AND tu.role = 'write_R_z'
+WHERE tu.token_str = '{'月' if fam == 'daughter' else ' Paris'}' AND tu.role = 'write_R_z'
 ORDER BY tu.site, tu.rank
 LIMIT 20;
 ```
@@ -1109,8 +1388,7 @@ heads.query("layer == {mid} and unit == 0")[["ov_R_str", "qk_S_str", "duplicate"
 
 ## Limits
 
-- One family; the text lenses are fitted on English-heavy web text{', the media lenses on COCO photos and ESC-50 sounds' if media else ''}.
-- Activation statistics come from bf16 passes over documents of up to 256 tokens; top firings are one per document.
+{limits_corpus}
 - The tests are token-level, over at most 64 firings per unit and 64 exact drivers per pole. A read can be right about a
   concept that shows in no single token (§8).
 - Heads are read through their circuits one token at a time: a head whose role depends on the query's context, or on
@@ -1118,12 +1396,7 @@ heads.query("layer == {mid} and unit == 0")[["ov_R_str", "qk_S_str", "duplicate"
 
 ## License
 
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The catalog is derived from the models above (Apache 2.0). Its
-`contexts` quote short excerpts of the activation corpora, which keep their own terms:
-[DCLM](https://huggingface.co/datasets/HuggingFaceFW/dclm_100BT-shuffled) (CC BY 4.0),
-[FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) (ODC-By 1.0),
-[codeparrot-clean](https://huggingface.co/datasets/codeparrot/codeparrot-clean) (code from public GitHub repositories,
-under their licenses) and [UltraChat-200k](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) (MIT).{media_lic}
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The catalog is derived from the models above {model_license_note(fam)}. {lic_corpora}
 {CREDIT}, {date}. [Matthew Khoriaty](https://www.lesswrong.com/users/matthew-khoriaty) suggested the orthogonal write
 read.
 """

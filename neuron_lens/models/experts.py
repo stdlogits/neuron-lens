@@ -156,8 +156,13 @@ def routed(mlp, x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, rows: torch
     flat = idx.flatten()
     pair = torch.arange(n * k, device=x.device)
     if rows is not None:
-        sel = rows.repeat_interleave(k)
-        flat, pair = flat[sel], pair[sel]
+        if rows.dtype == torch.bool:
+            sel = rows.repeat_interleave(k)
+            flat, pair = flat[sel], pair[sel]
+        else:
+            row_idx = rows.long()
+            flat = idx.index_select(0, row_idx).flatten()
+            pair = (row_idx[:, None] * k + torch.arange(k, device=x.device)).flatten()
     order = torch.argsort(flat, stable=True)
     flat, pair = flat[order], pair[order]
     r = pair // k
@@ -413,7 +418,10 @@ def outputs(mlp, e: torch.Tensor, act: torch.Tensor, norms: bool = False) -> tor
     if len(e) == 0:
         return torch.empty((0,) if norms else (0, W.shape[1]), device=act.device)
     order = torch.argsort(e, stable=True)
-    if W.is_cuda and W.dtype in (torch.bfloat16, torch.float16):
+    if W.is_cuda and (
+        W.dtype in (torch.bfloat16, torch.float16)
+        or (W.dtype == torch.float32 and torch.cuda.get_device_capability(W.device)[0] >= 8)
+    ):
         offs = torch.bincount(e, minlength=W.shape[0]).cumsum(0).to(torch.int32)
         o = F.grouped_mm(act[order].to(W.dtype), W.transpose(1, 2), offs=offs).float()
         vals = o.norm(dim=1) if norms else o
@@ -439,12 +447,22 @@ def check_outputs(layer) -> None:
         raise NotImplementedError("a norm after a sparse MLP: its experts' outputs aren't what reaches the residual")
 
 
-def factors(r: Routed, keep: torch.Tensor, act_fn) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """At the pairs whose row is in ``keep``: ``(cols, cg, cu)``, ``[M, I]`` each, the neuron ids and RelP's factors of
-    the gate's and up's ways times the routing weight, ``ρ · ½ φ(g) u = ½ a / g`` and ``ρ · ½ act(g)`` (``φ = act / g``,
-    the identity rule, and the half rule), whose means over the routed positions make an expert's mean map
-    (``08_reads.py``). ``act_fn``: the experts' activation."""
+def factor_values(gate: torch.Tensor, act: torch.Tensor, weight: torch.Tensor, act_fn) -> tuple[torch.Tensor, torch.Tensor]:
+    """RelP's factors ``(cg, cu)`` ``[M, I]`` each from filtered ``gate``, ``act`` ``[M, I]`` and routing ``weight``
+    ``[M]``, without materializing a ``[M, I]`` column-id tensor."""
+    rho = weight[:, None]
+    cg = torch.where(gate != 0, 0.5 * act / gate.where(gate != 0, torch.ones_like(gate)), torch.zeros_like(gate))
+    return cg, 0.5 * rho * gate * act_factor(act_fn, gate)
+
+
+def factors(r: Routed, keep: torch.Tensor | None, act_fn) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """At the pairs whose row is in ``keep`` (or all pairs when ``keep is None``): ``(cols, cg, cu)``, ``[M, I]`` each,
+    the neuron ids and RelP's factors of the gate's and up's ways times the routing weight, ``ρ · ½ φ(g) u = ½ a / g``
+    and ``ρ · ½ act(g)`` (``φ = act / g``, the identity rule, and the half rule), whose means over the routed positions
+    make an expert's mean map (``08_reads.py``). ``act_fn``: the experts' activation."""
+    if keep is None:
+        cg, cu = factor_values(r.gate, r.act, r.weight, act_fn)
+        return r.cols(), cg, cu
     sel = keep[r.rows]
-    g, a, rho = r.gate[sel], r.act[sel], r.weight[sel][:, None]
-    cg = torch.where(g != 0, 0.5 * a / g.where(g != 0, torch.ones_like(g)), torch.zeros_like(g))
-    return r.cols()[sel], cg, 0.5 * rho * g * act_factor(act_fn, g)
+    cg, cu = factor_values(r.gate[sel], r.act[sel], r.weight[sel], act_fn)
+    return r.cols()[sel], cg, cu

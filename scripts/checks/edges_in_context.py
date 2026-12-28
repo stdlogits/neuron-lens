@@ -124,6 +124,7 @@ class Model:
         self.mlp_scale = torch.tensor(saved.get("mlp_scale", [1.0] * self.L), device=dev)
         self._norms_M: int | None = None
         self._norms: list[torch.Tensor] | None = None
+        self._lobe: dict[int, torch.Tensor] = {}
 
     @torch.inference_mode()
     def sources(self, M: int, neuron: torch.Tensor, pole: torch.Tensor, seqs: list[torch.Tensor]) -> dict:
@@ -167,7 +168,11 @@ class Model:
             c_b = unit(g_rows)
         else:
             a_hat, b_hat = unit(g_rows), unit(u_rows)
-            lobe = lobe_signs(M).to(dev)[neuron + f * (pole < 0)][:, None]
+            lobe_m = self._lobe.get(M)
+            if lobe_m is None:
+                lobe_m = lobe_signs(M).to(dev)
+                self._lobe[M] = lobe_m
+            lobe = lobe_m[neuron + f * (pole < 0)][:, None]
             c_b = torch.where(lobe < 0, -pole[:, None] * b_hat, a_hat + pole[:, None] * b_hat)  # as mlp_neurons.read_rows
             c_b = c_b / metric.cov_norm(c_b, s2)
         norms = self._norms if self._norms_M == M else None
@@ -243,6 +248,14 @@ class Model:
         return is_pole, is_pole & (size >= FIRE * self.act_top.flatten()[q]), n
 
 
+def _batched_pearson(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Row-wise Pearson correlation in fp64 matching ``torch.corrcoef`` (NaN on zero-variance rows)."""
+    xc = x - x.mean(dim=-1, keepdim=True)
+    yc = y - y.mean(dim=-1, keepdim=True)
+    denom = xc.norm(dim=-1) * yc.norm(dim=-1)
+    return torch.where(denom > 0, (xc * yc).sum(dim=-1) / denom, float("nan")).float()
+
+
 def _batch_size(dev, sparse: bool, width: int, vram_gb: float | None = None) -> int:
     """Cap batch size on CUDA so ``[B, M·f]`` intermediates stay within VRAM."""
     if torch.device(dev).type != "cuda":
@@ -252,6 +265,8 @@ def _batch_size(dev, sparse: bool, width: int, vram_gb: float | None = None) -> 
         vram_gb = 0.0 if total is None else total / 1024**3
     if sparse or width >= 20000 or vram_gb <= 28:
         return 16
+    if vram_gb >= 70 and width <= 16384:
+        return 64
     return 32
 
 
@@ -315,12 +330,9 @@ def measure(args) -> None:
             c_r = c if c.is_cuda else c.cpu()
             push_r = src["push"] if c.is_cuda else src["push"].cpu()
             cos_r = src["cos"] if c.is_cuda else src["cos"].cpu()
-            rho = torch.empty(B, dtype=torch.float32, device=c_r.device)
-            rho_cos = torch.empty(B, dtype=torch.float32, device=c_r.device)
-            for r in range(B):
-                rc = average_ranks(c_r[r])
-                rho[r] = torch.corrcoef(torch.stack([average_ranks(push_r[r]), rc]))[0, 1]
-                rho_cos[r] = torch.corrcoef(torch.stack([average_ranks(cos_r[r]), rc]))[0, 1]
+            rc = average_ranks(c_r)
+            rho = _batched_pearson(average_ranks(push_r), rc)
+            rho_cos = _batched_pearson(average_ranks(cos_r), rc)
 
             v = {
                 "emb": src["emb"],
@@ -395,6 +407,15 @@ def score(args) -> None:
                                                                        "layers": layers}))
 
 
+def _fmt_label(e: dict) -> str:
+    return str(e.get("fires") or "")
+
+
+def _fmt_head_label(he: dict) -> str:
+    att, wr = he.get("attends", ""), he.get("writes", "")
+    return f"attends: {att} | writes: {wr}" if (att or wr) else ""
+
+
 def explain(args) -> None:
     M, n, p = int(args.pole[0]), int(args.pole[1]), 1 if args.pole[2] == "+" else -1
     model = Model(args.device, offload=args.offload, cast=True if args.cast else None)
@@ -409,7 +430,7 @@ def explain(args) -> None:
     e = entry(M, n, p)
     g_in = graph.for_unit("mlp", M, n, p)["in"]
     w_in = g_in.filter(pc.and_(pc.equal(g_in.column("mechanism"), "weight"), pc.equal(g_in.column("src_site"), "mlp"))) if g_in.num_rows else g_in
-    print(f"L{M} mlp{n} {'+' if p > 0 else '−'}: {e['fires']}\n  in-edges: {graph.format_edges(w_in, 'in', 8)}\n"
+    print(f"L{M} mlp{n} {'+' if p > 0 else '−'}: {_fmt_label(e)}\n  in-edges: {graph.format_edges(w_in, 'in', 8)}\n"
           f"  mean shares over {len(rows)} firings: embedding {src['emb'].mean():.3f}, heads "
           f"{src['heads'].sum(1).mean():.3f}, MLP neurons {src['mlp'].sum(1).mean():.3f}")
     neuron_share = torch.zeros(M * P * f, device=dev).index_add_(0, src["pid"].flatten(), src["mlp"].flatten()) / len(rows)
@@ -417,11 +438,12 @@ def explain(args) -> None:
     for q in neuron_share.abs().topk(args.k).indices.tolist():
         l, r = divmod(q, P * f)
         pl = 1 if r < f else -1
-        print(f"  {neuron_share[q]:+.3f}  L{l} mlp{r % f} {'+' if pl > 0 else '−'}  {entry(l, r % f, pl)['fires']}")
+        print(f"  {neuron_share[q]:+.3f}  L{l} mlp{r % f} {'+' if pl > 0 else '−'}  {_fmt_label(entry(l, r % f, pl))}")
     for q in head_share.abs().topk(args.k // 2).indices.tolist():
         l, h = divmod(q, H)
         he = head_entry(l, h)
-        print(f"  {head_share[q]:+.3f}  {geometry.head_id(MODEL, l, h)}  attends: {he['attends']} | writes: {he['writes']}")
+        hl = _fmt_head_label(he)
+        print(f"  {head_share[q]:+.3f}  {geometry.head_id(MODEL, l, h)}" + (f"  {hl}" if hl else ""))
 
 
 def main() -> None:

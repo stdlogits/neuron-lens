@@ -14,6 +14,7 @@ other's basis and summary.
 """
 import argparse
 import json
+import os
 import time
 
 import torch
@@ -88,6 +89,26 @@ def _is_oom(exc: BaseException) -> bool:
     )
 
 
+def _default_ram_gb() -> float:
+    """Auto-size host RAM budget (GiB) per capture group from ``HOST_RAM_PER_GPU_GB`` or system RAM,
+    reserving headroom for model weights and boundary states."""
+    host_gb: float | None = None
+    env_val = os.environ.get("HOST_RAM_PER_GPU_GB")
+    if env_val:
+        try:
+            v = float(env_val)
+            if v > 0:
+                host_gb = v
+        except ValueError:
+            pass
+    if host_gb is None:
+        try:
+            host_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (2**30)
+        except (AttributeError, OSError, ValueError):
+            return 48.0
+    return round(max(8.0, min(96.0, 0.45 * host_gb - 12.0)), 1)
+
+
 def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], *,
                    docs: list[torch.Tensor] | None = None, only_layers: set[int] | None = None,
                    model: tuple | None = None,
@@ -106,6 +127,8 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
     if docs is None:
         docs = _strided_docs(stride)
     dev_util.enable_tf32(device)
+    dev_type = torch.device(device).type
+    use_pinned = dev_type == "cuda" and torch.cuda.is_available()
     owns_model = model is None
     lm, stack = registry.load_model(MODEL, device, eager=False) if owns_model else model
     freqs = geometry.inv_freq(stack, MODEL)
@@ -115,7 +138,12 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
         want = kq_neurons.rotary_mask_from_inv_freq(inv, geo[l].head_dim)
         got = kq_neurons.rotary_mask(MODEL, l)
         assert torch.equal(want, got), f"L{l} rotary_mask mismatch: config {int(got.sum())} vs inv_freq {int(want.sum())}"
-    out = {(side, l): [] for side in sides for l in (ov_layers if side == "ov" else layers)}
+    keys = [(side, l) for side in sides for l in (ov_layers if side == "ov" else layers)]
+    total_pos = sum(max(0, len(d) - 1) for d in docs)
+    res: dict[tuple[str, int], torch.Tensor] = {}
+    stage: dict[tuple[str, int], torch.Tensor] = {}
+    batch_staged: dict[tuple[str, int], torch.Tensor | int] = {}
+    stage_bnd: list = [None, None]  # [pinned_buf, pending_shape_or_tensor]
     parity, hooks, cur = [], [], {}
     can_resume = _can_resume_boundary(stack, MODEL)
     n_batches = (len(docs) + batch_docs - 1) // batch_docs
@@ -124,9 +152,27 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
     next_states: list[torch.Tensor] = []
     boundary_ok = [want_boundary]
 
-    def grab(z):
+    def grab(key, z):
         z = z[:, 1:]
-        return z.reshape(-1, z.shape[2], z.shape[3]).index_select(0, cur["idx"]).cpu()
+        sel = z.reshape(-1, z.shape[2], z.shape[3]).index_select(0, cur["idx"])
+        n_b = int(sel.shape[0])
+        if n_b == 0:
+            return
+        if use_pinned:
+            buf = stage.get(key)
+            if buf is None or buf.shape[0] < n_b or buf.shape[1:] != sel.shape[1:] or buf.dtype != sel.dtype:
+                cap = max(n_b, buf.shape[0] if buf is not None else 0)
+                try:
+                    buf = torch.empty((cap, *sel.shape[1:]), dtype=sel.dtype, pin_memory=True)
+                except RuntimeError:
+                    buf = torch.empty((cap, *sel.shape[1:]), dtype=sel.dtype)
+                stage[key] = buf
+            buf[:n_b].copy_(sel, non_blocking=True)
+            batch_staged[key] = n_b
+        elif dev_type == "mps":
+            batch_staged[key] = sel.to("cpu", non_blocking=True)
+        else:
+            batch_staged[key] = sel.cpu()
 
     for l in all_layers:
         lay = stack.layers[l]
@@ -136,11 +182,11 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
             if side in sides and l in layers:
                 mod, extract = kq_neurons.side_hook_target(at, side, hd)
                 hooks.append(mod.register_forward_hook(
-                    lambda m, x, y, key=(side, l), ex=extract: out[key].append(grab(ex(y)))))
+                    lambda m, x, y, key=(side, l), ex=extract: grab(key, ex(y))))
         if "ov" in sides and l in ov_layers:
             mod = anatomy.module(lay, anatomy.parts(lay).out)
             hooks.append(mod.register_forward_pre_hook(
-                lambda m, x, key=("ov", l), hd=hd: out[key].append(grab(x[0].reshape(*x[0].shape[:2], -1, hd)))))
+                lambda m, x, key=("ov", l), hd=hd: grab(key, x[0].reshape(*x[0].shape[:2], -1, hd))))
     stop = stack.layers[all_layers[-1]]
 
     class Stop(Exception):
@@ -149,16 +195,35 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
     def halt(m, x, y):
         if boundary_ok[0]:
             if isinstance(y, torch.Tensor):
-                next_states.append(y.detach().cpu())
+                yd = y.detach()
+                if use_pinned:
+                    b_buf = stage_bnd[0]
+                    if (b_buf is None or b_buf.shape[0] < yd.shape[0] or b_buf.shape[1] < yd.shape[1]
+                            or b_buf.shape[2:] != yd.shape[2:] or b_buf.dtype != yd.dtype):
+                        cap_b = max(yd.shape[0], b_buf.shape[0] if b_buf is not None else 0)
+                        cap_t = max(yd.shape[1], b_buf.shape[1] if b_buf is not None else 0)
+                        try:
+                            b_buf = torch.empty((cap_b, cap_t, *yd.shape[2:]), dtype=yd.dtype, pin_memory=True)
+                        except RuntimeError:
+                            b_buf = torch.empty((cap_b, cap_t, *yd.shape[2:]), dtype=yd.dtype)
+                        stage_bnd[0] = b_buf
+                    b_buf[:yd.shape[0], :yd.shape[1]].copy_(yd, non_blocking=True)
+                    stage_bnd[1] = (yd.shape[0], yd.shape[1])
+                elif dev_type == "mps":
+                    stage_bnd[1] = yd.to("cpu", non_blocking=True)
+                else:
+                    stage_bnd[1] = yd.cpu()
             else:
                 boundary_ok[0] = False
                 next_states.clear()
+                stage_bnd[1] = None
         raise Stop
     hooks.append(stop.register_forward_hook(halt))
 
     saved_layers = []
     prev_states = boundary[1] if resume else None
     t0 = time.perf_counter()
+    pos_off = 0
     try:
         if resume:
             prev_last = boundary[0]
@@ -171,14 +236,37 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
             ids, mask = corpus.batch(batch)
             T = ids.shape[1]
             real = mask[:, 1:].bool()
-            cur["idx"] = real.reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device)
+            n_b = int(real.sum())
+            cur["idx"] = real.reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device, non_blocking=True)
             if resume:
-                cur["inject"] = prev_states[bi].to(device)
+                cur["inject"] = prev_states[bi].to(device, non_blocking=True)
+            batch_staged.clear()
+            stage_bnd[1] = None
             with torch.inference_mode():
                 try:
-                    stack(input_ids=ids.to(device), attention_mask=mask.to(device), use_cache=False)
+                    stack(input_ids=ids.to(device, non_blocking=True),
+                          attention_mask=mask.to(device, non_blocking=True), use_cache=False)
                 except Stop:
                     pass
+            if dev_type in ("cuda", "mps"):
+                dev_util.synchronize(device)
+            if n_b > 0:
+                for key, item in batch_staged.items():
+                    src = stage[key][:item] if use_pinned else item
+                    dst = res.get(key)
+                    if dst is None:
+                        dst = torch.empty((total_pos, *src.shape[1:]), dtype=src.dtype)
+                        res[key] = dst
+                    dst[pos_off:pos_off + n_b].copy_(src)
+                pos_off += n_b
+            batch_staged.clear()
+            if stage_bnd[1] is not None:
+                if use_pinned:
+                    b0, t0_s = stage_bnd[1]
+                    next_states.append(stage_bnd[0][:b0, :t0_s].clone())
+                else:
+                    next_states.append(stage_bnd[1])
+                stage_bnd[1] = None
             if resume:
                 cur.pop("inject", None)
                 prev_states[bi] = None  # release CPU boundary tensor as soon as this batch finishes
@@ -189,18 +277,19 @@ def _capture_group(stride: int, device: str, batch_docs: int, sides: list[str], 
         for h in hooks:
             h.remove()
         cur.clear()
+        stage.clear()
+        batch_staged.clear()
+        stage_bnd[0] = stage_bnd[1] = None
         if owns_model:
             del lm, stack
             dev_util.empty_cache(device)
     resumed_msg = f" (resumed from L{boundary[0]})" if resume else ""
     print(f"{time.strftime('%H:%M:%S')} {' and '.join(sides)} of {len(docs)} documents, {sum(len(p) for p in parity)} "
           f"positions, in {time.perf_counter() - t0:.0f}s{resumed_msg}", flush=True)
-    # Pop while concatenating to halve peak host RAM (~276 GB -> ~138 GB on Gemma 4 12B).
-    res = {}
-    for key in list(out):
-        res[key] = torch.cat(out.pop(key))
+    for key in keys:
+        res.setdefault(key, torch.empty(0))
     next_boundary = (all_layers[-1], next_states) if (boundary_ok[0] and len(next_states) == n_batches) else None
-    return res, torch.cat(parity), next_boundary
+    return res, (torch.cat(parity) if parity else torch.empty(0, dtype=torch.long)), next_boundary
 
 
 def capture(stride: int, device: str, batch_docs: int, sides: list[str], *,
@@ -247,9 +336,11 @@ def main() -> None:
     default_batch = 64 if (dev_util.total_memory(default_dev) or 0) >= 48 * 2**30 else 32
     ap.add_argument("--batch-docs", type=int, default=default_batch)
     ap.add_argument("--sides", default="k,q", help="k (keys), q (queries), ov (ungated attention outputs), comma-separated")
-    ap.add_argument("--ram-gb", type=float, default=48.0,
-                    help="host RAM budget (GiB) per capture group; large models split into layer groups automatically")
+    ap.add_argument("--ram-gb", type=float, default=None,
+                    help="host RAM budget (GiB) per capture group (default: auto-sized from HOST_RAM_PER_GPU_GB / host RAM)")
     args = ap.parse_args()
+    if args.ram_gb is None:
+        args.ram_gb = _default_ram_gb()
     sides = args.sides.split(",")
     docs = _strided_docs(args.stride)
     n_pos = sum(max(0, len(d) - 1) for d in docs)

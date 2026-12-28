@@ -9,15 +9,17 @@ The findings are the place to look before saying what a neuron or a lens does.
 
 ## What this is
 
-A catalog of what every MLP neuron and attention head of several open models means. Each unit is read three ways:
-from its weights through two lenses (the R-lens, forward to the output; the S-lens, back to the input embeddings),
-from its activations over a large corpus (rate, strength, top firings), and from its exact token drivers. Where
-attention is gated (Qwen3.5), its output channels are units too, OV neurons, catalogued as MLP neurons are, and a Gated
-DeltaNet's key and query channels are QK neurons; each kept token's embedding and unembedding rows are read end to end.
-Units with a reading plan (`plans.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text, images and sound) are
-read in the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmo Hybrid, Olmicro and Pythia run through
-the same stages. `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/release/publish.py`
-publishes the lenses and the catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
+A catalog of what every MLP neuron, attention head, and mixer channel (OV, QK, K and Q neurons) of nine open model
+families means. Each unit is read three ways: from its weights through two lenses (the R-lens, forward to the output;
+the S-lens, back to the input embeddings), from its activations over a large corpus (rate, strength, top firings,
+`peak_ngrams`), and from its exact token drivers. Mixer output channels (gated or per-head synthetic ICA) are OV
+neurons, Gated DeltaNet's key/query memory slots are QK neurons, and softmax/bilinear key and query channels (natural on
+Sprout 1.1 or block-split RoPE/NoPE ICA bases) are K and Q neurons; each kept token's embedding and unembedding rows are
+read end to end. Units with a reading plan (`plans.PLANS`) also get labels in words. Qwen3-8B and Gemma 4 12B (text,
+images and sound) are read in the most depth; the Qwen3 ladder, Qwen3.5, Qwen3-30B-A3B, OLMo 3, Olmo Hybrid, Olmicro,
+Pythia, Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` 266M–903M and `tga-micro` 898M) and Daughter (EIM1) run through the
+same stages. `NEURON_LENS_MODEL` selects the model for every stage (Qwen3-8B by default). `scripts/release/publish.py`
+publishes the lenses and the v4.0 catalog on the Hugging Face Hub, two repos per family (`stdlogits/rs-lenses-<family>`,
 `stdlogits/neuron-lens-<family>`), one card per repo covering the family's models.
 
 ## Layout
@@ -46,10 +48,14 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
     `mlp.py`, `heads.py`, `ov.py`, `qk.py`, `fused.py` (shared single-pass extraction across `heads,ov,qk,kq`),
     re-exported at `neuron_lens.sources`;
   - `data/`: `corpus.py`, `catalog.py` (layout, kept tokens, table helpers; `python -m neuron_lens.data.catalog`
-    browses it), `firings.py`, `stats.py`, `ngrams.py`, `known.py`, `media.py`, `media_sets.py`.
+    browses it), `graph.py` (unified 14-column inter-unit circuit graph `graph/L*.parquet`, `tf32`-in-`fp32`, part
+    staging and coalescing), `metadata.py` (`layers.parquet`, `manifest.json`, `units.parquet` and `tokens/units.parquet`
+    schemas, `GRAPH_CODEBOOK`), `firings.py`, `stats.py`, `ngrams.py`, `known.py`, `media.py`, `media_sets.py`.
 - `scripts/pipeline/`: the pipeline stages — `lens_corpus.py`, `fit_lenses.py`, `act_corpus.py`, `token_counts.py`,
   `export_rlens.py`, `fit_bases.py`, `activations.py`, `firings.py`, `drivers.py`, `reads.py`, `edges.py`, `tokens.py`,
-  `labels.py`, `figures.py`, and `media/{activations,tables,optimised}.py` for Gemma 4's images and sound.
+  `labels.py`, `index.py` (coalesces `graph/L*.parquet`, builds `units.parquet` and `tokens/units.parquet`, writes
+  `layers.parquet` and `manifest.json`), `figures.py`, and `media/{activations,tables,optimised}.py` for Gemma 4's
+  images and sound.
 - `scripts/release/`: `publish.py` plus Hub card rendering split across `cards.py`, `facts.py`, `lens_card.py` and
   `catalog_card.py`.
 - `scripts/ops/`: `gpu_box.sh`, `catalog_box.sh`, `fit_queue.sh`, `catalog_queue.sh` and `multi_gpu_queue.sh` for box
@@ -63,9 +69,11 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   their CUDA kernels on CPU test tensors, so `tests/test_kernels.py` runs on CUDA boxes and the remaining tests where
   those packages are absent (`pytest --ignore=tests/test_kernels.py`).
 - `data/` is ignored except `data/summary/` (compact results and logs, including `release_<model>.json`, what the cards
-  say about each model) and the corpora's provenance files. `data/catalog/<model>/` is laid out as the release:
-  `mlp_neurons/<table>/L<layer>.parquet` (a row per pole, + poles first), `heads/<table>.parquet`, key columns in front.
-  The dataset card documents every column.
+  say about each model) and the corpora's provenance files. `data/catalog/<model>/` is laid out as the v4.0 release:
+  top-level `units.parquet`, `layers.parquet`, `manifest.json`, `docs.parquet`, `graph/L<layer>.parquet`,
+  `tokens/{reads,units}.parquet`, plus per-site tables (`mlp_neurons/<table>/L<layer>.parquet`, `ov_neurons/`,
+  `qk_neurons/`, `k_neurons/`, `q_neurons/`, `heads/<table>.parquet`, `experts/<table>.parquet`), with the canonical
+  `(site, layer, unit, pole)` primary key in front. The dataset card documents every column.
 
 ## The two lenses
 
@@ -73,10 +81,12 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   the J-lens is), under RelP's propagation rules. The R-lens transports vectors (what a write makes the model say); the
   S-lens pulls back covectors (which input tokens put a direction there). Summing over positions and RelP are part of
   the definition, not options.
-- **The R-lens ends at the penultimate layer:** it is fitted on the model cut before its last block and read with the
-  model's own final norm and unembedding; from its target on, the read is the logit lens (`lenses.means` pads with
-  the identity). Through the whole model it is this lens followed by the last block's averaged map, which leans reads
-  toward Chinese tokens and noise (findings §30).
+- **Where the R-lens ends:** on standard residual-stream models it ends at the penultimate layer (`n − 2`), fitted on
+  the model cut before its last block and read with the model's own final norm and unembedding; from its target on, the
+  read is the logit lens (`lenses.means` pads with the identity), because carrying through the last block leans reads
+  toward Chinese tokens and noise (findings §30). On BAR models (`sprout-1.1`) it runs to the `readout_router`'s output
+  (all `n` layers, adding `r-lens/{in,attn}.pt`); on Daughter (`daughter-eim1`) it runs to the final layer's output
+  (`n − 1`, paired with `copy-lens/lens.pt`).
 - **Two targets per lens.** `out` reads MLP outputs and attention inputs; `mid` reads MLP inputs and attention outputs
   (a parallel block's heads write at `out`: `lenses.head_write_lens`). A lens read at a point it wasn't fitted for, or a
   borrowed lens (the J-lens, the logit lens) in the catalog, gives a wrong-looking answer that isn't the lens's fault;
@@ -112,7 +122,7 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
 - **Poles.** SwiGLU activations take both signs, so each MLP neuron has a `+` and a `−` pole, read and described apart;
   shards list the `+` poles of every neuron, then the `−` poles. A pole's read direction from the weights is `â ± b̂`
   (a heuristic; activations give the true poles), or the up row alone for a pole whose firings ride SiLU's negative
-  lobe. Pythia's GELU gives one pole.
+  lobe. Pythia's GELU and Daughter's ReLU are ungated and give one pole (`pole = +1`).
 - **Indices.** MLP neuron `n` is coordinate `n` of `down_proj`'s input. In a sparse layer neuron `e·I + i` is neuron `i`
   of expert `e` (the shared expert last), and its activation includes the routing weight. Qwen3-4B and 0.6B are pruned
   from the 8B and 1.7B, and Qwen3.5-4B and 0.8B from the 9B and 2B, with neurons ordered by the parent's activation, so
@@ -124,32 +134,56 @@ publishes the lenses and the catalog on the Hugging Face Hub, two repos per fami
   layers differ in width (Olmicro), lists of units number poles on a grid of the widest (`ov.width`), and each layer's
   tables list its own. Heads are to OV neurons as experts are to MLP neurons: the head holds what its channels share
   (pattern, QK reads, the gate's shared direction), and every table an MLP neuron has, an OV neuron has under
-  `ov_neurons/`, with the stages' `--site ov` or `--parts ov`. Lists of heads driving a unit gain `driven_ov_*` twins.
-- **QK neurons** (`units/qk.py`, findings §34): in a Gated DeltaNet layer, unit `n = h · d_k + c` is key head `h`'s
-  channel `c`, a memory slot its key writes (`β̄ k̂_c`) and its query reads (`q̂_c` times the slot's size). Its poles
-  are by sign, each with a key side and a query side (a `−` read mostly retrieves the `+` key's content negated), so
-  every table is a row per pole with every column twice, `k_*` and `q_*` (but `lineage`: a slot is kept or cut whole),
-  under `qk_neurons/`, with `--site qk`, `--parts qk` or `drivers.py --only qk`. Its read rows are fixed; its write is
-  the slot's content, filled in context, so its write reads come from firings (`firings.py`), each read split exactly
-  over the positions that wrote its slot (`q_src_*`) and the OV neurons it feeds (`q_feeds_ov_*`; OV neurons gain
-  `driven_qk_*`). It has no weight edges out. A list of QK neuron poles numbers them `layer · 2W + n` (`+ W` for the
-  `−` pole); sided rows, the key and query side of each pole, are `qk.rows`. Full-attention layers have none; their
-  softmax K/Q channels use block-split RoPE/NoPE ICA bases (`units/kq.py`, `fit_bases.py`).
+  `ov_neurons/`, with the stages' `--site ov` or `--parts ov`. All inter-unit links into and out of OV neurons
+  (`weight`, `context_driven`, `context_through`, `context_feed`, `context_with`) live in unified `graph/L*.parquet`.
+- **QK neurons** (`units/qk.py`, findings §34): in a standard Gated DeltaNet layer, unit `n = h · d_k + c` is key head
+  `h`'s channel `c`, a memory slot its key writes (`β̄ k̂_c`) and its query reads (`q̂_c` times the slot's size). Its
+  poles are by sign, each with a key side and a query side (a `−` read mostly retrieves the `+` key's content negated).
+  In v4.0, `qk_neurons/{acts,drivers,reads,firings}` use long format (`4f` rows/layer with `side = "k" | "q"` and
+  unified unprefixed column names, `side="k"` first then `side="q"`), while `labels` and `lineage` stay one row per
+  slot pole (`2f` rows/layer, without `side`), with `--site qk`, `--parts qk` or `drivers.py --only qk`. Its read rows
+  are fixed; its write is the slot's content, filled in context, so its write reads come from firings (`firings.py`),
+  each query read split over the positions that wrote its slot (`src_*` in `firings`) and the OV neurons it feeds
+  (`context_feed` and `context_through` in `graph/L*.parquet`). It has no weight edges out. A list of QK neuron poles
+  numbers them `layer · 2W + n` (`+ W` for the `−` pole); sided rows, the key and query side of each pole, are
+  `qk.rows`.
+- **K and Q neurons** (`units/kq.py`): natural per-channel key and query units on Sprout 1.1 (all 16 layers on
+  `sprout-1.1-btga-bgdn-{pico,nano,micro}` via per-head bilinear QK matrices `B_h`; the 4 TGA layers on
+  `sprout-1.1-tga-micro`), and per-head block-split RoPE/NoPE (or shifted/unshifted on Daughter) `logcosh` FastICA bases
+  (`kq-basis.pt` via `fit_bases.py`) on softmax attention layers of other families. Stored under `k_neurons/` and
+  `q_neurons/` keyed `(site, layer, unit, pole)` with `head` and `channel`; `firings` holds `match_*` positions and
+  contexts, while `bilinear_M` K↔Q pairings, `context_match` matches, and `context_feed`/`context_through` into OV
+  neurons live in `graph/L*.parquet`.
 - **Experts** are units as heads are: every table a head has, an expert has under `experts/` (`activations.py` and
   `drivers.py` collect them with the heads, `firings.py --parts experts`, `edges.py --site experts`,
   `labels.py --side experts`). Its activation is its output's norm, its router read is the margin over the experts'
   mean row (the mean routes nothing and is most of each row), and its mean map is read and factored as a head's OV is.
-- **Tokens** (`pipeline/tokens.py`, `tokens/reads.parquet`): each kept token's embedding row forward and unembedding row back
-  through the S-lens's map from the embeddings to the penultimate layer, the R-lens's target (findings §28).
+- **Tokens** (`pipeline/tokens.py`, `tokens/reads.parquet`, `tokens/units.parquet`): each kept token's embedding row
+  forward and unembedding row back through the S-lens's map from the embeddings to the R-lens's target (findings §28),
+  plus the inverted `token → units` index (`tokens/units.parquet`, built by `pipeline/index.py`) across 5 roles
+  (`write_R`, `write_R_z`, `read_S`, `read_R_z`, `drivers`).
+- **Index, graph, and metadata** (`pipeline/index.py`, `data/graph.py`, `data/metadata.py`): `units.parquet` collects
+  one lightweight row per unit across all sites (labels, previews, activity scalars, `silent` flags, folded lineage,
+  graph degrees/hubness); `graph/L<m>.parquet` coalesces every inter-unit mechanism (`weight`, `bilinear_M`,
+  `context_driven`, `context_through`, `context_feed`, `context_match`, `context_with`) by destination layer;
+  `layers.parquet` records per-layer geometry, basis kinds, plans, per-site silent floors, RMS scales and BAR stats;
+  `manifest.json` makes every model folder self-describing.
+- **Sprout 1.1 & Daughter (EIM1):** Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` 266M–903M and `tga-micro` 898M) uses
+  16-layer Block Attention Residuals (BAR, cell size 4, `r-lens/{lens,mid,in,attn}.pt`, `sigmoid` output gates, natural
+  K/Q and OV channels). Daughter (`Sauers/daughter-eim1`, 639K, 2 layers, shifted half-keys, ungated ReLU, frozen 128-feature
+  descriptors, output copy head + `copy-lens/lens.pt`) is evaluated in `fp32` on 128-character generated Chinese poems
+  (`free`, `prompted`, `dialogue`) and labelled with Gemini 4 Neon.
 - **Heads** sit in a grid of `geometry.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's
   heads are its value heads (V heads; attention's are Q heads). A head's keys and values are read with the S-lens; its query with the S-lens, or late in
-  the model with the R-lens at the previous layer's output (what the position is about to say).
+  the model with the R-lens at the previous layer's output (or `r-lens/in.pt` on BAR models: what the position is about to say).
 - **Firings are a sample.** A top firing is one context; a pole's firings need not predict each other, and a write read
   reads forward. A mismatch between a read and a firing's token says little about either on its own, which is why the
   catalog holds population checks (`reads_at_firings`) and no per-unit verdicts. Steering is the causal test of a write.
-- **Three relations between units,** kept apart: wired to (`edges`, from weights), driven by and fires with
-  (`sources`, in context). What drives a firing pole is mostly units firing with it, which the wiring rarely lists.
-  Two heads meet through a matrix, so there is no signed edge into a head.
+- **Relations between units,** kept apart in unified `graph/L*.parquet`: wired to (`weight` from weights, plus
+  `bilinear_M` K↔Q pairings), driven by (`context_driven`, `context_through`, `context_feed`, `context_match` in
+  context), and fires with (`context_with`). Aggregate RelP source shares (`emb_share`, `head_share`, `mlp_share`,
+  `const_share`) fold directly into each site's `firings` table. What drives a firing pole is mostly units firing with
+  it, which the wiring rarely lists. Two heads meet through a matrix, so there is no signed edge into a head.
 - **The token mask.** Every token read covers `catalog.kept()`: tokens seen often enough in the activation corpora,
   without byte-fallback pieces. Undertrained tokens push some early MLP neurons to huge activations.
 - **Gemma 4** starts every document with `<bos>`, a sink, so its statistics start at position 1, and its logits pass a
@@ -166,20 +200,25 @@ Stages do not branch on the model: what differs comes from `models/anatomy.py` (
 `models/{registry,geometry,projections}.py`, and `units/mlp.py`. Only `relp.adapters.parts` reads a norm by name (`post_attention_layernorm` is the MLP's input norm in
 Qwen3 and the attention output's norm in OLMo). Supporting an architecture involves composing its layers from
 `relp.layers`'s components (extending `relp` when a component is missing) and adding a test file of tiny random models;
-`relp.rules.check_layer` refuses what the components do not cover. Every family's lenses take the same 128-token
-documents (findings §33). `docs/design.md` has a section per family.
+`relp.rules.check_layer` refuses what the components do not cover. Text lenses default to 512 DCLM documents stratified
+across 128, 256 and 384 tokens (128-character generated poems for Daughter; findings §33). `docs/design.md` has a
+section per family.
 
 ## Conventions
 
 - **Single code path.** The codebase keeps one current path rather than compatibility shims for superseded options or
   formats.
-- **Unified table format.** A token list is `<name>_ids`, `_val`, `_str`; a list of poles `<name>_layer`, `_neuron`, `_pole`, its
-  name carrying the kind (`driven_mlp`, `driven_ov`, `driven_qk`); short lists pad with −1, NaN and an empty preview.
-  Parallel sources get parallel names (R and S reads differ only by `_R` / `_S`), each modality gets a table, and every
-  model has the same columns and file names. `catalog.TOP` is the length of every stored ranked list. A unit's ID is
-  lower case (`L8 mlp344 +`, `ov<n>`, `qk<n>`), a block's in capitals, named by the weights it owns (`geometry.head_id`):
-  an attention layer's heads are Q heads (`L20Q17`), a DeltaNet's V heads (`L21V19`) reading QK heads (`L21QK9`), an
-  expert is an MLP (`L24MLP17`); `KV` is kept for an attention layer's shared heads, which aren't catalogued.
+- **Unified table format (v4.0).** Every unit table starts with the canonical 4-column primary key
+  `(site, layer, unit, pole)` (`pole` is `+1`/`−1` for signed `mlp`, `ov`, `qk`, `k`, `q`, and strictly `0` for unsigned
+  `head`, `expert`, `shared_expert`); display `unit_id` uses Unicode minus `−` (`U+2212`), so queries filter on
+  `(site, layer, unit, pole)`. A token list is `<name>_ids`, `_val` (`tf32`-rounded `float32`), `_str`; short lists pad
+  with −1, NaN and an empty preview. All inter-unit links live in the unified 14-column `graph/L*.parquet` rather than
+  per-site wide columns. Parallel sources get parallel names (R and S reads differ only by `_R` / `_S`), each modality
+  gets a table, and every model has the same columns and file names. `catalog.TOP` is the length of every stored ranked
+  list. A unit's ID is lower case (`L8 mlp344 +`, `ov<n>`, `qk<n>`, `k<n>`, `q<n>`), a block's in capitals, named by the
+  weights it owns (`geometry.head_id`): an attention layer's heads are Q heads (`L20Q17`), a DeltaNet's V heads
+  (`L21V19`) reading QK heads (`L21QK9`), an expert is an MLP (`L24MLP17`); `KV` is kept for an attention layer's shared
+  heads, which aren't catalogued.
 - **Test coverage.** The test suite in `tests/` verifies estimator parity, MPS/CUDA kernels, and catalog invariants; CI
   runs the CPU suite as a signal.
 - **Findings section numbers are global and stable,** since docstrings, figure footers and the Hub cards cite them as

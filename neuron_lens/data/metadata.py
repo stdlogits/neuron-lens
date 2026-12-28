@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 
@@ -204,7 +205,7 @@ def write_layers_table(
         else:
             plan_mlp_in.append(plan.s_read if l <= plan.s_last else "read_R")
             plan_mlp_out.append("write_R")
-            plan_head_ov.append(plan.heads_early_read if l <= plan.heads_early else "ov_R")
+            plan_head_ov.append(plans.head_ov_read(model, l, plan))
             ov_r = plans.ov_reads(plan, l)
             plan_ov_val.append(",".join(ov_r["value"]))
             plan_ov_gate.append(",".join(ov_r["gate"]))
@@ -254,7 +255,7 @@ def write_layers_table(
     _, sk_norms = anatomy.skeleton(model)
 
     ov_w, ov_kind, qk_w, k_w, q_w, kq_kind, rot_dims = [], [], [], [], [], [], []
-    has_qkn, has_vn, sf_mlp, sf_ov = [], [], [], []
+    has_qkn, has_vn, sf_mlp, sf_ov, sf_qk_k, sf_qk_q, sf_k, sf_q = [], [], [], [], [], [], [], []
     for l, (g, p) in enumerate(zip(geo, parts_list)):
         if l in ov_set:
             ov_w.append(ov_neurons.width(model, l))
@@ -291,6 +292,28 @@ def write_layers_table(
             sf_ov.append(SILENT)
         else:
             sf_ov.append(float("nan"))
+        a_qk = neuron_table("acts", l, model, site="qk")
+        if l in qk_set and a_qk.exists():
+            t_qk = pq.read_table(a_qk, columns=["side", "act_top"])
+            tk = t_qk.filter(pc.equal(t_qk.column("side"), "k"))
+            tq = t_qk.filter(pc.equal(t_qk.column("side"), "q"))
+            sf_qk_k.append(silent_floor(tk.column("act_top").to_numpy(zero_copy_only=False), l, model, "qk")
+                           if tk.num_rows else float("nan"))
+            sf_qk_q.append(silent_floor(tq.column("act_top").to_numpy(zero_copy_only=False), l, model, "qk")
+                           if tq.num_rows else float("nan"))
+        else:
+            sf_qk_k.append(float("nan"))
+            sf_qk_q.append(float("nan"))
+        a_k = neuron_table("acts", l, model, site="k")
+        if l in kq_set and a_k.exists():
+            sf_k.append(silent_floor(pq.read_table(a_k, columns=["act_top"]).column(0).to_numpy(), l, model, "k"))
+        else:
+            sf_k.append(float("nan"))
+        a_q = neuron_table("acts", l, model, site="q")
+        if l in kq_set and a_q.exists():
+            sf_q.append(silent_floor(pq.read_table(a_q, columns=["act_top"]).column(0).to_numpy(), l, model, "q"))
+        else:
+            sf_q.append(float("nan"))
 
     cols = {
         "layer": pa.array(range(L), pa.int16()),
@@ -334,6 +357,10 @@ def write_layers_table(
         "plan_ov_gate": pa.array(plan_ov_gate, pa.string()),
         "silent_floor_mlp": pa.array(sf_mlp, pa.float32()),
         "silent_floor_ov": pa.array(sf_ov, pa.float32()),
+        "silent_floor_qk_k": pa.array(sf_qk_k, pa.float32()),
+        "silent_floor_qk_q": pa.array(sf_qk_q, pa.float32()),
+        "silent_floor_k": pa.array(sf_k, pa.float32()),
+        "silent_floor_q": pa.array(sf_q, pa.float32()),
         "rms_in": pa.array(rms_in, pa.float32()),
         "rms_mid": pa.array(rms_mid, pa.float32()),
         "attn_scale": pa.array(attn_scale, pa.float32()),

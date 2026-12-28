@@ -366,8 +366,11 @@ class HeadSources:
                 picked = cap["a", l]
                 exp_u, act_u, sh_u = picked.active()
                 exp_p, act_p = exp_u[pos], act_u[pos]
-                sc = s[l:M].prod()
-                R_l = R * sc if sc != 1.0 else R
+                if is_bar:
+                    R_l = R * (w_a[:, self.flow.bar_slot(l)] * self.flow.mlp_gains[l])[:, None]
+                else:
+                    sc = s[l:M].prod()
+                    R_l = R * sc if sc != 1.0 else R
                 if ("mlp", l) in cap:
                     R_l = R_l * cap["mlp", l][pos][:, None]
                 dots, sh_dots = experts.active_write_reads(lay, R_l, exp_p)
@@ -488,14 +491,12 @@ class HeadSources:
             state["it_own"].append(own_i)
             state["it_len"].append(len(pos_i))
 
-    @torch.inference_mode()
-    def finish_batch(self, cap: dict, state: dict, T: int) -> None:
-        """Split a whole batch's collected head reads layer-major (hoisting each upstream layer's write matrix ONCE per
-        batch for cast/offloaded/sparse stacks) and transfer all finished small results to CPU in one batched step."""
+    def prepare_batch(self, state: dict) -> dict | None:
+        """Sort and flatten a batch's collected head reads into contiguous tensors for layer-major splitting
+        (shared between standalone ``finish_batch`` and fused ``OVSources.split_rows``)."""
         if not state["fw_r"]:
-            return
-        flow, dev, f, P, H, W = self.flow, self.dev, self.f, self.P, self.H, self.ov_width
-        is_bar = flow.bar
+            return None
+        dev = self.dev
         fw_M_py, fw_b_py, fw_t_py, fw_r_py = state["fw_M"], state["fw_b"], state["fw_t"], state["fw_r"]
         if any(a > b for a, b in zip(fw_M_py, fw_M_py[1:])):
             ord_fw = sorted(range(len(fw_M_py)), key=fw_M_py.__getitem__)
@@ -517,27 +518,98 @@ class HeadSources:
             it_len = [it_len[i] for i in ord_it]
 
         N_fw, N_it = len(fw_r_py), len(it_r_py)
-        B, _, d = cap["emb"].shape
         fw_M_cpu = torch.tensor(fw_M_py, dtype=torch.long)
         fw_r_cpu = torch.tensor(fw_r_py, dtype=torch.long)
+        fw_M = fw_M_cpu.to(dev)
         fw_b = torch.tensor(fw_b_py, dtype=torch.long, device=dev)
         fw_t = torch.tensor(fw_t_py, dtype=torch.long, device=dev)
         it_M_cpu = torch.tensor(it_M_py, dtype=torch.long)
         it_r_cpu = torch.tensor(it_r_py, dtype=torch.long)
         it_c_cpu = torch.tensor(it_c_py, dtype=torch.long)
         it_M = it_M_cpu.to(dev)
-        it_own_t = torch.stack(it_own).float()
+        it_own_t = torch.stack(it_own).float() if N_it else torch.empty(0, device=dev)
         it_starts_py, it_ends_py = [], []
         cur = 0
         for ln in it_len:
             it_starts_py.append(cur)
             cur += ln
             it_ends_py.append(cur)
-        R_flat = torch.cat(it_R, 0)
-        pos_flat = torch.cat(it_pos, 0)
-        doc_flat = torch.cat(it_doc, 0)
-        item_flat = torch.repeat_interleave(torch.arange(N_it, device=dev), torch.tensor(it_len, dtype=torch.long, device=dev))
-        M_flat = it_M[item_flat]
+        R_flat = torch.cat(it_R, 0) if N_it else torch.empty(0, self.flow.all_heads.shape[0], device=dev)
+        pos_flat = torch.cat(it_pos, 0) if N_it else torch.empty(0, dtype=torch.long, device=dev)
+        doc_flat = torch.cat(it_doc, 0) if N_it else torch.empty(0, dtype=torch.long, device=dev)
+        item_flat = (torch.repeat_interleave(torch.arange(N_it, device=dev), torch.tensor(it_len, dtype=torch.long, device=dev))
+                     if N_it else torch.empty(0, dtype=torch.long, device=dev))
+        M_flat = it_M[item_flat] if N_it else torch.empty(0, dtype=torch.long, device=dev)
+        max_M = max(it_M_py[-1] if it_M_py else 0, fw_M_py[-1] if fw_M_py else 0)
+        return {
+            "N_fw": N_fw, "N_it": N_it, "max_M": max_M,
+            "fw_M_py": fw_M_py, "fw_M_cpu": fw_M_cpu, "fw_r_cpu": fw_r_cpu,
+            "fw_M": fw_M, "fw_b": fw_b, "fw_t": fw_t,
+            "it_M_py": it_M_py, "it_M_cpu": it_M_cpu, "it_r_cpu": it_r_cpu, "it_c_cpu": it_c_cpu,
+            "it_M": it_M, "it_own_t": it_own_t, "it_starts_py": it_starts_py, "it_ends_py": it_ends_py,
+            "R_flat": R_flat, "pos_flat": pos_flat, "doc_flat": doc_flat, "item_flat": item_flat, "M_flat": M_flat,
+        }
+
+    def scatter_batch(self, prep: dict, res: dict, wid: torch.Tensor, wl: torch.Tensor) -> None:
+        """Single batched GPU -> CPU transfer and scatter of a batch's finished head split results."""
+        W = self.ov_width
+        it_own_t = prep["it_own_t"]
+        it_c_cpu, it_r_cpu, it_M_cpu = prep["it_c_cpu"], prep["it_r_cpu"], prep["it_M_cpu"]
+        fw_M_cpu, fw_r_cpu, N_fw = prep["fw_M_cpu"], prep["fw_r_cpu"], prep["N_fw"]
+        emb_out, const_out, heads_out, mlp_out = res["emb"], res["const"], res["heads"], res["mlp"]
+        nid, nval = res["ntop"]
+        aid, aval = res["atop"]
+        total = emb_out + const_out + it_own_t + heads_out.sum(1) + mlp_out
+        err_c = (total - 1.0).abs().cpu()
+        emb_c, mlp_c, const_c = emb_out.cpu(), mlp_out.cpu(), (const_out + it_own_t).cpu()
+        heads_c = heads_out.cpu()
+        ni_c, nv_c = nid.cpu().int(), nval.cpu()
+        ai_c, av_c = (aid.cpu().int(), aval.cpu()) if W else (None, None)
+        for c, name in enumerate(self.channels):
+            sel = it_c_cpu == c
+            if not sel.any():
+                continue
+            dd, rs = self.dense[name], it_r_cpu[sel]
+            self.weight[name].index_add_(0, rs, torch.ones(len(rs)))
+            dd["emb"].index_add_(0, rs, emb_c[sel])
+            dd["mlp"].index_add_(0, rs, mlp_c[sel])
+            dd["const"].index_add_(0, rs, const_c[sel])
+            self.add_heads(name, rs, heads_c[sel])
+            self.err[name].scatter_reduce_(0, it_M_cpu[sel], err_c[sel], "amax")
+            for m in it_M_cpu[sel].unique().tolist():
+                if m == 0:
+                    continue
+                at_m = sel & (it_M_cpu == m)
+                self.sparse[name][m].append((it_r_cpu[at_m], ni_c[at_m], nv_c[at_m]))
+                if W:
+                    self.ov[name][m].append((it_r_cpu[at_m], ai_c[at_m], av_c[at_m]))
+        self.count.index_add_(0, fw_r_cpu, torch.ones(N_fw))
+        n_w, j_w = (wl > 0).nonzero(as_tuple=True)
+        if len(n_w):
+            n_w_c = n_w.cpu()
+            fw_M_w = fw_M_cpu[n_w_c]
+            fw_r_w = fw_r_cpu[n_w_c]
+            wid_w = wid[n_w, j_w].int().cpu()
+            for m in fw_M_w.unique().tolist():
+                at_m = fw_M_w == m
+                self.sparse["with"][m].append((fw_r_w[at_m], wid_w[at_m]))
+
+    @torch.inference_mode()
+    def finish_batch(self, cap: dict, state: dict, T: int) -> None:
+        """Split a whole batch's collected head reads layer-major (hoisting each upstream layer's write matrix ONCE per
+        batch for cast/offloaded/sparse stacks) and transfer all finished small results to CPU in one batched step."""
+        prep = self.prepare_batch(state)
+        if prep is None:
+            return
+        flow, dev, f, P, H, W = self.flow, self.dev, self.f, self.P, self.H, self.ov_width
+        is_bar = flow.bar
+        N_fw, N_it = prep["N_fw"], prep["N_it"]
+        fw_M_py, fw_b, fw_t = prep["fw_M_py"], prep["fw_b"], prep["fw_t"]
+        it_M_py, it_M = prep["it_M_py"], prep["it_M"]
+        it_starts_py, it_ends_py = prep["it_starts_py"], prep["it_ends_py"]
+        R_flat, pos_flat, doc_flat = prep["R_flat"], prep["pos_flat"], prep["doc_flat"]
+        item_flat, M_flat = prep["item_flat"], prep["M_flat"]
+        B, _, d = cap["emb"].shape
 
         sc = torch.cat([torch.ones(1, device=dev), flow.scalars.cumprod(0)])
         rw_a_all = None
@@ -567,7 +639,7 @@ class HeadSources:
         wid = torch.full((N_fw, RANK_WITH), -1, dtype=torch.long, device=dev)
         wl = torch.zeros(N_fw, RANK_WITH, device=dev)
 
-        max_M = max(it_M_py[-1], fw_M_py[-1])
+        max_M = prep["max_M"]
         starts = [0, *flow.head_end[:-1]]
         f_arange = torch.arange(f, device=dev)
         for l in range(max_M):
@@ -740,41 +812,9 @@ class HeadSources:
                     del w_l
                 del a_l
 
-        # Single batched GPU -> CPU transfer for the entire batch
-        total = emb_out + const_out + it_own_t + heads_out.sum(1) + mlp_out
-        err_c = (total - 1.0).abs().cpu()
-        emb_c, mlp_c, const_c = emb_out.cpu(), mlp_out.cpu(), (const_out + it_own_t).cpu()
-        heads_c = heads_out.cpu()
-        ni_c, nv_c = nid.cpu().int(), nval.cpu()
-        ai_c, av_c = (aid.cpu().int(), aval.cpu()) if W else (None, None)
-        for c, name in enumerate(self.channels):
-            sel = it_c_cpu == c
-            if not sel.any():
-                continue
-            dd, rs = self.dense[name], it_r_cpu[sel]
-            self.weight[name].index_add_(0, rs, torch.ones(len(rs)))
-            dd["emb"].index_add_(0, rs, emb_c[sel])
-            dd["mlp"].index_add_(0, rs, mlp_c[sel])
-            dd["const"].index_add_(0, rs, const_c[sel])
-            self.add_heads(name, rs, heads_c[sel])
-            self.err[name].scatter_reduce_(0, it_M_cpu[sel], err_c[sel], "amax")
-            for m in it_M_cpu[sel].unique().tolist():
-                if m == 0:
-                    continue
-                at_m = sel & (it_M_cpu == m)
-                self.sparse[name][m].append((it_r_cpu[at_m], ni_c[at_m], nv_c[at_m]))
-                if W:
-                    self.ov[name][m].append((it_r_cpu[at_m], ai_c[at_m], av_c[at_m]))
-        self.count.index_add_(0, fw_r_cpu, torch.ones(N_fw))
-        n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-        if len(n_w):
-            n_w_c = n_w.cpu()
-            fw_M_w = fw_M_cpu[n_w_c]
-            fw_r_w = fw_r_cpu[n_w_c]
-            wid_w = wid[n_w, j_w].int().cpu()
-            for m in fw_M_w.unique().tolist():
-                at_m = fw_M_w == m
-                self.sparse["with"][m].append((fw_r_w[at_m], wid_w[at_m]))
+        res = {"emb": emb_out, "const": const_out, "heads": heads_out, "mlp": mlp_out,
+               "ntop": (nid, nval), "atop": (aid, aval)}
+        self.scatter_batch(prep, res, wid, wl)
 
     @torch.inference_mode()
     def run(self, docs: list[torch.Tensor], batch_docs: int = 8) -> None:

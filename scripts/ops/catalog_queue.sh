@@ -155,7 +155,7 @@ inputs() {  # inputs <model>: its chat slice (act_corpus.py; a provenance record
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb>"
+props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb> <par_mult> <t_bytes> <is_bar>"
     python - "$1" <<'EOF'
 import sys, torch
 from neuron_lens.models import anatomy, experts, geometry, registry
@@ -169,7 +169,10 @@ ungated_attn = int(any(not g.gated and not g.deltanet for g in geo))
 has_dn = int(any(g.deltanet for g in geo))
 lm, stack = anatomy.skeleton(m)
 mlp_w = int(experts.stack_width(stack))
-bpe = 2 if registry.half_dtype(tc) in (torch.float16, torch.bfloat16) else 4
+hd_dt = registry.half_dtype(tc)
+bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
+par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
+t_bytes = 4 if hd_dt != torch.bfloat16 else 2
 layer_ids = {id(p) for lay in stack.layers for p in lay.parameters()}
 layer_params = sum(p.numel() for lay in stack.layers for p in lay.parameters())
 seen = set(layer_ids)
@@ -191,7 +194,102 @@ firings_non_layer_mb = (stack_non_layer_params * 4) >> 20
 print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(ov_neurons.layers(m))),
       ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))),
       int(bool(kq_neurons.fitted_layers(m))), n, d, mlp_w, registry.family(m), layer_mb, non_layer_mb, has_dn,
-      firings_non_layer_mb)
+      firings_non_layer_mb, par_mult, t_bytes, int(registry.is_bar(m)))
+EOF
+}
+ram_plan() {  # ram_plan <L> <d> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb> <host_ram_gb> [firings_non_layer_mb] [par_mult] [t_bytes] [is_bar]: prints "<split_fit> <fgroups_lpg> <fused_lpg>"
+    python - "$@" <<'EOF'
+import sys
+L, d, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, vram_gb, host_ram_gb = map(int, sys.argv[1:10])
+firings_non_layer_mb = int(sys.argv[10]) if len(sys.argv) > 10 else non_layer_mb
+par_mult = int(sys.argv[11]) if len(sys.argv) > 11 else 1
+t_bytes = int(sys.argv[12]) if len(sys.argv) > 12 else 2
+is_bar = int(sys.argv[13]) if len(sys.argv) > 13 else 0
+layer_gb = layer_mb / 1024.0
+non_layer_gb = non_layer_mb / 1024.0
+firings_non_layer_gb = firings_non_layer_mb / 1024.0
+w_gb = layer_gb + non_layer_gb
+f_w_gb = layer_gb + firings_non_layer_gb
+lim = 0.55 * host_ram_gb if host_ram_gb > 0 else float("inf")
+
+def balance(n_layers: int, lpg: int) -> int:
+    if lpg >= n_layers:
+        return n_layers
+    n_g = (n_layers + lpg - 1) // lpg
+    return (n_layers + n_g - 1) // n_g
+
+# 1. fit_lenses --lens cov,R,S host RAM estimate
+fit_work_gb = 26.0 if d >= 5120 else 13.0
+if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + fit_work_gb) > vram_gb:
+    avail = max(0.0, vram_gb - fit_work_gb - non_layer_gb)
+    keep = max(0, min(L - 1, int(avail / (layer_gb / L))))
+    gpu_w = layer_gb * keep / L + non_layer_gb
+    fit_offload_gb = layer_gb * (L - keep) / L
+else:
+    gpu_w = w_gb if vram_gb > 0 else 0.0
+    fit_offload_gb = 0.0 if vram_gb > 0 else w_gb
+work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
+budget = max(0.0, 0.85 * vram_gb - gpu_w - work_gb) if vram_gb > 0 else 0.0
+r_targets = 4 if is_bar else 2
+r_layers = L if is_bar else max(1, L - 1)
+accs = [
+    8 * r_targets * r_layers * d * d / (1 << 30),
+    16 * L * d * d / (1 << 30),
+    16 * r_targets * r_layers * d * d / (1 << 30),
+    32 * L * d * d / (1 << 30),
+]
+cpu_acc = gpu_max = 0.0
+for a in accs:
+    if a <= budget:
+        budget -= a
+        gpu_max = max(gpu_max, a)
+    else:
+        cpu_acc += a
+est_fit_ram_gb = 6.0 + fit_offload_gb + cpu_acc + gpu_max
+split_fit = int((d >= 5120 and L >= 60) or (host_ram_gb > 0 and est_fit_ram_gb > lim))
+
+# 2. firings base host RAM (offloaded layers + process overhead, using fp32 firings_non_layer_gb)
+firings_work_gb = 24 if (d >= 5120 and L >= 60) else (18 if (sparse or d >= 5120) else 14)
+if vram_gb > 0 and L > 1 and layer_gb > 0 and (f_w_gb + firings_work_gb) > vram_gb:
+    avail = max(0.0, vram_gb - firings_work_gb - firings_non_layer_gb)
+    keep = max(0, min(L - 1, int(avail / (layer_gb / L))))
+    f_offload_gb = layer_gb * (L - keep) / L
+else:
+    f_offload_gb = 0.0
+f_base_gb = 8.0 + f_offload_gb
+
+# 3. firings --parts mlp layer group size
+mlp_oh = 56000.0 if sparse else 48000.0
+mlp_per_layer_gb = (24.0 * mlp_w * d + mlp_oh * mlp_w) / (1 << 30)
+if sparse:
+    if host_ram_gb > 0:
+        fgroups_lpg = max(1, min(5, int(max(0.0, lim - f_base_gb) / max(mlp_per_layer_gb, 1e-6))))
+    else:
+        fgroups_lpg = 5
+else:
+    fgroups_lpg = L
+    if L >= 60 and d >= 5120 and mlp_w >= 20000:
+        fgroups_lpg = min(fgroups_lpg, 8)
+    elif L >= 40 and d >= 3840:
+        fgroups_lpg = min(fgroups_lpg, 16)
+    if host_ram_gb > 0 and (f_base_gb + fgroups_lpg * mlp_per_layer_gb) > lim:
+        fgroups_lpg = max(1, min(fgroups_lpg, int(max(0.0, lim - f_base_gb) / max(mlp_per_layer_gb, 1e-6))))
+    fgroups_lpg = balance(L, fgroups_lpg)
+
+# 4. firings_fused (heads + ov + qk + kq) layer group size
+fused_mult = 96.0 if (has_dn or sparse) else 72.0
+fused_per_layer_gb = (fused_mult * d * d + 48000.0 * d) / (1 << 30)
+est_fused_all = f_base_gb + L * fused_per_layer_gb
+fused_lpg = L
+if L >= 60 and d >= 5120 and mlp_w >= 20000:
+    fused_lpg = 8
+if host_ram_gb > 0 and est_fused_all > lim:
+    fused_lpg = min(fused_lpg, max(1, int(max(0.0, lim - f_base_gb) / max(fused_per_layer_gb, 1e-6))))
+elif host_ram_gb <= 0 and L >= 32 and d >= 3840:
+    fused_lpg = min(fused_lpg, 16)
+fused_lpg = balance(L, fused_lpg)
+
+print(split_fit, fgroups_lpg, fused_lpg)
 EOF
 }
 compute_offload() {  # compute_offload <vram_gb> <layers> <layer_mb> <non_layer_mb> <work_gb>: prints keep-layers when offloading is needed, else empty
@@ -294,17 +392,15 @@ for i in "${!specs[@]}"; do
     fi
     inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; failed=1; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
-    read -r sparse gated ungated_attn qk kq kq_fit n d mlp_w fam layer_mb non_layer_mb has_dn firings_non_layer_mb <<< "$(props "$m")"
+    read -r sparse gated ungated_attn qk kq kq_fit n d mlp_w fam layer_mb non_layer_mb has_dn firings_non_layer_mb par_mult t_bytes is_bar <<< "$(props "$m")"
+    read -r plan_split_fit plan_fg_lpg plan_fused_lpg <<< "$(ram_plan "$n" "$d" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB" "$HOST_RAM_PER_GPU_GB" "$firings_non_layer_mb" "$par_mult" "$t_bytes" "$is_bar")"
     CUR_FAM="$fam"
     gpu_free
     had_fit=0
     lenses_up_marker=""
     if [ -n "$FIT" ]; then
         had_fit=1
-        split_fit=0
-        if { [ "$d" -ge 5120 ] && [ "$n" -ge 60 ]; } || { [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ "$HOST_RAM_PER_GPU_GB" -lt 220 ]; }; then
-            split_fit=1
-        fi
+        split_fit="$plan_split_fit"
         NGPU=1 UPLOAD=0 LENSES="$FIT" SPLIT_FIT="$split_fit" HOST_RAM_PER_GPU_GB="$HOST_RAM_PER_GPU_GB" DROP_GB=100000 FIT_SAVE_MINUTES="${FIT_SAVE_MINUTES:-30}" bash scripts/ops/fit_queue.sh "$spec" >> "logs/fit_queue_$s.log" 2>&1 ||
             { echo "$(date '+%F %T') FAILED fit $m: see logs/fit_queue_$s.log"; failed=1; continue; }
         up "lenses_$s" "$m" --lenses "$(tr -s ' ' <<< "$FIT" | sed 's/^ //;s/ $//' | tr 'A-Z ' 'a-z,')"
@@ -367,22 +463,12 @@ for i in "${!specs[@]}"; do
     fgroups=("${groups[@]}")
     if [ -n "${FIRINGS_LAYERS:-}" ]; then
         read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
-    elif [ "$sparse" = 1 ]; then
-        if [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ "$HOST_RAM_PER_GPU_GB" -lt 220 ]; then
-            read -ra fgroups <<< "$(groups_of "$n" 2)"
-        else
-            read -ra fgroups <<< "$(groups_of "$n" 5)"
-        fi
-    elif [ "$n" -ge 60 ] && [ "$d" -ge 5120 ] && [ "$mlp_w" -ge 20000 ]; then
-        read -ra fgroups <<< "$(groups_of "$n" 8)"
-    elif [ "$n" -ge 40 ] && [ "$d" -ge 3840 ]; then
-        read -ra fgroups <<< "$(groups_of "$n" 16)"
+    elif [ "$plan_fg_lpg" -lt "$n" ]; then
+        read -ra fgroups <<< "$(groups_of "$n" "$plan_fg_lpg")"
     fi
     fused_groups=("0-$((n - 1))")
-    if [ "$n" -ge 60 ] && [ "$d" -ge 5120 ] && { [ "$mlp_w" -ge 20000 ] || { [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ "$HOST_RAM_PER_GPU_GB" -lt 220 ]; }; }; then
-        read -ra fused_groups <<< "$(groups_of "$n" 8)"
-    elif [ "$n" -ge 32 ] && { [ "$d" -ge 3840 ] || { [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ "$HOST_RAM_PER_GPU_GB" -lt 220 ]; }; }; then
-        read -ra fused_groups <<< "$(groups_of "$n" 16)"
+    if [ "$plan_fused_lpg" -lt "$n" ]; then
+        read -ra fused_groups <<< "$(groups_of "$n" "$plan_fused_lpg")"
     fi
     firings_offload=()
     ov_offload=()
@@ -607,14 +693,15 @@ for i in "${!specs[@]}"; do
     fused_csv="$(IFS=,; echo "${fused_parts[*]}")"
     if [ $ok = 1 ]; then
         if [ "${#fused_groups[@]}" -gt 1 ] && [ "${#fused_extra[@]}" -gt 0 ]; then
-            fused_extra_csv="$(IFS=,; echo "${fused_extra[*]}")"
-            for idx in "${!fused_groups[@]}"; do
-                fg="${fused_groups[$idx]}"
-                fparts="$fused_extra_csv"
-                [ "$idx" -eq 0 ] && fparts="$fused_csv"
-                run "firings_fused_${s}_L$fg" "$m" python scripts/pipeline/firings.py --parts "$fparts" --layers "$fg" \
-                    --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes 0 "${ov_offload[@]}" || { ok=0; break; }
-            done
+            run "firings_heads_$s" "$m" python scripts/pipeline/firings.py --parts heads \
+                --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes 0 "${ov_offload[@]}" || ok=0
+            if [ $ok = 1 ]; then
+                fused_extra_csv="$(IFS=,; echo "${fused_extra[*]}")"
+                for fg in "${fused_groups[@]}"; do
+                    run "firings_fused_${s}_L$fg" "$m" python scripts/pipeline/firings.py --parts "$fused_extra_csv" --layers "$fg" \
+                        --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes 0 "${ov_offload[@]}" || { ok=0; break; }
+                done
+            fi
         else
             run "firings_fused_$s" "$m" python scripts/pipeline/firings.py --parts "$fused_csv" \
                 --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" "${ov_offload[@]}" || ok=0
@@ -671,6 +758,8 @@ for i in "${!specs[@]}"; do
     causal_flags=()
     if [ "$VRAM_GB" -le 28 ] || { [ "$VRAM_GB" -lt 100 ] && { [ "$sparse" = 1 ] || { [ "$n" -ge 60 ] && [ "$d" -ge 5120 ]; }; }; }; then
         causal_flags=(--cond-batch 4 --ctx-batch 16)
+    elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2560 ]; then
+        causal_flags=(--cond-batch 64 --ctx-batch 128)
     fi
     { [ "$FRESH" != 1 ] && [ -e "data/causal/$s-causal.pt" ]; } || run "causal_$s" "$m" python scripts/checks/causal_lens.py measure "${causal_flags[@]}" "${causal_offload[@]}" || { failed=1; model_ok=0; }
     if [ -e "data/causal/$s-causal.pt" ]; then

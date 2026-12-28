@@ -47,6 +47,9 @@ class Plan:
     ov_s_last: int | None = None  # OV neurons' value and gate S reads through this layer (None: ``s_last``)
 
 
+_SPROUT_PLAN = Plan(16, s_last=15, assoc_last=15, write_edge=0, late=12, heads_early=3, heads_late=12)
+
+
 PLANS = {
     "qwen3-0.6b": Plan(28, s_last=5, assoc_last=8, write_edge=0, late=16, heads_early=3, heads_late=20),
     "qwen3-1.7b": Plan(28, s_last=9, assoc_last=18, write_edge=0, late=16, heads_early=3, heads_late=20),
@@ -143,6 +146,14 @@ PLANS = {
                               ov_s_last=17),
     "olmo-hybrid-instruct-dpo-7b": Plan(32, s_last=7, assoc_last=25, write_edge=8, late=22, heads_early=3, heads_late=23,
                                         s_read="read_S_z"),
+    # measured on micro (L=16, 4 BAR blocks L0-3, L4-7, L8-11, L12-15): MLP read_S strong across all layers (0.75-0.96),
+    # write_R strong in L12-15 (0.46) and causal steer r=0.85+ at every depth; OV value_S strong throughout, write_R
+    # 0.51 in L12-15. All layers are gated so head_ov_read selects ov_R everywhere. Registered directly for all four
+    # Sprout 1.1 models (not via sibling()) so labels.py inherit never copies labels across different widths/architectures.
+    "sprout-1.1-btga-bgdn-pico": _SPROUT_PLAN,
+    "sprout-1.1-btga-bgdn-nano": _SPROUT_PLAN,
+    "sprout-1.1-btga-bgdn-micro": _SPROUT_PLAN,
+    "sprout-1.1-tga-micro": _SPROUT_PLAN,
     # rated (Claude and Gemini, 15 layers over two rounds, Pearson 0.84): the S read the more coherent through L7
     # (read_S_z 0.75-1.44, read_S 0.69-1.06, read_R 0.00-0.88), read_R from L8 (0.62 against 0.25-0.44); read_S_z ahead
     # of read_S or level at every layer rated through L7 (0.96 against 0.81 on average, agreeing with the contexts for
@@ -166,7 +177,8 @@ def sibling(model_id: str) -> str | None:
     """The labelled model whose labels this one carries (``10_labels.py inherit``) and whose reading plan it takes
     (``plan``): a base model's post-trained sibling, for OLMo 3's base and the other checkpoints of its two
     post-training lines the Instruct, and for Olmo Hybrid's the Instruct DPO. Gemma 4 12B's base has none: its IT's
-    neurons don't track it (findings §32), so each is labelled and planned on its own."""
+    neurons don't track it (findings §32), so each is labelled and planned on its own. Sprout 1.1 variants each carry
+    their own entry in ``PLANS`` and have no label sibling."""
     s = _stem(model_id)
     if s in map(_stem, OLMO_3):
         return "allenai/Olmo-3-7B-Instruct"
@@ -184,6 +196,23 @@ def plan(model_id: str) -> Plan | None:
     return PLANS.get(s) or (PLANS.get(_stem(sib)) if sib else None) or PLANS.get(s.removesuffix("-base"))
 
 
+def head_ov_read(model: str, layer: int, plan: Plan | None = None) -> str:
+    """The head OV read selected by the reading plan at ``layer`` (``"ov_S"`` or ``"ov_R"``).
+
+    Gated models (Qwen3.5, Olmo Hybrid, Olmicro, Sprout) always use ``"ov_R"`` because their heads' weight reads
+    average out the gate (§31); models without a plan default to ``"ov_R"``. Otherwise layers through
+    ``p.heads_early`` inclusive take ``p.heads_early_read`` (``"ov_S"`` on Qwen3 / OLMo 3, ``"ov_R"`` on Gemma 4)
+    and later layers take ``"ov_R"``.
+    """
+    p = globals()["plan"](model) if plan is None else plan
+    if p is None:
+        return "ov_R"
+    from neuron_lens.models import geometry
+    if any(lay.gated for lay in geometry.layout(model)):
+        return "ov_R"
+    return p.heads_early_read if layer <= p.heads_early else "ov_R"
+
+
 def ov_reads(p: Plan, layer: int) -> dict[str, list[str]]:
     """An OV neuron card's input reads at ``layer`` under plan ``p`` (§31): ``value``, the S-lens's through
     ``ov_s_last`` and the R-lens's after, from ``late`` with the S read beside it; ``gate``, the value's first lens (L0
@@ -193,11 +222,16 @@ def ov_reads(p: Plan, layer: int) -> dict[str, list[str]]:
             "gate": ["gate_S" if s else "gate_R"]}
 
 
-def qk_reads(p: Plan, layer: int) -> dict[str, list[str]]:
-    """A QK neuron card's input reads at ``layer``: each side's row through the S-lens and, from L1, the R-lens. The
-    two hit rows nearly independently at every depth (Olmicro's and Qwen3.5's, the share both hit the product of their
-    rates), so a card shows both; late, R reads the query side best."""
-    cols = ["read_S"] + (["read_R"] if layer else [])
+def qk_reads(p: Plan, layer: int, model: str | None = None) -> dict[str, list[str]]:
+    """A QK neuron card's input reads at ``layer``: each side's row through the S-lens and, from L1 (or from L0 on
+    BAR models, whose L0 has an R-lens read), the R-lens. The two hit rows nearly independently at every depth
+    (Olmicro's and Qwen3.5's, the share both hit the product of their rates), so a card shows both; late, R reads the
+    query side best."""
+    has_r = bool(layer)
+    if not has_r and model is not None:
+        from neuron_lens.models import registry
+        has_r = registry.is_bar(model)
+    cols = ["read_S"] + (["read_R"] if has_r else [])
     return {"k": list(cols), "q": list(cols)}
 
 

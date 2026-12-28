@@ -1806,7 +1806,9 @@ def test_edges_in_context_batch_cap(monkeypatch):
 
     assert eic._batch_size("cpu", False, 12288) == eic.BATCH
     assert eic._batch_size("mps", False, 12288) == eic.BATCH
-    assert eic._batch_size("cuda", False, 12288, vram_gb=80.0) == 32
+    assert eic._batch_size("cuda", False, 12288, vram_gb=80.0) == 64
+    assert eic._batch_size("cuda", False, 12288, vram_gb=48.0) == 32
+    assert eic._batch_size("cuda", False, 18000, vram_gb=80.0) == 32
     assert eic._batch_size("cuda", True, 4096, vram_gb=80.0) == 16
     assert eic._batch_size("cuda", False, 20000, vram_gb=80.0) == 16
     assert eic._batch_size("cuda", False, 25600, vram_gb=80.0) == 16
@@ -1816,7 +1818,7 @@ def test_edges_in_context_batch_cap(monkeypatch):
     monkeypatch.setattr(eic.dev_util, "total_memory", lambda dev: 24 * 1024**3)
     assert eic._batch_size("cuda", False, 12288) == 16
     monkeypatch.setattr(eic.dev_util, "total_memory", lambda dev: 80 * 1024**3)
-    assert eic._batch_size("cuda", False, 12288) == 32
+    assert eic._batch_size("cuda", False, 12288) == 64
 
 
 def test_corpus_rows_batched_matches_single_row(tmp_path):

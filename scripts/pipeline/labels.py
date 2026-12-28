@@ -1,8 +1,9 @@
-"""Label every unit (MLP neurons' poles, attention heads, OV neurons' poles, QK neurons' poles, a sparse model's
-experts) with Claude Haiku 5.5 from its lens reads and top contexts: the catalog's ``labels`` tables (pipeline stage 10).
+"""Label every unit (MLP neurons' poles, attention heads, OV neurons' poles, QK neurons' poles, K/Q neurons' poles, a
+sparse model's experts) with Claude Haiku 5.5 from its lens reads and top contexts: the catalog's ``labels`` tables
+(pipeline stage 10).
 
 **MLP neurons** (``--side mlp``): the evidence card per MLP neuron (both poles) shows, for each pole, one input read and
-one write read of ``mlp_neurons/reads``, the ones its model's reading plan (``arch.PLANS``) picks for the neuron's
+one write read of ``mlp_neurons/reads``, the ones its model's reading plan (``plans.PLANS``) picks for the neuron's
 layer: the read raters found most coherent there, blind to the lens (``checks/depth_reads.py``; the write read is the
 R-lens's at every depth, which also predicts steering, §3). Each shows its first 24 tokens in rank tiers (1-8 ‖ 9-24),
 variants merged (``release×9``, runs of line breaks as ``⏎``), the layer's hub tokens (in 3%+ of its raw top 64s)
@@ -16,9 +17,9 @@ The 3.0 run labelled twelve models' MLP neurons, OV neurons and heads for $427 a
 (Qwen3-8B: 44,244 requests of 10 MLP neurons, $34), checked blind by ``checks/relabel_check.py`` and ``check`` (findings
 §13).
 
-**OV neurons** (``--side ov``, a model with gated attention: Qwen3.5; findings §31): the card per channel
+**OV neurons** (``--side ov``, gated mixers or synthetic ICA bases; findings §31): the card per channel
 shows the channel's gate read once (it is the same for both poles), then for each pole its value read (both value reads
-from the motor band: ``arch.ov_reads``, rated blind as the MLP neurons' plans were, §31), its write read (as an MLP
+from the motor band: ``plans.ov_reads``, rated blind as the MLP neurons' plans were, §31), its write read (as an MLP
 neuron's), the tokens both sides share and its first 5 top contexts, with the token the channel read most marked. A
 pole on a Gated DeltaNet gate's negative lobe that is a faint shadow of its partner loses its value read, as an MLP
 neuron's shadow loses its input read. Labels: ``fires``, ``attends`` and ``writes``, into ``ov_neurons/labels``. The
@@ -26,11 +27,18 @@ prompt is ``scripts/prompts/ov_neurons.md`` with the model's worked examples.
 
 **QK neurons** (``--side qk``, a model with Gated DeltaNet layers: Qwen3.5, Olmo Hybrid, Olmicro): the card per
 QK neuron shows, for each pole, its two columns: the key side (where the slot is written: its row's S and R reads,
-``arch.qk_reads``, the lag its convolution mostly looks back, what its writes become when the slot is read, and its
+``plans.qk_reads``, the lag its convolution mostly looks back, what its writes become when the slot is read, and its
 first 5 top contexts) and the query side (where the slot is read: the same reads, what its reads write, and its first 5
 top contexts with the token that wrote most of what it read marked). The writes are ``qk_neurons/firings``'
 ``card_write_R``, over the firings the card shows. Labels: ``key``, ``query`` and ``writes`` (what reading the slot writes),
 into ``qk_neurons/labels``. The prompt is ``scripts/prompts/qk_neurons.md`` with the model's worked examples.
+
+**K and Q neurons** (``--side k`` and ``--side q``, natural on Sprout 1.1 or fitted ICA bases on softmax attention
+layers; findings §35): each card shows, for both poles, the key or query row's S and R reads (including L0 R reads on
+BAR models), exact token drivers, and the first 5 top contexts with the matched partner token marked in ``⟪ ⟫``
+(``match_contexts``, falling back to ``contexts``; no held-out firing summaries or ``peak_ngrams``). Labels: ``fires``
+and ``matched`` into ``k_neurons/labels``, ``fires`` and ``attends`` into ``q_neurons/labels``. Prompts:
+``scripts/prompts/k_neurons.md`` and ``scripts/prompts/q_neurons.md``.
 
 **Heads** (``--side heads``): the card per head shows its attention pattern scores, one OV read (what it copies and
 suppresses, with its copying score: through the S-lens early, the R-lens after, as its model's plan says; §10), its QK·S
@@ -111,7 +119,7 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfFileSystem
 
 from neuron_lens.models import geometry, plans, registry
-from neuron_lens.units import ov as ov_neurons, qk as qk_neurons
+from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (  # noqa: F401  (SILENT: the checks read it through this module)
     HELD_OUT,
     MODEL,
@@ -140,16 +148,17 @@ from neuron_lens.paths import DATA, ROOT, SUMMARY
 
 NAME = registry.stem(MODEL)
 LAYERS = registry.text_config(MODEL).num_hidden_layers
-FOLDER = {"mlp": "mlp_neurons", "heads": "heads", "ov": "ov_neurons", "qk": "qk_neurons", "experts": "experts"}  # a side's folder in labels/ and prompts/
+FOLDER = {"mlp": "mlp_neurons", "heads": "heads", "ov": "ov_neurons", "qk": "qk_neurons",
+          "k": "k_neurons", "q": "q_neurons", "experts": "experts"}  # a side's folder in labels/ and prompts/
 OUT = {side: DATA / "labels" / NAME / d for side, d in FOLDER.items()}
 TEMPLATE = {side: ROOT / "scripts" / "prompts" / f"{d}.md" for side, d in FOLDER.items()}  # shared by every model
 PROMPT = {side: ROOT / "scripts" / "prompts" / NAME / f"{d}.md" for side, d in FOLDER.items()}  # the model's own
-SITE = {"mlp": "mlp", "ov": "ov", "qk": "qk"}  # the sides whose units have poles, and their catalog site
+SITE = {"mlp": "mlp", "ov": "ov", "qk": "qk", "k": "k", "q": "q"}  # the sides whose units have poles, and their catalog site
 LABELLER, SCORER = "claude-haiku-5-5", "claude-sonnet-5-5"
 PRICE = {"input": 0.05, "output": 0.25, "cache_read": 0.005, "cache_write": 0.0625}  # $/MTok, Haiku's batch prices
-PER_REQUEST = {"mlp": 10, "heads": 8, "ov": 10, "qk": 5, "experts": 8}  # cards per request
+PER_REQUEST = {"mlp": 10, "heads": 8, "ov": 10, "qk": 5, "k": 10, "q": 10, "experts": 8}  # cards per request
 FIELDS = {"mlp": ("fires", "writes"), "heads": ("fires", "attends", "writes"), "ov": ("fires", "attends", "writes"),
-          "qk": ("key", "query", "writes"),
+          "qk": ("key", "query", "writes"), "k": ("fires", "matched"), "q": ("fires", "attends"),
           "experts": ("fires", "routed", "writes")}
 KEYS = {"heads": ("layer", "unit"), "experts": ("layer", "unit")}  # a unit's key, on the sides without poles
 MAX_TOKENS = 12000
@@ -174,6 +183,8 @@ ID = {  # a unit's id, as the prompt asks (L12 mlp345 −; a block's in capitals
     "heads": re.compile(rf"^(?:L|layer )(\d+),? ?(?:Q|V|(?:Q |V |attention )?head )(\d+){KIND_}(?:\s.*)?$"),
     "ov": re.compile(rf"^(?:L|layer )(\d+),? ?(?:ov|OV neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "qk": re.compile(rf"^(?:L|layer )(\d+),? ?(?:qk|QK neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+    "k": re.compile(rf"^(?:L|layer )(\d+),? ?(?:k|K neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
+    "q": re.compile(rf"^(?:L|layer )(\d+),? ?(?:q|Q neuron )(\d+){KIND_} ([+−-])(?:\s.*)?$"),
     "experts": re.compile(rf"^(?:L|layer )(\d+),? ?(?:MLP|expert )(\d+){KIND_}(?:\s.*)?$")}
 # the field's name some replies put before every label ("fires on …", "writes toward …"), which the label drops
 
@@ -186,9 +197,9 @@ def fielded(fields: tuple) -> re.Pattern:
 
 
 FIELDED = {side: fielded(f) for side, f in FIELDS.items()}
-LEAD = re.compile(r"^(?:(?:fires|writes|attends|routed|key|query):\s*)?(?:(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|"
-                  r"(?:is )?routed (?:for|to|on))(?::\s*|\s+))?", re.IGNORECASE)
-# The reading plan, per model (``arch.PLANS``): by depth, (last layer, the read a card shows) for an MLP neuron's input
+LEAD = re.compile(r"^(?:(?:fires|writes|attends|matched|routed|key|query):\s*)?(?:(?:fires (?:on|at|in|when)|writes(?: towards?| to| on)?|attends(?: to)?|"
+                  r"matched(?: by| with| to)?|(?:is )?routed (?:for|to|on))(?::\s*|\s+))?", re.IGNORECASE)
+# The reading plan, per model (``plans.PLANS``): by depth, (last layer, the read a card shows) for an MLP neuron's input
 # and write sides and a head's OV read. A card shows one read a side: the one raters found most coherent at that depth,
 # blind to the lens (``checks/depth_reads.py``, two raters a model, 8-16 layers, findings §8); the write read is the
 # R-lens's everywhere, which also predicts steering (§3, §19). A gated head's (Qwen3.5) weight reads average its gate
@@ -202,8 +213,7 @@ def reading_plan(model_id: str) -> dict | None:
     if p is None:
         return None
     last = p.layers - 1
-    heads = ([(last, "ov_R")] if any(lay.gated for lay in geometry.layout(model_id))
-             else [(p.heads_early, p.heads_early_read), (last, "ov_R")])
+    heads = [(l, plans.head_ov_read(model_id, l, p)) for l in range(p.layers)]
     return {"in": ([(p.s_last, p.s_read)] if p.s_last >= 0 else []) + [(last, "read_R")], "out": [(last, "write_R")],
             "heads": heads, "plan": p}
 
@@ -220,14 +230,14 @@ def at_depth(side: str, layer: int) -> str:
 
 
 # An expert's card reads its router as an MLP neuron's input is read and its mean map as a head's OV map, by the same depths
-# (``arch.PLANS``), until experts' reads get a rating of their own.
+# (``plans.PLANS``), until experts' reads get a rating of their own.
 ROUTER = {"read_S": "router_S", "read_S_z": "router_S_z", "read_R": "router_R", "read_R_z": "router_R_z"}
 
 
 def system_prompt(side: str) -> str:
     """The side's prompt (``TEMPLATE``) with the model's name and its worked examples (``PROMPT``, where it has them)."""
     if PLAN is None:
-        raise SystemExit(f"no reading plan for {NAME} in arch.PLANS")
+        raise SystemExit(f"no reading plan for {NAME} in plans.PLANS")
     examples = PROMPT[side].read_text().strip() if PROMPT[side].exists() else ""
     text = TEMPLATE[side].read_text().replace("{model}", MODEL.split("/")[-1]).replace("{examples}", examples)
     return re.sub(r"\n{3,}", "\n\n", text)
@@ -340,11 +350,11 @@ def cards_layer(layer: int, flipped: bool = False) -> int:
 def cards_ov_layer(layer: int) -> int:
     """A layer's OV neuron cards: per channel, its gate read once (it is shared by both poles: what it fires on),
     then per pole its value read (two from the motor band: what it attends to), its write read, the tokens both sides
-    share and the top contexts, as an MLP neuron's card; the reads are the plan's at this depth (``arch.ov_reads``). On
-    a DeltaNet layer whose QK neurons have labels, a pole's card lists the QK neurons its read goes through
-    (``driven_qk_*``, over the firings its contexts show, so the card stays leak-free) with their key and query
-    labels. A pole on the DeltaNet gate's negative lobe (its ``silu``) that is a faint shadow of its partner loses its
-    value read, as an MLP neuron's shadow loses its input read."""
+    share and the top contexts, as an MLP neuron's card; the reads are the plan's at this depth (``plans.ov_reads``). On
+    a layer whose QK, K or Q neurons have labels, a pole's card lists the routing units its read goes through
+    (``context_ov_through``, over the firings its contexts show, so the card stays leak-free) with their labels. A pole
+    on the DeltaNet gate's negative lobe (its ``silu``) that is a faint shadow of its partner loses its value read, as an
+    MLP neuron's shadow loses its input read."""
     tok = tokenizer()
     cache = {}
 
@@ -363,30 +373,45 @@ def cards_ov_layer(layer: int) -> int:
     f = t.num_rows // 2
     hub = hubs(t, used)
     ctx = "src_contexts" if "src_contexts" in t.column_names else "contexts"  # the looked-at token marked, where firings ran
-    qpath = neuron_table("labels", layer, site="qk")
-    qlab = {(r["unit"], r["pole"]): r for r in pq.read_table(qpath, columns=["unit", "pole", "key", "query"]).to_pylist()} \
-        if qpath.exists() else {}
+    through_cols = {"qk": ("key", "query"), "k": ("fires", "matched"), "q": ("fires", "attends")}
+    through_lab: dict[tuple[str, int, int], dict] = {}
+    for src_site, cols in through_cols.items():
+        lpath = neuron_table("labels", layer, site=src_site)
+        if lpath.exists():
+            for rec in pq.read_table(lpath, columns=["unit", "pole", *cols]).to_pylist():
+                through_lab[(src_site, rec["unit"], rec["pole"])] = rec
     through_map = collections.defaultdict(list)
-    if qlab:
+    if through_lab:
         from neuron_lens.data import graph
         gt = graph.read_part("context_ov_through", layer, filters=[
-            ("src_site", "=", "qk"), ("dst_site", "=", "ov"), ("dst_layer", "=", layer),
+            ("src_site", "in", ["qk", "k", "q"]), ("dst_site", "=", "ov"), ("dst_layer", "=", layer),
             ("mechanism", "=", "context_through"), ("channel", "=", "through"),
         ])
         for rec in gt.to_pylist():
             rnk = rec["rank_in"] if rec["rank_in"] is not None else 32767
-            through_map[(rec["dst_unit"], rec["dst_pole"])].append((rnk, rec["src_unit"], rec["src_pole"], rec["value"]))
+            through_map[(rec["dst_unit"], rec["dst_pole"])].append(
+                (rnk, rec["src_site"], rec["src_unit"], rec["src_pole"], rec["value"])
+            )
         for k_m in through_map:
-            through_map[k_m].sort()
+            through_map[k_m].sort(key=lambda x: (-x[4], x[0], x[1], x[2], x[3]))
     extra = ["live", "neg_lobe", "v_lag"] + (["v_pos_share"] if "v_pos_share" in t.column_names else [])
     rows = t.select(["act_top", ctx] + [b + "_ids" for b in used] + extra).to_pylist()
     kind = kinds()[layer]
     quiet = silent_floor(t.column("act_top").to_pylist(), layer, site="ov")
+    is_dn = geometry.layout(MODEL)[layer].deltanet
 
-    def read_through(unit_i: int, pole_i: int) -> list[str]:  # the QK neurons its read goes through, with their labels
-        got = [f"qk{qn} {'+' if qp > 0 else '−'} ({s:.0%}): key “{qlab[qn, qp]['key']}”, query “{qlab[qn, qp]['query']}”"
-               for _, qn, qp, s in through_map.get((unit_i, pole_i), ()) if s >= THROUGH and (qn, qp) in qlab]
-        return ["reads its memory through: " + "; ".join(got[:3])] if got else []
+    def read_through(unit_i: int, pole_i: int) -> list[str]:  # the QK/K/Q neurons its read goes through, with their labels
+        got = []
+        for _, ss, qn, qp, s in through_map.get((unit_i, pole_i), ()):
+            if s < THROUGH or (ss, qn, qp) not in through_lab:
+                continue
+            lab = through_lab[ss, qn, qp]
+            c1, c2 = through_cols[ss]
+            if not (lab.get(c1) or lab.get(c2)):
+                continue
+            got.append(f"{ss}{qn} {'+' if qp > 0 else '−'} ({s:.0%}): {c1} “{lab[c1]}”, {c2} “{lab[c2]}”")
+        lead_txt = "reads its memory through: " if is_dn else "reads through: "
+        return [lead_txt + "; ".join(got[:3])] if got else []
     with open(OUT["ov"] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
         for n in range(f):
             r0, r1 = rows[n], rows[f + n]
@@ -418,7 +443,7 @@ def cards_ov_layer(layer: int) -> int:
                 for b in ([out] if shadow else [*values, out]):
                     tag = " (value on SiLU negative lobe)" if (v_neg and b in values) else ""
                     lines.append(f"{READ[b]}{tag}: " + shown(r, b))
-                lines += [] if shadow or not qlab else read_through(n, pole)
+                lines += [] if shadow or not through_lab else read_through(n, pole)
                 in_stems = (stems(r0 if same_gate else r, gate) if has_gate else set()).union(*(stems(r, b) for b in values))
                 lines += [] if shadow else shared(in_stems, stems(r, out))
                 lines += context_lines(r[ctx], r["act_top"] < quiet)
@@ -427,7 +452,7 @@ def cards_ov_layer(layer: int) -> int:
 
 
 def cards_qk_layer(layer: int) -> int:
-    """A layer's QK neuron cards: per pole its key column (the key row's reads, ``arch.qk_reads``, its largest tap's
+    """A layer's QK neuron cards: per pole its key column (the key row's reads, ``plans.qk_reads``, its largest tap's
     lag, what its writes become, its top contexts) and its query column (the same, with what its reads write and its top
     contexts marked with the token that wrote most of what each read took). A side under its layer's silence floor says
     so in place of its contexts."""
@@ -440,7 +465,7 @@ def cards_qk_layer(layer: int) -> int:
             cache[i] = t if t.strip() else repr(t)
         return cache[i]
 
-    reads = plans.qk_reads(PLAN["plan"], layer)
+    reads = plans.qk_reads(PLAN["plan"], layer, MODEL)
     ts = {s: load_layer(layer, site="qk", side=s) for s in "kq"}
     f = ts["k"].num_rows // 2
     hub = {s: hubs(ts[s], [*reads[s], "card_write_R"]) for s in "kq"}
@@ -467,9 +492,59 @@ def cards_qk_layer(layer: int) -> int:
     return layer
 
 
+def cards_kq_layer(layer: int, side: str) -> int:
+    """A layer's K or Q neuron cards (``side`` ``"k"`` or ``"q"``): for both poles, weight-only S and R reads
+    (including L0 R reads on BAR models), exact token drivers (when present), and the first ``N_CONTEXTS`` top
+    contexts with the matched partner token marked in ``⟪ ⟫`` (``match_contexts``, falling back to ``contexts``).
+    Dead null-space ICA channels (``live == False``) are skipped and filled with blanks at ``shards`` time. Strictly
+    leak-free: never includes ``peak_ngrams``, held-out top documents past ``N_CONTEXTS``, or all-firing averages."""
+    tok = tokenizer()
+    cache = {}
+
+    def dec(i: int) -> str:
+        if i not in cache:
+            t = tok.decode([i], skip_special_tokens=True).replace("\n", "⏎").replace("\r", "␍")
+            cache[i] = t if t.strip() else repr(t)
+        return cache[i]
+
+    reads = ["read_S"] + (["read_R"] if layer > 0 or registry.is_bar(MODEL) else [])
+    t = load_layer(layer, site=side)
+    f = t.num_rows // 2
+    hub = hubs(t, reads)
+    ctx = "match_contexts" if "match_contexts" in t.column_names else "contexts"
+    has_drivers = "drivers_ids" in t.column_names
+    has_live = "live" in t.column_names
+    want_cols = (["act_top", ctx] + [b + "_ids" for b in reads]
+                 + (["drivers_ids"] if has_drivers else [])
+                 + (["live"] if has_live else []))
+    rows = t.select(want_cols).to_pylist()
+    quiet = silent_floor(t.column("act_top").to_pylist(), layer, site=side)
+    kind = kinds()[layer]
+    toks = lambda r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[b]]
+    shown = lambda r, b: (grouped(toks(r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 else "(empty)"
+    with open(OUT[side] / "cards" / f"L{layer:02d}.jsonl", "w", encoding="utf-8") as fh:
+        for n in range(f):
+            if has_live and not rows[n]["live"]:
+                continue
+            lines = [f"## layer {layer}, {side.upper()} neuron {n}{kind}"]
+            for pole, idx in ((1, n), (-1, f + n)):
+                r = rows[idx]
+                lines.append(f"\n### {'+' if pole > 0 else '−'}")
+                for b in reads:
+                    lines.append(f"{READ[f'{side}_{b}']}: " + shown(r, b))
+                if has_drivers and max(r["drivers_ids"]) >= 0:
+                    d_str = grouped([dec(i) for i in r["drivers_ids"] if i >= 0][:SHOW])[0]
+                    if d_str:
+                        lines.append(f"drivers: {d_str}")
+                lines += context_lines(r[ctx], r["act_top"] < quiet)
+            fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")
+    return layer
+
+
 def unit_layers(side: str) -> list[int]:
     """The layers a side with poles has units in."""
-    return {"mlp": list(range(LAYERS)), "ov": ov_neurons.layers(MODEL), "qk": qk_neurons.layers(MODEL)}[side]
+    return {"mlp": list(range(LAYERS)), "ov": ov_neurons.layers(MODEL), "qk": qk_neurons.layers(MODEL),
+            "k": kq_neurons.layers(MODEL), "q": kq_neurons.layers(MODEL)}[side]
 
 
 def head_cards() -> None:
@@ -559,7 +634,8 @@ def cards(args) -> None:
         expert_cards()
         return
     (OUT[args.side] / "cards").mkdir(parents=True, exist_ok=True)
-    work = {"mlp": partial(cards_layer, flipped=args.flipped), "ov": cards_ov_layer, "qk": cards_qk_layer}[args.side]
+    work = {"mlp": partial(cards_layer, flipped=args.flipped), "ov": cards_ov_layer, "qk": cards_qk_layer,
+            "k": partial(cards_kq_layer, side="k"), "q": partial(cards_kq_layer, side="q")}[args.side]
     layers = unit_layers(args.side)
     with Pool(args.workers) as pool:
         for layer in pool.imap_unordered(work, layers):
@@ -621,7 +697,10 @@ def request(side: str, cid: str, part: list, system: str, thinking: str) -> dict
     P_mlp = geometry.n_poles(MODEL)
     what = {"mlp": f"{n} MLP neuron{'s' * (n > 1)}, {P_mlp * n} pole{'s' * (P_mlp * n > 1)}", "heads": f"{n} head{'s' * (n > 1)}",
             "ov": f"{n} OV neuron{'s' * (n > 1)}, {2 * n} poles",
-            "qk": f"{n} QK neuron{'s' * (n > 1)}, {2 * n} poles", "experts": f"{n} expert{'s' * (n > 1)}"}[side]
+            "qk": f"{n} QK neuron{'s' * (n > 1)}, {2 * n} poles",
+            "k": f"{n} K neuron{'s' * (n > 1)}, {2 * n} poles",
+            "q": f"{n} Q neuron{'s' * (n > 1)}, {2 * n} poles",
+            "experts": f"{n} expert{'s' * (n > 1)}"}[side]
     return {"custom_id": cid, "params": {
         "model": LABELLER, "max_tokens": MAX_TOKENS, "output_config": {"effort": "low"}, **extra,
         "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
@@ -873,21 +952,23 @@ def shards(args) -> None:
         return cols
     if side in SITE:
         layers = {k[0] for k in carded}
-        if side == "ov":
-            layers |= {int(p.stem[1:]) for p in (OUT["ov"] / "cards").glob("L*.jsonl")}
+        if side in ("ov", "k", "q"):
+            layers |= {int(p.stem[1:]) for p in (OUT[side] / "cards").glob("L*.jsonl")}
         for layer in sorted(layers):
             path = neuron_table("labels", layer, site=SITE[side])
             here = {k: v for k, v in got.items() if k[0] == layer and k in carded}
             have = {(r["layer"], r["unit"], r["pole"]): r for r in pq.read_table(path).to_pylist()} if path.exists() else {}
             if side == "ov":
                 f = ov_neurons.width(MODEL, layer)
+            elif side in ("k", "q"):
+                f = kq_neurons.width(MODEL, side, layer)
             else:
                 f = max(n for _, n, _ in (have.keys() | here.keys())) + 1
             if len(here) < len(signs) * f:  # carded in part: the rest stay as they were
                 here = have | here
-            if side == "ov" and len(here) < len(signs) * f:
-                # Dead synthetic OV channels (live == False) were skipped at card time: fill with blank rows.
-                rpath = neuron_table("reads", layer, site="ov")
+            if side in ("ov", "k", "q") and len(here) < len(signs) * f:
+                # Dead synthetic OV/K/Q channels (live == False) were skipped at card time: fill with blank rows.
+                rpath = neuron_table("reads", layer, site=SITE[side])
                 if rpath.exists():
                     live = pq.read_table(rpath, columns=["live"]).column(0).to_pylist()
                     for n in range(f):
@@ -929,6 +1010,9 @@ def inherit(args) -> None:
     Think line's checkpoints and 0.96-1.00 for the Instruct line's: findings §32), so the sibling's labels describe it.
     Olmo Hybrid's checkpoints take its Instruct DPO's unmeasured, on OLMo 3's and Qwen3.5's numbers.
     ``labelled_on`` names the sibling.
+    Independently fitted synthetic ICA bases (fitted ``ov`` layers and non-natural ``k``/``q`` layers) are checkpoint-specific
+    and not index-aligned across siblings: they are skipped on mixed architectures (such as Olmo Hybrid's OV layers) and
+    refused when all layers of the requested side are synthetic ICA.
     The sibling's tables must be in its local catalog (its ``shards``); this model's unit lists are read from its local
     catalog, else from its home on the Hub (the key columns alone)."""
     sib = plans.sibling(MODEL)
@@ -937,9 +1021,43 @@ def inherit(args) -> None:
     side = args.side
     site = SITE.get(side)
     table = head_table if side == "heads" else expert_table
-    pairs = ([(neuron_table("labels", layer, sib, site), neuron_table("labels", layer, site=site))
-              for layer in unit_layers(side)]
-             if site else [(table("labels", sib), table("labels"))])
+    if site:
+        all_layers = unit_layers(side)
+        if not all_layers:
+            raise SystemExit(f"{MODEL} has no {side} layers to inherit")
+        if site == "ov":
+            skipped = [l for l in all_layers if ov_neurons.fitted(MODEL, l)]
+            layers = [l for l in all_layers if not ov_neurons.fitted(MODEL, l)]
+            if skipped and not layers:
+                raise SystemExit(
+                    f"cannot inherit ov/labels for {MODEL}: all {len(skipped)} OV layer(s) use independently fitted "
+                    f"synthetic ICA bases, which are checkpoint-specific and cannot be inherited from {sib}"
+                )
+            if skipped:
+                print(
+                    f"{time.strftime('%H:%M:%S')} ov/labels: skipping {len(skipped)} fitted synthetic ICA layer(s) "
+                    f"({', '.join(f'L{l}' for l in skipped)}); inheriting {len(layers)} natural gated layer(s) from {sib}"
+                )
+        elif site in ("k", "q"):
+            skipped = [l for l in all_layers if not kq_neurons.natural(MODEL, l)]
+            layers = [l for l in all_layers if kq_neurons.natural(MODEL, l)]
+            if skipped and not layers:
+                raise SystemExit(
+                    f"cannot inherit {side}/labels for {MODEL}: all {len(skipped)} {side.upper()} layer(s) use "
+                    f"independently fitted synthetic ICA bases, which are checkpoint-specific and cannot be inherited "
+                    f"from {sib}"
+                )
+            if skipped:
+                print(
+                    f"{time.strftime('%H:%M:%S')} {side}/labels: skipping {len(skipped)} fitted synthetic ICA layer(s) "
+                    f"({', '.join(f'L{l}' for l in skipped)}); inheriting {len(layers)} natural layer(s) from {sib}"
+                )
+        else:
+            layers = all_layers
+        pairs = [(neuron_table("labels", layer, sib, site), neuron_table("labels", layer, site=site))
+                 for layer in layers]
+    else:
+        pairs = [(table("labels", sib), table("labels"))]
     keys = ("site", "layer", "unit", "pole")
     for src, dst in pairs:
         t = pq.read_table(src)
@@ -1003,7 +1121,7 @@ def check(args) -> None:
         print("\n".join(lines))
         return
     if not BANDS:
-        raise SystemExit(f"{MODEL} has no reading plan (arch.PLANS), so no depth bands to check by")
+        raise SystemExit(f"{MODEL} has no reading plan (plans.PLANS), so no depth bands to check by")
     lab = {tuple(r[k] for k in key): r for r in pq.read_table(c_["table"]("labels")).to_pylist()}
     written = c_["written"]
     # a unit the check can test: labelled, with CHECK_SHOWN held-out firings and an in-context output read (an expert
@@ -1102,7 +1220,7 @@ CARD = {  # what the summary says each side's labels and cards hold
 
 
 def summarize(side: str, per: dict, result: dict) -> list[str]:
-    """The card's section on a side's labels, from the check, by depth band (``arch.depth_bands``). The judge picks one
+    """The card's section on a side's labels, from the check, by depth band (``plans.depth_bands``). The judge picks one
     `writes` label of four, so its AUROC for the unit's own label against the three others is 1 when it picks it and
     1/3 when it picks another (the own label loses to that one and ties the other two): chance is 0.5."""
     c_ = CHECKED[side]

@@ -498,6 +498,45 @@ def merge(best: tuple, new: tuple, k: int) -> tuple:
     return tuple(c.gather(1, top) for c in cat)
 
 
+def _use_bf16_gemm(dev) -> bool:
+    """Use bfloat16 Tensor Core GEMMs (fp32 output, fp32 norms) on SM80+ CUDA."""
+    d = torch.device(dev)
+    return d.type == "cuda" and torch.cuda.get_device_capability(d)[0] >= 8
+
+
+def _gemm(a: torch.Tensor, b: torch.Tensor, *, bf16: bool | None = None) -> torch.Tensor:
+    """Matrix product returning fp32; casts operands to bfloat16 on SM80+ CUDA when ``bf16`` is enabled."""
+    if bf16 is None:
+        bf16 = _use_bf16_gemm(a.device)
+    if bf16:
+        return (a.to(torch.bfloat16) @ b.to(torch.bfloat16)).float()
+    return a @ b
+
+
+def _expert_o_gram(o: torch.Tensor) -> torch.Tensor:
+    """Flattened receiving Gram matrices ``vec(O_e^T O_e)`` ``[E, d*d]`` for ``o`` ``[E, I, d]``."""
+    return torch.bmm(o.transpose(1, 2), o).flatten(1)
+
+
+def _expert_frobenius_gram(G_O: torch.Tensor, src: torch.Tensor, *, chunk_size: int | None = None) -> torch.Tensor:
+    """Exact Frobenius norms ``||O_{e1} S_{e2}||_F`` via the Gram identity
+    ``||O_{e1} S_{e2}||_F^2 = tr((O_{e1}^T O_{e1})(S_{e2} S_{e2}^T)) = <vec(G^O_{e1}), vec(G^S_{e2})>``.
+
+    ``G_O`` is ``[E_dst, d*d]`` from ``_expert_o_gram`` and ``src`` is ``[E_src, d, I_l]``. Chunks ``G_S`` to keep
+    scratch ``<= 512 MiB`` (e.g. ``ec = 32`` at ``d = 2048``)."""
+    E_dst = G_O.shape[0]
+    E_src, d, _ = src.shape
+    ec = chunk_size if chunk_size is not None else max(1, min(E_src, (512 << 20) // max(1, d * d * 4)))
+    num = torch.empty((E_dst, E_src), device=G_O.device, dtype=torch.float32)
+    for e0 in range(0, E_src, ec):
+        e1 = min(e0 + ec, E_src)
+        s_chunk = src[e0:e1]
+        G_S = torch.bmm(s_chunk, s_chunk.transpose(1, 2)).flatten(1)
+        num[:, e0:e1] = (G_O @ G_S.T).clamp_min(0.0).sqrt()
+        del G_S
+    return num
+
+
 def _empty(n: int, k: int, device) -> tuple:
     return (torch.full((n, k), -1.0, device=device), torch.full((n, k), -1, dtype=torch.int32, device=device),
             torch.full((n, k), float("nan"), device=device), torch.full((n, k), float("nan"), device=device))
@@ -535,6 +574,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
                                       generator=torch.Generator(device=qr_dev).manual_seed(0)))[0].to(dev)
     prev = torch.full((L, 2, P * f), float("nan"))
     cb = f if (P * f) ** 2 <= tile else max(1, tile // (P * f * P))
+    use_bf16 = _use_bf16_gemm(dev)
     t0 = time.perf_counter()
     for m in range(1, L):
         wm, am, read, s2 = poles(m, dev)
@@ -542,6 +582,8 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
             units[m] = _store_write(wm, am, budget)
         del wm, am
         read_w = metric.whiten_cov(read, s2)
+        read_gemm = read.to(torch.bfloat16) if use_bf16 else read
+        del read
         in_m = _empty(P * f, k, dev)
         for l in range(m):
             w, norm = unit(units[l][0].to(dev, torch.float32), s2)
@@ -552,7 +594,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
             for c0 in range(0, f, cb):
                 c1 = min(c0 + cb, f)
                 g_scale = gain[0] / gain[1]
-                c = read @ w[:, c0:c1]  # [P·f, c1-c0]
+                c = _gemm(read_gemm, w[:, c0:c1], bf16=use_bf16)  # [P·f, c1-c0]
                 ac = c.abs()
                 if l == m - 1:
                     near[0] = torch.maximum(near[0], ac.amax(1))
@@ -589,7 +631,7 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
             outs[l] = to(out_l, outs_store)
             del out_l, w
         ins[m] = cpu(in_m)
-        del read, in_m
+        del read_gemm, in_m
         print(f"{time.strftime('%H:%M:%S')} L{m}: in from L0-L{m - 1}, {time.perf_counter() - t0:.0f}s", flush=True)
     del units
     return ins, [cpu(x) for x in outs], rms, mlp_scale, prev
@@ -1496,6 +1538,7 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
     eff = {}  # each layer's experts' effective ranks in their own write metric
     max_x = max(X)
     I = 0
+    use_bf16 = _use_bf16_gemm(dev)
     t0 = time.perf_counter()
     for m in range(L):
         # Compute layer m's head operators lazily: retain only src (budgeted) for l <= m - par, and consume v/q/k once at m.
@@ -1509,6 +1552,8 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
         in_X = m in X_set
         if has_src:
             w_m, act_m, read_m, s2_mid = poles(m, dev)
+            read_m_gemm = read_m.to(torch.bfloat16) if use_bf16 else read_m
+            del read_m
             s2_in = metric.s2(MODEL, "in", m, dev)
             heads_m = {}
             Hm = geo[m].q_heads
@@ -1521,12 +1566,12 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
         else:
             s2_mid = metric.s2(MODEL, "mid", m, dev)
             w_m, act_m = write_poles(m, dev) if (in_X or m < max_x) else (None, None)
-            read_m = s2_in = heads_m = h_rows_m = n_in = None
+            read_m_gemm = s2_in = heads_m = h_rows_m = n_in = None
         del op_m
 
         if in_X:
             out_top[m] = torch.from_numpy(acts.column("act_top").to_numpy()[at == m].copy()).float()
-            alive[m] = out_top[m].isfinite().to(dev)
+            alive[m] = (out_top[m].isfinite() & (out_top[m] > 0)).to(dev)
             x = expert_ops(m, dev, sub(m, "mean_cg").float(), sub(m, "mean_cu").float())
             I = x["L_in"].shape[-1]
             src_self = torch.bmm(w_m[:, :E * I].view(d, E, I).permute(1, 0, 2), x["L_in"]) * alive[m][:, None, None]
@@ -1540,6 +1585,7 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                 n_writes[m], n_acts[m] = _store_write(w_m, act_m, budget)
                 L_in_cache[m] = budget.store(x["L_in"])
             o_flat = x["o"].reshape(E * I, d)
+            G_O = _expert_o_gram(x["o"]) if has_src else None
             rnorm, q2 = _recv_stats(x["o"], s2_mid)
             r_unit = x["r"] / metric.cov_norm(x["r"], s2_mid).clamp_min(1e-30)
             fl_o1 = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [E, 1]: o from a rank-one write
@@ -1564,6 +1610,8 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                     _both(score, push, cos[c], x_rows, h_ids, x_in_head[c][m], torch.arange(E, device=dev),
                           h_out_expert[c], h_ids, k)
                 del src, src_flat
+            o_gemm = o_flat.to(torch.bfloat16) if use_bf16 else o_flat
+            del o_flat
         elif m < max_x:
             st_o = budget.place(len(XO) * P * f * k * 16)
             for c in XO:
@@ -1592,7 +1640,7 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                     fc = max(1, tile // (E * I))
                     for c0 in range(0, f, fc):
                         c1 = min(c0 + fc, f)
-                        cos_n = (o_flat @ w_u[:, c0:c1]).view(E, I, c1 - c0).norm(dim=1) / rnorm[:, None]  # [E, c]
+                        cos_n = _gemm(o_gemm, w_u[:, c0:c1], bf16=use_bf16).view(E, I, c1 - c0).norm(dim=1) / rnorm[:, None]  # [E, c]
                         for p_idx in range(P):
                             cols = torch.arange(c0, c1, device=dev) + p_idx * f
                             push = cos_n * size[cols][None, :] * gain_o
@@ -1626,13 +1674,10 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                     a_t = _expert_write_lengths(e_out, e_val, out_top[l], src, s2_mid, l)
                     # 3a. into the experts of m
                     if in_X:
-                        cos = {"o": torch.empty(E, E, device=dev),
+                        num = _expert_frobenius_gram(G_O, src)
+                        cos = {"o": num / (rnorm[:, None] * unorm[None, :]),
                                "r": (r_unit @ src_flat).view(E, E, I_l).norm(dim=-1) / unorm[None, :]}
-                        ec = max(1, tile // (E * I_l * I_l))
-                        for e0 in range(0, E, ec):
-                            e1 = min(e0 + ec, E)
-                            num = (o_flat @ src_flat[:, e0 * I_l:e1 * I_l]).view(E, I, e1 - e0, I_l).pow(2).sum((1, 3)).sqrt()
-                            cos["o"][:, e0:e1] = num / (rnorm[:, None] * unorm[None, e0:e1])
+                        del num
                         fl = {"o": cos_floor(p2[None, :], q2[:, None], d, SIGMAS), "r": cos_floor(p2, 1.0, d, SIGMAS)[None, :]}
                         for c in XO:
                             push = cos[c] * a_t[None, :] * gain_mid / rms_mid[m].item()
@@ -1645,7 +1690,7 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                     p_rows = torch.arange(P * f, device=dev)
                     for e0 in range(0, E, ec):
                         e1 = min(e0 + ec, E)
-                        cos = (read_m @ src_flat[:, e0 * I_l:e1 * I_l]).view(P * f, e1 - e0, I_l).norm(dim=-1) / unorm[None, e0:e1]
+                        cos = _gemm(read_m_gemm, src_flat[:, e0 * I_l:e1 * I_l], bf16=use_bf16).view(P * f, e1 - e0, I_l).norm(dim=-1) / unorm[None, e0:e1]
                         push = cos * a_t[None, e0:e1] * gain_mid / rms_mid[m].item()
                         score = torch.where((cos >= fl[None, e0:e1]) & (push > 0), push, -1.0)
                         _both(score, push, cos, m * P * f + p_rows, src_ids[e0:e1], n_in, p_rows, x_out[l],
@@ -1680,9 +1725,9 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                 del n_in_cpu, s_, ids, push, cos
             else:
                 n_in_expert[m] = cpu(n_in)
-            del read_m, n_in, heads_m, s2_in
+            del read_m_gemm, n_in, heads_m, s2_in
         if in_X:
-            del o_flat, rnorm, q2, r_unit, fl_o1
+            del o_gemm, G_O, rnorm, q2, r_unit, fl_o1
         del s2_mid
         if m == max_x:
             for l_drop in list(ops_src):

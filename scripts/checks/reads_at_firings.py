@@ -69,6 +69,7 @@ per-layer results again by the plan's bands, without the model or the catalog.
 import argparse
 import gc
 import json
+import os
 import time
 
 import pyarrow.parquet as pq
@@ -77,7 +78,7 @@ import torch
 from neuron_lens import device as dev_util
 from neuron_lens.estimator import lenses, metric
 from neuron_lens.models import experts, geometry, plans, projections, registry
-from neuron_lens.units import ov as ov_neurons
+from neuron_lens.units import kq as kq_neurons, ov as ov_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import (
     MODEL,
     acts_path,
@@ -118,9 +119,92 @@ SIGNS, CENTRE = geometry.signs(MODEL), geometry.centred(MODEL)  # the poles; a L
 TESTS = ("read_R", "read_S", "write_R", "write_S", "write_orth_R", "write_orth_S")
 OV_TESTS = ("value_R", "value_S", "gate_R", "gate_S", "write_R", "write_S", "value_R_looked", "value_S_looked",
             "write_R_looked")
-PARTS = ("mlp", "ov", "heads")  # each part's key in the summary and the units file
+KQ_TESTS = ("read_R", "read_S", "write_R")
+PARTS = ("mlp", "ov", "qk", "k", "q", "heads")  # each part's key in the summary and the units file
 HEAD_TESTS = ("ov_R", "ov_copy", "ov_S", "qk_S")
+HEAD_MIN_POOL = 8  # layers with fewer heads pool mismatched pairs from their band (or model) so min p << 0.05
+HEAD_MIN_NULL = HEAD_MIN_POOL * (HEAD_MIN_POOL - 1)
 PATTERN = {"prev": 0.5, "self": 0.5, "induction": 0.3, "duplicate": 0.3}
+
+_SHARED_CACHE: dict[tuple, torch.Tensor] = {}
+_SHARED_CACHE_BYTES: int = 0
+
+
+def _default_shared_cache_cap() -> int:
+    try:
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        return min(16 << 30, max(1 << 30, ram // 8))
+    except (AttributeError, OSError, ValueError):
+        return 4 << 30
+
+
+_SHARED_CACHE_MAX_BYTES: int = _default_shared_cache_cap()
+
+
+def _clear_shared_cache() -> None:
+    global _SHARED_CACHE_BYTES
+    _SHARED_CACHE.clear()
+    _SHARED_CACHE_BYTES = 0
+
+
+def _cache_put(key: tuple, t: torch.Tensor) -> torch.Tensor:
+    global _SHARED_CACHE_BYTES
+    cpu_t = t.detach().cpu()
+    nb = cpu_t.numel() * cpu_t.element_size()
+    if key not in _SHARED_CACHE and _SHARED_CACHE_BYTES + nb <= _SHARED_CACHE_MAX_BYTES:
+        _SHARED_CACHE[key] = cpu_t
+        _SHARED_CACHE_BYTES += nb
+    return cpu_t
+
+
+def _get_s_out_cond(layers: list[int], dev) -> dict[int, torch.Tensor]:
+    out: dict[int, torch.Tensor] = {}
+    missing: list[int] = []
+    for l in layers:
+        key = ("S_out", S_FIT, l)
+        if key in _SHARED_CACHE:
+            out[l] = _SHARED_CACHE[key]
+        else:
+            missing.append(l)
+    if missing:
+        fetched = lenses.conditioned_lens(MODEL, "S_out", S_FIT, device=dev, layers=missing)
+        for i, l in enumerate(missing):
+            out[l] = _cache_put(("S_out", S_FIT, l), fetched[i])
+    return out
+
+
+def _get_hw_r_cond(layers: list[int], dev) -> dict[int, torch.Tensor]:
+    out: dict[int, torch.Tensor] = {}
+    missing: list[int] = []
+    for l in layers:
+        key = ("hw_R", R_FIT, l)
+        if key in _SHARED_CACHE:
+            out[l] = _SHARED_CACHE[key]
+        else:
+            missing.append(l)
+    if missing:
+        fetched = lenses.head_write_lens(MODEL, "R", R_FIT, conditioned=True, device=dev, layers=missing)
+        for i, l in enumerate(missing):
+            out[l] = _cache_put(("hw_R", R_FIT, l), fetched[i])
+    return out
+
+
+def _get_read_metric_in(layer: int, J: torch.Tensor, s2: torch.Tensor | None,
+                        sigma_in: torch.Tensor | None) -> torch.Tensor:
+    key = ("read_metric", "in", layer)
+    if key in _SHARED_CACHE:
+        return _SHARED_CACHE[key].to(J.device)
+    if s2 is None:
+        s2 = metric.s2(MODEL, "in", layer, J.device)
+    assert sigma_in is not None
+    G = metric.read_metric(MODEL, J, s2, sigma_in.to(J.device))
+    _cache_put(key, G)
+    return G
+
+
+def _mean_z_chunk(K: int, d: int) -> int:
+    """Scale ``mean_z``'s gather chunk inversely with ``d`` so ``table[tt]`` stays ~128 MB even at ``d = 5120``."""
+    return max(256, min(CHUNK, (128 * 2**20) // max(1, K * d * 2)))
 
 
 def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor,
@@ -157,15 +241,16 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
         mean = mean64.to(dev, torch.float32)
         std = (s2 / n - mean64.pow(2)).clamp_min(1e-12).sqrt().to(dev, torch.float32)
     t = tok.clamp_min(0)
+    chunk = _mean_z_chunk(tok.shape[1], table.shape[1])
     out = []
     for v in (vecs, vecs[perm]):
         z = torch.empty(tok.shape)
-        for s in range(0, len(v), CHUNK):
-            tt = t[s:s + CHUNK].to(dev)
-            g = torch.einsum("ckd,cd->ck", table[tt], v[s:s + CHUNK]).float()
+        for s in range(0, len(v), chunk):
+            tt = t[s:s + chunk].to(dev)
+            g = torch.einsum("ckd,cd->ck", table[tt], v[s:s + chunk]).float()
             if cap is not None:
                 g = torch.tanh(g / cap) * cap
-            z[s:s + CHUNK] = ((g - mean[tt]) / std[tt]).cpu()
+            z[s:s + chunk] = ((g - mean[tt]) / std[tt]).cpu()
         stat = (z * ok).sum(1) / ok.sum(1).clamp_min(1)
         live_v = v.float().norm(dim=1).cpu() > 0
         out.append(torch.where((ok.sum(1) >= MIN_FIRINGS) & live_v, stat, torch.nan))
@@ -198,21 +283,51 @@ def vocab(dev) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 def firings(table, layer: int, flat, start, kidx, site: str = "mlp") -> dict:
     """A layer's poles' top firings from its ``acts`` table (padding where a pole has fewer): which fired and in which
     document, the kept index of the token under each and of the token after it, and the near-silent and detector flags."""
-    tt = pq.read_table(
-        table("acts", layer, site=site),
-        columns=["top_doc", "top_pos", "top_val", "act_top", "cur_mode", "next_mode"],
-    )
+    cols = ["top_doc", "top_pos", "top_val", "act_top", "cur_mode", "next_mode"]
+    if site == "qk":
+        cols.append("side")
+    tt = pq.read_table(table("acts", layer, site=site), columns=cols)
     val, doc, pos = column(tt, "top_val").float(), column(tt, "top_doc").long(), column(tt, "top_pos").long()
     fired = val > 0
     doc, pos = doc.clamp_min(0), pos.clamp_min(0)
     cur, nxt = firing_tokens(flat, start, doc, pos).long(), firing_tokens(flat, start, doc, pos, 1).long()
     act_top = tt["act_top"].to_pylist()
+    act_top_t = torch.tensor(act_top, dtype=torch.float32)
+    if site == "qk":
+        sides = tt["side"].to_pylist()
+        k_mask = torch.tensor([s == "k" for s in sides], dtype=torch.bool)
+        q_mask = torch.tensor([s == "q" for s in sides], dtype=torch.bool)
+        sf_k = silent_floor(act_top_t[k_mask].numpy(), layer, site=site) if k_mask.any() else 0.0
+        sf_q = silent_floor(act_top_t[q_mask].numpy(), layer, site=site) if q_mask.any() else 0.0
+        floor = torch.where(k_mask, sf_k, sf_q)
+        silent = (~torch.isfinite(act_top_t)) | (act_top_t < floor)
+    else:
+        silent = act_top_t < silent_floor(act_top, layer, site=site)
     k_cur, k_nxt = (torch.where(t >= 0, kidx[t.clamp_min(0)], -1) for t in (cur, nxt))
-    return {"fired": fired, "doc": doc, "cur": k_cur, "nxt": k_nxt, "ok_cur": fired & (k_cur >= 0),
-            "ok_nxt": fired & (k_nxt >= 0),
-            "silent": torch.tensor(act_top) < silent_floor(act_top, layer, site=site),
+    return {"fired": fired, "doc": doc, "cur": k_cur, "nxt": k_nxt, "nxt_raw": nxt,
+            "ok_cur": fired & (k_cur >= 0), "ok_nxt": fired & (k_nxt >= 0),
+            "silent": silent,
             "cur_mode": torch.tensor(tt["cur_mode"].to_pylist()),
             "next_mode": torch.tensor(tt["next_mode"].to_pylist())}
+
+
+def top_list_score(w_ids: torch.Tensor, w_val: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor,
+                   perm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's mean matched/mismatched score of a stored top-K token list (e.g. ``write_R_z`` from ``firings``)
+    against its usable firing tokens ``tok`` (raw vocabulary IDs)."""
+    n_ok = ok.sum(1)
+    out = []
+    for ids, vals in ((w_ids, w_val), (w_ids[perm], w_val[perm])):
+        live = (ids >= 0).any(1)
+        sc = torch.zeros(tok.shape, dtype=torch.float32)
+        for s in range(0, len(ids), CHUNK):
+            id_c = ids[s:s + CHUNK]
+            eq = (tok[s:s + CHUNK, :, None] == id_c[:, None, :]) & (id_c[:, None, :] >= 0)
+            v = vals[s:s + CHUNK].nan_to_num(0.0).clamp_min(0.0)
+            sc[s:s + CHUNK] = (eq.float() * v[:, None, :]).sum(-1)
+        stat = (sc * ok).sum(1) / n_ok.clamp_min(1)
+        out.append(torch.where((n_ok >= MIN_FIRINGS) & live, stat, torch.nan))
+    return out[0], out[1]
 
 
 def score(stats: dict, row: dict, silent: torch.Tensor, unit_q: dict, rows: torch.Tensor | None = None,
@@ -248,6 +363,14 @@ def summary(part: str, per: list[dict]) -> tuple[list[str], dict]:
         bands = band_rows(per, L)
         poles = sum(2 * ov_neurons.width(MODEL, r["layer"]) for r in per)
         return band_lines("OV neurons", poles, bands, tuple(t for t in OV_TESTS if any(t in r for r in per))), bands
+    if part == "qk":
+        bands = band_rows(per, L)
+        poles = sum(4 * qk_neurons.width(MODEL, r["layer"]) for r in per)
+        return band_lines("QK neurons", poles, bands, tuple(t for t in KQ_TESTS if any(t in r for r in per))), bands
+    if part in ("k", "q"):
+        bands = band_rows(per, L)
+        poles = sum(2 * kq_neurons.width(MODEL, part, r["layer"]) for r in per)
+        return band_lines(f"{part.upper()} neurons", poles, bands, tuple(t for t in KQ_TESTS if any(t in r for r in per))), bands
     n = geometry.head_grid(MODEL).sum(1).tolist()
     keys = [k for k in per[0] if k != "layer"]
     bands = {}
@@ -351,9 +474,7 @@ def mlp(dev) -> tuple[list[str], dict]:
 def _shared_lenses(chunk: list[int], dev) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
     """Load conditioned ``S_out`` (keyed by ``l - 1``) and head-write ``R`` lenses (keyed by ``l``) for ``chunk``."""
     k_in = [l - 1 for l in chunk if l > 0]
-    K_out_t = lenses.conditioned_lens(MODEL, "S_out", S_FIT, device=dev, layers=k_in) if k_in else None
-    J_w_t = lenses.head_write_lens(MODEL, "R", R_FIT, conditioned=True, device=dev, layers=chunk)
-    return ({idx: K_out_t[i] for i, idx in enumerate(k_in)}, {l: J_w_t[i] for i, l in enumerate(chunk)})
+    return (_get_s_out_cond(k_in, dev), _get_hw_r_cond(chunk, dev))
 
 
 def ov(dev, shared: dict | None = None) -> tuple[list[str], dict]:
@@ -372,9 +493,10 @@ def ov(dev, shared: dict | None = None) -> tuple[list[str], dict]:
         S_w_so, _ = lenses.head_write_hess(MODEL, "S", S_FIT, layers=chunk, hess_side="out")
         in_r_layers = [l for l in chunk if l > 0 or is_bar]
         J_in_t = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False, layers=in_r_layers) if in_r_layers else None
-        _, R_in_si_t = lenses.attn_in_hess(MODEL, "R", R_FIT, layers=in_r_layers, hess_side="in") if in_r_layers else (None, None)
+        need_hess = [l for l in in_r_layers if ("read_metric", "in", l) not in _SHARED_CACHE]
+        _, R_in_si_t = lenses.attn_in_hess(MODEL, "R", R_FIT, layers=need_hess, hess_side="in") if need_hess else (None, None)
         J_in = {l: J_in_t[i] for i, l in enumerate(in_r_layers)}
-        R_in_si = {l: R_in_si_t[i] for i, l in enumerate(in_r_layers)}
+        R_in_si = {l: R_in_si_t[i] for i, l in enumerate(need_hess)}
         for ci, layer in enumerate(chunk):
             li = c0 + ci
             t0 = time.perf_counter()
@@ -412,7 +534,7 @@ def ov(dev, shared: dict | None = None) -> tuple[list[str], dict]:
                           "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm, cap=CAP)}
             if layer or is_bar:  # the read rows as vectors in the metric through the R-lens from the attention's input
                 J = J_in[layer].to(dev)
-                G = metric.read_metric(MODEL, J, s2, R_in_si[layer].to(dev))
+                G = _get_read_metric_in(layer, J, s2, R_in_si.get(layer))
                 rv = rms_norm_columns(transport(metric.to_vector(u["value"], G).T, J), gamma, centre=CENTRE).T
                 stats["value_R"] = mean_z(signed(rv, val_sign), unembed, k_sum, k_sum >= 0, perm, cap=CAP)
                 if u["gate"] is not None:
@@ -436,6 +558,130 @@ def ov(dev, shared: dict | None = None) -> tuple[list[str], dict]:
     lines, bands = summary("ov", per)
     q = {t: torch.stack(v) for t, v in unit_q.items()}  # [layers, 2W]: rows on the grid (1.0 where absent, e.g. L0 R or ungated gate)
     return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
+
+
+def kq_site(site: str, dev) -> tuple[list[str], dict, dict]:
+    """Census of ``read_S``, ``read_R``, and (when ``firings`` exists) ``write_R`` for ``k``, ``q``, or ``qk`` neurons."""
+    kidx = kept_index()
+    unembed, gamma, emb = vocab(dev)
+    flat, start = flat_tokens()
+    g = torch.Generator().manual_seed(0)
+    cand_layers = qk_neurons.layers(MODEL) if site == "qk" else kq_neurons.layers(MODEL)
+    layers = [l for l in cand_layers if neuron_table("acts", l, site=site).exists()]
+    if not layers:
+        return [], {"layers": [], "bands": {}}, {"q": {}, "layers": []}
+    is_bar = registry.is_bar(MODEL)
+    W = qk_neurons.width(MODEL) if site == "qk" else kq_neurons.width(MODEL, site)
+    n_grid = (4 if site == "qk" else 2) * W
+    per, unit_q = [], {}
+    unit = lambda x: x / x.norm(dim=1, keepdim=True).clamp_min(1e-30)  # noqa: E731
+
+    for c0 in range(0, len(layers), LENS_CHUNK):
+        chunk = layers[c0:c0 + LENS_CHUNK]
+        k_in = [l - 1 for l in chunk if l > 0]
+        K_out = _get_s_out_cond(k_in, dev)
+        in_r_layers = [l for l in chunk if l > 0 or is_bar]
+        J_in_t = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False, layers=in_r_layers) if in_r_layers else None
+        need_hess = [l for l in in_r_layers if ("read_metric", "in", l) not in _SHARED_CACHE]
+        _, R_in_si_t = lenses.attn_in_hess(MODEL, "R", R_FIT, layers=need_hess, hess_side="in") if need_hess else (None, None)
+        J_in = {l: J_in_t[i] for i, l in enumerate(in_r_layers)}
+        R_in_si = {l: R_in_si_t[i] for i, l in enumerate(need_hess)}
+
+        for ci, layer in enumerate(chunk):
+            li = c0 + ci
+            t0 = time.perf_counter()
+            fr = firings(neuron_table, layer, flat, start, kidx, site=site)
+            drv_p = neuron_table("drivers", layer, site=site)
+            k_drv = None
+            if drv_p.exists():
+                drv = column(pq.read_table(drv_p, columns=["drivers_ids"]), "drivers_ids").long()
+                k_drv = torch.where(drv >= 0, kidx[drv.clamp_min(0)], -1)
+            K_in = K_out[layer - 1].to(dev) if layer else None
+            has_r_in = bool(layer or is_bar)
+            stats: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+            if site == "qk":
+                f = qk_neurons.width(MODEL, layer)
+                perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(4)])
+                rr_raw = qk_neurons.read_rows(MODEL, layer, dev)
+                ck, cq = rr_raw["k"], rr_raw["q"]
+                sk = unit(ck @ K_in) if K_in is not None else unit(ck)
+                sq = unit(cq @ K_in) if K_in is not None else unit(cq)
+                stats["read_S"] = mean_z(half(torch.cat([sk, -sk, sq, -sq])), emb, fr["cur"], fr["ok_cur"], perm)
+                if has_r_in and k_drv is not None:
+                    J = J_in[layer].to(dev)
+                    G = _get_read_metric_in(layer, J, None, R_in_si.get(layer))
+                    rk = rms_norm_columns(transport(metric.to_vector(ck, G).T, J), gamma, centre=CENTRE).T
+                    rq = rms_norm_columns(transport(metric.to_vector(cq, G).T, J), gamma, centre=CENTRE).T
+                    stats["read_R"] = mean_z(half(torch.cat([rk, -rk, rq, -rq])), unembed, k_drv, k_drv >= 0, perm, cap=CAP)
+                R = qk_neurons.rows(MODEL, layer) - layer * 4 * W
+                grid_rows = torch.cat([R[:, 0].flatten(), R[:, 1].flatten()])
+            else:
+                f = kq_neurons.width(MODEL, site, layer)
+                perm = torch.cat([i * f + torch.randperm(f, generator=g) for i in range(2)])
+                c = kq_neurons.read_rows(MODEL, layer, dev)[site]
+                live = kq_neurons.basis(MODEL, layer)[site]["live"].to(dev)
+                c = torch.where(live[:, None], c, 0)
+                cs = unit(c @ K_in) if K_in is not None else unit(c)
+                stats["read_S"] = mean_z(half(torch.cat([cs, -cs])), emb, fr["cur"], fr["ok_cur"], perm)
+                if has_r_in and k_drv is not None:
+                    J = J_in[layer].to(dev)
+                    G = _get_read_metric_in(layer, J, None, R_in_si.get(layer))
+                    rr = rms_norm_columns(transport(metric.to_vector(c, G).T, J), gamma, centre=CENTRE).T
+                    stats["read_R"] = mean_z(half(torch.cat([rr, -rr])), unembed, k_drv, k_drv >= 0, perm, cap=CAP)
+                grid_rows = torch.cat([torch.arange(f), W + torch.arange(f)])
+
+            fir_p = neuron_table("firings", layer, site=site)
+            if fir_p.exists():
+                avail = set(pq.read_schema(fir_p).names)
+                pref = "write_R_z" if ("write_R_z_ids" in avail and "write_R_z_val" in avail) else "write_R"
+                if f"{pref}_ids" in avail and f"{pref}_val" in avail:
+                    ftab = pq.read_table(fir_p, columns=[f"{pref}_ids", f"{pref}_val"])
+                    w_ids = column(ftab, f"{pref}_ids").long()
+                    w_val = column(ftab, f"{pref}_val").float()
+                    stats["write_R"] = top_list_score(w_ids, w_val, fr["nxt_raw"], fr["ok_nxt"], perm)
+
+            row = detectors(layer, fr)
+            step_q: dict[str, list[torch.Tensor]] = {}
+            score(stats, row, fr["silent"], step_q, grid_rows, n_grid)
+            for t_name, vals in step_q.items():
+                if t_name not in unit_q:
+                    unit_q[t_name] = [torch.ones(n_grid) for _ in layers]
+                unit_q[t_name][li] = vals[0]
+            per.append(row)
+            print(f"{time.strftime('%H:%M:%S')} {site.upper()} neurons L{layer}: " + " ".join(
+                f"{k} {row[k]:.2f}" for k in ("silent", *KQ_TESTS) if k in row) + f" in {time.perf_counter() - t0:.0f}s",
+                flush=True)
+        del K_out, J_in_t, R_in_si_t, J_in, R_in_si
+
+    lines, bands = summary(site, per)
+    q = {t: torch.stack(v) for t, v in unit_q.items()}
+    return lines, {"layers": per, "bands": bands}, {"q": q, "layers": layers}
+
+
+def _head_null_pool(
+    layer: int,
+    geo: list,
+    bands: tuple[tuple[int, int], ...],
+    layer_nulls: list[torch.Tensor],
+) -> torch.Tensor:
+    """Mismatched head–firing null distribution for ``layer``.
+
+    Layers with ``Hl >= HEAD_MIN_POOL`` (8) keep their own within-layer mismatched pairs. Smaller layers (e.g.
+    Sprout ``pico`` bTGA ``H=4``, Pythia-14M ``H=4``, Daughter ``H=2``) pool mismatched pairs across their depth band,
+    falling back to the whole model when the band still has fewer than ``HEAD_MIN_POOL`` heads or fewer than
+    ``HEAD_MIN_NULL`` (56) finite mismatched pairs so ``min p << 0.05`` and ``p05`` / ``BH`` stay valid."""
+    if geo[layer].q_heads >= HEAD_MIN_POOL:
+        return layer_nulls[layer]
+    L = len(geo)
+    band = next(((lo, hi) for lo, hi in bands if lo <= layer <= hi), (0, L - 1))
+    lo, hi = max(0, band[0]), min(L - 1, band[1])
+    band_layers = list(range(lo, hi + 1))
+    if sum(geo[j].q_heads for j in band_layers) >= HEAD_MIN_POOL:
+        pooled = torch.cat([layer_nulls[j] for j in band_layers])
+        if int((~pooled.isnan()).sum()) >= HEAD_MIN_NULL:
+            return pooled
+    return torch.cat(layer_nulls)
 
 
 def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict]:
@@ -462,6 +708,7 @@ def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict
     Wu = geometry.centre(head[nm["unembed"]][keep].float() * projections.final_scale(MODEL), MODEL).to(dev)
     del head
     stat, pval = {t: torch.full((L, H), torch.nan) for t in HEAD_TESTS}, {t: torch.ones(L, H) for t in HEAD_TESTS}
+    layer_nulls: dict[str, list[torch.Tensor]] = {t: [] for t in HEAD_TESTS}
 
     for c0 in range(0, L, LENS_CHUNK):
         chunk = list(range(c0, min(c0 + LENS_CHUNK, L)))
@@ -483,7 +730,10 @@ def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict
             A = (Wu @ (J_w[l].to(dev) @ Wo)).view(V, Hl, hd)
             abar = A.mean(0)
             cov = torch.einsum("vhi,vhj->hij", A - abar, A - abar) / V
-            X = (E[ka.flatten().to(dev)] @ K_out[l - 1].to(dev).T) if l else E[ka.flatten().to(dev)]  # [H·K, d]
+            X = geometry.centre(
+                (E[ka.flatten().to(dev)] @ K_out[l - 1].to(dev).T) if l else E[ka.flatten().to(dev)],
+                MODEL,
+            )  # [H·K, d]
             B = (X @ Wv.T).view(Hl, -1, nv, hd)  # [H, K, nv, hd]: each firing through every value head's W_V
             if "v_r" in tot and float(tot["v_r"][l, :nv].abs().sum()) > 0:  # Gemma's v_norm, as 08_reads.py
                 Av = norm_derivative(torch.ones(hd, device=dev), tot["v_r"][l, :nv].float().to(dev),
@@ -500,9 +750,13 @@ def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict
                 m = st.diagonal().clone()
                 m[ok.sum(-1) < MIN_FIRINGS] = torch.nan
                 stat[test][l, :Hl] = m
-                pval[test][l, :Hl] = null_p(m, st[~eye])
+                layer_nulls[test].append(st[~eye])
             print(f"{time.strftime('%H:%M:%S')} heads L{l}", flush=True)
         del K_out, J_w
+    for l in range(L):
+        Hl = geo[l].q_heads
+        for test in HEAD_TESTS:
+            pval[test][l, :Hl] = null_p(stat[test][l, :Hl], _head_null_pool(l, geo, BANDS, layer_nulls[test]))
     q = {t: gridded(bh(pval[t][grid]), fill=1.0) for t in HEAD_TESTS}  # BH over the heads that exist
     flags = {t: q[t] <= FDR for t in HEAD_TESTS} | {"cur_det": cur_mode >= PAST, "src_det": src_mode >= PAST,
                                                     "mode": (cur_mode >= PAST) | (src_mode >= PAST), "pattern": pattern}
@@ -514,8 +768,8 @@ def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="mlp,ov,heads", help="mlp: MLP neurons; ov: a gated mixer's OV neurons, where the "
-                    "model has them; heads")
+    ap.add_argument("--parts", default="mlp,ov,qk,k,q,heads", help="mlp: MLP neurons; ov: OV neurons; qk: DeltaNet QK neurons; "
+                    "k,q: K/Q neurons; heads (sites absent for the model are skipped)")
     ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--summary-only", action="store_true", help="cut the saved census again by the model's current bands")
     args = ap.parse_args()
@@ -537,15 +791,32 @@ def main() -> None:
     table = json.loads(path.read_text()) if path.exists() else {}
     if not ov_neurons.layers(MODEL):
         parts.discard("ov")
-    for part, fn in (("mlp", mlp), ("ov", ov), ("heads", lambda dev: heads(
-            torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True), dev))):  # heads need 06's state
-        if part in parts:
-            lines, table[part], units[part] = fn(args.device)
-            table[f"{part}_log"] = lines
-            lenses.clear_cache()
-            metric.clear_cache()
-            dev_util.empty_cache(args.device)
-            gc.collect()
+    if not any(neuron_table("acts", l, site="qk").exists() for l in qk_neurons.layers(MODEL)):
+        parts.discard("qk")
+    for s in ("k", "q"):
+        if not any(neuron_table("acts", l, site=s).exists() for l in kq_neurons.layers(MODEL)):
+            parts.discard(s)
+    try:
+        for part, fn in (
+            ("mlp", mlp),
+            ("ov", ov),
+            ("qk", lambda dev: kq_site("qk", dev)),
+            ("k", lambda dev: kq_site("k", dev)),
+            ("q", lambda dev: kq_site("q", dev)),
+            ("heads", lambda dev: heads(
+                torch.load(ACTS, weights_only=False, map_location="cpu", mmap=True), dev)),  # heads need 06's state
+        ):
+            if part in parts:
+                lines, table[part], units[part] = fn(args.device)
+                table[f"{part}_log"] = lines
+                lenses.clear_cache()
+                metric.clear_cache()
+                dev_util.empty_cache(args.device)
+                gc.collect()
+    finally:
+        _clear_shared_cache()
+        dev_util.empty_cache(args.device)
+        gc.collect()
     text = "\n\n".join("\n".join(table[f"{k}_log"]) for k in PARTS if f"{k}_log" in table)
     print(text)
     (SUMMARY / f"reads_at_firings_{STEM}.log").write_text(text + "\n")

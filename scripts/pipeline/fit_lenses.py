@@ -72,7 +72,7 @@ from rslens.transport import (
 
 from neuron_lens import device as dev_util
 from neuron_lens.estimator import metric
-from neuron_lens.models.registry import half_dtype, lens_corpus
+from neuron_lens.models.registry import half_dtype, is_daughter, lens_corpus
 from neuron_lens.data.corpus import LENS_SEQ_LENS, lens_docs, rows_sha256
 from neuron_lens.paths import CORPUS_DIR, FITS, atomic_save, detach
 
@@ -755,11 +755,12 @@ def main() -> None:
     model_layers = cfg.get_text_config().num_hidden_layers
     if args.is_bar and args.layers is not None and args.layers != model_layers:
         raise SystemExit(f"BAR models require all {model_layers} layers (got --layers {args.layers})")
-    args.r_layers = args.layers if args.layers is not None else (model_layers if args.is_bar else model_layers - 1)
+    full_r = args.is_bar or is_daughter(args.model)
+    args.r_layers = args.layers if args.layers is not None else (model_layers if full_r else model_layers - 1)
     if not joint:
         args.lens = lenses[0]
-        if args.layers is None and args.lens == "R":  # penultimate unless BAR (readout_router reads every cell)
-            args.layers = model_layers if args.is_bar else model_layers - 1
+        if args.layers is None and args.lens == "R":  # penultimate unless BAR or Daughter (full-stack R-lens)
+            args.layers = model_layers if full_r else model_layers - 1
     elif "R" in lenses:
         args.layers = None  # joint pass with R loads full stack; R uses the first r_layers of maps
     if args.detach:

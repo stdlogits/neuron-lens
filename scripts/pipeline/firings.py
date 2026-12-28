@@ -73,7 +73,7 @@ with ``context_driven`` and ``context_with`` edges in ``graph/context_experts_L<
 ``qk_neurons/firings/L<layer>.parquet`` + ``graph/context_qk_L<layer>.parquet`` (``--parts qk``), long format (``4W``
 rows via ``qk_sided_keys``: ``side="k"`` ``+``/``−``, then ``side="q"`` ``+``/``−``): firing lens reads (``before_*``,
 ``src_*``, ``attn_*``, ``write_*``, ``pred``, ``card_write_R_*``, ``n_firings``) folded with aggregate source shares
-(``n_contexts``, ``emb_share``, ``mlp_share``, ``heads_share``, ``const_share``) and query top-writer metadata
+(``n_contexts``, ``emb_share``, ``mlp_share``, ``head_share``, ``const_share``) and query top-writer metadata
 (``src_pos``, ``src_share``, ``src_tokens``, ``src_contexts``). Per-source ``context_driven``, ``context_with``, and
 ``context_feed`` (to OV neurons) edges live in ``graph/context_qk_L<layer>.parquet``. Per layer in
 ``data/summary/qk_sources_<model>.json``.
@@ -81,7 +81,7 @@ rows via ``qk_sided_keys``: ``side="k"`` ``+``/``−``, then ``side="q"`` ``+``/
 ``k_neurons/firings/L<layer>.parquet``, ``q_neurons/firings/L<layer>.parquet``, and ``graph/context_kq_L<layer>.parquet``
 (``--parts kq``: a softmax attention's K and Q neurons, ``neuron_lens.units.kq``): firing lens reads (``before_*``,
 ``write_*``, ``pred``, ``n_firings``) folded with aggregate source shares (``n_contexts``, ``emb_share``, ``mlp_share``,
-``heads_share``, ``const_share``) and per-firing attention match metadata (``match_pos``, ``match_head`` for K,
+``head_share``, ``const_share``) and per-firing attention match metadata (``match_pos``, ``match_head`` for K,
 ``match_share``, ``self_share``, ``match_tokens``, ``match_contexts``). Per-source ``context_driven``, ``context_with``,
 ``context_feed`` (to OV neurons), and ``context_match`` (K↔Q partner matches) edges live in
 ``graph/context_kq_L<layer>.parquet``. Per layer in ``data/summary/kq_sources_<model>.json``.
@@ -103,7 +103,6 @@ models on an 80 GB GPU with bit-identical weights.
 ``--docs N`` is a smoke test: only the first N documents, printing what it collected, writing no table.
 """
 import argparse
-import functools
 import gc
 import json
 import time
@@ -129,6 +128,7 @@ from neuron_lens.data.catalog import (
     expert_keys,
     expert_table,
     fixed,
+    flat_doc_index,
     head_keys,
     head_table,
     neuron_keys,
@@ -138,6 +138,7 @@ from neuron_lens.data.catalog import (
     round_tf32,
     site_signs,
     tokenizer,
+    vocab,
     write,
     write_table,
 )
@@ -281,7 +282,7 @@ def _drop_layer_sources(src, l: int) -> None:
 def _clear_src_caches(src) -> None:
     """Release read/basis caches on a source object once its forward pass has finished."""
     src.stack = src.flow = None
-    for attr in ("bases", "read", "const", "const_pre"):
+    for attr in ("bases", "read", "const", "const_pre", "_ov_syn_cache"):
         d = getattr(src, attr, None)
         if isinstance(d, dict):
             d.clear()
@@ -561,21 +562,28 @@ class KQMatcher:
                                  "self": torch.full(val.shape, float("nan"), device=self.dev)}
 
     def match_state(self, l: int, prep, lens: torch.Tensor, bi: torch.Tensor, t: torch.Tensor,
-                    j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int) -> None:
+                    j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int,
+                    *, side_idx: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor] | None:
         """Process all K and Q firings of layer ``l`` in this batch from ``prep`` (``kq_neurons.attend`` or
-        ``kq_neurons.attend_bgdn``)."""
+        ``kq_neurons.attend_bgdn``). For bGDN, returns ``{"q": q_feeds, "k": k_feeds}`` to avoid recomputing them in
+        ``KQSources.look``."""
         if isinstance(prep, kq_neurons.DeltaKQState):
-            self._match_bgdn(l, prep, lens, bi, t, j, rk, off_q, nw_k, nw_q)
-            return
+            return self._match_bgdn(l, prep, lens, bi, t, j, rk, off_q, nw_k, nw_q, side_idx=side_idx)
         p, K, Q, Kbar = prep.p, prep.K, prep.Q, prep.Kbar
         B, n, G, hd = K.shape
         H, rep = Q.shape[2], prep.rep
         ar = torch.arange(n, device=K.device)
         share_of = lambda x, den: torch.where(den > 0, x / den, float("nan"))  # noqa: E731
-        is_q = j >= off_q
-        for site, sel in (("q", is_q), ("k", ~is_q)):
-            if not sel.any():
-                continue
+        is_q = None if side_idx is not None else (j >= off_q)
+        for site in ("q", "k"):
+            if side_idx is not None:
+                sel = side_idx[site]
+                if not len(sel):
+                    continue
+            else:
+                sel = is_q if site == "q" else ~is_q
+                if not sel.any():
+                    continue
             bi_s, t_s, rk_s = bi[sel], t[sel], rk[sel].long()
             j_s = (j[sel] - off_q) if site == "q" else j[sel]
             nw = nw_q if site == "q" else nw_k
@@ -670,20 +678,30 @@ class KQMatcher:
             o["partner_share"][r_s, rk_s] = partner_share.float()
             o["share"][r_s, rk_s] = share.float()
             o["self"][r_s, rk_s] = share_of(own.clamp_min(0), den).float()
+        return None
 
     def _match_bgdn(self, l: int, prep: kq_neurons.DeltaKQState, lens: torch.Tensor, bi: torch.Tensor, t: torch.Tensor,
-                    j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int) -> None:
-        """Exact Q↔K matching for a bilinear GDN layer (``kq_neurons.DeltaKQState``)."""
+                    j: torch.Tensor, rk: torch.Tensor, off_q: int, nw_k: int, nw_q: int,
+                    *, side_idx: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+        """Exact Q↔K matching for a bilinear GDN layer (``kq_neurons.DeltaKQState``); also returns
+        ``{"q": q_feeds, "k": k_feeds}`` (``[F_side, rep * dv]``) so ``KQSources.look`` reuses them directly."""
         un = prep.un
         B, n, Hk, dk = prep.K.shape
         rep, dv = prep.rep, un.u.shape[-1]
         dev = prep.K.device
         ar = torch.arange(n, device=dev)
         share_of = lambda x, den: torch.where(den > 0, x / den, float("nan"))  # noqa: E731
-        is_q = j >= off_q
-        for site, sel in (("q", is_q), ("k", ~is_q)):
-            if not sel.any():
-                continue
+        is_q = None if side_idx is not None else (j >= off_q)
+        bgdn_feeds: dict[str, torch.Tensor] = {}
+        for site in ("q", "k"):
+            if side_idx is not None:
+                sel = side_idx[site]
+                if not len(sel):
+                    continue
+            else:
+                sel = is_q if site == "q" else ~is_q
+                if not sel.any():
+                    continue
             bi_s, t_s, rk_s = bi[sel], t[sel], rk[sel].long()
             j_s = (j[sel] - off_q) if site == "q" else j[sel]
             nw = nw_q if site == "q" else nw_k
@@ -712,6 +730,7 @@ class KQMatcher:
                     p_c = torch.einsum("fvr,fvrd->fvd", w[s0:s1], u_sel) * g_t[s0:s1]
                     part[s0:s1] = p_c
                     y_r[s0:s1] = torch.einsum("fvrd,fvd->fvr", u_sel, g_t[s0:s1] * p_c)
+                bgdn_feeds["q"] = part.flatten(1)
                 pnorm2 = part.pow(2).sum((1, 2)).clamp_min(1e-30)
                 terms = (w * y_r).sum(1) / pnorm2[:, None]  # [F, n]
                 terms = terms.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0)
@@ -739,16 +758,19 @@ class KQMatcher:
                 w = ahead * qr_c[:, None, :]  # [F, rep, n]
                 u_t = un.u[b2, vs, t_s[:, None]]  # [F, rep, dv]
                 k_val = prep.K[bi_s, t_s, h, c]  # [F]
-                # ||u_t ⊙ gate_u|| = sqrt((u_t^2) · (gate_u^2)) via F-chunked batched einsum (~64 MB cap, 0 syncs).
+                # Single F-chunked gather of un.gate computes both ||u_t ⊙ gate_u|| and bgdn_k_feeds' gsum.
                 F_s = len(bi_s)
-                gate2_t = un.gate.pow(2).transpose(1, 2)  # [B, Hv, n, dv]
+                gate_t = un.gate.transpose(1, 2)  # [B, Hv, n, dv] (view)
                 u_t2 = u_t.pow(2)
                 chunk = max(1, (16 * 2**20) // max(1, rep * n * dv))
                 ug_norm = torch.empty(F_s, rep, n, device=dev)
+                gsum = torch.empty(F_s, rep, dv, device=dev)
                 for s0 in range(0, F_s, chunk):
                     s1 = min(s0 + chunk, F_s)
-                    g2_sel = gate2_t[b2[s0:s1], vs[s0:s1]]  # [c, rep, n, dv]
-                    ug_norm[s0:s1] = torch.einsum("fvd,fvnd->fvn", u_t2[s0:s1], g2_sel).clamp_min(0).sqrt()
+                    g_sel = gate_t[b2[s0:s1], vs[s0:s1]]  # [c, rep, n, dv]
+                    ug_norm[s0:s1] = torch.einsum("fvd,fvnd->fvn", u_t2[s0:s1], g_sel.square()).clamp_min(0).sqrt()
+                    gsum[s0:s1] = torch.einsum("fvu,fvud->fvd", w[s0:s1], g_sel)
+                bgdn_feeds["k"] = (k_val[:, None, None] * u_t * gsum).flatten(1)
                 terms_v = (w * k_val[:, None, None]).abs() * ug_norm  # [F, rep, n]
                 terms_v = terms_v.masked_fill(ar_drop[:, None], 0.0)
                 den = terms_v.sum((1, 2))
@@ -778,11 +800,19 @@ class KQMatcher:
             o["partner_share"][r_s, rk_s] = partner_share.float()
             o["share"][r_s, rk_s] = share.float()
             o["self"][r_s, rk_s] = share_of(own.clamp_min(0), den).float()
+        return bgdn_feeds
 
     def finalize(self) -> None:
         """Move accumulated on-device match tensors to CPU once after the pass."""
         for key, o in self.out.items():
             self.out[key] = {k: v.cpu() for k, v in o.items()}
+
+    def _flat_docs(self) -> tuple[np.ndarray, np.ndarray]:
+        docs = self.docs or []
+        if getattr(self, "_flat_docs_src", None) is not docs:
+            self._flat_docs_cache = flat_doc_index(docs)
+            self._flat_docs_src = docs
+        return self._flat_docs_cache
 
     def columns(self, site: str, l: int, top_doc: torch.Tensor, top_pos: torch.Tensor) -> dict:
         """Match metadata folded into ``firings``: ``match_pos`` (int16), ``match_head`` (int16, a K neuron's),
@@ -794,20 +824,28 @@ class KQMatcher:
             cols["match_head"] = fixed(o["head"].to(torch.int16))
         cols["match_share"] = fixed(round_tf32(o["share"]))
         cols["self_share"] = pa.array(o["self"].nanmean(1).numpy(), pa.float32())
+        docs = self.docs or []
+        n_docs = len(docs)
+        flat_np, start_np = self._flat_docs()
+        v = vocab()
+        doc_np, mp_np = top_doc.cpu().numpy(), o["pos"].cpu().numpy()
+        valid = (mp_np >= 0) & (doc_np >= 0) & (doc_np < n_docs)
+        tok_ids = np.full(mp_np.shape, -1, dtype=np.int64)
+        if valid.any():
+            tok_ids[valid] = flat_np[start_np[doc_np[valid]] + mp_np[valid]]
+        cols["match_tokens"] = pa.array([
+            " | ".join(f"{v[x]!r}×{c}" for x, c in Counter(x for x in row if x >= 0).most_common(5))
+            for row in tok_ids.tolist()
+        ])
         tok = tokenizer()
-        dec = functools.cache(lambda i: tok.decode([i]))
-        doc, pos, mp = top_doc.tolist(), top_pos.tolist(), o["pos"].tolist()
-        cols["match_tokens"] = pa.array([" | ".join(f"{dec(x)!r}×{c}" for x, c in Counter(
-            int(self.docs[d][s_]) for d, s_ in zip(dr, sr) if s_ >= 0).most_common(5)) for dr, sr in zip(doc, mp)])
         entries, counts = [], []
-        n_docs = len(self.docs)
-        for dr, pr, sr in zip(doc, pos, mp):
+        for dr, pr, sr in zip(top_doc[:, :N_CONTEXTS].tolist(), top_pos[:, :N_CONTEXTS].tolist(), o["pos"][:, :N_CONTEXTS].tolist()):
             n0 = len(entries)
-            for d, p_, s_ in zip(dr[:N_CONTEXTS], pr[:N_CONTEXTS], sr[:N_CONTEXTS]):
+            for d, p_, s_ in zip(dr, pr, sr):
                 if 0 <= d < n_docs:
                     entries.append((d, p_, s_ if s_ >= 0 else None))
             counts.append(len(entries) - n0)
-        dec_ctx = batch_contexts(tok, self.docs, entries)
+        dec_ctx = batch_contexts(tok, docs, entries, flat_docs=(flat_np, start_np))
         ctxs, off = [], 0
         for c in counts:
             ctxs.append(dec_ctx[off:off + c])
@@ -819,7 +857,7 @@ class KQMatcher:
         """Aggregate per-firing K↔Q matches into canonical ``context_match`` edges (always ``src_site="k", dst_site="q"``).
         ``channel`` is ``"k_match"`` (from K's top firings, ``rank_out=0..63``) or ``"q_match"`` (from Q's top firings,
         ``rank_in=0..63``); ``value`` is mean ``partner_share`` over matched firings, ``aux`` is hit rate."""
-        from neuron_lens.sources.stream import merged, top_by_row
+        from neuron_lens.sources.stream import merged_mean_top_with_counts
 
         o = self.out[site, l]
         partner = o["partner"].long()
@@ -835,11 +873,9 @@ class KQMatcher:
         n_m = ok.sum(1).float().clamp_min(1.0)
         row_i, rk_i = ok.nonzero(as_tuple=True)
         pid_other = partner[row_i, rk_i] + f_other * (ppole[row_i, rk_i] < 0).long()
-        u_rows, u_ids, sum_sh = merged(row_i, pid_other, pshare[row_i, rk_i], 2 * f_other)
-        _, _, sum_cnt = merged(row_i, pid_other, torch.ones(len(row_i)), 2 * f_other)
-        mean_sh = sum_sh / n_m[u_rows]
-        hit_rate = sum_cnt / n_m[u_rows]
-        top_ids, top_val, top_hit = top_by_row(u_rows, u_ids, mean_sh, n_rows, TOP, mean_sh, hit_rate)
+        top_ids, top_val, top_hit = merged_mean_top_with_counts(
+            row_i, pid_other, pshare[row_i, rk_i], n_m, 2 * f_other, n_rows, TOP
+        )
         valid = top_ids >= 0
         if not valid.any():
             return graph.empty_table()
@@ -919,8 +955,9 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
     print("largest error:", max((v["sources"]["x"]["err"] for v in summary.values()), default=float("nan")), flush=True)
     if args.docs is not None:
         for l in layers:
+            layer_tabs = src.tables_for_layer(l)
             for site in "kq":
-                t, gtab = src.table(l, site)
+                t, gtab = layer_tabs[site]
                 mg = matcher.graph(site, l)
                 matcher.columns(site, l, tops[site, l][0], tops[site, l][1])
                 n = t["n_contexts"].to_numpy()
@@ -936,6 +973,7 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
         for l in chunk:
             g_parts = []
             has_r_in = l > 0 or is_bar
+            layer_tabs = src.tables_for_layer(l)
             for site in "kq":
                 acc = means[site]
                 cnt = acc.count[l].cpu()
@@ -951,7 +989,7 @@ def kq_firings(args, layers: list[int], docs: list[torch.Tensor]) -> None:
                 read_means(cols, "write", w_mean, fired, J_w[l], K_w[l], rd, sigma_out=HS_w_o[l])
                 read_means(cols, "pred", m["pred"], fired, None, None, rd)
                 doc, pos, _ = tops.pop((site, l))
-                scols, sgtab = src.table(l, site)
+                scols, sgtab = layer_tabs[site]
                 cols |= scols | matcher.columns(site, l, doc, pos)
                 write(cols, neuron_table("firings", l, site=site))
                 g_parts.append(sgtab)
@@ -1468,8 +1506,8 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
             summary = {l: matcher.summary(l) | {"sources": v} for l, v in ksrc.summary().items() if l in kq_layers}
             print("K/Q largest error:", max((v["sources"]["x"]["err"] for v in summary.values()), default=float("nan")), flush=True)
             for l in kq_layers:
+                ksrc.tables_for_layer(l)
                 for site in "kq":
-                    ksrc.table(l, site)
                     matcher.graph(site, l)
                     matcher.columns(site, l, kq_tops[site, l][0], kq_tops[site, l][1])
         return
@@ -1598,6 +1636,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
 
             if kaccs is not None and l in kq_set:
                 g_parts = []
+                layer_tabs = ksrc.tables_for_layer(l)
                 for site in "kq":
                     acc_s = kaccs[site]
                     cnt = acc_s.count[l].cpu()
@@ -1612,7 +1651,7 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
                     read_means(cols, "write", w_mean, fired, J_w[l], K_w[l], rd, sigma_out=HS_w_o[l])
                     read_means(cols, "pred", m["pred"], fired, None, None, rd)
                     doc_t, pos_t, _ = kq_tops.pop((site, l))
-                    scols, sgtab = ksrc.table(l, site)
+                    scols, sgtab = layer_tabs[site]
                     cols |= scols | matcher.columns(site, l, doc_t, pos_t)
                     write(cols, neuron_table("firings", l, site=site))
                     g_parts.append(sgtab)

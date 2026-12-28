@@ -30,6 +30,7 @@ Canonical schema (identical across every file in ``graph/``):
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 
@@ -410,48 +411,276 @@ def stage_owned_mask(tab: pa.Table, stage: str) -> pa.ChunkedArray | None:
     return None
 
 
-def _file_dst_mech_pairs(path: Path) -> set[tuple[str, str]]:
-    """Return the ``(dst_site, mechanism)`` pairs present in a graph Parquet file using row-group min/max stats
-    where pure and reading only ``["dst_site", "mechanism"]`` for mixed row groups."""
-    pf = pq.ParquetFile(path)
-    meta = pf.metadata
-    if meta.num_rows == 0:
-        return set()
-    schema = pf.schema_arrow
-    ds_i = schema.get_field_index("dst_site")
-    m_i = schema.get_field_index("mechanism")
-    pairs: set[tuple[str, str]] = set()
-    mixed_rgs: list[int] = []
-    for rg in range(meta.num_row_groups):
-        rg_meta = meta.row_group(rg)
-        if rg_meta.num_rows == 0:
-            continue
-        ds_st = rg_meta.column(ds_i).statistics
-        m_st = rg_meta.column(m_i).statistics
-        if (
-            ds_st is not None and ds_st.has_min_max and ds_st.null_count == 0 and ds_st.min == ds_st.max
-            and m_st is not None and m_st.has_min_max and m_st.null_count == 0 and m_st.min == m_st.max
-        ):
-            ds_v = ds_st.min.decode() if isinstance(ds_st.min, bytes) else ds_st.min
-            m_v = m_st.min.decode() if isinstance(m_st.min, bytes) else m_st.min
-            pairs.add((ds_v, m_v))
-        else:
-            mixed_rgs.append(rg)
-    if mixed_rgs:
-        sub = pf.read_row_groups(mixed_rgs, columns=["dst_site", "mechanism"])
-        ds_d = pc.dictionary_encode(sub.column("dst_site")).combine_chunks()
-        m_d = pc.dictionary_encode(sub.column("mechanism")).combine_chunks()
-        ds_dict = ds_d.dictionary.to_pylist()
-        m_dict = m_d.dictionary.to_pylist()
-        n_m = len(m_dict)
-        if n_m > 0:
-            codes = np.unique(
-                ds_d.indices.to_numpy(zero_copy_only=False).astype(np.int64) * n_m
-                + m_d.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+_MULTI_GROUP_INMEM_ROWS = 2_000_000
+
+
+def _partition_table_by_dst_mech(tab: pa.Table) -> dict[tuple[str, str], pa.Table]:
+    """Partition ``tab`` by ``(dst_site, mechanism)`` preserving within-group row order (zero-copy ``slice``
+    for sorted contiguous runs)."""
+    if tab.num_rows == 0:
+        return {}
+    ds_d = pc.dictionary_encode(tab.column("dst_site")).combine_chunks()
+    m_d = pc.dictionary_encode(tab.column("mechanism")).combine_chunks()
+    ds_dict = ds_d.dictionary.to_pylist()
+    m_dict = m_d.dictionary.to_pylist()
+    n_m = len(m_dict)
+    if n_m == 0:
+        return {}
+    codes = (
+        ds_d.indices.to_numpy(zero_copy_only=False).astype(np.int64) * n_m
+        + m_d.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+    )
+    n = len(codes)
+    cuts = np.flatnonzero(codes[1:] != codes[:-1]) + 1
+    starts = np.concatenate(([0], cuts))
+    ends = np.concatenate((cuts, [n]))
+    runs: dict[tuple[str, str], list[pa.Table]] = {}
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        c = int(codes[s])
+        key = (ds_dict[c // n_m], m_dict[c % n_m])
+        runs.setdefault(key, []).append(tab.slice(s, e - s))
+    return {k: (parts[0] if len(parts) == 1 else pa.concat_tables(parts)) for k, parts in runs.items()}
+
+
+class _ShardGroups:
+    """Single-open reader over one graph Parquet shard for ``coalesce()``.
+
+    - Reads multi-group shards up to ``_MULTI_GROUP_INMEM_ROWS`` rows once into memory and slices zero-copy by
+      ``(dst_site, mechanism)`` so a shard is never reopened per group.
+    - Keeps one ``pq.ParquetFile`` open for single-group shards or huge multi-group shards, reading only the
+      row groups containing each ``(dst_site, mechanism)`` pair in ascending row-group order."""
+
+    def __init__(self, path: Path):
+        self._pf: pq.ParquetFile | None = pq.ParquetFile(path)
+        meta = self._pf.metadata
+        self.num_rows = int(meta.num_rows)
+        self._pure_rgs: dict[tuple[str, str], list[int]] = {}
+        self._mixed_rgs: dict[tuple[str, str], list[int]] = {}
+        self._cached: dict[tuple[str, str], pa.Table] | None = None
+        self.pairs: set[tuple[str, str]] = set()
+        if self.num_rows == 0:
+            self._pf = None
+            return
+        schema = self._pf.schema_arrow
+        ds_i = schema.get_field_index("dst_site")
+        m_i = schema.get_field_index("mechanism")
+        mixed_all: list[int] = []
+        for rg in range(meta.num_row_groups):
+            rg_meta = meta.row_group(rg)
+            if rg_meta.num_rows == 0:
+                continue
+            ds_st = rg_meta.column(ds_i).statistics
+            m_st = rg_meta.column(m_i).statistics
+            if (
+                ds_st is not None and ds_st.has_min_max and ds_st.null_count == 0 and ds_st.min == ds_st.max
+                and m_st is not None and m_st.has_min_max and m_st.null_count == 0 and m_st.min == m_st.max
+            ):
+                ds_v = ds_st.min.decode() if isinstance(ds_st.min, bytes) else ds_st.min
+                m_v = m_st.min.decode() if isinstance(m_st.min, bytes) else m_st.min
+                self._pure_rgs.setdefault((ds_v, m_v), []).append(rg)
+            else:
+                mixed_all.append(rg)
+        for rg in mixed_all:
+            sub = self._pf.read_row_group(rg, columns=["dst_site", "mechanism"])
+            ds_d = pc.dictionary_encode(sub.column("dst_site")).combine_chunks()
+            m_d = pc.dictionary_encode(sub.column("mechanism")).combine_chunks()
+            ds_dict = ds_d.dictionary.to_pylist()
+            m_dict = m_d.dictionary.to_pylist()
+            n_m = len(m_dict)
+            if n_m > 0:
+                codes = np.unique(
+                    ds_d.indices.to_numpy(zero_copy_only=False).astype(np.int64) * n_m
+                    + m_d.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+                )
+                for c in codes.tolist():
+                    self._mixed_rgs.setdefault((ds_dict[c // n_m], m_dict[c % n_m]), []).append(rg)
+        self.pairs = set(self._pure_rgs) | set(self._mixed_rgs)
+        if len(self.pairs) > 1 and self.num_rows <= _MULTI_GROUP_INMEM_ROWS:
+            self._cached = _partition_table_by_dst_mech(self._pf.read())
+            self._pf = None
+
+    def pop_group(self, ds: str, mech: str) -> pa.Table | None:
+        key = (ds, mech)
+        if key not in self.pairs:
+            return None
+        if self._cached is not None:
+            return self._cached.pop(key, None)
+        assert self._pf is not None
+        if len(self.pairs) == 1:
+            t = self._pf.read()
+            self._pf = None
+            return t if t.num_rows > 0 else None
+        pure = self._pure_rgs.get(key, ())
+        mixed = self._mixed_rgs.get(key, ())
+        pure_set = set(pure)
+        ordered = sorted((*pure, *mixed))
+        parts: list[pa.Table] = []
+        i = 0
+        while i < len(ordered):
+            rg = ordered[i]
+            if rg in pure_set:
+                run = [rg]
+                i += 1
+                while i < len(ordered) and ordered[i] in pure_set:
+                    run.append(ordered[i])
+                    i += 1
+                sub = self._pf.read_row_groups(run)
+                if sub.num_rows > 0:
+                    parts.append(sub)
+            else:
+                sub = self._pf.read_row_group(rg)
+                mask = pc.and_(pc.equal(sub.column("dst_site"), ds), pc.equal(sub.column("mechanism"), mech))
+                sub = sub.filter(mask)
+                if sub.num_rows > 0:
+                    parts.append(sub)
+                i += 1
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else pa.concat_tables(parts)
+
+    def close(self) -> None:
+        self._pf = None
+        if self._cached is not None:
+            self._cached.clear()
+
+
+def _coalesce_layer(
+    layer: int,
+    fresh: list[tuple[str, Path]],
+    target: Path,
+    float_cols: list[str],
+    other_cols: list[str],
+) -> Path | None:
+    """Coalesce all shards for a single destination ``layer`` into ``target``."""
+    all_known = all(stage in STAGE_SHARDS for stage, _ in fresh)
+    existing_reader = _ShardGroups(target) if target.exists() else None
+    fresh_readers = [(stage, p, _ShardGroups(p)) for stage, p in fresh]
+    try:
+        all_pairs = sorted(
+            (existing_reader.pairs if existing_reader is not None else set()).union(
+                *(r.pairs for _, _, r in fresh_readers)
             )
-            for c in codes.tolist():
-                pairs.add((ds_dict[c // n_m], m_dict[c % n_m]))
-    return pairs
+        )
+        if not all_pairs:
+            if existing_reader is not None:
+                existing_reader.close()
+            if target.exists():
+                target.unlink()
+            for _, p, r in fresh_readers:
+                r.close()
+                p.unlink(missing_ok=True)
+            return None
+
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.{layer}.tmp")
+        total_rows = 0
+        try:
+            with pq.ParquetWriter(
+                tmp, GRAPH_SCHEMA,
+                compression="zstd", compression_level=3,
+                use_dictionary=other_cols if other_cols else False,
+                use_byte_stream_split=float_cols if float_cols else False,
+            ) as writer:
+                for ds, mech in all_pairs:
+                    group_tabs: list[pa.Table] = []
+                    if existing_reader is not None and (ds, mech) in existing_reader.pairs:
+                        existing = existing_reader.pop_group(ds, mech)
+                        if existing is not None and existing.num_rows > 0:
+                            drop_mask = None
+                            for stage, _ in fresh:
+                                m = stage_owned_mask(existing, stage)
+                                if m is not None:
+                                    drop_mask = m if drop_mask is None else pc.or_(drop_mask, m)
+                            if drop_mask is not None:
+                                filtered = existing.filter(pc.invert(drop_mask))
+                                del existing, drop_mask
+                                existing = filtered
+                                del filtered
+                            if existing.num_rows > 0:
+                                group_tabs.append(existing)
+                        del existing
+                    for _, _, r in fresh_readers:
+                        if (ds, mech) not in r.pairs:
+                            continue
+                        t = r.pop_group(ds, mech)
+                        if t is not None and t.num_rows > 0:
+                            group_tabs.append(t)
+                        del t
+                    if not group_tabs:
+                        continue
+                    if all_known:
+                        if len(group_tabs) == 1:
+                            # Single shard already sorted by write_graph (and filter preserves order).
+                            g = group_tabs[0]
+                        else:
+                            g = sort_table(pa.concat_tables(group_tabs))
+                    else:
+                        g = sort_table(dedup_bidirectional(group_tabs))
+                    del group_tabs
+                    writer.write_table(g, row_group_size=GRAPH_ROW_GROUP_SIZE)
+                    total_rows += g.num_rows
+                    del g
+            if existing_reader is not None:
+                existing_reader.close()
+            for _, _, r in fresh_readers:
+                r.close()
+            if total_rows > 0:
+                os.replace(tmp, target)
+                res = target
+            else:
+                tmp.unlink(missing_ok=True)
+                if target.exists():
+                    target.unlink()
+                res = None
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        for _, p in fresh:
+            p.unlink(missing_ok=True)
+        return res
+    finally:
+        if existing_reader is not None:
+            existing_reader.close()
+        for _, _, r in fresh_readers:
+            r.close()
+
+
+def _host_ram_bytes() -> int | None:
+    """Available host RAM budget base in bytes: ``HOST_RAM_PER_GPU_GB`` env var if set, else ``psutil`` or
+    ``os.sysconf`` physical RAM."""
+    env = os.environ.get("HOST_RAM_PER_GPU_GB", "").strip()
+    if env:
+        try:
+            gb = float(env)
+            if gb > 0:
+                return int(gb * (1 << 30))
+        except ValueError:
+            pass
+    try:
+        import psutil
+        total = int(psutil.virtual_memory().total)
+        if total > 0:
+            return total
+    except Exception:
+        pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return int(pages) * int(page_size)
+    except (AttributeError, ValueError, OSError):
+        pass
+    return None
+
+
+def _coalesce_ram_budget() -> int:
+    """RAM budget (bytes) for concurrent layer coalescing: 15% of host RAM (or ``HOST_RAM_PER_GPU_GB``), clamped to
+    ``[2 GiB, 16 GiB]``."""
+    floor_bytes = 2 << 30
+    ceil_bytes = 16 << 30
+    host = _host_ram_bytes()
+    if host is None:
+        return floor_bytes
+    return max(floor_bytes, min(ceil_bytes, int(0.15 * host)))
 
 
 def coalesce(model: str = MODEL) -> list[Path]:
@@ -459,7 +688,8 @@ def coalesce(model: str = MODEL) -> list[Path]:
     ``L<m>.parquet``) into one canonical ``graph/L<m>.parquet`` per destination layer.
 
     Streams one ``(dst_site, mechanism)`` group at a time in canonical sorted order through a single
-    ``pq.ParquetWriter`` so peak RAM stays bounded by the largest single group rather than the whole layer.
+    ``pq.ParquetWriter`` (skipping redundant re-sorts when a group comes from a single already-sorted shard and
+    reading each multi-group shard once per layer), parallelized across destination layers with bounded RAM.
     When ``L<m>.parquet`` already exists alongside fresh ``<stage>_L<m>.parquet`` shards, rows owned by each present
     stage are filtered out of ``L<m>.parquet`` before merging the fresh shards so re-running a stage replaces its
     edges cleanly with zero zombie rows while leaving other stages untouched. Known disjoint stages concatenate
@@ -476,84 +706,41 @@ def coalesce(model: str = MODEL) -> list[Path]:
             stage, l_str = stem.rsplit("_L", 1)
             by_layer.setdefault(int(l_str), []).append((stage, p))
     float_cols, other_cols = _parquet_leaf_paths(GRAPH_SCHEMA)
-    written: list[Path] = []
+    written: list[tuple[int, Path]] = []
+    work: list[tuple[int, list[tuple[str, Path]], Path, int]] = []
     for l, items in sorted(by_layer.items()):
         target = graph_path(None, l, model)
         fresh = [(stage, p) for stage, p in items if stage is not None]
         if not fresh:
-            written.append(target)
+            written.append((l, target))
             continue
-        all_known = all(stage in STAGE_SHARDS for stage, _ in fresh)
-        existing_pairs = _file_dst_mech_pairs(target) if target.exists() else set()
-        fresh_pairs = [(stage, p, _file_dst_mech_pairs(p)) for stage, p in fresh]
-        all_pairs = sorted(existing_pairs.union(*(ps for _, _, ps in fresh_pairs)))
+        layer_bytes = sum(p.stat().st_size for _, p in items if p.exists())
+        work.append((l, fresh, target, layer_bytes))
 
-        if not all_pairs:
-            if target.exists():
-                target.unlink()
-            for _, p in fresh:
-                p.unlink(missing_ok=True)
-            continue
+    if len(work) <= 1:
+        for l, fresh, target, _ in work:
+            res = _coalesce_layer(l, fresh, target, float_cols, other_cols)
+            if res is not None:
+                written.append((l, res))
+    else:
+        max_layer_bytes = max(b for _, _, _, b in work)
+        # Bound concurrent layers to a safe fraction of host RAM so large MoE shards still coalesce in parallel.
+        ram_cap = max(1, _coalesce_ram_budget() // max(1, max_layer_bytes * 4))
+        n_workers = min(8, os.cpu_count() or 4, len(work), ram_cap)
+        # Schedule largest layers first (LPT) so stragglers start immediately.
+        work_lpt = sorted(work, key=lambda item: item[3], reverse=True)
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [
+                (l, pool.submit(_coalesce_layer, l, fresh, target, float_cols, other_cols))
+                for l, fresh, target, _ in work_lpt
+            ]
+            for l, fut in futs:
+                res = fut.result()
+                if res is not None:
+                    written.append((l, res))
 
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        total_rows = 0
-        try:
-            with pq.ParquetWriter(
-                tmp, GRAPH_SCHEMA,
-                compression="zstd", compression_level=3,
-                use_dictionary=other_cols if other_cols else False,
-                use_byte_stream_split=float_cols if float_cols else False,
-            ) as writer:
-                for ds, mech in all_pairs:
-                    flts = [("dst_site", "=", ds), ("mechanism", "=", mech)]
-                    group_tabs: list[pa.Table] = []
-                    if (ds, mech) in existing_pairs:
-                        existing = pq.read_table(target, filters=flts)
-                        if existing.num_rows > 0:
-                            drop_mask = None
-                            for stage, _ in fresh:
-                                m = stage_owned_mask(existing, stage)
-                                if m is not None:
-                                    drop_mask = m if drop_mask is None else pc.or_(drop_mask, m)
-                            if drop_mask is not None:
-                                filtered = existing.filter(pc.invert(drop_mask))
-                                del existing, drop_mask
-                                existing = filtered
-                                del filtered
-                        if existing.num_rows > 0:
-                            group_tabs.append(existing)
-                        del existing
-                    for _, p, ps in fresh_pairs:
-                        if (ds, mech) not in ps:
-                            continue
-                        t = pq.read_table(p, filters=flts)
-                        if t.num_rows > 0:
-                            group_tabs.append(t)
-                        del t
-                    if not group_tabs:
-                        continue
-                    if all_known:
-                        g = pa.concat_tables(group_tabs) if len(group_tabs) > 1 else group_tabs[0]
-                    else:
-                        g = dedup_bidirectional(group_tabs)
-                    del group_tabs
-                    g = sort_table(g)
-                    writer.write_table(g, row_group_size=GRAPH_ROW_GROUP_SIZE)
-                    total_rows += g.num_rows
-                    del g
-            if total_rows > 0:
-                os.replace(tmp, target)
-                written.append(target)
-            else:
-                tmp.unlink(missing_ok=True)
-                if target.exists():
-                    target.unlink()
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        for _, p in fresh:
-            p.unlink(missing_ok=True)
-    return written
+    written.sort(key=lambda item: item[0])
+    return [p for _, p in written]
 
 
 # ---------------------------------------------------------------- encoders from dense [N, K] ranked tensors

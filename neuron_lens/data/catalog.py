@@ -36,7 +36,9 @@ import itertools
 import json
 import os
 import re
+import weakref
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -434,49 +436,86 @@ def context(tok, ids, pos: int, src: int | None = None, after: int = CONTEXT_AFT
     return text.replace("\n", "⏎")
 
 
-def batch_contexts(tok, docs, entries: list[tuple[int, int, int | None]], after: int = CONTEXT_AFTER) -> list[str]:
+_DEC1_CACHE: "weakref.WeakKeyDictionary[object, dict[int, str]]" = weakref.WeakKeyDictionary()
+
+
+def _single_token_cache(tok) -> dict[int, str]:
+    try:
+        cache = _DEC1_CACHE.get(tok)
+        if cache is None:
+            cache = {}
+            _DEC1_CACHE[tok] = cache
+        return cache
+    except TypeError:
+        return {}
+
+
+def flat_doc_index(docs) -> tuple[np.ndarray, np.ndarray]:
+    """Pack a sequence of 1-D document token tensors/lists into ``(flat_np, start_np)`` for O(1) vectorized lookup."""
+    n = len(docs)
+    if n == 0:
+        return np.empty(0, dtype=np.int64), np.zeros(1, dtype=np.int64)
+    lens = np.fromiter((len(d) for d in docs), dtype=np.int64, count=n)
+    start = np.empty(n + 1, dtype=np.int64)
+    start[0] = 0
+    np.cumsum(lens, out=start[1:])
+    if torch.is_tensor(docs[0]):
+        flat = torch.cat([
+            d if (d.dtype == torch.long and d.device.type == "cpu") else d.detach().cpu().long()
+            for d in docs
+        ]).numpy()
+    else:
+        flat = np.concatenate([np.asarray(d, dtype=np.int64) for d in docs])
+    return flat, start
+
+
+def batch_contexts(tok, docs, entries: list[tuple[int, int, int | None]], after: int = CONTEXT_AFTER,
+                   *, flat_docs: tuple[np.ndarray, np.ndarray] | None = None) -> list[str]:
     """``context`` for many ``(doc_idx, pos, src)`` entries at once using one ``tok.batch_decode`` call."""
     if not entries:
         return []
-    dec1 = functools.cache(lambda i: tok.decode([i]))
-    doc_cache: dict[int, list[int]] = {}
+    flat_np, start_np = flat_doc_index(docs) if flat_docs is None else flat_docs
+    dec1_cache = _single_token_cache(tok)
     spans: list[list[int]] = []
     plans: list[list] = []
 
-    def add(ids: list[int], a: int, b: int):
-        a, b = max(0, a), max(0, b)
+    def add(d0: int, doc_len: int, a: int, b: int):
+        a = 0 if a < 0 else (doc_len if a > doc_len else a)
+        b = 0 if b < 0 else (doc_len if b > doc_len else b)
         if b <= a:
             return ""
         if b - a == 1:
-            return dec1(ids[a])
+            tid = int(flat_np[d0 + a])
+            s = dec1_cache.get(tid)
+            if s is None:
+                s = tok.decode([tid])
+                dec1_cache[tid] = s
+            return s
         idx = len(spans)
-        spans.append(ids[a:b])
+        spans.append(flat_np[d0 + a:d0 + b].tolist())
         return idx
 
     for d, pos, src in entries:
-        ids = doc_cache.get(d)
-        if ids is None:
-            raw = docs[d]
-            ids = raw.tolist() if hasattr(raw, "tolist") else [int(i) for i in raw]
-            doc_cache[d] = ids
+        d0 = int(start_np[d])
+        doc_len = int(start_np[d + 1]) - d0
         start = max(0, pos - CONTEXT_BEFORE)
-        p_tok = add(ids, pos, pos + 1)
-        p_after = add(ids, pos + 1, pos + 1 + after)
+        p_tok = add(d0, doc_len, pos, pos + 1)
+        p_after = add(d0, doc_len, pos + 1, pos + 1 + after)
         if src is not None and src > pos:
             if src - pos <= CONTEXT_BEFORE:
-                mid = [add(ids, pos + 1, src)]
+                mid = [add(d0, doc_len, pos + 1, src)]
             else:
-                mid = [add(ids, pos + 1, pos + 3), " … ", add(ids, src - 8, src)]
-            plans.append([add(ids, start, pos), "⟦", p_tok, "⟧", *mid,
-                          "⟪", add(ids, src, src + 1), "⟫", add(ids, src + 1, src + 1 + after)])
+                mid = [add(d0, doc_len, pos + 1, pos + 3), " … ", add(d0, doc_len, src - 8, src)]
+            plans.append([add(d0, doc_len, start, pos), "⟦", p_tok, "⟧", *mid,
+                          "⟪", add(d0, doc_len, src, src + 1), "⟫", add(d0, doc_len, src + 1, src + 1 + after)])
         elif src is None or src == pos:
-            plans.append([add(ids, start, pos), "⟦", p_tok, "⟧", p_after])
+            plans.append([add(d0, doc_len, start, pos), "⟦", p_tok, "⟧", p_after])
         elif src >= start:
-            plans.append([add(ids, start, src), "⟪", add(ids, src, src + 1), "⟫",
-                          add(ids, src + 1, pos), "⟦", p_tok, "⟧", p_after])
+            plans.append([add(d0, doc_len, start, src), "⟪", add(d0, doc_len, src, src + 1), "⟫",
+                          add(d0, doc_len, src + 1, pos), "⟦", p_tok, "⟧", p_after])
         else:
-            plans.append([add(ids, src - 4, src), "⟪", add(ids, src, src + 1), "⟫",
-                          add(ids, src + 1, src + 3), " … ", add(ids, pos - 8, pos),
+            plans.append([add(d0, doc_len, src - 4, src), "⟪", add(d0, doc_len, src, src + 1), "⟫",
+                          add(d0, doc_len, src + 1, src + 3), " … ", add(d0, doc_len, pos - 8, pos),
                           "⟦", p_tok, "⟧", p_after])
     dec = tok.batch_decode(spans) if spans else []
     return ["".join(dec[p] if isinstance(p, int) else p for p in plan).replace("\n", "⏎") for plan in plans]

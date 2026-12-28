@@ -56,19 +56,66 @@ model_dtype_flag() {  # prints "--dtype fp8" for bf16 models on CC>=8.9 when DTY
         is_bf16="$(python - "$model" "$rev" <<'EOF'
 import sys, torch
 from transformers import AutoConfig
-from neuron_lens.models.registry import half_dtype
-print(int(half_dtype(AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2])) == torch.bfloat16))
+from neuron_lens.models import registry
+m, rev = sys.argv[1], sys.argv[2]
+tc = registry.text_config(m) if rev == "main" else AutoConfig.from_pretrained(m, revision=rev).get_text_config()
+print(int(registry.half_dtype(tc) == torch.bfloat16))
 EOF
 )"
         [ "$is_bf16" = 1 ] && echo "--dtype fp8"
     fi
 }
-model_shape() {  # model_shape <model> <rev>: prints "<L> <d>"
-    python - "$1" "$2" <<'EOF'
-import sys
+model_shape() {  # model_shape <model> <rev> [vram_gb]: prints "<L> <d> <est_fit_ram_gb>"
+    python - "$1" "$2" "${3:-0}" <<'EOF'
+import sys, torch
 from transformers import AutoConfig
-tc = AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2]).get_text_config()
-print(int(tc.num_hidden_layers), int(tc.hidden_size))
+from neuron_lens.models import registry
+m, rev, vram_gb = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
+tc = registry.text_config(m) if rev == "main" else AutoConfig.from_pretrained(m, revision=rev).get_text_config()
+L = int(tc.num_hidden_layers)
+d = int(tc.hidden_size)
+n_exp = int(getattr(tc, "num_experts", 0) or 0)
+exp_w = int(getattr(tc, "moe_intermediate_size", 0) or 0)
+sh_w = int(getattr(tc, "shared_expert_intermediate_size", 0) or 0)
+mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(tc, "intermediate_size", 0) or 0)
+vocab = int(getattr(tc, "vocab_size", 0) or 0)
+tied = bool(getattr(tc, "tie_word_embeddings", False))
+hd_dt = registry.half_dtype(tc)
+bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
+par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
+t_bytes = 4 if hd_dt != torch.bfloat16 else 2
+layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
+non_layer_gb = vocab * d * (1 if tied else 2) * bpe / (1 << 30)
+w_gb = layer_gb + non_layer_gb
+fit_work_gb = 26.0 if d >= 5120 else 13.0
+if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + fit_work_gb) > vram_gb:
+    avail = max(0.0, vram_gb - fit_work_gb - non_layer_gb)
+    keep = max(0, min(L - 1, int(avail / (layer_gb / L))))
+    gpu_w = layer_gb * keep / L + non_layer_gb
+    offload_gb = layer_gb * (L - keep) / L
+else:
+    gpu_w = w_gb if vram_gb > 0 else 0.0
+    offload_gb = 0.0 if vram_gb > 0 else w_gb
+work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
+budget = max(0.0, 0.85 * vram_gb - gpu_w - work_gb) if vram_gb > 0 else 0.0
+is_bar = bool(getattr(tc, "routing_block_size", 0))
+r_targets = 4 if is_bar else 2
+r_layers = L if is_bar else max(1, L - 1)
+accs = [
+    8 * r_targets * r_layers * d * d / (1 << 30),
+    16 * L * d * d / (1 << 30),
+    16 * r_targets * r_layers * d * d / (1 << 30),
+    32 * L * d * d / (1 << 30),
+]
+cpu_acc = gpu_max = 0.0
+for a in accs:
+    if a <= budget:
+        budget -= a
+        gpu_max = max(gpu_max, a)
+    else:
+        cpu_acc += a
+est_ram_gb = int(round(6.0 + offload_gb + cpu_acc + gpu_max))
+print(L, d, est_ram_gb)
 EOF
 }
 compute_offload() {  # compute_offload <model> <rev> <vram_gb> [work_gb]: prints keep-layers count when offloading is needed, else empty
@@ -77,9 +124,9 @@ compute_offload() {  # compute_offload <model> <rev> <vram_gb> [work_gb]: prints
     python - "$model" "$rev" "$vram_gb" "$work_gb" <<'EOF'
 import sys, torch
 from transformers import AutoConfig
-from neuron_lens.models.registry import half_dtype
-cfg = AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2])
-tc = cfg.get_text_config()
+from neuron_lens.models import registry
+m, rev = sys.argv[1], sys.argv[2]
+tc = registry.text_config(m) if rev == "main" else AutoConfig.from_pretrained(m, revision=rev).get_text_config()
 vram_gb = int(sys.argv[3])
 L = int(tc.num_hidden_layers)
 d = int(tc.hidden_size)
@@ -89,8 +136,8 @@ exp_w = int(getattr(tc, "moe_intermediate_size", 0) or 0)
 sh_w = int(getattr(tc, "shared_expert_intermediate_size", 0) or 0)
 mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(tc, "intermediate_size", 0) or 0)
 vocab = int(getattr(tc, "vocab_size", 0) or 0)
-tied = bool(getattr(tc, "tie_word_embeddings", getattr(cfg, "tie_word_embeddings", False)))
-bpe = 2 if half_dtype(cfg) in (torch.float16, torch.bfloat16) else 4
+tied = bool(getattr(tc, "tie_word_embeddings", False))
+bpe = 2 if registry.half_dtype(tc) in (torch.float16, torch.bfloat16) else 4
 layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
 non_layer_gb = vocab * d * (1 if tied else 2) * bpe / (1 << 30)
 total_gb = layer_gb + non_layer_gb
@@ -190,7 +237,12 @@ for i in "${!specs[@]}"; do
         fetch "${specs[$((i + 1))]}" > /dev/null 2>&1 &
         fetch_pid=$!
     fi
-    read -r model_L model_d <<< "$(model_shape "$model" "$rev")"
+    read -r model_L model_d est_fit_ram_gb <<< "$(model_shape "$model" "$rev" "$VRAM_GB")"
+    if [ -z "${model_L:-}" ] || [ -z "${model_d:-}" ]; then
+        echo "$(date '+%F %T') FAILED config $model at $rev"
+        failed=1
+        continue
+    fi
     if [[ " ${flags[*]} " != *" --offload "* ]]; then
         fit_work_gb=$(( model_d >= 5120 ? 26 : 13 ))
         auto_offload="$(compute_offload "$model" "$rev" "$VRAM_GB" "$fit_work_gb")"
@@ -210,11 +262,12 @@ for i in "${!specs[@]}"; do
         wait $s; ok_s=$?
     else
         split_fit="${SPLIT_FIT:-0}"
-        if { [ "$model_d" -ge 5120 ] && [ "$model_L" -ge 60 ]; } || { [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ "$HOST_RAM_PER_GPU_GB" -lt 220 ]; }; then
+        if { [ "$model_d" -ge 5120 ] && [ "$model_L" -ge 60 ]; } || \
+           { [ "$HOST_RAM_PER_GPU_GB" -gt 0 ] && [ $(( est_fit_ram_gb * 100 )) -gt $(( 55 * HOST_RAM_PER_GPU_GB )) ]; }; then
             split_fit=1
         fi
         if [ "$split_fit" = 1 ]; then
-            echo "$(date '+%F %T') sequential fit $model (L=$model_L d=$model_d host_ram_per_gpu=${HOST_RAM_PER_GPU_GB}GB): cov,R then S"
+            echo "$(date '+%F %T') sequential fit $model (L=$model_L d=$model_d est_ram=${est_fit_ram_gb}GB host_ram_per_gpu=${HOST_RAM_PER_GPU_GB}GB): cov,R then S"
             fit 0 cov,R "$model" "$stem" --revision "$rev" "${dt_flags[@]}" "${flags[@]}"
             ok_r=$?
             if [ $ok_r = 0 ]; then

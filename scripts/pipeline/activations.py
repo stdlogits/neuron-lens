@@ -140,6 +140,7 @@ from neuron_lens.data.catalog import (
     round_tf32,
     site_signs,
     tokenizer,
+    vocab,
     write,
     write_heads,
     write_table,
@@ -154,12 +155,31 @@ NEURON_FROM, HEAD_FROM = 1, SKIP_FIRST
 EDGES = torch.tensor([0.0] + [2.0 ** (k / 4) for k in range(-40, 41)])  # counts of |x| past each
 NB = len(EDGES) + 1  # bins: 0 is x = 0, i is (EDGES[i-1], EDGES[i]], the last past 2¹⁰
 FLUSH = 50  # batches between moving the device's running sums into the float64 totals
-MERGE_EVERY = 4  # batches buffered before merging the units' top-k (cuts GPU→CPU .nonzero() syncs 4×)
+MERGE_EVERY = 8  # batches buffered before merging the units' top-k (cuts GPU→CPU .nonzero() syncs up to 8×)
 MERGE_EVERY_SPARSE = 2  # smaller buffer for wide sparse MLPs to keep VRAM bounded
 CHUNK = 2048  # positions per counting step
 REP_SEQS, REP_LEN = 64, min(64, SEQ // 2)
 FIRST_K = 3
 ACTS = acts_path()
+
+
+def _pending_budget(device, n_sites: int = 1) -> int:
+    """Device memory budget (bytes) per site for buffering top-k merges across batches."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        free_b, _ = torch.cuda.mem_get_info(dev)
+        total = max(0, min(8 * 2**30, int(0.15 * free_b)))
+    elif dev.type == "mps":
+        total_b = dev_util.total_memory(dev) or 2**30
+        total = max(2**29, min(2 * 2**30, int(0.10 * total_b)))
+    else:
+        total = 2**30
+    return total // max(1, n_sites)
+
+
+def _publish_dn_set(pending, specs: dict, geo: list) -> set[tuple[int, str]]:
+    """``(layer, side)`` pairs a heads collector should publish into ``shared_dn`` for pending DeltaNet K/Q collectors."""
+    return {(l, s) for s in pending if s in ("k", "q") for l in specs[s][0] if geo[l].deltanet}
 
 
 def bf16_bins() -> torch.Tensor:
@@ -200,7 +220,8 @@ def buffers(L: int, nl: int, f: int, E: int, I: int, H: int, kvh: int, hd: int, 
 
 class Collector:
     def __init__(self, model, n_slices: int, device, layers: list[int] | None = None, heads: bool = True,
-                 site: str = "mlp", batch_docs: int = 32, pending_budget: int = 2**30):
+                 site: str = "mlp", batch_docs: int = 32, pending_budget: int | None = None,
+                 shared_dn: dict | None = None, publish_dn: set[tuple[int, str]] | None = None):
         """``site``: the units the neuron buffers hold, the MLP neurons or (without the heads) a gated mixer's OV neurons
         (``ov``, ``neuron_lens.ov_neurons``) or a DeltaNet's QK neurons' sided channels (``qk``,
         ``neuron_lens.qk_neurons``: ``2W`` columns, the key sides then the query sides)."""
@@ -229,7 +250,8 @@ class Collector:
         self.spec = buffers(L, len(layers), f, self.E, self.I, H, kvh, hd, V, self.dn, C)
         if not heads:
             self.spec = {k: v for k, v in self.spec.items() if k in NEURON_BUFFERS}
-        self.total = {k: torch.zeros(((n_slices,) if per else ()) + shape, dtype=torch.int64 if integer else torch.float64)
+        self.total = {k: torch.zeros(((n_slices,) if per else ()) + shape,
+                                     dtype=(torch.int32 if k == "count" else torch.int64) if integer else torch.float64)
                       for k, (shape, integer, per) in self.spec.items()}
         self.seg = {k: torch.zeros(shape, dtype=torch.int32 if integer else torch.float32, device=device)
                     for k, (shape, integer, per) in self.spec.items()}
@@ -269,12 +291,25 @@ class Collector:
                 self.wo_scale.append(None if nw is None else nw.detach().float())
         self.first_pos = 0  # the token's position in the first-position and repeated passes (1 after <bos>)
         self.edges, self.bins = EDGES.to(device), bf16_bins().to(device)
-        max_every = MERGE_EVERY_SPARSE if self.E else MERGE_EVERY
-        bytes_per_batch = nl * P * batch_docs * f * (10 if self.has_gate else 6)
-        self.merge_every = max(1, min(max_every, pending_budget // max(1, bytes_per_batch)))
+        self.batch_docs = batch_docs
+        self.bytes_per_batch = nl * P * batch_docs * f * (10 if self.has_gate else 6)
+        self.pending_budget = 0
+        self.merge_every = 1
+        self.set_pending_budget(pending_budget)
         self.pending_top: dict[tuple[int, int], list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
+        self.shared_dn = shared_dn
+        self.publish_dn: set[tuple[int, str]] = set(publish_dn) if publish_dn else set()
         self.ctx, self.stash = {}, {}
         self.mode = "main"
+
+    def set_pending_budget(self, pending_budget: int | None) -> int:
+        """Size ``merge_every`` from ``pending_budget`` (bytes) without exceeding it; returns ``merge_every``."""
+        if pending_budget is None:
+            pending_budget = _pending_budget(self.dev, 1)
+        self.pending_budget = max(0, int(pending_budget))
+        max_every = MERGE_EVERY_SPARSE if self.E else MERGE_EVERY
+        self.merge_every = max(1, min(max_every, self.pending_budget // max(1, self.bytes_per_batch)))
+        return self.merge_every
 
     def state(self) -> dict:
         self.flush_top()
@@ -314,6 +349,18 @@ class Collector:
             xc = x[s:s + CHUNK]
             b = torch.bucketize(xc.abs(), self.edges, out_int32=True) + NB * (xc < 0).int()
             flat.index_add_(0, (b * n + cols[s:s + CHUNK]).flatten(), torch.ones(xc.numel(), dtype=flat.dtype, device=x.device))
+
+    def count_experts(self, cnt: torch.Tensor, x: torch.Tensor, e: torch.Tensor, I: int) -> None:
+        """``count_at`` for routed expert activations ``x`` ``[M, I]`` at expert indices ``e`` ``[M]`` without
+        allocating a full ``[M, I]`` int64 column-id matrix."""
+        n, flat = cnt.shape[-1], cnt.view(-1)
+        ar_i = torch.arange(I, device=x.device, dtype=torch.int32)
+        for s in range(0, len(x), CHUNK):
+            xc = x[s:s + CHUNK]
+            ec = e[s:s + CHUNK].int()
+            b = torch.bucketize(xc.abs(), self.edges, out_int32=True) + NB * (xc < 0).int()
+            cols_c = ec[:, None] * I + ar_i
+            flat.index_add_(0, (b * n + cols_c).flatten(), torch.ones(xc.numel(), dtype=flat.dtype, device=x.device))
 
     def first(self, li: int, x: torch.Tensor) -> None:
         """The first-position pass: ``x`` ``[B, f]``, each token's activations (NaN: a routed neuron whose expert isn't
@@ -382,7 +429,13 @@ class Collector:
         if self.mode != "main":
             return
         m = self.ctx["n_mask"]
-        xb = a[m]  # [P, f]
+        all_full = self.ctx.get("all_full", False)
+        T = a.shape[1]
+        if all_full:
+            xb = a[:, NEURON_FROM:].reshape(-1, a.shape[-1])  # [P, f], zero nonzero_cuda sync
+        else:
+            n_idx = self.ctx.get("n_idx")
+            xb = a.reshape(-1, a.shape[-1]).index_select(0, n_idx) if n_idx is not None else a[m]
         if kernels.available() and xb.is_cuda and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
             kernels.stats_and_hist(xb, self.bins, self.edges, self.seg["sum"][li], self.seg["sumsq"][li], self.seg["count"][li])
         elif xb.is_mps and mps_kernels.available() and xb.dtype in (torch.bfloat16, torch.float16, torch.float32):
@@ -394,24 +447,52 @@ class Collector:
                 self.seg["sumsq"][li] += xc.pow(2).sum(0)
             self.count(self.seg["count"][li], xb)
         gate = self.stash.pop(("gate", l), None) if self.has_gate else None  # [B, T, f]: the gate's pre-activation (None on ungated synthetic OV)
-        nm = ~m[..., None]
-        for p, sign in enumerate(self.signs):
-            if sign > 0:
-                ext, pos = a.masked_fill(nm, -torch.inf).max(1)
-            else:
-                ext, pos = a.masked_fill(nm, torch.inf).min(1)
-                ext = -ext
-            gate_at = gate.gather(1, pos[:, None, :]).squeeze(1) if gate is not None else None
-            self.queue_top(li, p, ext.float(), pos, gate_at)
+        if all_full and T > NEURON_FROM:
+            a_v = a[:, NEURON_FROM:]
+            for p, sign in enumerate(self.signs):
+                if sign > 0:
+                    ext, pos = a_v.max(1)
+                else:
+                    ext, pos = a_v.min(1)
+                    ext = -ext
+                pos = pos + NEURON_FROM
+                gate_at = gate.gather(1, pos[:, None, :]).squeeze(1) if gate is not None else None
+                self.queue_top(li, p, ext.float(), pos, gate_at)
+        else:
+            nm = ~m[..., None]
+            for p, sign in enumerate(self.signs):
+                if sign > 0:
+                    ext, pos = a.masked_fill(nm, -torch.inf).max(1)
+                else:
+                    ext, pos = a.masked_fill(nm, torch.inf).min(1)
+                    ext = -ext
+                gate_at = gate.gather(1, pos[:, None, :]).squeeze(1) if gate is not None else None
+                self.queue_top(li, p, ext.float(), pos, gate_at)
 
-    def sparse(self, l: int, r: experts.Routed) -> None:
+    def _sparse_rows(self, shape: tuple[int, ...]) -> torch.Tensor | None:
+        """Row indices for ``experts.Tap``: precomputed valid positions in ``main``, empty in ``rep``/``skip``,
+        all rows in ``first``."""
+        if self.mode == "main":
+            if self.ctx.get("all_full", False):
+                B, T = shape
+                if T <= NEURON_FROM:
+                    return torch.empty(0, dtype=torch.long, device=self.dev)
+                return (torch.arange(B, device=self.dev)[:, None] * T
+                        + torch.arange(NEURON_FROM, T, device=self.dev)[None, :]).reshape(-1)
+            n_idx = self.ctx.get("n_idx")
+            return n_idx if n_idx is not None else self.ctx["n_mask"].flatten()
+        if self.mode in ("rep", "skip"):
+            return torch.empty(0, dtype=torch.long, device=self.dev)
+        return None
+
+    def sparse(self, l: int, r: experts.Routed, *, filtered: bool = False) -> None:
         """A sparse MLP's pass: its MLP neurons where the pass holds its layer, its experts where it collects the heads."""
         if l in self.nl:
-            self.sparse_neuron(l, r)
+            self.sparse_neuron(l, r, filtered=filtered)
         if self.heads:
-            self.expert(l, r)
+            self.expert(l, r, filtered=filtered)
 
-    def sparse_neuron(self, l: int, r: experts.Routed) -> None:
+    def sparse_neuron(self, l: int, r: experts.Routed, *, filtered: bool = False) -> None:
         """``neuron`` for a sparse MLP's pass (``experts.Routed``): its routed pairs counted, summed and ranked where they
         are, every other valid position of a routed neuron in bin 0 (its activation, 0), the shared expert's neurons as a
         dense MLP's."""
@@ -427,21 +508,29 @@ class Collector:
         if self.mode != "main":
             return
         m = self.ctx["n_mask"]
+        all_full = self.ctx.get("all_full", False)
         B, T = m.shape
         valid = m.flatten()
-        keep = valid[r.rows]
-        rows, act, gate = r.rows[keep], r.act[keep], r.gate[keep]
-        e = r.expert[keep]
-        cols = r.cols()[keep]
-        self.seg["sum"][li].index_add_(0, cols.flatten(), act.flatten())
-        self.seg["sumsq"][li].index_add_(0, cols.flatten(), act.pow(2).flatten())
+        if filtered:
+            rows, act, gate, e = r.rows, r.act, r.gate, r.expert
+        else:
+            keep = valid[r.rows]
+            rows, act, gate, e = r.rows[keep], r.act[keep], r.gate[keep], r.expert[keep]
+        M = len(rows)
+        if M > 0:
+            self.seg["sum"][li, :E * I].view(E, I).index_add_(0, e, act)
+            self.seg["sumsq"][li, :E * I].view(E, I).index_add_(0, e, act.pow(2))
+            self.count_experts(self.seg["count"][li], act, e, I)
         cnt = self.seg["count"][li]
-        self.count_at(cnt, act, cols)
         routed_e = torch.bincount(e, minlength=E)
         cnt[0, 0, :E * I] += (valid.sum() - routed_e).repeat_interleave(I).to(cnt.dtype)  # the unrouted positions: 0
         sh = None if r.shared is None else r.shared.view(B, T, -1)
         if sh is not None:
-            sv = sh[m]  # [P, Is]
+            if all_full:
+                sv = sh[:, NEURON_FROM:].reshape(-1, sh.shape[-1])
+            else:
+                n_idx = self.ctx.get("n_idx")
+                sv = sh.reshape(-1, sh.shape[-1]).index_select(0, n_idx) if n_idx is not None else sh[m]
             if kernels.available() and sv.is_cuda and sv.dtype in (torch.bfloat16, torch.float16, torch.float32):
                 scnt = torch.zeros(2, NB, sv.shape[1], dtype=cnt.dtype, device=sv.device)
                 kernels.stats_and_hist(sv, self.bins, self.edges, self.seg["sum"][li, E * I:],
@@ -458,24 +547,49 @@ class Collector:
                     self.seg["sumsq"][li, E * I:] += sv[s:s + CHUNK].pow(2).sum(0)
                 self.count_at(cnt, sv, (E * I + torch.arange(sv.shape[1], device=sv.device)).expand_as(sv))
         doc_row, t = rows // T, rows % T
-        # each pole's extreme in each document, its position and gate there
-        key = (doc_row[:, None] * f + cols).flatten()
-        tk = t[:, None].expand_as(cols).flatten()
+        # each pole's extreme in each document, its position and gate there (zero [M, I] cols allocation, zero syncs)
+        dev = act.device
+        row_key = doc_row * E + e  # [M]
+        rk = row_key[:, None].expand(-1, I)
+        m_idx = torch.arange(M, dtype=torch.long, device=dev)[:, None]
+        sh_gate = None if sh is None else r.shared_gate.view(B, T, -1)
         for p, sign in enumerate(self.signs):
-            v = (sign * act).flatten()
-            ext = torch.full((B * f,), -torch.inf, device=v.device).scatter_reduce_(0, key, v, "amax")
-            pos = torch.zeros(B * f, dtype=torch.long, device=v.device)
-            g_at = torch.zeros(B * f, device=v.device)
-            hit = v == ext[key]
-            pos[key[hit]], g_at[key[hit]] = tk[hit], gate.flatten()[hit]
-            ext, pos, g_at = ext.view(B, f), pos.view(B, f), g_at.view(B, f)
+            v = act if sign > 0 else -act
+            ext_e = torch.full((B * E, I), -torch.inf, device=dev, dtype=act.dtype)
+            if M > 0:
+                ext_e.scatter_reduce_(0, rk, v, "amax")
+                hit = v == ext_e[row_key]
+                best_m = torch.full((B * E, I), -1, dtype=torch.long, device=dev)
+                best_m.scatter_reduce_(0, rk, torch.where(hit, m_idx, -1), "amax")
+                valid_m = best_m >= 0
+                safe_m = best_m.clamp_min(0)
+                pos_e = torch.where(valid_m, t[safe_m], 0)
+                g_at_e = torch.where(valid_m, gate.gather(0, safe_m), 0.0)
+            else:
+                pos_e = torch.zeros((B * E, I), dtype=torch.long, device=dev)
+                g_at_e = torch.zeros((B * E, I), dtype=act.dtype, device=dev)
+            ext_e = ext_e.view(B, E * I)
+            pos_e = pos_e.view(B, E * I)
+            g_at_e = g_at_e.view(B, E * I)
             if sh is not None:
-                se, sp = (sign * sh).masked_fill(~m[..., None], -torch.inf).max(1)  # [B, Is]
-                ext[:, E * I:], pos[:, E * I:] = se, sp
-                g_at[:, E * I:] = r.shared_gate.view(B, T, -1).gather(1, sp[:, None]).squeeze(1)
+                if all_full and T > NEURON_FROM:
+                    if sign > 0:
+                        se, sp = sh[:, NEURON_FROM:].max(1)
+                    else:
+                        se, sp = sh[:, NEURON_FROM:].min(1)
+                        se = -se
+                    sp = sp + NEURON_FROM
+                else:
+                    se, sp = (sign * sh).masked_fill(~m[..., None], -torch.inf).max(1)  # [B, Is]
+                sg = sh_gate.gather(1, sp[:, None]).squeeze(1)
+                ext = torch.cat([ext_e, se], dim=1)
+                pos = torch.cat([pos_e, sp], dim=1)
+                g_at = torch.cat([g_at_e, sg], dim=1)
+            else:
+                ext, pos, g_at = ext_e, pos_e, g_at_e
             self.queue_top(li, p, ext, pos, g_at)
 
-    def expert(self, l: int, r: experts.Routed) -> None:
+    def expert(self, l: int, r: experts.Routed, *, filtered: bool = False) -> None:
         """An expert's statistics, as a head's (``expert_tables``), at the positions the neurons count (from
         ``NEURON_FROM``): the norm of its output ``ρ · W_down,e (act(g) ⊙ u)``, 0 where the router doesn't choose it,
         summed and counted on the grid; its top documents by that norm, with the position, the routing weight and (the top
@@ -484,43 +598,62 @@ class Collector:
             return
         m = self.ctx["n_mask"]
         B, T = m.shape
-        E, valid = self.E, m.flatten()
-        keep = valid[r.rows]
-        rows, e, w, act = r.rows[keep], r.expert[keep], r.weight[keep], r.act[keep]
+        E, I, valid = self.E, self.I, m.flatten()
+        if filtered:
+            rows, e, w, act, gate = r.rows, r.expert, r.weight, r.act, r.gate
+        else:
+            keep = valid[r.rows]
+            rows, e, w, act, gate = r.rows[keep], r.expert[keep], r.weight[keep], r.act[keep], r.gate[keep]
         mlp = self.layers[l].mlp
         norm = experts.outputs(mlp, e, act, norms=True)
         routed_e = torch.bincount(e, minlength=E)
         self.seg["e_n"][l] += routed_e.to(torch.int32)
         self.seg["e_w"][l].index_add_(0, e, w)
-        fc, cg, cu = experts.factors(r, valid, mlp.experts.act_fn)
-        self.seg["e_cg"][l].index_add_(0, fc.flatten(), cg.flatten())
-        self.seg["e_cu"][l].index_add_(0, fc.flatten(), cu.flatten())
-        self.seg["e_sum"][l].index_add_(0, e, norm)
-        self.seg["e_sumsq"][l].index_add_(0, e, norm.pow(2))
-        cnt = self.seg["e_count"][l]  # [NB, E]
-        b = torch.bucketize(norm, self.edges, out_int32=True)
-        cnt.view(-1).index_add_(0, b * E + e.int(), torch.ones_like(b))
+        M = len(norm)
+        if M > 0:
+            cg, cu = experts.factor_values(gate, act, w, mlp.experts.act_fn)
+            self.seg["e_cg"][l].view(E, I).index_add_(0, e, cg)
+            self.seg["e_cu"][l].view(E, I).index_add_(0, e, cu)
+            self.seg["e_sum"][l].index_add_(0, e, norm)
+            self.seg["e_sumsq"][l].index_add_(0, e, norm.pow(2))
+            cnt = self.seg["e_count"][l]  # [NB, E]
+            b = torch.bucketize(norm, self.edges, out_int32=True)
+            cnt.view(-1).index_add_(0, b * E + e.int(), torch.ones_like(b))
+        else:
+            cnt = self.seg["e_count"][l]
         cnt[0] += (valid.sum() - routed_e).to(cnt.dtype)  # the positions it isn't chosen at: 0
-        # each document's extreme per expert, its position, routing weight and pair
-        key = (rows // T) * E + e
-        ev = torch.full((B * E,), -torch.inf, device=norm.device).scatter_reduce_(0, key, norm, "amax")
-        hit = (norm == ev[key]).nonzero().squeeze(1)
-        pair = torch.full((B * E,), -1, dtype=torch.long, device=norm.device)
-        epos = torch.zeros(B * E, dtype=torch.int16, device=norm.device)
-        ew = torch.zeros(B * E, device=norm.device)
-        pair[key[hit]], epos[key[hit]], ew[key[hit]] = hit, (rows[hit] % T).to(torch.int16), w[hit]
+        # each document's extreme per expert, its position, routing weight and pair (zero syncs)
+        dev = norm.device
+        ev = torch.full((B * E,), -torch.inf, device=dev)
+        pair = torch.full((B * E,), -1, dtype=torch.long, device=dev)
+        if M > 0:
+            key = (rows // T) * E + e
+            ev.scatter_reduce_(0, key, norm, "amax")
+            m_idx = torch.arange(M, dtype=torch.long, device=dev)
+            pair.scatter_reduce_(0, key, torch.where(norm == ev[key], m_idx, -1), "amax")
+            valid_p = pair >= 0
+            safe_p = pair.clamp_min(0)
+            epos = torch.where(valid_p, (rows[safe_p] % T).to(torch.int16), torch.zeros(1, dtype=torch.int16, device=dev))
+            ew = torch.where(valid_p, w[safe_p], 0.0)
+        else:
+            epos = torch.zeros(B * E, dtype=torch.int16, device=dev)
+            ew = torch.zeros(B * E, device=dev)
         ev, pair, epos, ew = (x.view(B, E).T for x in (ev, pair, epos, ew))  # [E, B]
         sel = torch.cat([self.top["e_val"][l], ev], 1).topk(TOP, dim=1).indices
         for k, new in (("e_val", ev), ("e_doc", self.ctx["doc"][None, :].expand(E, -1)), ("e_pos", epos), ("e_weight", ew)):
             self.top[k][l] = torch.cat([self.top[k][l], new.to(self.top[k].dtype)], 1).gather(1, sel)
-        # the outputs at the top TYPICAL: the kept ones (a list stays sorted), the new ones computed
+        # the outputs at the top TYPICAL: the kept ones (a list stays sorted), the new ones computed via batched GEMM
         s = sel[:, :TYPICAL]
         new = s >= TOP
         p = pair.gather(1, (s - TOP).clamp_min(0)).masked_fill(~new, -1)
         out = self.top["e_out"][l].gather(1, s.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, self.d))
-        out[new] = 0
-        if (p >= 0).any():
-            out[p >= 0] = experts.outputs(mlp, e[p[p >= 0]], act[p[p >= 0]]).half()
+        out = out.masked_fill(new[..., None], 0)
+        if M > 0:
+            has_p = p >= 0
+            W = mlp.experts.down_proj  # [E, d, I]
+            act_sel = act[p.clamp_min(0)]  # [E, TYPICAL, I]
+            new_out = torch.bmm(act_sel.to(W.dtype), W.transpose(1, 2)).float().half()
+            out = torch.where(has_p[..., None], new_out, out)
         self.top["e_out"][l] = out
 
     def no_input_norm(self, x: torch.Tensor) -> None:
@@ -618,14 +751,21 @@ class Collector:
             # Head-level sign orientation of A (for W_O) and q·k (for W_Q), weighted by |A| on non-sink valid pairs.
             pair_valid = qv[:, None, :, None] * kv[:, None, None, :]
             self.seg["a_sign"][l, :hv] += (p.A * pair_valid).sum((0, 2, 3))
-            qh = (p.q0 * rq_k["q"][..., None]).transpose(1, 2)
+            qh_raw = p.q0 * rq_k["q"][..., None]
+            kh_raw = p.k0 * rq_k["k"][..., None]
+            if self.shared_dn is not None and self.publish_dn:
+                if (l, "q") in self.publish_dn:
+                    self.shared_dn[(l, "q")] = qh_raw.reshape(x.shape[0], x.shape[1], -1)
+                if (l, "k") in self.publish_dn:
+                    self.shared_dn[(l, "k")] = kh_raw.reshape(x.shape[0], x.shape[1], -1)
+            qh = qh_raw.transpose(1, 2)
             if getattr(la, "qk_bilinear", None) is not None:
                 qh = torch.matmul(qh, la.qk_bilinear.float())
-            kh = (p.k0 * rq_k["k"][..., None]).transpose(1, 2)
+            kh = kh_raw.transpose(1, 2)
             qk_s = (qh @ kh.mT).sign().repeat_interleave(hv // hk, 1)
             self.seg["qk_sign"][l, :hv] += (qk_s * p.A.abs() * pair_valid).sum((0, 2, 3))
         a = p.A.abs()
-        self.attention(l, a / a.sum(-1, keepdim=True).clamp_min(1e-30), out)
+        self.attention(l, a / a.sum(-1, keepdim=True).clamp_min(1e-30), out, inplace_a=True)
 
     def _head_out(self, l: int, zh_sel: torch.Tensor) -> torch.Tensor:
         """Per-head residual writes ``[H, B, d]`` in fp32 matching ``projections.head_write(layer)``, computed directly
@@ -640,7 +780,7 @@ class Collector:
             o = o * scale
         return o
 
-    def attention(self, l: int, a: torch.Tensor, attn_out: torch.Tensor | None) -> None:  # a: [B, H, T, T]
+    def attention(self, l: int, a: torch.Tensor, attn_out: torch.Tensor | None, *, inplace_a: bool = False) -> None:  # a: [B, H, T, T]
         H = self.geo[l].q_heads  # this layer's heads, the leading block of the grid's
         if self.mode == "rep":
             o = self.first_pos  # <bos> first, for Gemma
@@ -654,17 +794,32 @@ class Collector:
         B, T = z.shape[:2]
         hd = self.geo[l].head_dim
         hm = self.ctx["h_mask"]
+        all_full = self.ctx.get("all_full", False)
         zh = z.view(B, T, H, hd).float()
         scale = projections.attn_scale(self.layers[l], attn_out)  # Gemma 4: the post-attention norm's scale
         if scale is not None:
             zh = zh * scale[..., None, None]
         zh_bmm = zh.permute(2, 0, 1, 3).reshape(H, B * T, hd)
         norm = (torch.bmm(zh_bmm, self.gram[l]) * zh_bmm).sum(-1).clamp_min(0).sqrt().view(H, B, T).permute(1, 2, 0)
-        nv = norm[hm]  # [P, H]
+        if all_full:
+            nv = norm[:, HEAD_FROM:].reshape(-1, H)
+        else:
+            h_idx = self.ctx.get("h_idx")
+            nv = norm.reshape(-1, H).index_select(0, h_idx) if h_idx is not None else norm[hm]
         self.seg["h_sum"][l, :H] += nv.sum(0)
         self.seg["h_sumsq"][l, :H] += nv.pow(2).sum(0)
-        self.count(self.seg["h_count"][l], torch.nn.functional.pad(nv, (0, self.H - H)))  # (the grid's rest: zeros)
-        v, t = norm.masked_fill(~hm[..., None], -torch.inf).max(1)  # [B, H]
+        if len(nv):
+            b = torch.bucketize(nv, self.edges, out_int32=True)
+            hcnt = self.seg["h_count"][l]
+            idx = (b * self.H + torch.arange(H, device=nv.device, dtype=torch.int32)).reshape(-1)
+            hcnt.view(-1).add_(torch.bincount(idx, minlength=NB * self.H).to(hcnt.dtype))
+            if H < self.H:
+                hcnt[0, H:] += len(nv)
+        if all_full and T > HEAD_FROM:
+            v, t = norm[:, HEAD_FROM:].max(1)
+            t = t + HEAD_FROM
+        else:
+            v, t = norm.masked_fill(~hm[..., None], -torch.inf).max(1)  # [B, H]
         bi, hi = torch.arange(B, device=a.device)[:, None], torch.arange(H, device=a.device)[None, :]
         rows = a[bi, hi, t].float()  # [B, H, T]: the attention rows there
         rows[..., 0] = -1.0
@@ -678,7 +833,7 @@ class Collector:
         cand = torch.cat([self.top["h_out"][l, :H], o.half()], 1)
         self.top["h_out"][l, :H] = cand.gather(1, keep[..., None].expand(-1, -1, self.d))
         qv, kv = self.ctx["qv"], self.ctx["kv"]  # [B, T] float
-        af = a.to(torch.float32, copy=True)
+        af = a if (inplace_a and a.dtype == torch.float32) else a.to(torch.float32, copy=True)
         self.seg["sink"][l, :H] += (af[..., 0] * qv[:, None]).sum((0, 2))
         self.seg["self"][l, :H] += (af.diagonal(dim1=2, dim2=3) * qv[:, None]).sum((0, 2))
         self.seg["prev"][l, :H] += (af.diagonal(-1, dim1=2, dim2=3) * qv[:, None, 1:]).sum((0, 2))
@@ -705,7 +860,11 @@ class Collector:
             if p.sparse and (l in self.nl or self.heads):  # its MLP neurons, and its experts with the heads
                 if self.heads:
                     experts.check_outputs(layer)
-                hs += experts.Tap(layer.mlp, lambda r, l=l: self.sparse(l, r)).hooks
+                hs += experts.Tap(
+                    layer.mlp,
+                    lambda r, l=l: self.sparse(l, r, filtered=(self.mode == "main")),
+                    rows=self._sparse_rows,
+                ).hooks
             elif l in self.nl:
                 hs += self.mlp_hooks(l, layer, p)
             hs += self.mixer_hooks(l, layer, p) if self.heads else []
@@ -767,14 +926,16 @@ class Collector:
         basis (``kq_neurons.basis``); for bilinear GDN layers, directly from causal conv + SiLU + L2 norm."""
         pad = self.f - kq_neurons.width(MODEL, self.site, l)
         if self.geo[l].deltanet:
-            def run_dn(m, args, kwargs):
+            def run_dn(m, args, kwargs, out):
                 if self.mode not in ("main", "first"):
                     return
-                x = kwargs.get("hidden_states", args[0] if args else None)
-                a = kq_neurons.bgdn_side_acts(m, x, self.site)
+                a = self.shared_dn.pop((l, self.site), None) if (self.mode == "main" and self.shared_dn is not None) else None
+                if a is None:
+                    x = kwargs.get("hidden_states", args[0] if args else None)
+                    a = kq_neurons.bgdn_side_acts(m, x, self.site)
                 a = torch.nn.functional.pad(a, (0, pad)) if pad else a
                 self.neuron(l, a)
-            return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_pre_hook(run_dn, with_kwargs=True)
+            return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_hook(run_dn, with_kwargs=True)
         at = attention(layer)
         if kq_neurons.natural(MODEL, l):
             hd = self.geo[l].kd
@@ -853,13 +1014,26 @@ class Collector:
         hs.append(at.register_forward_hook(lambda m, x, out, l=l: self.attention(l, out[1], out[0])))
         return hs
 
-    def batch(self, ids: torch.Tensor, mask: torch.Tensor, docs: torch.Tensor) -> None:
-        """Per-batch context: masks, token ids, and the key-token pair counts for ``recv``."""
+    def batch(self, ids: torch.Tensor, mask: torch.Tensor, docs: torch.Tensor, *,
+              all_full: bool | None = None, n_idx: torch.Tensor | None = None,
+              h_idx: torch.Tensor | None = None) -> None:
+        """Per-batch context: masks, token ids, precomputed non-blocking flat indices, and the key-token pair counts
+        for ``recv``."""
         dev, T = self.dev, ids.shape[1]
         ar = torch.arange(T, device=dev)
         real = mask.bool()
-        self.ctx.update(ids=ids, doc=docs, n_mask=real & (ar >= NEURON_FROM), h_mask=real & (ar >= HEAD_FROM),
-                        qv=(real & (ar >= HEAD_FROM)).float(), kv=(real & (ar >= 1)).float())
+        n_mask = real & (ar >= NEURON_FROM)
+        h_mask = real & (ar >= HEAD_FROM)
+        if all_full is None:
+            all_full = bool(mask.all())
+        if not all_full:
+            if n_idx is None:
+                n_idx = n_mask.reshape(-1).nonzero(as_tuple=False).squeeze(1)
+            if h_idx is None:
+                h_idx = h_mask.reshape(-1).nonzero(as_tuple=False).squeeze(1)
+        self.ctx.update(ids=ids, doc=docs, n_mask=n_mask, h_mask=h_mask,
+                        all_full=all_full, n_idx=n_idx, h_idx=h_idx,
+                        qv=h_mask.float(), kv=(real & (ar >= 1)).float())
         self.seg["n"] += self.ctx["n_mask"].sum().to(torch.int32)
         if not self.heads:
             return
@@ -976,7 +1150,9 @@ def collect(args, docs: list) -> dict[str, dict]:
     dev_util.empty_cache(device)
     lengths_list = [len(r) for r in rows]
     plan = plan_batches(slice_of, lengths_list, args.batch_docs)
-    pending_budget = 2**30 // max(1, len(pending))
+    geo = geometry.layout(MODEL)
+    shared_dn: dict = {}
+    publish_dn = _publish_dn_set(pending, specs, geo)
     cols, metas, paths, next_batches = {}, {}, {}, {}
     for site in pending:
         layers, path, heads = specs[site]
@@ -986,7 +1162,8 @@ def collect(args, docs: list) -> dict[str, dict]:
         elif (lo, hi) != (0, L - 1):
             meta["layers"] = [lo, hi]
         col = Collector(model, len(SLICES), device, layers, heads, site,
-                        batch_docs=args.batch_docs, pending_budget=pending_budget)
+                        batch_docs=args.batch_docs, pending_budget=0,
+                        shared_dn=shared_dn, publish_dn=(publish_dn if heads else None))
         nb = 0
         if path.exists():
             saved = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
@@ -1000,6 +1177,14 @@ def collect(args, docs: list) -> dict[str, dict]:
         cols[site], metas[site], paths[site], next_batches[site] = col, meta, path, nb
     if not cols:
         return done_saved
+    # Size top-k pending budgets AFTER every Collector's self.top/self.seg buffers are allocated on device.
+    active_publish_dn = _publish_dn_set(cols, specs, geo)
+    total_budget = _pending_budget(device, 1)
+    sum_bpb = sum(max(1, col.bytes_per_batch) for col in cols.values())
+    for col in cols.values():
+        if col.heads:
+            col.publish_dn = active_publish_dn
+        col.set_pending_budget(int(total_budget * max(1, col.bytes_per_batch) / max(1, sum_bpb)))
     active = list(cols)
     max_layer = max(specs[s][0][-1] for s in active)
 
@@ -1025,22 +1210,33 @@ def collect(args, docs: list) -> dict[str, dict]:
         atomic_save(out, paths[site])
         return out
 
-    hooks = [h for s in active for h in cols[s].hooks(model)]
+    hook_order = [s for s in active if cols[s].heads] + [s for s in active if not cols[s].heads]
+    hooks = [h for s in hook_order for h in cols[s].hooks(model)]
     start_bi = min(next_batches.values())
     saved_at, t0, done = time.monotonic(), time.perf_counter(), 0
     for bi in range(start_bi, len(plan)):
         sl, idxs = plan[bi]
-        ids, mask = corpus.batch([rows[idx] for idx in idxs])
-        ids, mask = ids.to(device, non_blocking=True), mask.to(device, non_blocking=True)
+        ids_cpu, mask_cpu = corpus.batch([rows[idx] for idx in idxs])
+        all_full = bool(mask_cpu.all())
+        if all_full:
+            n_idx = h_idx = None
+        else:
+            ar_cpu = torch.arange(ids_cpu.shape[1])
+            real_cpu = mask_cpu.bool()
+            n_idx = (real_cpu & (ar_cpu >= NEURON_FROM)).reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device, non_blocking=True)
+            h_idx = (real_cpu & (ar_cpu >= HEAD_FROM)).reshape(-1).nonzero(as_tuple=False).squeeze(1).to(device, non_blocking=True)
+        ids, mask = ids_cpu.to(device, non_blocking=True), mask_cpu.to(device, non_blocking=True)
         doc_t = torch.tensor(idxs, dtype=torch.int32, device=device)
         for s in active:
             if bi >= next_batches[s]:
                 cols[s].mode = "main"
-                cols[s].batch(ids, mask, doc_t)
+                cols[s].batch(ids, mask, doc_t, all_full=all_full, n_idx=n_idx, h_idx=h_idx)
             else:
                 cols[s].mode = "skip"
+        shared_dn.clear()
         with torch.inference_mode():
             run(input_ids=ids, attention_mask=mask)
+        shared_dn.clear()
         done += sum(lengths_list[idx] for idx in idxs)
         last = bi + 1 == len(plan)
         do_flush = last or bi % FLUSH == FLUSH - 1 or plan[min(bi + 1, len(plan) - 1)][0] != sl
@@ -1248,17 +1444,22 @@ def _layer_own(saved: dict, li: int) -> tuple[int, torch.Tensor]:
     return f, own
 
 
-def neuron_tables(saved: dict, workers: int = 1) -> None:
+def neuron_tables(saved: dict, workers: int = 1, ng: dict | None = None) -> None:
     """One ``mlp_neurons/acts`` table per layer of the pass (``neuron_layers``; an OV pass's: ``ov_neurons/acts``, a QK
     pass's ``qk_neurons/acts``);
     with ``workers`` > 1, layers in forked processes (the per-pole contexts are Python string work, ~45 s a layer for
     Gemma 4's 30,720 poles)."""
     L = len(neuron_layers(saved))
-    t0 = time.perf_counter()
-    widths = [(f, own.numpy()) for f, own in (_layer_own(saved, i) for i in range(L))]
-    _SAVED["ng"] = ngrams.mine_pass(saved, list(range(L)), widths, registry.text_config(MODEL).vocab_size)
-    print(f"{time.strftime('%H:%M:%S')} mined multi-token triggers across {L} layers in {time.perf_counter() - t0:.1f}s", flush=True)
+    if ng is None:
+        t0 = time.perf_counter()
+        widths = [(f, own.numpy()) for f, own in (_layer_own(saved, i) for i in range(L))]
+        ng = ngrams.mine_pass(saved, list(range(L)), widths, registry.text_config(MODEL).vocab_size)
+        print(f"{time.strftime('%H:%M:%S')} mined multi-token triggers across {L} layers in {time.perf_counter() - t0:.1f}s", flush=True)
+    _SAVED["ng"] = ng
     _SAVED["s"] = saved
+    v = vocab()
+    _SAVED["vocab"] = v
+    _SAVED["vocab_repr"] = [repr(s) for s in v]
     try:
         if workers <= 1:
             for i in range(L):
@@ -1281,8 +1482,15 @@ def _neuron_layer(li: int) -> None:
     saved = _SAVED["s"]
     layer, site = neuron_layers(saved)[li], saved["meta"].get("site", "mlp")
     tok = tokenizer()
-    dec = functools.cache(lambda i: tok.decode([i]))
-    dec_r = functools.cache(lambda i: repr(dec(i)))
+    v = _SAVED.get("vocab")
+    if v is None:
+        v = vocab()
+    v_repr = _SAVED.get("vocab_repr")
+    if v_repr is None:
+        v_repr = [repr(s) for s in v]
+    n_v = len(v)
+    dec = lambda i: v[i] if 0 <= i < n_v else tok.decode([i])  # noqa: E731
+    dec_r = lambda i: v_repr[i] if 0 <= i < n_v else repr(tok.decode([i]))  # noqa: E731
     dec_seq = functools.cache(lambda seq: tok.decode(list(seq)))
     st, extra = saved["state"]["total"], saved["state"]["extra"]
     flat, start = saved["tokens"], saved["doc_start"]
@@ -1454,7 +1662,6 @@ def head_tables(saved: dict, device) -> None:
     for name, t in (("peak_tokens", cur), ("src_tokens", att)):
         cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[l, h][h_ok[l, h]].tolist()).most_common(5))
                                for l in range(L) for h in range(H)])
-    doc_slices = [flat[start[d]:start[d + 1]] for d in range(len(start) - 1)]
     entries, counts = [], []
     for l in range(L):
         for h in range(H):
@@ -1463,7 +1670,8 @@ def head_tables(saved: dict, device) -> None:
                 if h_ok[l, h, j]:
                     entries.append((int(docs[l, h, j]), int(pos[l, h, j]), int(src[l, h, j])))
             counts.append(len(entries) - n0)
-    dec_ctx = [c.replace("\r", "␍") for c in batch_contexts(tok, doc_slices, entries)]
+    flat_docs = (flat.numpy(), start.numpy())
+    dec_ctx = [c.replace("\r", "␍") for c in batch_contexts(tok, None, entries, flat_docs=flat_docs)]
     ctxs, off = [], 0
     for c in counts:
         ctxs.append(dec_ctx[off:off + c])
@@ -1530,7 +1738,6 @@ def expert_tables(saved: dict) -> None:
     for name, t, ok in (("peak_tokens", cur, ~none), ("next_tokens", nxt, ~none & (nxt >= 0))):
         cols[name] = pa.array([" | ".join(f"{dec(int(x))!r}×{c}" for x, c in Counter(t[r][ok[r]].tolist()).most_common(5))
                                for r in range(nl * E)])
-    doc_slices = [flat[start[d]:start[d + 1]] for d in range(len(start) - 1)]
     entries, counts = [], []
     for r in range(nl * E):
         n0 = len(entries)
@@ -1538,7 +1745,8 @@ def expert_tables(saved: dict) -> None:
             if not none[r, j]:
                 entries.append((int(docs[r, j]), int(pos[r, j]), None))
         counts.append(len(entries) - n0)
-    dec_ctx = [c.replace("\r", "␍") for c in batch_contexts(tok, doc_slices, entries)]
+    flat_docs = (flat.numpy(), start.numpy())
+    dec_ctx = [c.replace("\r", "␍") for c in batch_contexts(tok, None, entries, flat_docs=flat_docs)]
     ctxs, off = [], 0
     for c in counts:
         ctxs.append(dec_ctx[off:off + c])
@@ -1590,9 +1798,17 @@ def main() -> None:
     if args.docs is not None and not args.tables:  # the tables are the catalog's; a partial pass must not replace them
         print(f"smoke test done: {ACTS.name} saved, tables not written", flush=True)
         return
+    t_ng = time.perf_counter()
+    site_specs = {}
+    for site, saved in all_saved.items():
+        n_lay = len(neuron_layers(saved))
+        widths = [(f, own.numpy()) for f, own in (_layer_own(saved, i) for i in range(n_lay))]
+        site_specs[site] = (saved, list(range(n_lay)), widths)
+    ng_by_site = ngrams.mine_multi(site_specs, registry.text_config(MODEL).vocab_size)
+    print(f"{time.strftime('%H:%M:%S')} mined multi-token triggers across {len(all_saved)} site(s) in {time.perf_counter() - t_ng:.1f}s", flush=True)
     res_stats = bar_stats = None
     for site, saved in all_saved.items():
-        neuron_tables(saved, args.table_workers)
+        neuron_tables(saved, args.table_workers, ng=ng_by_site[site])
         if site != "mlp":
             continue
         if "e_val" in saved["state"]["top"]:  # a sparse model's experts, collected with the heads

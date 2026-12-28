@@ -13,7 +13,7 @@ On a Gated DeltaNet layer, the heading may note the value convolution's dominant
 
 For each pole:
 - **a value read** (`value·…`): tokens that drive the pole from the positions its head reads (tagged `(value on SiLU negative lobe)` on DeltaNet when the channel's value fires on SiLU's negative lobe). It is the evidence for **attends**, with the token in ⟪ ⟫;
-- on a Gated DeltaNet layer, the **memory slots its read goes through** (`reads its memory through`), where they have labels: each slot's QK neuron, its share of the read, and that slot's labels (its key: where it is written; its query: where it is read). They are evidence for **attends** too;
+- the **routing channels its read goes through** (`reads its memory through` on DeltaNet, `reads through` on softmax attention), where QK, K or Q neurons have labels: each channel's id, its share of the read, and its labels. They are evidence for **attends** too;
 - **a write read** (`out·…`): tokens the pole pushes towards. It is the evidence for **writes**;
 - the tokens **shared by both sides**, where there are any;
 - its **top 5 contexts:** the token where it fired strongest in ⟦ ⟧, and the token it read most in ⟪ ⟫; where it read most from its own token, only ⟦ ⟧ is shown.

@@ -218,10 +218,23 @@ def by_sign(x: dict, signs: tuple[int, ...] = SIGNS) -> torch.Tensor:
 
 _READOUT_CACHE: dict[str, tuple] = {}
 _LENS_CACHE: dict[tuple, torch.Tensor] = {}
+_CHUNK_COND_CACHE: dict[tuple, torch.Tensor] = {}
+_CHUNK_COND_BYTES: int = 0
+
+
+def _default_chunk_cond_cap() -> int:
+    try:
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        return min(16 << 30, max(1 << 30, ram // 8))
+    except (AttributeError, OSError, ValueError):
+        return 4 << 30
+
+
+_CHUNK_COND_MAX_BYTES: int = _default_chunk_cond_cap()
 _HESS_CACHE: dict[tuple, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
 _POLAR_CACHE: dict[tuple[str, int], torch.Tensor] = {}
 _READ_METRIC_CACHE: dict[tuple[str, int], torch.Tensor] = {}
-_REUSE_COUNT: dict[tuple[str, str, int], int] = {}
+_REUSE_COUNT: dict[tuple, int] = {}
 _SHARED_GATE_CACHE: dict[int, torch.Tensor] = {}
 _CACHE_SHARED_GATE: bool = False
 
@@ -314,12 +327,56 @@ def _fetch_raw_lens(kind: str, fit: str, layers: list[int]) -> dict[int, torch.T
     return {l: full[l] for l in layers}
 
 
+def _fetch_cond_cached(tag: tuple, layers: list[int], fetch_fn) -> dict[int, torch.Tensor]:
+    """Fetch per-layer conditioned lenses through bounded CPU ``_CHUNK_COND_CACHE`` (no redundant fp64 ``eigh``
+    across ``ov_reads``, ``qk_reads``, ``kq_reads``, ``heads``, and ``experts_reads`` on ``d >= 4096`` models)."""
+    global _CHUNK_COND_BYTES
+    out: dict[int, torch.Tensor] = {}
+    missing: list[int] = []
+    for l in layers:
+        key = (*tag, l)
+        if key in _CHUNK_COND_CACHE:
+            rem = _REUSE_COUNT.get(key)
+            if rem is not None and rem <= 1:
+                _REUSE_COUNT.pop(key, None)
+                t = _CHUNK_COND_CACHE.pop(key)
+                _CHUNK_COND_BYTES -= t.numel() * t.element_size()
+            else:
+                if rem is not None:
+                    _REUSE_COUNT[key] = rem - 1
+                t = _CHUNK_COND_CACHE[key]
+            out[l] = t
+        else:
+            missing.append(l)
+    if missing:
+        fetched = fetch_fn(missing)
+        for i, l in enumerate(missing):
+            t = fetched[i]
+            out[l] = t
+            key = (*tag, l)
+            rem = _REUSE_COUNT.get(key)
+            if rem is not None:
+                if rem <= 1:
+                    _REUSE_COUNT.pop(key, None)
+                    continue
+                _REUSE_COUNT[key] = rem - 1
+            cpu_t = t.detach().cpu()
+            nb = cpu_t.numel() * cpu_t.element_size()
+            if _CHUNK_COND_BYTES + nb <= _CHUNK_COND_MAX_BYTES:
+                _CHUNK_COND_CACHE[key] = cpu_t
+                _CHUNK_COND_BYTES += nb
+    return out
+
+
 def _fetch_cond_lens(kind: str, fit: str, layers: list[int], dev=None) -> dict[int, torch.Tensor]:
     if not layers:
         return {}
     if _use_lens_chunks():
-        t = lenses.conditioned_lens(MODEL, kind, fit, device=dev, layers=layers)
-        return {l: t[i] for i, l in enumerate(layers)}
+        return _fetch_cond_cached(
+            ("cond", kind, fit),
+            layers,
+            lambda miss: lenses.conditioned_lens(MODEL, kind, fit, device=dev, layers=miss),
+        )
     full = _cond_lens(kind, fit, dev)
     return {l: full[l] for l in layers}
 
@@ -339,7 +396,13 @@ def _fetch_hw_lens(side: str, fit: str, layers: list[int], *, conditioned: bool,
     if not layers:
         return {}
     if _use_lens_chunks():
-        t = lenses.head_write_lens(MODEL, side, fit, conditioned=conditioned, device=dev, layers=layers)
+        if conditioned:
+            return _fetch_cond_cached(
+                ("hw_cond", side, fit),
+                layers,
+                lambda miss: lenses.head_write_lens(MODEL, side, fit, conditioned=True, device=dev, layers=miss),
+            )
+        t = lenses.head_write_lens(MODEL, side, fit, conditioned=False, device=dev, layers=layers)
         return {l: t[i] for i, l in enumerate(layers)}
     full = _head_write_lens(side, fit, conditioned=conditioned, dev=dev)
     return {l: full[l] for l in layers}
@@ -418,8 +481,10 @@ def _read_metric(site: str, layer: int, J: torch.Tensor, s2: torch.Tensor | None
 
 
 def _clear_lens_caches() -> None:
-    global _CACHE_SHARED_GATE
+    global _CACHE_SHARED_GATE, _CHUNK_COND_BYTES
     _LENS_CACHE.clear()
+    _CHUNK_COND_CACHE.clear()
+    _CHUNK_COND_BYTES = 0
     _HESS_CACHE.clear()
     _POLAR_CACHE.clear()
     _READ_METRIC_CACHE.clear()
@@ -821,37 +886,50 @@ def kq_reads(layers: list[int], dev) -> None:
             gc.collect()
 
 
-def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool = True, dev=None) -> None:
+def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool = True, dev=None,
+          chunk_layers: int = 4) -> None:
     """A head read's token lists from its per-token z ``[L, H, V]`` (the grid of heads): the top tokens by z, by z
     z-scored across the layer's heads (``_z``), and with ``neg`` the bottom ones (``_neg``). A row without the read
-    (NaN: L0's ``qk_self_R``, an attention head's β, a place in the grid with no head) gets empty lists."""
-    has = ~z.isnan().all(-1)  # [L, H]
-    if not has.any():
-        n = z.shape[0] * z.shape[1]
-        for suffix in ("", "_z"):
-            for tag in (("", "_neg") if neg else ("",)):
-                put(cols, f"{name}{tag}{suffix}", torch.full((n, TOP), -1, dtype=torch.int64),
-                    torch.full((n, TOP), float("nan")))
-        return
-    if dev is not None:
-        z = z.to(dev)
-        has = has.to(dev)
-    zc = (z - z.mean(1, keepdim=True)) / z.std(1, keepdim=True).clamp_min(1e-6)
-    part = has.any(1) & ~has.all(1)  # layers where some places lack the read: z across those that have it
-    if part.any():
-        w = has[part][..., None].float()
-        n = w.sum(1, keepdim=True)
-        zm = z[part].nan_to_num(0.0)
-        mu = (zm * w).sum(1, keepdim=True) / n
-        sd = ((zm - mu).pow(2) * w).sum(1, keepdim=True).div((n - 1).clamp_min(1)).sqrt()
-        zc[part] = (z[part] - mu) / sd.clamp_min(1e-6)
-    has_flat = has.flatten().cpu()
-    for suffix, x in (("", z), ("_z", zc)):
-        for sign, tag in ((1, ""), (-1, "_neg")) if neg else ((1, ""),):
+    (NaN: L0's ``qk_self_R``, an attention head's β, a place in the grid with no head) gets empty lists.
+
+    Processed in chunks of ``chunk_layers`` along dim 0 so transient device memory stays bounded (``<500 MB`` even
+    for 64-layer models) without allocating a full fp32 copy of ``z``."""
+    L, H = z.shape[0], z.shape[1]
+    n = L * H
+    specs = [(suffix, sign, tag, f"{name}{tag}{suffix}")
+             for suffix in ("", "_z")
+             for sign, tag in (((1, ""), (-1, "_neg")) if neg else ((1, ""),))]
+    out_ids = {k: torch.full((n, TOP), -1, dtype=torch.int64) for _, _, _, k in specs}
+    out_val = {k: torch.full((n, TOP), float("nan"), dtype=torch.float32) for _, _, _, k in specs}
+    step = max(1, chunk_layers)
+    for l0 in range(0, L, step):
+        l1 = min(l0 + step, L)
+        zl = z[l0:l1].to(dev, torch.float32) if dev is not None else z[l0:l1].float()
+        has = ~zl.isnan().all(-1)  # [cl, H]
+        if not has.any():
+            del zl, has
+            continue
+        zc = (zl - zl.mean(1, keepdim=True)) / zl.std(1, keepdim=True).clamp_min(1e-6)
+        part = has.any(1) & ~has.all(1)  # layers where some places lack the read: z across those that have it
+        if part.any():
+            w = has[part][..., None].float()
+            cnt = w.sum(1, keepdim=True)
+            zm = zl[part].nan_to_num(0.0)
+            mu = (zm * w).sum(1, keepdim=True) / cnt
+            sd = ((zm - mu).pow(2) * w).sum(1, keepdim=True).div((cnt - 1).clamp_min(1)).sqrt()
+            zc[part] = (zl[part] - mu) / sd.clamp_min(1e-6)
+        has_flat = has.flatten().cpu()
+        r0, r1 = l0 * H, l1 * H
+        for suffix, sign, _, key in specs:
+            x = zl if suffix == "" else zc
             v, i = (sign * x).flatten(0, 1).nan_to_num(0.0).topk(TOP, dim=-1)
-            ids, v = keep[i.cpu()], (sign * v).cpu()
-            ids[~has_flat], v[~has_flat] = -1, float("nan")
-            put(cols, f"{name}{tag}{suffix}", ids, v)
+            ids_c, v_c = keep[i.cpu()], (sign * v).cpu()
+            ids_c[~has_flat], v_c[~has_flat] = -1, float("nan")
+            out_ids[key][r0:r1] = ids_c
+            out_val[key][r0:r1] = v_c
+        del zl, has, zc
+    for _, _, _, key in specs:
+        put(cols, key, out_ids[key], out_val[key])
 
 
 def empty_head_lists(cols: dict, name: str, n: int, neg: bool = True) -> None:
@@ -1033,11 +1111,11 @@ def heads(dev) -> None:
     cols["qk_ov_rho"] = pa.array(align.flatten().numpy())
     for name in ("ov_R", "ov_S", "qk_S", "beta_S", "decay_S", "beta_R", "decay_R", "gate_S", "gate_R"):
         if name in z:
-            lists(cols, name, z[name].float(), keep, dev=dev)
+            lists(cols, name, z[name], keep, dev=dev)
         else:
             empty_head_lists(cols, name, L * H, neg=True)
-    lists(cols, "qk_self_S", z["qk_self_S"].float(), keep, neg=False, dev=dev)
-    lists(cols, "qk_self_R", z["qk_self_R"].float(), keep, neg=False, dev=dev)  # L0 has no R-lens input on non-BAR
+    lists(cols, "qk_self_S", z["qk_self_S"], keep, neg=False, dev=dev)
+    lists(cols, "qk_self_R", z["qk_self_R"], keep, neg=False, dev=dev)  # L0 has no R-lens input on non-BAR
     write_heads(cols, head_table("reads"))
 
     dup = extra["duplicate"][grid]  # the heads that exist, layer-major
@@ -1244,7 +1322,7 @@ def experts_reads(layers: list[int], dev) -> None:
                 del B, Wd_flat
             del W_eff, W_down, read_stats, reads
             for k in ("ov_R", "ov_S"):
-                lists(cols, k, z[k][None].float(), keep, dev=dev)
+                lists(cols, k, z[k][None], keep, dev=dev)
                 cols[f"{k}_copy"] = pa.array(score[k].numpy())
             out.append(pa.table(cols))
             print(f"{time.strftime('%H:%M:%S')} experts L{layer}: {n_exp} in {time.perf_counter() - t0:.0f}s", flush=True)
@@ -1290,6 +1368,12 @@ def main() -> None:
     exp_layers = ([l for l in range(lo, hi + 1) if anatomy.layer_parts(MODEL, l).sparse]
                   if ("experts" in parts and expert_table("acts").exists()) else [])
     if mlp_layers or exp_layers:
+        n_r_out = _r_out_count(R_FIT)
+        for ls in (mlp_layers, exp_layers):
+            for l in ls:
+                _REUSE_COUNT["cond", "S_mid", S_FIT, l] = _REUSE_COUNT.get(("cond", "S_mid", S_FIT, l), 0) + 1
+                if l < n_r_out:
+                    _REUSE_COUNT["cond", "R_out", R_FIT, l] = _REUSE_COUNT.get(("cond", "R_out", R_FIT, l), 0) + 1
         if mlp_layers and exp_layers:
             for l in set(mlp_layers) & set(exp_layers):
                 _REUSE_COUNT["read_metric", "mid", l] = 2
@@ -1313,9 +1397,12 @@ def main() -> None:
             for l in ls:
                 if l or is_bar:
                     _REUSE_COUNT["read_metric", "in", l] = _REUSE_COUNT.get(("read_metric", "in", l), 0) + 1
+                if l > 0:
+                    _REUSE_COUNT["cond", "S_out", S_FIT, l - 1] = _REUSE_COUNT.get(("cond", "S_out", S_FIT, l - 1), 0) + 1
         for ls in (ov_layers, head_layers):
             for l in ls:
                 _REUSE_COUNT["polar", "head_write", l] = _REUSE_COUNT.get(("polar", "head_write", l), 0) + 1
+                _REUSE_COUNT["hw_cond", "R", R_FIT, l] = _REUSE_COUNT.get(("hw_cond", "R", R_FIT, l), 0) + 1
         _CACHE_SHARED_GATE = bool(ov_layers and do_heads)
         if ov_layers:
             ov_reads(ov_layers, args.device)

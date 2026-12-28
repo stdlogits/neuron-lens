@@ -43,6 +43,7 @@ scalar is the model's own); log-probs are after the final softcap; no named pole
     NEURON_LENS_MODEL=google/gemma-4-12B python scripts/checks/causal_lens.py score --lenses logit,record
 """
 import argparse
+import itertools
 import json
 import os
 import random
@@ -93,6 +94,148 @@ def named_poles() -> dict[tuple[int, int, int], str]:
     return named
 
 
+def _can_prefix_cache(model) -> bool:
+    """Whether ``model`` is a standard sequential decoder stack where layers ``0..l-1`` can be prefix-cached across
+    steering conditions (excludes BAR models like Sprout and Gemma 4 models with PLE or cross-layer KV sharing)."""
+    if not isinstance(getattr(model, "layers", None), torch.nn.ModuleList):
+        return False
+    if hasattr(model, "readout_router") or getattr(model.config, "routing_block_size", 0):
+        return False
+    if getattr(model, "hidden_size_per_layer_input", 0):
+        return False
+    if getattr(model.config, "num_kv_shared_layers", 0):
+        return False
+    first_shared = getattr(model, "first_kv_shared_layer_idx", None)
+    if first_shared is not None and first_shared < len(model.layers):
+        return False
+    return True
+
+
+class _SkipLayer(torch.nn.Module):
+    """Identity placeholder for prefix-cached decoder layers; the final skipped layer injects cached ``out``."""
+
+    def __init__(self, out: torch.Tensor | None = None):
+        super().__init__()
+        self.out = out
+
+    def forward(self, hidden_states, *args, **kwargs):
+        return hidden_states if self.out is None else self.out
+
+
+def _forward_from(model, layer: int, input_ids: torch.Tensor, prefix_h: torch.Tensor | None,
+                  attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Run ``model(input_ids=input_ids, ..., use_cache=False).last_hidden_state``, skipping ``layers[:layer]`` when
+    ``layer > 0`` and ``prefix_h`` (the cached input to ``layers[layer]`` at batch shape ``input_ids.shape[0]``) is given."""
+    kw = {"input_ids": input_ids, "use_cache": False}
+    if attention_mask is not None:
+        kw["attention_mask"] = attention_mask
+    if layer == 0 or prefix_h is None:
+        return model(**kw).last_hidden_state
+    mods = model.layers._modules
+    orig = [mods[str(j)] for j in range(layer)]
+    pass_mod = _SkipLayer()
+    for j in range(layer - 1):
+        mods[str(j)] = pass_mod
+    mods[str(layer - 1)] = _SkipLayer(prefix_h)
+    try:
+        return model(**kw).last_hidden_state
+    finally:
+        for j, m in enumerate(orig):
+            mods[str(j)] = m
+
+
+def _ablate_batch_forward(model, layer: int, clean_ids: torch.Tensor, clean_attn: torch.Tensor,
+                          pos_t: torch.Tensor, neu_t: torch.Tensor, *, can_cache: bool,
+                          offload_mgr=None) -> torch.Tensor:
+    """Run clean (rows ``0..n-1``) and ablated (rows ``n..2n-1``) sequences for one ablation batch.
+    When ``can_cache`` and ``layer > 0``, layers ``0..layer-1`` run once on the ``n`` clean rows, the
+    residual is duplicated ``[h, h]`` at ``layer``, and ``_forward_from(layer, ...)`` runs the rest."""
+    n = len(clean_ids)
+    ids_2x = torch.cat([clean_ids, clean_ids], dim=0)
+    attn_2x = torch.cat([clean_attn, clean_attn], dim=0)
+    rows = torch.arange(n, 2 * n, device=clean_ids.device)
+    prefix_h = None
+    if can_cache and layer > 0:
+        cap: dict[str, torch.Tensor] = {}
+
+        class _StopPrefix(Exception):
+            pass
+
+        def _cap_and_stop(m, a, kw):
+            cap["h"] = (a[0] if a else kw["hidden_states"]).detach()
+            raise _StopPrefix
+
+        ch = model.layers[layer].register_forward_pre_hook(_cap_and_stop, with_kwargs=True, prepend=True)
+        try:
+            try:
+                model(input_ids=clean_ids, attention_mask=clean_attn, use_cache=False)
+            except _StopPrefix:
+                pass
+        finally:
+            ch.remove()
+            if offload_mgr is not None:
+                offload_mgr.restore()
+        h = cap["h"]
+        prefix_h = torch.cat([h, h], dim=0)
+    hooks = _ablation(model.layers[layer], rows, pos_t, neu_t)
+    try:
+        return _forward_from(model, layer, ids_2x, prefix_h, attention_mask=attn_2x)
+    finally:
+        for h in hooks:
+            h.remove()
+        if offload_mgr is not None:
+            offload_mgr.restore()
+
+
+def _capture_prefix(model, ctx: torch.Tensor, layers: list[int], offload_mgr=None) -> dict[int, torch.Tensor]:
+    """Capture the unsteered input tensor entering each layer in ``layers`` (all ``> 0``) on ``ctx``, stored on CPU."""
+    want = sorted({l for l in layers if l > 0})
+    if not want:
+        return {}
+    cap: dict[int, torch.Tensor] = {}
+    hooks = [
+        model.layers[l].register_forward_pre_hook(
+            lambda m, a, kw, l=l: cap.__setitem__(l, (a[0] if a else kw["hidden_states"]).detach().cpu()),
+            with_kwargs=True,
+        )
+        for l in want
+    ]
+    try:
+        with torch.inference_mode():
+            model(input_ids=ctx, use_cache=False)
+    finally:
+        for h in hooks:
+            h.remove()
+        if offload_mgr is not None:
+            offload_mgr.restore()
+    return cap
+
+
+def _steer_mean_lsm(lm_head, hs: torch.Tensor, V: int, chunk: int | None = None) -> torch.Tensor:
+    """Mean log-softmax over positions for each condition in ``hs`` ``[n_cond, n_pos, d]``, batching ``lm_head``
+    across conditions while keeping peak logit buffer bounded."""
+    n_cond, n_pos, d = hs.shape
+    dev = hs.device
+    if chunk is None:
+        target_bytes = (1024 * 2**20) if dev_util.is_accel(dev) else (256 * 2**20)
+        chunk = max(1024, min(4096, target_bytes // max(V * 4, 1)))
+        if n_pos <= chunk:
+            chunk = max(n_pos, (chunk // n_pos) * n_pos)
+    hs_flat = hs.reshape(n_cond * n_pos, d)
+    mean = torch.zeros(n_cond, V, device=dev, dtype=torch.float32)
+    for off, lsm in lsm_chunks(lm_head, hs_flat, chunk=chunk):
+        m = len(lsm)
+        if off % n_pos == 0 and m % n_pos == 0:
+            c0 = off // n_pos
+            k = m // n_pos
+            mean[c0:c0 + k] += lsm.view(k, n_pos, V).sum(1)
+        else:
+            cond_idx = torch.arange(off, off + m, device=dev, dtype=torch.long) // n_pos
+            mean.index_add_(0, cond_idx, lsm)
+    mean /= n_pos
+    return mean
+
+
 def lsm_chunks(lm_head, h: torch.Tensor, chunk: int = 1024):
     """Log-softmax of ``lm_head(h)`` rows in fp32 (after Gemma's final softcap), ``chunk`` rows at a time."""
     for s in range(0, h.shape[0], chunk):
@@ -134,7 +277,7 @@ def _scaled(write, g: torch.Tensor):
 def _ablation(blk, rows: torch.Tensor, pos: torch.Tensor, neu: torch.Tensor) -> list:
     """Hooks that zero neuron ``neu[r]``'s activation at row ``rows[r]``, position ``pos[r]``: a dense MLP's at its down
     projection's input; a sparse one's by taking its write at that activation (``experts.Routed``, its routing weight
-    included) back off the MLP's output."""
+    included) back off the MLP's output without materializing a dense ``[ctx_batch, f]`` tensor."""
     if not experts.sparse(blk):
         def ablate(mod, a):
             x = a[0].clone()
@@ -142,15 +285,41 @@ def _ablation(blk, rows: torch.Tensor, pos: torch.Tensor, neu: torch.Tensor) -> 
             return (x,)
         return [_down(blk).register_forward_pre_hook(ablate)]
     got = {}
-    tap = experts.Tap(blk.mlp, lambda r: got.__setitem__("r", r))
+
+    def target_rows(shape):
+        B_s, T_s = shape
+        mask = torch.zeros(B_s * T_s, dtype=torch.bool, device=rows.device)
+        mask[rows * T_s + pos] = True
+        return mask
+
+    tap = experts.Tap(blk.mlp, lambda r: got.__setitem__("r", r), rows=target_rows, compact=True)
     write = experts.layer_rows(blk)["write"]
 
     def subtract(mod, a, o):
         T = o.shape[1]
         r = got.pop("r")
-        act = r.at(rows * T + pos).gather(1, neu[:, None].long())  # [n, 1]
+        E, I = r.E, r.I
+        flat_r = rows.long() * T + pos.long()
+        neu_l = neu.long()
+        act = torch.zeros(len(rows), device=o.device, dtype=torch.float32)
+        if len(r.rows) > 0:
+            r_key = r.rows * E + r.expert
+            order = torch.argsort(r_key)
+            r_key_s = r_key[order]
+            is_routed = neu_l < E * I
+            e_q = (neu_l // I).clamp_max(E - 1)
+            i_q = neu_l % I
+            q_key = flat_r * E + e_q
+            idx = torch.searchsorted(r_key_s, q_key)
+            idx_c = idx.clamp_max(len(r_key_s) - 1)
+            hit = is_routed & (idx < len(r_key_s)) & (r_key_s[idx_c] == q_key)
+            act = torch.where(hit, r.act[order[idx_c], i_q], act)
+        if r.shared is not None:
+            is_shared = neu_l >= E * I
+            sh_i = (neu_l - E * I).clamp(0, r.shared.shape[1] - 1)
+            act = torch.where(is_shared, r.shared[flat_r, sh_i], act)
         o = o.clone()
-        o[rows, pos] -= (act * write[neu]).to(o.dtype)
+        o[rows, pos] -= (act[:, None] * write[neu]).to(o.dtype)
         return o
     return tap.hooks + [blk.mlp.register_forward_hook(subtract)]
 
@@ -158,11 +327,13 @@ def _ablation(blk, rows: torch.Tensor, pos: torch.Tensor, neu: torch.Tensor) -> 
 class _LayerOffload:
     """Keep layers ``0..keep-1`` and the text stack's non-layer modules (embeddings, norm, rotary_emb, lm_head — not
     multimodal vision/audio towers) on ``device`` and stream remaining decoder layers one at a time from pinned host
-    RAM during forward passes."""
+    RAM during forward passes, prefetching the next offloaded layer asynchronously on a CUDA stream."""
 
     def __init__(self, lm, model, device: torch.device | str, keep: int):
         self.model, self.dev, self.keep = model, torch.device(device), keep
         self.active: int | None = None
+        self.prefetch_stream = torch.cuda.Stream(device=self.dev) if (self.dev.type == "cuda" and torch.cuda.is_available()) else None
+        self._prefetched: dict[int, tuple[list[torch.Tensor], torch.cuda.Event]] = {}
         layer_ids = {id(t) for lay in model.layers for t in (*lay.parameters(), *lay.buffers())}
         lm_head = lm.get_output_embeddings() if callable(getattr(lm, "get_output_embeddings", None)) else None
         if lm_head is None:
@@ -200,14 +371,32 @@ class _LayerOffload:
             self.hooks.append(lay.register_forward_pre_hook(lambda m, a, i=i: self.enter(i)))
             self.hooks.append(lay.register_forward_hook(lambda m, a, o, i=i: self.exit(i)))
 
+    def _prefetch(self, i: int) -> None:
+        if self.prefetch_stream is None or i not in self.saved or i in self._prefetched:
+            return
+        with torch.cuda.stream(self.prefetch_stream):
+            dev_ts = [orig.to(self.dev, non_blocking=True) for _, orig in self.saved[i]]
+            ev = torch.cuda.Event()
+            ev.record(self.prefetch_stream)
+        self._prefetched[i] = (dev_ts, ev)
+
     def enter(self, i: int) -> None:
         if self.active == i:
             return
         if self.active is not None:
             self.exit(self.active)
-        for t, orig in self.saved[i]:
-            t.data = orig.to(self.dev, non_blocking=True)
+        if i in self._prefetched:
+            dev_ts, ev = self._prefetched.pop(i)
+            cur_s = torch.cuda.current_stream(self.dev)
+            cur_s.wait_event(ev)
+            for (t, _), dt in zip(self.saved[i], dev_ts):
+                dt.record_stream(cur_s)
+                t.data = dt
+        else:
+            for t, orig in self.saved[i]:
+                t.data = orig.to(self.dev, non_blocking=True)
         self.active = i
+        self._prefetch(i + 1)
 
     def exit(self, i: int) -> None:
         if self.active != i:
@@ -222,9 +411,14 @@ class _LayerOffload:
     def restore(self) -> None:
         if self.active is not None:
             self.exit(self.active)
+        if self._prefetched:
+            if self.prefetch_stream is not None:
+                self.prefetch_stream.synchronize()
+            self._prefetched.clear()
 
     def remove(self) -> None:
         self.restore()
+        self.prefetch_stream = None
         for h in self.hooks:
             h.remove()
         self.hooks.clear()
@@ -291,6 +485,8 @@ def measure(args) -> None:
 
     # Steering: conditions (pick, pole, dose), args.cond_batch per forward pass, one layer at a time.
     alpha, steer = out["alpha"], out["steer"]
+    todo_steer = [l for l in range(L) if l not in out["done"]["steer"] and any(pl == l for pl, _ in picks)]
+    prefix_cache = _capture_prefix(model, ctx, todo_steer, offload_mgr) if (_can_prefix_cache(model) and todo_steer) else {}
     t0 = time.perf_counter()
     for layer in range(L):
         conds = [(i, p, di) for i, (l, n) in enumerate(picks) if l == layer
@@ -302,6 +498,8 @@ def measure(args) -> None:
         post = projections.mlp_norm(blk)  # a norm on the MLP's output (Gemma 4's, OLMo's), or none
         if post is not None:  # what reaches the residual per unit activation: γ_post ⊙ W_down (its scale per position below)
             wd = _scaled(wd, norm_weight(post).float())
+        base_h = prefix_cache.pop(layer, None)
+        base_h_dev = None if base_h is None else base_h.to(device)
         for s in range(0, len(conds), args.cond_batch):
             part = conds[s:s + args.cond_batch]
             # Row 0 is unsteered: the reference, at the same batch shape as the steered rows.
@@ -317,33 +515,35 @@ def measure(args) -> None:
                 hook = blk.mlp.register_forward_hook(lambda mod, a, o: o + rows * posmask)
             try:
                 with torch.inference_mode():
-                    hs = model(input_ids=ctx.repeat(len(delta), 1), use_cache=False).last_hidden_state[:, SKIP_FIRST:]
+                    pref = None if base_h_dev is None else base_h_dev.repeat(len(delta), 1, 1)
+                    hs = _forward_from(model, layer, ctx.repeat(len(delta), 1), pref)[:, SKIP_FIRST:]
                     hs = hs.reshape(len(delta), -1, hs.shape[-1])
-                    mean = torch.zeros(len(delta), V, device=device)
-                    for c in range(len(delta)):
-                        for _, lsm in lsm_chunks(lm_head, hs[c]):
-                            mean[c] += lsm.sum(0)
-                    mean /= hs.shape[1]
-                    for c, (i, p, di) in enumerate(part, 1):
-                        steer[i, p, di] = (mean[c] - mean[0]).half().cpu()
+                    mean = _steer_mean_lsm(lm_head, hs, V)
+                    diff = (mean[1:] - mean[0]).half().cpu()
+                    for c, (i, p, di) in enumerate(part):
+                        steer[i, p, di] = diff[c]
             finally:
                 hook.remove()
                 if offload_mgr is not None:
                     offload_mgr.restore()
+        del base_h_dev
         out["done"]["steer"].append(layer)
         checkpoint()
         print(f"{time.strftime('%H:%M:%S')} steer L{layer}: {len(conds)} conditions, "
               f"{time.perf_counter() - t0:.0f}s", flush=True)
 
     # Ablation in context: per (pick, pole), its top documents; clean and ablated rows side by side.
+    can_ablate_cache = _can_prefix_cache(model)
     t0 = time.perf_counter()
     for layer in range(L):
-        if layer in out["done"]["ablate"] or not any(l == layer for l, _ in picks):
+        layer_picks = [i for i, (l, _) in enumerate(picks) if l == layer]
+        if layer in out["done"]["ablate"] or not layer_picks:
             continue
+        pick_slot = {i: idx_p for idx_p, i in enumerate(layer_picks)}
+        n_keys = len(layer_picks) * NP
         jobs = []  # (pick index, pole, context slot, doc, pos)
-        for i, (l, n) in enumerate(picks):
-            if l != layer:
-                continue
+        for i in layer_picks:
+            n = picks[i][1]
             for p in range(NP):
                 for j in range(K):
                     v = top[layer]["top_val"][p, n, j].item()
@@ -352,47 +552,60 @@ def measure(args) -> None:
                         jobs.append((i, p, j, d, pos))
                         out["fired"][i, p, j], out["top_doc"][i, p, j], out["top_pos"][i, p, j] = v, d, pos
         jobs.sort(key=lambda x: x[4])  # group similar-length prefixes to avoid padding short contexts to batch max
-        sums_pos, sums_win, counts = {}, {}, {}
+        sums_pos = torch.zeros(n_keys, V, device=device, dtype=torch.float32)
+        sums_win = torch.zeros(n_keys, V, device=device, dtype=torch.float32)
+        counts = torch.zeros(n_keys, dtype=torch.long)
         for s in range(0, len(jobs), args.ctx_batch):
             part = jobs[s:s + args.ctx_batch]
+            n_part = len(part)
             seqs = [tokens[d][:pos + 1 + WINDOW].long() for _, _, _, d, pos in part]
             Tm = max(len(q) for q in seqs)
-            ids = torch.zeros(2 * len(part), Tm, dtype=torch.long)
-            attn = torch.zeros_like(ids)
+            clean_ids = torch.zeros(n_part, Tm, dtype=torch.long)
+            clean_attn = torch.zeros_like(clean_ids)
             for r, q in enumerate(seqs):
-                ids[2 * r, :len(q)] = ids[2 * r + 1, :len(q)] = q
-                attn[2 * r, :len(q)] = attn[2 * r + 1, :len(q)] = 1
-            rows = torch.arange(1, 2 * len(part), 2, device=device)
+                clean_ids[r, :len(q)] = q
+                clean_attn[r, :len(q)] = 1
             pos_t = torch.tensor([pos for *_, pos in part], device=device)
             neu_t = torch.tensor([picks[i][1] for i, *_ in part], device=device)
-            hooks = _ablation(model.layers[layer], rows, pos_t, neu_t)
-            try:
-                with torch.inference_mode():
-                    hs = model(input_ids=ids.to(device), attention_mask=attn.to(device), use_cache=False).last_hidden_state
-                    ends = [min(pos + 1 + WINDOW, len(seqs[r])) for r, (*_, pos) in enumerate(part)]
-                    lens = [ends[r] - pos for r, (*_, pos) in enumerate(part)]
-                    h_cat = torch.cat([hs[2 * r, pos:ends[r]] for r, (*_, pos) in enumerate(part)] +
-                                      [hs[2 * r + 1, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
-                    lsm_all = torch.empty((len(h_cat), V), device=device, dtype=torch.float32)
-                    for off, lsm in lsm_chunks(lm_head, h_cat):
-                        lsm_all[off:off + len(lsm)] = lsm
-                    n_tok = sum(lens)
-                    lc_all, la_all = lsm_all[:n_tok].split(lens), lsm_all[n_tok:].split(lens)
-                    for r, (i, p, j, d, pos) in enumerate(part):
-                        diff = lc_all[r] - la_all[r]
-                        sums_pos[(i, p)] = sums_pos.get((i, p), 0) + diff[0]
-                        sums_win[(i, p)] = sums_win.get((i, p), 0) + diff.sum(0)
-                        counts[(i, p)] = counts.get((i, p), 0) + 1
-                        if pos + 1 < len(seqs[r]):
-                            out["dlogp_next"][i, p, j] = diff[0, seqs[r][pos + 1]].item()
-            finally:
-                for h in hooks:
-                    h.remove()
-                if offload_mgr is not None:
-                    offload_mgr.restore()
-        for key, c in counts.items():
-            out["ablate_pos"][key] = (sums_pos[key] / c).half().cpu()
-            out["ablate_win"][key] = (sums_win[key] / c).half().cpu()
+            with torch.inference_mode():
+                hs = _ablate_batch_forward(
+                    model, layer, clean_ids.to(device), clean_attn.to(device),
+                    pos_t, neu_t, can_cache=can_ablate_cache, offload_mgr=offload_mgr,
+                )
+                ends = [min(pos + 1 + WINDOW, len(seqs[r])) for r, (*_, pos) in enumerate(part)]
+                lens = [ends[r] - pos for r, (*_, pos) in enumerate(part)]
+                h_cat = torch.cat([hs[r, pos:ends[r]] for r, (*_, pos) in enumerate(part)] +
+                                  [hs[n_part + r, pos:ends[r]] for r, (*_, pos) in enumerate(part)], dim=0)
+                lsm_all = torch.empty((len(h_cat), V), device=device, dtype=torch.float32)
+                for off, lsm in lsm_chunks(lm_head, h_cat):
+                    lsm_all[off:off + len(lsm)] = lsm
+                n_tok = sum(lens)
+                diff_all = lsm_all[:n_tok] - lsm_all[n_tok:]
+                starts = [0] + list(itertools.accumulate(lens[:-1]))
+                starts_t = torch.tensor(starts, device=device, dtype=torch.long)
+                lens_t = torch.tensor(lens, device=device, dtype=torch.long)
+                key_ids = [pick_slot[i] * NP + p for i, p, *_ in part]
+                key_t = torch.tensor(key_ids, device=device, dtype=torch.long)
+                diff_pos = diff_all[starts_t]
+                sums_pos.index_add_(0, key_t, diff_pos)
+                sums_win.index_add_(0, key_t.repeat_interleave(lens_t), diff_all)
+                for kid in key_ids:
+                    counts[kid] += 1
+                has_next = [r for r, (*_, pos) in enumerate(part) if pos + 1 < len(seqs[r])]
+                if has_next:
+                    hn_t = torch.tensor(has_next, device=device, dtype=torch.long)
+                    nxt_tok = torch.tensor([int(seqs[r][part[r][4] + 1]) for r in has_next], device=device, dtype=torch.long)
+                    vals = diff_pos[hn_t, nxt_tok].cpu()
+                    for val_i, r in enumerate(has_next):
+                        i, p, j, _, _ = part[r]
+                        out["dlogp_next"][i, p, j] = vals[val_i]
+        for idx_p, i in enumerate(layer_picks):
+            for p in range(NP):
+                kid = idx_p * NP + p
+                c = int(counts[kid])
+                if c > 0:
+                    out["ablate_pos"][i, p] = (sums_pos[kid] / c).half().cpu()
+                    out["ablate_win"][i, p] = (sums_win[kid] / c).half().cpu()
         out["done"]["ablate"].append(layer)
         checkpoint()
         print(f"{time.strftime('%H:%M:%S')} ablate L{layer}: {len(jobs)} contexts, "

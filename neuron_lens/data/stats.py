@@ -26,17 +26,30 @@ def _as_f64(x) -> torch.Tensor:
 
 
 def average_ranks(x) -> torch.Tensor:
-    """1D average midranks (1-based, fp64 on CUDA else CPU): ties share their mean rank."""
+    """1D ``[N]`` or 2D ``[B, N]`` row-wise average midranks (1-based, fp64 on CUDA else CPU): ties share their mean rank."""
     t = _as_f64(x)
-    n = len(t)
-    if n == 0:
-        return torch.empty(0, dtype=torch.float64, device=t.device)
-    vals, order = torch.sort(t)
+    if t.ndim == 1:
+        n = len(t)
+        if n == 0:
+            return torch.empty(0, dtype=torch.float64, device=t.device)
+        vals, order = torch.sort(t)
+        lo = torch.searchsorted(vals, vals, right=False)
+        hi = torch.searchsorted(vals, vals, right=True) - 1
+        mid = 0.5 * (lo + hi).double() + 1.0
+        ranks = torch.empty(n, dtype=torch.float64, device=t.device)
+        ranks[order] = mid
+        return ranks
+    if t.ndim != 2:
+        raise ValueError(f"average_ranks expects 1D or 2D input, got {t.ndim}D")
+    B, n = t.shape
+    if B == 0 or n == 0:
+        return torch.empty((B, n), dtype=torch.float64, device=t.device)
+    vals, order = torch.sort(t, dim=1)
     lo = torch.searchsorted(vals, vals, right=False)
     hi = torch.searchsorted(vals, vals, right=True) - 1
     mid = 0.5 * (lo + hi).double() + 1.0
-    ranks = torch.empty(n, dtype=torch.float64, device=t.device)
-    ranks[order] = mid
+    ranks = torch.empty((B, n), dtype=torch.float64, device=t.device)
+    ranks.scatter_(1, order, mid)
     return ranks
 
 
