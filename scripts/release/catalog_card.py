@@ -229,11 +229,12 @@ def conventions_text(fam: str, f: dict) -> str:
                                   "layer's tables list the units it has. Its residual starts at the embedding norm's output, "
                                   "and each sublayer is normed on its input and its output. With no chat template, its chat "
                                   "slice is plain `User:` / `Assistant:` turns.",
-                       "sprout-1.1": " Both variants use Block Attention Residuals (BAR, cell size 4) with learned per-layer "
-                                     "branch gains and a final readout router; `sprout-1.1-btga-bgdn` adds per-head bilinear "
-                                     "QK matrices `B_h` on every layer, giving natural `k_neurons` and `q_neurons` on all 16 "
-                                     "layers, while `sprout-1.1-tga` has natural `k_neurons`/`q_neurons` on its 4 TGA layers "
-                                     "and `qk_neurons` on its 12 DeltaNet layers. Neither variant needs ICA bases."}.get(fam, ""))
+                       "sprout-1.1": " All variants use Block Attention Residuals (BAR, cell size 4) with learned per-layer "
+                                     "branch gains and a final readout router; `sprout-1.1-btga-bgdn-{pico,nano,micro}` add "
+                                     "per-head bilinear QK matrices `B_h` on every layer, giving natural `k_neurons` and "
+                                     "`q_neurons` on all 16 layers, while `sprout-1.1-tga-micro` has natural "
+                                     "`k_neurons`/`q_neurons` on its 4 TGA layers and `qk_neurons` on its 12 DeltaNet "
+                                     "layers. Neither variant needs ICA bases."}.get(fam, ""))
     if fam == "gemma-4":
         out.append("- **Gemma 4.** An MLP neuron's write is what reaches the residual, `s · γ_post ⊙ W_down[:, n]` (its MLP output "
                    "passes a post-feedforward RMSNorm, whose scale the lenses hold constant, and the layer's output is scaled "

@@ -15,7 +15,7 @@ dependencies = [
     "relp-lm>=1.0.1",
     "rslens>=1.1.0",
     "safetensors",
-    "sprout-lm[hf]>=1.0.1",
+    "sprout-lm[hf]>=1.0.3",
     "torch",
     "transformers>=5",
 ]

@@ -270,13 +270,15 @@ lens maps push tangents through it as through softmax attention's pattern. Its v
     if fam == "sprout-1.1":
         return """## Block Attention Residuals (BAR), bTGA and bGDN
 
-Sprout 1.1 is a pair of 16-layer, 1536-wide Block Attention Residual (BAR) hybrids (cell size 4, 12 Gated DeltaNet
-layers interleaved 3:1 with 4 NoPE Token-Gated Attention layers, trained with `QK-SiLU` and sigmoid output gates):
+Sprout 1.1 is a suite of 16-layer Block Attention Residual (BAR) hybrids (cell size 4, 12 Gated DeltaNet layers
+interleaved 3:1 with 4 NoPE Token-Gated Attention layers, trained with `QK-SiLU` and sigmoid output gates) across the
+`pico` (`d = 768`, 266M), `nano` (`d = 1152`, 538M), and `micro` (`d = 1536`, 903M) widths:
 
-- **`sprout-1.1-btga-bgdn`:** bilinear QK (`qᵀ B_h k`) on every layer (both bTGA and bGDN), decoupling keys and queries
-  into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside natural **OV** neurons.
-- **`sprout-1.1-tga`:** unsplit TGA (natural **K** and **Q** neurons on the 4 softmax layers) paired with standard
-  Gated DeltaNet (natural **QK** neurons on the 12 DeltaNet layers).
+- **`sprout-1.1-btga-bgdn-{pico,nano,micro}`:** bilinear QK (`qᵀ B_h k`) on every layer (both bTGA and bGDN),
+  decoupling keys and queries into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside
+  natural **OV** neurons.
+- **`sprout-1.1-tga-micro`:** unsplit TGA (natural **K** and **Q** neurons on the 4 softmax layers) paired with
+  standard Gated DeltaNet (natural **QK** neurons on the 12 DeltaNet layers).
 - **BAR routing:** each sublayer reads a learned softmax mixture over prior cell summaries and writes into its cell's
   accumulator via learned `attn_gain` / `mlp_gain`; a final `readout_router` produces the residual entering the final
   norm. Accordingly, the R-lens ends at the readout router's output (`L = 16`) and records four sites per layer:

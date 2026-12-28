@@ -22,7 +22,12 @@ QWEN3 = ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3-1.7B", "Qwen/Qwe
 PYTHIA = tuple(f"EleutherAI/pythia-{s}" for s in ("14m", "70m", "160m", "410m", "1b", "1.4b", "2.8b", "6.9b", "12b"))
 OLMICRO = tuple(f"allenai/olmicro-{s}-base" for s in ("275m", "450m", "810m", "1.4b", "2.7b"))
 DAUGHTER = ("Sauers/daughter-eim1",)
-SPROUT = ("stdlogits/sprout-1.1-btga-bgdn", "stdlogits/sprout-1.1-tga")
+SPROUT = (
+    "stdlogits/sprout-1.1-btga-bgdn-pico",
+    "stdlogits/sprout-1.1-btga-bgdn-nano",
+    "stdlogits/sprout-1.1-btga-bgdn-micro",
+    "stdlogits/sprout-1.1-tga-micro",
+)
 # Each family's models in its cards' order; a card covers those with a release record.
 FAMILY_MODELS = {
     "qwen3": QWEN3,
@@ -46,7 +51,12 @@ LEAD = {"qwen3": ("Qwen/Qwen3-8B",), "qwen3.5": ("Qwen/Qwen3.5-2B",), "gemma-4":
         "olmicro": ("allenai/olmicro-2.7b-base", "allenai/olmicro-1.4b-base"),
         "pythia": ("EleutherAI/pythia-6.9b", "EleutherAI/pythia-2.8b"),
         "daughter": DAUGHTER,
-        "sprout-1.1": SPROUT}
+        "sprout-1.1": (
+            "stdlogits/sprout-1.1-btga-bgdn-micro",
+            "stdlogits/sprout-1.1-btga-bgdn-nano",
+            "stdlogits/sprout-1.1-btga-bgdn-pico",
+            "stdlogits/sprout-1.1-tga-micro",
+        )}
 TITLE = {"qwen3": "Qwen3", "qwen3.5": "Qwen3.5", "gemma-4": "Gemma 4 12B", "olmo-3": "OLMo 3 7B", "olmo-hybrid": "Olmo Hybrid 7B",
          "olmicro": "Olmicro", "pythia": "Pythia", "daughter": "Daughter (EIM1)", "sprout-1.1": "Sprout 1.1"}
 ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released dense bases up to 14B), and its mixture of experts",
@@ -60,8 +70,8 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
          "pythia": "EleutherAI's Pythia suite (GPT-NeoX models, every size trained on one data order)",
          "daughter": "Daughter (EIM1), the 639K-parameter character-level Chinese poetry transformer trained by the EIM1 agents "
                      "(2 layers, 2 shifted-key attention heads and 128 ReLU neurons a layer, frozen 128-feature descriptors, and an output copy head)",
-         "sprout-1.1": "Standard Logits' Sprout 1.1 pair (bTGA+bGDN and TGA+GDN), 16-layer Block Attention Residual (BAR) "
-                       "hybrids interleaving 3 Gated DeltaNet layers with 1 Token-Gated Attention layer"}
+         "sprout-1.1": "Standard Logits' Sprout 1.1 suite (bTGA+bGDN at pico/nano/micro scales and TGA+GDN at micro), "
+                       "16-layer Block Attention Residual (BAR) hybrids interleaving 3 Gated DeltaNet layers with 1 Token-Gated Attention layer"}
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
               "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU", "sprout-1.1": "SiLU"}
 LABELLER = {"daughter": "Gemini 4 Neon"}
@@ -205,7 +215,11 @@ def name(m: str) -> str:
 
 def model_link(m: str) -> str:
     if registry.is_sprout(m):
-        return f"[`{name(m)}`](https://huggingface.co/stdlogits/sprout-1.1/tree/main/{registry.stem(m)})"
+        from sprout.hf import SPROUT_VARIANTS
+
+        spec = SPROUT_VARIANTS.get(m, {})
+        sub = str(spec.get("filename", "")).split("/")[0] or registry.stem(m)
+        return f"[`{name(m)}`](https://huggingface.co/stdlogits/sprout-1.1/tree/main/{sub})"
     return f"[`{name(m)}`](https://huggingface.co/{m})"
 
 
