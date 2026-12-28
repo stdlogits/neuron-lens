@@ -12,10 +12,10 @@ dependencies = [
     "huggingface-hub",
     "numpy",
     "pyarrow",
-    "relp-lm>=1.0.2",
-    "rslens>=1.1.1",
+    "relp-lm>=1.0.3",
+    "rslens>=1.1.2",
     "safetensors",
-    "sprout-lm[hf]>=1.0.5",
+    "sprout-lm[hf]>=1.0.6",
     "torch",
     "transformers>=5",
 ]

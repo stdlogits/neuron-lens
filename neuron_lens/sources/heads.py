@@ -290,7 +290,7 @@ class HeadSources:
                 vn_mod = getattr(at, "v_norm", None)
                 pv = p @ (_normed(vn_mod, v_h)[0] if vn_mod is not None else v_h)
             else:
-                pv = p @ m.vc[kv, :t + 1].float()
+                raise ValueError("xn is required when m has no vn or o")
             sg_row = None if m.sg is None else m.sg[t, h * hd:(h + 1) * hd]
             rv_t, rq_t, rk_t, wqn, wkn = m.rv, m.rq, m.rk, m.wqn, m.wkn
             q_silu_d, k_silu_d = m.q_silu_d, m.k_silu_d
