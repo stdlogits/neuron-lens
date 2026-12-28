@@ -1636,15 +1636,15 @@ def _neuron_layer(li: int) -> None:
     saved = _SAVED["s"]
     layer, site = neuron_layers(saved)[li], saved["meta"].get("site", "mlp")
     tok = tokenizer()
-    v = _SAVED.get("vocab")
-    if v is None:
-        v = vocab()
+    voc = _SAVED.get("vocab")
+    if voc is None:
+        voc = vocab()
     v_repr = _SAVED.get("vocab_repr")
     if v_repr is None:
-        v_repr = [repr(s) for s in v]
-    n_v = len(v)
-    dec = lambda i: v[i] if 0 <= i < n_v else tok.decode([i])  # noqa: E731
-    dec_r = lambda i: v_repr[i] if 0 <= i < n_v else repr(tok.decode([i]))  # noqa: E731
+        v_repr = [repr(s) for s in voc]
+    n_v = len(voc)
+    dec = lambda i, _voc=voc, _n_v=n_v: _voc[i] if 0 <= i < _n_v else tok.decode([i])  # noqa: E731
+    dec_r = lambda i, _vr=v_repr, _n_v=n_v: _vr[i] if 0 <= i < _n_v else repr(tok.decode([i]))  # noqa: E731
     dec_seq = functools.cache(lambda seq: tok.decode(list(seq)))
     st, extra = saved["state"]["total"], saved["state"]["extra"]
     flat, start = saved["tokens"], saved["doc_start"]
