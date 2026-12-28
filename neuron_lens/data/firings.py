@@ -490,7 +490,14 @@ class HeadAccumulator:
         self.centred = centred
         self.sites = sites
         total_bytes = sum(heads_per_layer[l] * d * 4 for l in self.layers) * len(sites)
-        self.sum_dev = self.dev if (_dev.is_accel(self.dev) and total_bytes <= vram_budget) else torch.device("cpu")
+        budget = vram_budget
+        if self.dev.type == "cuda" and torch.cuda.is_available():
+            try:
+                free_b, _ = torch.cuda.mem_get_info(self.dev)
+                budget = min(budget, int(free_b * 0.25))
+            except Exception:
+                pass
+        self.sum_dev = self.dev if (_dev.is_accel(self.dev) and total_bytes <= budget) else torch.device("cpu")
         self.sum = {site: {l: torch.zeros(heads_per_layer[l], d, device=self.sum_dev) for l in self.layers} for site in sites}
         self.count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}
         self.src_count = {l: torch.zeros(heads_per_layer[l], device=self.dev) for l in self.layers}

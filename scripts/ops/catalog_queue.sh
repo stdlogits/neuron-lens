@@ -160,11 +160,14 @@ EOF
 }
 inputs() {  # inputs <model>: its chat slice (act_corpus.py; a provenance record in place fixes the rows) and token
     # counts (token_counts.py), where this machine lacks them; the shared slices are built by catalog_box.sh
-    local f="data/corpus/act-chat-$(stem "$1").jsonl"
-    { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } ||
-        NEURON_LENS_MODEL="$1" python scripts/pipeline/act_corpus.py --docs chat=8000 >> "logs/inputs_$(stem "$1").log" 2>&1 || return 1
-    [ -s "data/token_counts-$(stem "$1").pt" ] ||
-        NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
+    local s="$(stem "$1")"
+    if [[ "$s" != *daughter* ]]; then
+        local f="data/corpus/act-chat-$s.jsonl"
+        { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } ||
+            NEURON_LENS_MODEL="$1" python scripts/pipeline/act_corpus.py --docs chat=8000 >> "logs/inputs_$s.log" 2>&1 || return 1
+    fi
+    [ -s "data/token_counts-$s.pt" ] ||
+        NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$s.log" 2>&1
 }
 props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb> <par_mult> <t_bytes> <is_bar> <sum_ov> <sum_k> <sum_q> <sum_qk> <n_ov_layers> <n_kq_layers> <n_qk_layers> <vocab_size>"
     python - "$1" <<'EOF'

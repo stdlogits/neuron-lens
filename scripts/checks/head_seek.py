@@ -38,7 +38,7 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 from neuron_lens import device as dev_util
 from neuron_lens.estimator import lenses, metric
-from neuron_lens.models import geometry, plans, projections, registry
+from neuron_lens.models import anatomy, geometry, plans, projections, registry
 from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, gridded, head_table, kept
 from neuron_lens.units.heads import norm_derivative, own_token_z, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
@@ -125,10 +125,11 @@ def _layer_diagonals(
 
 
 def diagonals(dev, tot: dict, extra: dict) -> dict:
-    """``[L, H, V]`` per-token z of the three diagonals (NaN at L0, where there is no R-lens input)."""
+    """``[L, H, V]`` per-token z of the three diagonals (NaN at L0 unless BAR, where ``R_in[0]`` exists)."""
     dev_util.enable_tf32(dev)
     geo = geometry.layout(MODEL)
     L, H = len(geo), geometry.max_heads(MODEL)
+    is_bar = registry.is_bar(MODEL)
     keep = kept()
     V = len(keep)
     nm = projections.names(MODEL)
@@ -137,14 +138,14 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
     Wu = unembed(dev, keep).to(dev)
     R_FIT, S_FIT = lenses.fits(MODEL)
     z = {k: torch.full((L, H, V), float("nan"), dtype=torch.float16) for k in READS}
-    for c0 in range(1, L, LENS_CHUNK):
+    start_l = 0 if is_bar else 1
+    for c0 in range(start_l, L, LENS_CHUNK):
         chunk = [l for l in range(c0, min(c0 + LENS_CHUNK, L)) if not geo[l].deltanet]
         if not chunk:
             continue
-        prev = [l - 1 for l in chunk]
-        K_out = lenses.conditioned_lens(MODEL, "S_out", S_FIT, layers=prev)
-        J_out_raw = lenses.raw_lens(MODEL, "R_out", R_FIT, layers=prev)
-        _, R_out_si = lenses.hess_pair(MODEL, "R_out", R_FIT, layers=prev, hess_side="in")
+        K_in = lenses.attn_in_lens(MODEL, "S", S_FIT, conditioned=True, layers=chunk)
+        J_in_raw = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=False, layers=chunk)
+        _, R_in_si = lenses.attn_in_hess(MODEL, "R", R_FIT, layers=chunk, hess_side="in")
         for ci, layer in enumerate(chunk):
             lay = geo[layer]
             hq, kvh, hd = lay.q_heads, lay.kv_heads, lay.head_dim
@@ -159,17 +160,17 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
             Rbar = (rope_mean(off, inv.to(dev), hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
                     if inv is not None else None)
             s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector through read_metric
-            Jl = J_out_raw[ci].to(dev)
-            G = metric.read_metric(MODEL, Jl, s2, R_out_si[ci].to(dev))
+            Jl = J_in_raw[ci].to(dev)
+            G = metric.read_metric(MODEL, Jl, s2, R_in_si[ci].to(dev))
             unit = lambda X: X / X.norm(dim=1, keepdim=True)
-            side = {"S": unit(E @ K_out[ci].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
+            side = {"S": unit(E @ K_in[ci].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
             del Jl, G, s2
             got = _layer_diagonals(side, qk, Aq, Ak, Rbar, hq, kvh, hd)
             for name in READS:
                 z[name][layer, :hq] = got[name]
             del side, qk, Aq, Ak, Rbar, got
             print(f"{time.strftime('%H:%M:%S')} diagonals L{layer}", flush=True)
-        del K_out, J_out_raw, R_out_si
+        del K_in, J_in_raw, R_in_si
     return z
 
 
@@ -195,13 +196,18 @@ def context(dev, offload: int | None = None) -> dict:
     stack = decoder_stack(lm)
     geo = geometry.layout(MODEL)
     L, H = len(geo), geometry.max_heads(MODEL)
+    is_bar = registry.is_bar(MODEL)
+    start_l = 0 if is_bar else 1
     pin = dev_t.type == "cuda" and torch.cuda.is_available()
     # Keep W_O[l] and J[l] on CPU (pinned on CUDA) and stage only the active layer's tensors onto dev.
     W_O_cpu: dict[int, torch.Tensor] = {}
     for l, layer in enumerate(stack.layers):
-        if l == 0 or geo[l].deltanet:
+        if l < start_l or geo[l].deltanet:
             continue
-        w = projections.head_write(layer).to(torch.bfloat16)  # × γ_post for Gemma 4
+        w = projections.head_write(layer)  # × γ_post for Gemma 4
+        if hasattr(layer, "attn_gain"):
+            w = w * float(layer.attn_gain().detach().float().item())
+        w = w.to(torch.bfloat16)
         W_O_cpu[l] = w.pin_memory() if pin else w
     offload_mgr = None
     if offload is not None:
@@ -216,16 +222,17 @@ def context(dev, offload: int | None = None) -> dict:
     Wu_full = unembed(dev_t).to(dev_t, torch.bfloat16)
     Wu_keep = Wu_full[keep]
     R_FIT, _ = lenses.fits(MODEL)
-    J_out = lenses.conditioned_lens(MODEL, "R_out", R_FIT)
-    J_cpu: list[torch.Tensor | None] = [None]
-    for l in range(1, L):
-        jl = J_out[l - 1].to(torch.bfloat16)
-        J_cpu.append(jl.pin_memory() if pin else jl)
-    del J_out
+    J_in = lenses.attn_in_lens(MODEL, "R", R_FIT, conditioned=True)
+    J_cpu: list[torch.Tensor | None] = [None] * L
+    for l in range(start_l, L):
+        jl = J_in[l].to(torch.bfloat16)
+        J_cpu[l] = jl.pin_memory() if pin else jl
+    del J_in
     attn_cfgs = [stack.config]
     seen_cfg = {id(stack.config)}
     for lay in stack.layers:
-        sa = getattr(lay, "self_attn", None)
+        p_lay = anatomy.parts(lay)
+        sa = anatomy.module(lay, p_lay.mixer)
         c = getattr(sa, "config", None)
         if c is not None and id(c) not in seen_cfg:
             seen_cfg.add(id(c))
@@ -306,11 +313,15 @@ def context(dev, offload: int | None = None) -> dict:
 
     hooks = []
     for l, layer in enumerate(stack.layers):
-        if l == 0 or geo[l].deltanet:
+        if l < start_l or geo[l].deltanet:
             continue
-        hooks.append(layer.register_forward_pre_hook(pre_layer(l), with_kwargs=True))
-        hooks.append(layer.self_attn.register_forward_hook(attn(l)))
-        hooks.append(layer.self_attn.o_proj.register_forward_hook(o_proj(l, layer)))
+        p_lay = anatomy.parts(layer)
+        pre_mod = anatomy.module(layer, p_lay.n1) if (is_bar and p_lay.n1) else layer
+        mixer_mod = anatomy.module(layer, p_lay.mixer)
+        out_mod = anatomy.module(layer, p_lay.out)
+        hooks.append(pre_mod.register_forward_pre_hook(pre_layer(l), with_kwargs=True))
+        hooks.append(mixer_mod.register_forward_hook(attn(l)))
+        hooks.append(out_mod.register_forward_hook(o_proj(l, layer)))
     t0 = time.perf_counter()
     try:
         for s in range(0, len(docs), BATCH):

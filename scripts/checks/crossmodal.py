@@ -74,9 +74,14 @@ def main():
     model = decoder_stack(lm)
     tok = AutoTokenizer.from_pretrained(MODEL)
     L, f = len(model.layers), model.layers[0].mlp.down_proj.weight.shape[1]
-    E = model.embed_tokens.weight.float()
-    Ec = E - E.mean(0)
-    report, per_pole = {}, {}
+    E_cpu = model.embed_tokens.weight.float().cpu()
+    Ec_cpu = E_cpu - E_cpu.mean(0)
+    final_norm_w = model.norm.weight.float().cpu()
+    # 1. Text firing for both modalities first so lm can be freed before loading lenses/safetensors.
+    mod_data = {}
+    buf = {}
+    hooks = [model.layers[i].mlp.down_proj.register_forward_pre_hook(
+        lambda _m, a, i=i: buf.__setitem__(i, a[0])) for i in range(L)]
     for modality in ("image", "audio"):
         ex = torch.load(Path(args.media) / f"{modality}_exemplars.pt", weights_only=False)
         names = ex["labels"]
@@ -84,13 +89,8 @@ def main():
         texts = [clean(names[j])[1] for j in keep]
         pos_of = {j: i for i, j in enumerate(keep)}
         print(f"{modality}: {len(keep)} concept labels of {len(names)} [{time.perf_counter() - t0:.0f}s]", flush=True)
-        # Label token ids (with a leading space, as in running text).
         tids = [tok(" " + t, add_special_tokens=False)["input_ids"] for t in texts]
-        # 1. Text firing: one prompt per label; mean activation over the label's tokens.
         fire = torch.zeros(len(texts), L * f, dtype=torch.float16)
-        buf = {}
-        hooks = [model.layers[i].mlp.down_proj.register_forward_pre_hook(
-            lambda _m, a, i=i: buf.__setitem__(i, a[0])) for i in range(L)]
         for b0 in range(0, len(texts), 32):
             batch = texts[b0:b0 + 32]
             pre = [tok("Here is an example:", add_special_tokens=True)["input_ids"] for _ in batch]
@@ -107,47 +107,64 @@ def main():
                 model(input_ids=ids.to(dev), attention_mask=am.to(dev))
             m = (lab / lab.sum(1, keepdim=True)).to(dev)
             fire[b0:b0 + len(seqs)] = torch.cat([(buf[i].float() * m[..., None]).sum(1) for i in range(L)], 1).half().cpu()
-        for h in hooks:
-            h.remove()
-        # Neurons with a reliable concept label.
+        mod_data[modality] = (ex, texts, pos_of, tids, fire)
+    for h in hooks:
+        h.remove()
+    buf.clear()
+    # Extract compact per-layer write weights needed for R_write, then free the 25 GB model from VRAM.
+    layer_scalars = [float(model.layers[Lyr].layer_scalar) for Lyr in range(L)]
+    layer_pfw = [model.layers[Lyr].post_feedforward_layernorm.weight.float().cpu() for Lyr in range(L)]
+    layer_down = [model.layers[Lyr].mlp.down_proj.weight.detach().cpu() for Lyr in range(L)]
+    del lm, model
+    dev_util.empty_cache(dev)
+    # Hoist lens conditioning once across both modalities.
+    K_mid = lenses.conditioned_lens(MODEL, "S_mid", args.s_fit)
+    J_out = lenses.conditioned_lens(MODEL, "R_out", args.r_fit)
+    K_of = lambda l: K_mid[l].float()
+    J_of = lambda l: J_out[l].float() if l < len(J_out) else torch.eye(K_mid.shape[-1])
+    report, per_pole = {}, {}
+    for modality in ("image", "audio"):
+        ex, texts, pos_of, tids, fire = mod_data[modality]
         res = {"fire": [], "s_read": [], "r_write": [], "null_fire": [], "null_s": [], "null_r": [], "who": []}
         rng = np.random.default_rng(0)
-        lab_emb = torch.stack([Ec[t].mean(0) for t in tids])  # [labels, d] centred embeddings
-        first = torch.tensor([t[0] for t in tids], device=dev)
-        K_mid = lenses.conditioned_lens(MODEL, "S_mid", args.s_fit)
-        J_out = lenses.conditioned_lens(MODEL, "R_out", args.r_fit)
-        K_of = lambda l: K_mid[l].float()
-        J_of = lambda l: J_out[l].float() if l < len(J_out) else torch.eye(K_mid.shape[-1])
-        Uf = model.embed_tokens.weight.float()[first] * model.norm.weight.float()  # tied W_U rows of the label tokens, final γ
-        for p in (1, -1):
-            e = ex["mean"][p]
-            for Lyr in range(L):
+        lab_emb = torch.stack([Ec_cpu[t].mean(0) for t in tids]).to(dev)  # [labels, d] centred embeddings
+        first = torch.tensor([t[0] for t in tids])
+        Uf = (E_cpu[first] * final_norm_w).to(dev)  # tied W_U rows of the label tokens, final γ
+        # Loop layer outer, pole inner so poles() reads each layer's safetensors once instead of 2×.
+        for Lyr in range(L):
+            need = {}
+            for p in (1, -1):
+                e = ex["mean"][p]
                 top = e["labels"][Lyr, :, 0].long()
                 good = e["sig"][Lyr] & e["stable"][Lyr] & (e["z"][Lyr, :, 0].float() * p > args.min_z)
                 good &= torch.tensor([int(t) in pos_of for t in top])
                 ns = good.nonzero().squeeze(1)
-                if not len(ns):
-                    continue
+                if len(ns):
+                    need[p] = (ns, top)
+            if not need:
+                continue
+            cov_all = poles(MODEL, Lyr, lobe_signs(Lyr, MODEL), dev)["cov"]
+            K = K_of(Lyr).to(dev)
+            J = J_of(Lyr).to(dev) if Lyr < L - 1 else None
+            pfw = layer_pfw[Lyr].to(dev)
+            down = layer_down[Lyr]
+            for p, (ns, top) in need.items():
                 own = torch.tensor([pos_of[int(top[n])] for n in ns], device=dev)
                 null = torch.tensor([int(rng.integers(len(texts))) for _ in ns], device=dev)
                 cols = (Lyr * f + ns).tolist()
                 F_ = p * fire[:, cols].to(dev).float()  # [labels, k]
-                layer = model.layers[Lyr]
-                # The poles' read covectors as the catalog's read_S takes them (neurons.poles: + poles, then −).
-                c = poles(MODEL, Lyr, lobe_signs(Lyr, MODEL), dev)["cov"][ns.to(dev) + (0 if p > 0 else f)]  # [k, d]
-                K = K_of(Lyr).to(dev)
-                S_ = lab_emb.to(dev) @ (c @ K).T  # [labels, k]
-                w = p * float(layer.layer_scalar) * (layer.post_feedforward_layernorm.weight.float()[:, None]
-                                                     * layer.mlp.down_proj.weight[:, ns].float())  # [d, k]
-                if Lyr < L - 1:
-                    J = J_of(Lyr).to(dev)
+                c = cov_all[ns.to(dev) + (0 if p > 0 else f)]  # [k, d]
+                S_ = lab_emb @ (c @ K).T  # [labels, k]
+                w = p * layer_scalars[Lyr] * (pfw[:, None] * down[:, ns].to(dev, torch.float32))  # [d, k]
+                if J is not None:
                     w = J @ w
                 R_ = Uf @ w  # [labels, k]
                 for key, sc in (("fire", F_), ("s_read", S_), ("r_write", R_)):
                     res[key].append(rank_of(sc, own).cpu())
                     res["null_" + {"fire": "fire", "s_read": "s", "r_write": "r"}[key]].append(rank_of(sc, null).cpu())
                 res["who"] += [(Lyr, int(n), p, texts[int(o)]) for n, o in zip(ns, own)]
-            print(f"  pole {'+' if p > 0 else '-'} done [{time.perf_counter() - t0:.0f}s]", flush=True)
+            del cov_all, K, J, pfw
+        print(f"  {modality} scored [{time.perf_counter() - t0:.0f}s]", flush=True)
         cat = {k: torch.cat(v) for k, v in res.items() if k != "who" and v}
         layers = torch.tensor([w[0] for w in res["who"]])
         rep = {"neurons": len(res["who"])}

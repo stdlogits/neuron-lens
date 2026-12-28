@@ -180,10 +180,12 @@ if [ "${PREBUILD_INPUTS:-1}" = 1 ]; then
     printf '%s\n' "${specs[@]}" | cut -d: -f1 | xargs -P "$prep_jobs" -I{} bash -c '
         m="$1"
         s="$(tr "[:upper:]" "[:lower:]" <<< "${m##*/}")"
-        f="data/corpus/act-chat-$s.jsonl"
-        { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } || \
-            NEURON_LENS_MODEL="$m" python scripts/pipeline/act_corpus.py --docs chat=8000 >> "logs/inputs_$s.log" 2>&1 || \
-            { echo "FAILED inputs (chat) $m: see logs/inputs_$s.log" >&2; exit 1; }
+        if [[ "$s" != *daughter* ]]; then
+            f="data/corpus/act-chat-$s.jsonl"
+            { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } || \
+                NEURON_LENS_MODEL="$m" python scripts/pipeline/act_corpus.py --docs chat=8000 >> "logs/inputs_$s.log" 2>&1 || \
+                { echo "FAILED inputs (chat) $m: see logs/inputs_$s.log" >&2; exit 1; }
+        fi
         [ -s "data/token_counts-$s.pt" ] || \
             NEURON_LENS_MODEL="$m" python scripts/pipeline/token_counts.py >> "logs/inputs_$s.log" 2>&1 || \
             { echo "FAILED inputs (counts) $m: see logs/inputs_$s.log" >&2; exit 1; }

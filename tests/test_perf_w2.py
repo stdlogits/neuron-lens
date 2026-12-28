@@ -2743,11 +2743,15 @@ def test_r9_head_seek_diagonals_chunked_and_context_invariants(monkeypatch):
     monkeypatch.setattr(hs, "unembed", lambda _d, _rows=None: Wu_m)
     monkeypatch.setattr(hs.lenses, "fits", lambda _m: ("r", "s"))
     monkeypatch.setattr(hs.lenses, "conditioned_lens",
-                        lambda _m, _k, _f, layers=None: (lens_calls.append(list(layers)), [torch.eye(d) for _ in layers])[1])
-    monkeypatch.setattr(hs.lenses, "raw_lens", lambda _m, _k, _f, layers=None: [torch.eye(d) for _ in layers])
+                        lambda _m, _k, _f, device=None, layers=None: (
+                            lens_calls.append(list(layers)), torch.stack([torch.eye(d) for _ in layers])
+                        )[1])
+    monkeypatch.setattr(hs.lenses, "raw_lens",
+                        lambda _m, _k, _f, device=None, layers=None: torch.stack([torch.eye(d) for _ in layers]))
     monkeypatch.setattr(hs.lenses, "hess_pair",
                         lambda _m, _k, _f, layers=None, hess_side=None: (
-                            hess_sides.append(hess_side), ([torch.eye(d) for _ in layers], [torch.eye(d) for _ in layers])
+                            hess_sides.append(hess_side),
+                            (torch.stack([torch.eye(d) for _ in layers]), torch.stack([torch.eye(d) for _ in layers]))
                         )[1])
     monkeypatch.setattr(hs.metric, "s2", lambda _m, _s, _l, _d: torch.eye(d))
     monkeypatch.setattr(hs.metric, "read_metric", lambda _m, J, s2, si: torch.eye(d))

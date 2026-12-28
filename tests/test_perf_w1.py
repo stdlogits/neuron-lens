@@ -4048,3 +4048,56 @@ def test_media_tables_pngs_pool_reuse_and_compress_level(monkeypatch):
     decoded = np.stack([np.asarray(Image.open(io.BytesIO(item["bytes"]))) for item in out1 + out2])
     assert np.array_equal(decoded, expected_rgb)
     assert all(item["path"] is None for item in out1 + out2)
+
+
+def test_r10_media_auroc_ties_edges_step2_gram_and_head_seek_anatomy():
+    """R10 fixes:
+    1. ``media/activations.py:auroc_rows`` uses tie-aware midranks (source-grouped zeros/constants -> 0.5,
+       empty class -> NaN) instead of stable-argsort index bias.
+    2. ``edges.py`` Step 2 ``_expert_frobenius_gram`` matches brute-force ``o_flat @ src_flat`` Frobenius norm.
+    3. ``head_seek.py`` uses ``anatomy.parts`` / ``lenses.attn_in_lens`` / ``attn_gain`` (no hardcoded ``self_attn``)."""
+    media_act = _load_script("media_act_r10", "scripts/pipeline/media/activations.py")
+
+    # 1. Source-grouped zero-heavy and constant activations must yield exact 0.50 regardless of doc position
+    N = 1000
+    g = torch.Generator().manual_seed(101)
+    # col 0: dead constant 0.0 (late-source positives); col 1: dead constant 0.0 (early-source positives)
+    # col 2: 80% zeros + 20% random positives shared identically across early & late; col 3: all-zero pos -> NaN
+    # col 4: all-true pos -> NaN; col 5: perfect separation -> 1.0
+    acts = torch.zeros(N, 6, dtype=torch.float32)
+    nz = torch.rand(N, generator=g) < 0.2
+    acts[nz, 2] = torch.rand(int(nz.sum()), generator=g) + 0.1
+    acts[N // 2:, 5] = 2.0
+    pos = torch.zeros(N, 6, dtype=torch.bool)
+    pos[N - 100:, 0] = True
+    pos[:100, 1] = True
+    pos[N - 100:, 2] = True
+    pos[:, 4] = True
+    pos[N // 2:, 5] = True
+    au = media_act.auroc_rows(acts, pos)
+    assert abs(float(au[0]) - 0.5) < 1e-12
+    assert abs(float(au[1]) - 0.5) < 1e-12
+    assert abs(float(au[2]) - 0.5) < 0.06  # unbiased around 0.5 (stable-argsort gave ~0.82!)
+    assert torch.isnan(au[3]) and torch.isnan(au[4])
+    assert abs(float(au[5]) - 1.0) < 1e-12
+
+    # 2. edges.py Step 2 uses _expert_frobenius_gram matching brute-force (o_flat @ src_flat) Frobenius norm
+    edges_mod = _load_script("edges_r10", "scripts/pipeline/edges.py")
+    E, I, d, Hl, hd = 6, 8, 16, 4, 5
+    o_3d = torch.randn(E, I, d, generator=g)
+    src = torch.randn(Hl, d, hd, generator=g)
+    G_O = edges_mod._expert_o_gram(o_3d)
+    ref = (o_3d.reshape(E * I, d) @ src.permute(1, 0, 2).reshape(d, Hl * hd)).view(E, I, Hl, hd).pow(2).sum((1, 3)).sqrt()
+    got_gram = edges_mod._expert_frobenius_gram(G_O, src)
+    got_3d = edges_mod._expert_frobenius_gram(o_3d, src)
+    assert torch.allclose(got_gram, ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(got_3d, ref, atol=1e-5, rtol=1e-5)
+
+    # 3. Source invariants for head_seek.py, edges.py Step 2, and optimised.py
+    hs_src = Path("scripts/checks/head_seek.py").read_text()
+    assert "layer.self_attn" not in hs_src
+    assert "lenses.attn_in_lens" in hs_src and "lenses.attn_in_hess" in hs_src and "attn_gain" in hs_src
+    ed_src = Path("scripts/pipeline/edges.py").read_text()
+    assert "(o_flat @ src_flat).view(E, I, Hl, hd).pow(2)" not in ed_src
+    opt_src = Path("scripts/pipeline/media/optimised.py").read_text()
+    assert "gradient_checkpointing_enable" in opt_src and "total_memory" in opt_src

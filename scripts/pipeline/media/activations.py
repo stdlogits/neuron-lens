@@ -44,6 +44,7 @@ from neuron_lens import device as dev_util
 from neuron_lens.data.catalog import TOP
 from neuron_lens.data.media import processed, slot_token
 from neuron_lens.data.media_sets import SHORT, audio_collection, image_collection
+from neuron_lens.data.stats import average_ranks
 from neuron_lens.paths import DATA
 
 MODEL = os.environ.get("NEURON_LENS_MODEL", "google/gemma-4-12B")
@@ -175,11 +176,13 @@ class TopDocsTracker:
 
 
 def auroc_rows(acts, pos):
-    """Per column: AUROC of ``acts`` ([docs, k]) for the rows ``pos`` marks ([docs, k] bool) against the rest."""
-    ranks = acts.argsort(0).argsort(0).double() + 1
+    """Per column: tie-aware AUROC of ``acts`` ([docs, k]) for ``pos`` ([docs, k] bool) against the rest."""
+    ranks = average_ranks(acts.T.contiguous()).T  # [docs, k] fp64 midranks (invariant to doc/source ordering on ties)
     n1 = pos.sum(0).double()
     n0 = pos.shape[0] - n1
-    return ((ranks * pos).sum(0) - n1 * (n1 + 1) / 2) / (n1 * n0).clamp_min(1)
+    denom = n1 * n0
+    out = ((ranks * pos).sum(0) - n1 * (n1 + 1) / 2) / denom.clamp_min(1)
+    return out.masked_fill(denom == 0, float("nan"))
 
 
 def compute_stats(

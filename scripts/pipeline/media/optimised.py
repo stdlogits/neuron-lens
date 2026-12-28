@@ -163,7 +163,7 @@ def main() -> None:
     ap.add_argument("--fit", type=int, default=128)
     ap.add_argument("--test", type=int, default=8)
     ap.add_argument("--steps", type=int, default=24)
-    ap.add_argument("--group", type=int, default=16, help="poles optimised together (each its own sequences)")
+    ap.add_argument("--group", type=int, default=None, help="poles optimised together (auto-sized by VRAM if omitted)")
     ap.add_argument("--device", default=dev_util.default())
     ap.add_argument("--layers", default=None, help="a-b (default L0-L35)")
     ap.add_argument("--out", default=None, help="output file (default mlp_neurons/<modality>_optimised.parquet)")
@@ -192,6 +192,10 @@ def main() -> None:
 
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).to(dev).eval()
     lm.requires_grad_(False)
+    vram_gb = dev_util.total_memory(dev) / 2**30
+    G = args.group if args.group is not None else (16 if (vram_gb == 0 or vram_gb >= 70) else 8 if vram_gb >= 56 else 4)
+    if 0 < vram_gb <= 50 and hasattr(lm, "gradient_checkpointing_enable"):
+        lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model = decoder_stack(lm)
     proc = AutoProcessor.from_pretrained(MODEL)
     items = images(args.fit + args.test, offset=FIT_OFFSET) if modality == "image" else sounds(args.fit + args.test, "esc")
@@ -209,7 +213,6 @@ def main() -> None:
         return cap.run(lambda: lm.model(**inp, use_cache=False), inp["input_ids"] == sid)
 
     opt = torch.zeros_like(r_lens)
-    G = args.group
     for g0 in range(0, P, G):
         ps = list(range(g0, min(P, g0 + G)))
         group_poles = [(poles[i][0], poles[i][1], poles[i][2]) for i in ps]

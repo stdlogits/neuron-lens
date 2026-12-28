@@ -2113,7 +2113,7 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                     gain = abs(_path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar)) / rms_mid[m].item()
                     src_flat = src.permute(1, 0, 2).reshape(d, Hl * hd)
                     h_ids = l * H + torch.arange(Hl, device=dev)
-                    num = (o_flat @ src_flat).view(E, I, Hl, hd).pow(2).sum((1, 3)).sqrt()
+                    num = _expert_frobenius_gram(G_O if G_O is not None else o_flat.view(E, I, d), src)
                     cos = {"o": num / (rnorm[:, None] * unorm[None, :]),
                            "r": (r_unit @ src_flat).view(E, Hl, hd).norm(dim=-1) / unorm[None, :]}
                     fl = {"o": cos_floor(p2[None, :], q2[:, None], d, SIGMAS), "r": cos_floor(p2, 1.0, d, SIGMAS)[None, :]}
