@@ -36,7 +36,7 @@ import torch
 
 from neuron_lens.estimator import lenses, metric
 from neuron_lens.models import geometry, plans, projections, registry
-from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, head_table, kept
+from neuron_lens.data.catalog import MODEL, acts_path, doc_tokens, gridded, head_table, kept
 from neuron_lens.units.heads import norm_derivative, own_token_z, rope_mean
 from neuron_lens.paths import DATA, SUMMARY
 from neuron_lens.data.stats import auroc, centered_ranks, spearman
@@ -64,7 +64,7 @@ def unembed(dev, rows=None) -> torch.Tensor:
 def diagonals(dev, tot: dict, extra: dict) -> dict:
     """``[L, H, V]`` per-token z of the three diagonals (NaN at L0, where there is no R-lens input)."""
     geo = geometry.layout(MODEL)
-    L, H = len(geo), geo[0].q_heads
+    L, H = len(geo), geometry.max_heads(MODEL)
     keep = kept()
     V = len(keep)
     nm = projections.names(MODEL)
@@ -78,13 +78,16 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
     z = {k: torch.full((L, H, V), float("nan"), dtype=torch.float16) for k in READS}
     for layer in range(1, L):
         lay = geo[layer]
-        kvh, hd = lay.kv_heads, lay.head_dim
+        if lay.deltanet:
+            continue
+        hq, kvh, hd = lay.q_heads, lay.kv_heads, lay.head_dim
         qk = projections.qk(MODEL, lay, dev)
-        Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer].float().to(dev), tot["q_m"][layer, :, :hd, :hd].float().to(dev),
+        Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer, :hq].float().to(dev),
+                             tot["q_m"][layer, :hq, :hd, :hd].float().to(dev),
                              float(tot["n_q"]), qk["q_width"])
         Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
                              tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]), qk["k_width"])
-        off = tot["offset"][layer].float().to(dev)
+        off = tot["offset"][layer, :hq].float().to(dev)
         inv = geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer) if extra.get("inv_freq") is not None else None
         Rbar = (rope_mean(off, inv.to(dev), hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
                 if inv is not None else None)
@@ -95,15 +98,15 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
         side = {"S": unit(E @ K_out[layer - 1].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
 
         def keys(U):
-            Kv = torch.einsum("gij,vgj->vgi", Ak, (U @ qk["Wk"].T).view(V, kvh, hd)).repeat_interleave(H // kvh, dim=1)
+            Kv = torch.einsum("gij,vgj->vgi", Ak, (U @ qk["Wk"].T).view(V, kvh, hd)).repeat_interleave(hq // kvh, dim=1)
             return torch.einsum("hij,vhj->vhi", Rbar, Kv) if Rbar is not None else Kv  # R̄ K
 
         for k_side in ("S", "R"):
             K = keys(side[k_side])
             for name in READS:
                 if name[1] == k_side:
-                    Q = torch.einsum("hij,vhj->vhi", Aq, (side[name[0]] @ qk["Wq"].T).view(V, H, hd))
-                    z[name][layer] = own_token_z(K, Q).T.half().cpu()
+                    Q = torch.einsum("hij,vhj->vhi", Aq, (side[name[0]] @ qk["Wq"].T).view(V, hq, hd))
+                    z[name][layer, :hq] = own_token_z(K, Q).T.half().cpu()
                     del Q
             del K
         del side
@@ -118,7 +121,8 @@ def context(dev) -> dict:
     seqs = doc_tokens(saved)
     docs = list(range(0, len(seqs), EVERY))
     lm, stack = registry.load_model(MODEL, dev)
-    L, H = len(geometry.layout(MODEL)), geometry.layout(MODEL)[0].q_heads
+    geo = geometry.layout(MODEL)
+    L, H = len(geo), geometry.max_heads(MODEL)
     keep = kept().to(dev)
     Wu_full = unembed(dev).to(dev, torch.bfloat16)
     Wu_keep = Wu_full[keep]
@@ -152,34 +156,38 @@ def context(dev) -> dict:
         return f
 
     def attn(l):
+        hq = geo[l].q_heads
         def f(m, args, out):
             if not ctx["on"] or ctx[l] is None:
                 return
-            a = out[1].float()  # [B, H, T, T]
+            a = out[1].float()  # [B, hq, T, T]
             a = a / a[..., 1:].sum(-1, keepdim=True).clamp_min(1e-30)  # without the sink
             for t in TARGETS:
                 M, w, hit, _ = ctx[l][t]
-                acc[t][l] += (torch.einsum("bhtj,btj->bht", a, M) * w[:, None]).sum((0, 2)).cpu().double()
+                acc[t][l, :hq] += (torch.einsum("bhtj,btj->bht", a, M) * w[:, None]).sum((0, 2)).cpu().double()
                 n[t][l] += float(hit.sum())
         return f
 
     def o_proj(l, layer, W_O):
+        hq = geo[l].q_heads
         def f(m, args, out):
             if not ctx["on"] or ctx[l] is None:
                 return
-            z = args[0]  # [B, T, H·hd]
-            hd = z.shape[-1] // H
+            z = args[0]  # [B, T, hq·hd]
+            hd = z.shape[-1] // hq
             scale = projections.attn_scale(layer, out)  # [B, T]: the post-attention norm's scale (Gemma 4), else None
             for t in TARGETS:
                 _, _, hit, y = ctx[l][t]
-                e = ((Wu_full[y[hit]] @ W_O).view(-1, H, hd) * z[hit].view(-1, H, hd)).sum(-1).float()  # [queries, H]
+                e = ((Wu_full[y[hit]] @ W_O).view(-1, hq, hd) * z[hit].view(-1, hq, hd)).sum(-1).float()  # [queries, hq]
                 if scale is not None:
                     e = e * scale[hit][:, None]
-                dla[t][l] += e.sum(0).cpu().double()
+                dla[t][l, :hq] += e.sum(0).cpu().double()
         return f
 
     hooks = []
     for l, layer in enumerate(stack.layers):
+        if geo[l].deltanet:
+            continue
         hooks.append(layer.register_forward_pre_hook(pre_layer(l), with_kwargs=True))
         hooks.append(layer.self_attn.register_forward_hook(attn(l)))
         W_O = projections.head_write(layer).to(dev, torch.bfloat16)  # × γ_post for Gemma 4
@@ -223,15 +231,22 @@ def main() -> None:
     dev = "mps" if torch.backends.mps.is_available() else "cuda"
     saved = torch.load(acts_path(), weights_only=False, map_location="cpu", mmap=True)
     tot, extra = saved["state"]["total"], saved["state"]["extra"]
+    geo = geometry.layout(MODEL)
+    grid = geometry.head_grid(MODEL)
+    L, H = len(geo), geometry.max_heads(MODEL)
+    valid = grid & torch.tensor([not g.deltanet for g in geo])[:, None]
+    valid[0] = False
     z = diagonals(dev, tot, extra)
     tz = torch.load(TOKEN_Z, weights_only=False, mmap=True)
-    diff = (z["SS"][1:].float() - tz["qk_self_S"][1:].float()).abs().max().item()
-    L, H, _ = z["RS"].shape
+    diff = (z["SS"][valid].float() - tz["qk_self_S"][valid].float()).abs().max().item() if valid.any() else float("nan")
     med = {k: z[k].float().median(-1).values for k in READS}
     rho_ov = torch.full((L, H), float("nan"))
     for l in range(1, L):
-        a, b = (centered_ranks(x[l].float()) for x in (z["RS"], tz["ov_R"]))
-        rho_ov[l] = (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1))
+        if geo[l].deltanet:
+            continue
+        hq = geo[l].q_heads
+        a, b = (centered_ranks(x[l, :hq].float()) for x in (z["RS"], tz["ov_R"]))
+        rho_ov[l, :hq] = (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1))
     del z, tz
 
     docs = list(range(0, saved["meta"]["docs"], EVERY))
@@ -243,26 +258,36 @@ def main() -> None:
     lift, eff = cx["lift"], cx["effect"]
     seek = {t: lift[t] - lift["ctrl"] for t in ("lens", "final")}
     effect = {t: eff[t] - eff["ctrl"] for t in ("lens", "final")}
-    copy = torch.tensor(pq.read_table(head_table("reads"), columns=["ov_R_copy"]).column("ov_R_copy").to_numpy()).view(L, H).float()
-    other = (torch.arange(H)[None, :] + torch.randint(1, H, (L, H), generator=torch.Generator().manual_seed(0))) % H
-    sp = lambda a, b: spearman(a.flatten(), b.flatten())
+    copy = gridded(pq.read_table(head_table("reads"), columns=["ov_R_copy"]).column("ov_R_copy").to_numpy()).float()
+    gen = torch.Generator().manual_seed(0)
+    other = torch.zeros((L, H), dtype=torch.long)
+    for l, g in enumerate(geo):
+        hq = g.q_heads
+        if hq > 1:
+            other[l, :hq] = (torch.arange(hq) + torch.randint(1, hq, (hq,), generator=gen)) % hq
+    sp = lambda a, b: spearman(a.flatten(), b.flatten()) if a.numel() > 1 else float("nan")
+    _med = lambda x: x.median().item() if x.numel() else float("nan")
+    _nanmed = lambda x: x.nanmedian().item() if x.numel() else float("nan")
+    _mean = lambda x: x.mean().item() if x.numel() else float("nan")
+    attn_l = [l for l in range(1, L) if not geo[l].deltanet]
 
     bands = [(max(lo, 1), hi) for lo, hi in plans.bands(MODEL)]
-    lines = [(f"QK's cross-lens diagonal, {MODEL}: {L - 1} layers × {H} heads from L1; RS (R-lens query, S-lens key), "
+    lines = [(f"QK's cross-lens diagonal, {MODEL}: {int(valid.sum())} attention heads from L1 (grid {L - 1} × {H}); RS (R-lens query, S-lens key), "
               f"SS (08_reads.py's qk_self_S, recomputed: max |Δz| {diff:.3f}), RR; in context over every {EVERY}th activation "
               f"document ({len(docs):,}), queries with an earlier copy of the target per layer (mean): "
-              + ", ".join(f"{t} {cx['n'][t][1:].mean():,.0f}" for t in TARGETS)), "",
+              + ", ".join(f"{t} {cx['n'][t][attn_l].mean() if attn_l else 0.0:,.0f}" for t in TARGETS)), "",
              "by band: median over heads of each head's median z, RS / SS / RR; median rho(RS, ov_R) over tokens; attention per "
              "matching key relative to uniform, mean over heads, lens / final / ctrl"]
     table = {"bands": {}, "heads": {}, "qk_self_max_diff": diff}
     for lo, hi in bands + [(1, L - 1)]:
         s = slice(lo, hi + 1)
-        row = {"median": [med[k][s].median().item() for k in READS], "rho_ov": rho_ov[s].nanmedian().item(),
-               "lift": [lift[t][s].mean().item() for t in TARGETS],
-               "rho_seek": {k: sp(med[k][s], seek["lens"][s]) for k in READS},
-               "rho_seek_control": sp(med["RS"][s].gather(1, other[s]), seek["lens"][s]),
-               "rho_seek_final": sp(med["RS"][s], seek["final"][s]),
-               "rho_seek_effect": sp(seek["lens"][s], effect["lens"][s]), "rho_RS_effect": sp(med["RS"][s], effect["lens"][s])}
+        m = valid[s]
+        row = {"median": [_med(med[k][s][m]) for k in READS], "rho_ov": _nanmed(rho_ov[s][m]),
+               "lift": [_mean(lift[t][s][m]) for t in TARGETS],
+               "rho_seek": {k: sp(med[k][s][m], seek["lens"][s][m]) for k in READS},
+               "rho_seek_control": sp(med["RS"][s].gather(1, other[s])[m], seek["lens"][s][m]),
+               "rho_seek_final": sp(med["RS"][s][m], seek["final"][s][m]),
+               "rho_seek_effect": sp(seek["lens"][s][m], effect["lens"][s][m]), "rho_RS_effect": sp(med["RS"][s][m], effect["lens"][s][m])}
         table["bands"][f"L{lo}-{hi}"] = row
         lines.append(f"  L{lo}-{hi}: {' / '.join(f'{x:+.2f}' for x in row['median'])}   rho_ov {row['rho_ov']:+.2f}   "
                      f"lift {' / '.join(f'{x:.2f}' for x in row['lift'])}")
@@ -274,14 +299,15 @@ def main() -> None:
                      f"{row['rho_seek_final']:+.2f}   seek–effect {row['rho_seek_effect']:+.2f}   RS–effect {row['rho_RS_effect']:+.2f}")
     lo_late = bands[-1][0]  # the motor band
     late = slice(lo_late, L)
-    top = seek["lens"][late] > seek["lens"][late].quantile(0.8)
+    late_v = valid[late]
+    top = late_v & (seek["lens"][late] > seek["lens"][late][late_v].quantile(0.8)) if late_v.any() else torch.zeros_like(late_v)
     groups = {"seek and suppress": top & (effect["lens"][late] < 0), "seek and boost": top & (effect["lens"][late] > 0)}
     lines += ["", f"L{lo_late}-{L - 1}, the top 20% of heads by seek (lens), split by the sign of their effect: AUROC of each score"]
     table["late"] = {}
     for name, m in groups.items():
-        sc = {"RS": auroc(med["RS"][late].flatten(), m.flatten()), "SS": auroc(med["SS"][late].flatten(), m.flatten()),
-              "RR": auroc(med["RR"][late].flatten(), m.flatten()),
-              "ov_R_copy": auroc((copy[late] if "boost" in name else -copy[late]).flatten(), m.flatten())}
+        sc = {"RS": auroc(med["RS"][late][late_v], m[late_v]), "SS": auroc(med["SS"][late][late_v], m[late_v]),
+              "RR": auroc(med["RR"][late][late_v], m[late_v]),
+              "ov_R_copy": auroc((copy[late] if "boost" in name else -copy[late])[late_v], m[late_v])}
         table["late"][name] = {"heads": int(m.sum()), **sc}
         lines.append(f"  {name} ({int(m.sum())} heads): RS {sc['RS']:.2f}, SS {sc['SS']:.2f}, RR {sc['RR']:.2f}, "
                      f"{'' if 'boost' in name else '−'}ov_R_copy {sc['ov_R_copy']:.2f}")
@@ -289,20 +315,27 @@ def main() -> None:
             heads = [(lo_late + i // H, i % H) for i in m.flatten().nonzero().flatten().tolist()]
             table["late"][name]["list"] = [geometry.head_id(MODEL, l, h) for l, h in heads]
             lines.append("    " + ", ".join(geometry.head_id(MODEL, l, h) for l, h in heads))
-    for name, m in (("copiers (ov_R_copy > 0.5)", copy[late] > 0.5), ("suppressors (ov_R_copy < −0.5)", copy[late] < -0.5)):
-        lines.append(f"  {name}: {int(m.sum())} heads, median seek final {seek['final'][late][m].median():+.2f}, "
-                     f"lens {seek['lens'][late][m].median():+.2f}; median effect (lens) {effect['lens'][late][m].median():+.3f}")
+    for name, m in (("copiers (ov_R_copy > 0.5)", late_v & (copy[late] > 0.5)),
+                    ("suppressors (ov_R_copy < −0.5)", late_v & (copy[late] < -0.5))):
+        lines.append(f"  {name}: {int(m.sum())} heads, median seek final {_med(seek['final'][late][m]):+.2f}, "
+                     f"lens {_med(seek['lens'][late][m]):+.2f}; median effect (lens) {_med(effect['lens'][late][m]):+.3f}")
     f = lambda l, h: (f"{geometry.head_id(MODEL, l, h)}: RS {med['RS'][l, h]:+.2f} SS {med['SS'][l, h]:+.2f} RR {med['RR'][l, h]:+.2f} rho_ov "
                       f"{rho_ov[l, h]:+.2f} ov_R_copy {copy[l, h]:+.2f}; seek lens {seek['lens'][l, h]:+.2f} final "
                       f"{seek['final'][l, h]:+.2f}, effect {effect['lens'][l, h]:+.3f}")
-    lines += ["", f"the top 12 heads by RS from L{lo_late}:"]
-    lines += [f"  {f(lo_late + i // H, i % H)}" for i in med["RS"][late].flatten().topk(12).indices.tolist()]
-    lines += ["", "the top 12 heads by seek (lens):"]
-    lines += [f"  {f(1 + i // H, i % H)}" for i in seek["lens"][1:].flatten().topk(12).indices.tolist()]
+    rs_late = torch.where(late_v, med["RS"][late], float("-inf")).flatten()
+    k_late = min(12, int(late_v.sum()))
+    lines += ["", f"the top {k_late} heads by RS from L{lo_late}:"]
+    lines += [f"  {f(lo_late + i // H, i % H)}" for i in rs_late.topk(k_late).indices.tolist()] if k_late else []
+    seek_all = torch.where(valid[1:], seek["lens"][1:], float("-inf")).flatten()
+    k_all = min(12, int(valid[1:].sum()))
+    lines += ["", f"the top {k_all} heads by seek (lens):"]
+    lines += [f"  {f(1 + i // H, i % H)}" for i in seek_all.topk(k_all).indices.tolist()] if k_all else []
     if MODEL in EXAMPLES:
         lines += ["", "named:"] + [f"  {f(l, h)}" for l, h in EXAMPLES[MODEL]]
     for l in range(1, L):
-        for h in range(H):
+        for h in range(geo[l].q_heads):
+            if not valid[l, h]:
+                continue
             table["heads"][geometry.head_id(MODEL, l, h)] = {**{k: med[k][l, h].item() for k in READS}, "rho_ov": rho_ov[l, h].item(),
                                            "seek_lens": seek["lens"][l, h].item(), "seek_final": seek["final"][l, h].item(),
                                            "effect_lens": effect["lens"][l, h].item()}

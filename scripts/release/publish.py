@@ -815,6 +815,8 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
              "all": ["*.parquet", "manifest.json"]}
     base_dir = catalog_dir(model)
     if "files" in tables or "all" in tables:
+        if base_dir.is_dir():
+            metadata.write_manifest(model)
         base_resolved = base_dir.resolve()
         if "all" in tables:
             # In-tree catalog files (docs.parquet, layers.parquet, manifest.json, media/*_docs.parquet) are uploaded
@@ -842,6 +844,15 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
         )
         if "index" in rest or ("all" in rest and has_coalesced_graph):
             delete_pats += ["graph/context_*.parquet", "graph/weights_*.parquet"]
+        if ("index" in rest or "all" in rest) and has_coalesced_graph:
+            delete_pats += [
+                "*/edges/*.parquet",
+                "*/sources/*.parquet",
+                "heads/edges.parquet",
+                "heads/sources.parquet",
+                "experts/edges.parquet",
+                "experts/sources.parquet",
+            ]
         api.upload_folder(repo_id=dataset, repo_type="dataset", revision=branch, folder_path=base_dir, path_in_repo=stem,
                           allow_patterns=pats, ignore_patterns=ignore_pats, delete_patterns=delete_pats or None,
                           commit_message=f"{stem}: {', '.join(rest)}")
@@ -879,8 +890,9 @@ def upload_lenses(model: str, sides: tuple[str, ...], branch: str | None = None)
     api.create_repo(repo, private=True, exist_ok=True)
     if branch:
         api.create_branch(repo, branch=branch, exist_ok=True)
+    delete_pats = ["scale.pt"] if "cov" in sides and (out / "cov.pt").exists() else None
     api.upload_folder(repo_id=repo, folder_path=out, path_in_repo=stem, revision=branch, allow_patterns=pats,
-                      commit_message=f"{stem}: {', '.join(sides)} (4.0)")
+                      delete_patterns=delete_pats, commit_message=f"{stem}: {', '.join(sides)} (4.0)")
     shutil.rmtree(out, ignore_errors=True)
     record(model, lenses=facts or None, scale=scale or None)
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(sides)} on {repo}@{branch or 'main'}: {json.dumps(facts)}", flush=True)

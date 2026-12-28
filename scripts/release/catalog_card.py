@@ -1057,10 +1057,17 @@ def catalog_card(fam: str, f: dict, lens_rev: str, date: str) -> str:
                     'k.query("head == 0 and pole == 1")[["channel", "read_S_str", "read_R_str", "beta"]]')
     limits_media = ("\n- Media labels name what a whole image or sound is about, not each patch or frame; media reads lose "
                     "fidelity with depth (§16).") if media else ""
-    limits_ov = ("\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
-                   "value reads miss may be what the delta rule does between writing and reading (§31). A QK neuron's "
-                   "write is its slot's content, read from its firings, not its weights; its two columns are labelled "
-                   "together, and only about one in seven was rated clean blind (§34).") if fam in DELTANET else ""
+    limits_ov = ""
+    if fam in DELTANET:
+        limits_ov = (
+            "\n- A DeltaNet channel's value row stands in for a token held over its convolution's window, and what its "
+            "value reads miss may be what the delta rule does between writing and reading (§31)."
+        )
+        if has_qk:
+            limits_ov += (
+                " A QK neuron's write is its slot's content, read from its firings, not its weights; its two columns are "
+                "labelled together, and only about one in seven was rated clean blind (§34)."
+            )
     media_lic = (" The media documents' labels and captions come from their source datasets, under those datasets' terms "
                  "(some non-commercial); the images and sounds themselves are only linked.") if media else ""
     dtype = {"daughter": "fp32", "pythia": "fp16"}.get(fam, "bf16")

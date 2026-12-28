@@ -35,18 +35,19 @@ if [ "${1:-}" = "--all" ]; then
     while IFS= read -r _line; do
         [ -n "$_line" ] && specs+=("$_line")
     done < <(VRAM_GB="$VRAM_GB" python - <<'EOF'
-import json, os
+import json, os, torch
 from pathlib import Path
 from neuron_lens.models import registry
 from scripts.release.facts import FAMILY_MODELS
 
 vram_gb = int(os.environ.get("VRAM_GB", "80"))
 
-def compute_offload(vram_gb: int, L: int, dm: int, mlp: int, vocab: int, tied: bool, work_gb: float, bpe: int = 2) -> int | None:
+def compute_offload(vram_gb: int, L: int, dm: int, mlp: int, vocab: int, tied: bool, work_gb: float, bpe: int = 2,
+                    ple_v: int = 0, ple_d: int = 0) -> int | None:
     if vram_gb <= 0 or L <= 1:
         return None
     layer_gb = L * (3 * dm * mlp + 4 * dm * dm) * bpe / (1 << 30)
-    non_layer_gb = vocab * dm * (1 if tied else 2) * bpe / (1 << 30)
+    non_layer_gb = (vocab * dm * (1 if tied else 2) + ple_v * ple_d * L) * bpe / (1 << 30)
     total_gb = layer_gb + non_layer_gb
     if layer_gb <= 0 or (total_gb + work_gb) <= vram_gb:
         return None
@@ -67,15 +68,24 @@ for fam, models in FAMILY_MODELS.items():
         vocab = 151936
         tied = False
         bpe = 2
+        par_mult = 1
+        t_bytes = 2
+        ple_v = 0
+        ple_d = 0
+        ml = m.lower()
         if "layers" in d and "d_model" in d:
             L = int(d["layers"])
             dm = int(d["d_model"])
             mlp = int(d.get("mlp_neurons") or 0)
-            is_moe = "a3b" in m.lower() or "experts" in d
-            if "gemma-4" in m.lower():
+            is_moe = "a3b" in ml or "experts" in d
+            if "gemma-4" in ml:
                 vocab, tied = 262144, True
-            elif "qwen3.5" in m.lower():
+                if "e2b" in ml or "e4b" in ml:
+                    ple_v, ple_d = 262144, 256
+            elif "qwen3.5" in ml:
                 vocab = 248320
+            elif "pythia" in ml:
+                par_mult, t_bytes = 2, 4
         else:
             cfg = registry.text_config(m)
             L = int(cfg.num_hidden_layers)
@@ -86,15 +96,20 @@ for fam, models in FAMILY_MODELS.items():
             mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(cfg, "intermediate_size", 0) or 0)
             vocab = int(getattr(cfg, "vocab_size", 151936) or 151936)
             tied = bool(getattr(cfg, "tie_word_embeddings", False))
-            is_moe = "a3b" in m.lower() or n_exp > 0
-        ml = m.lower()
+            hd_dt = registry.half_dtype(cfg)
+            bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
+            par_mult = 2 if getattr(cfg, "use_parallel_residual", False) else 1
+            t_bytes = 4 if hd_dt != torch.bfloat16 else 2
+            ple_v = int(getattr(cfg, "vocab_size_per_layer_input", 0) or 0)
+            ple_d = int(getattr(cfg, "hidden_size_per_layer_input", 0) or 0)
+            is_moe = "a3b" in ml or n_exp > 0
         is_sprout = "sprout" in ml
         is_hybrid = any(x in ml for x in ("qwen3.5", "hybrid", "olmicro"))
         cost = L * (dm * dm + (3 * dm * mlp) // 4) * (2.6 if is_sprout else 1.8 if is_hybrid else 1.0)
         score = (1 if is_moe else 0, cost)
         extra = []
-        fit_work_gb = 26.0 if dm >= 5120 else 13.0
-        keep = compute_offload(vram_gb, L, dm, mlp, vocab, tied, fit_work_gb, bpe)
+        work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * dm * dm) / (1 << 30) + 8.0
+        keep = compute_offload(vram_gb, L, dm, mlp, vocab, tied, work_gb, bpe, ple_v, ple_d)
         if keep is not None:
             extra.append(f"--offload {keep}")
         if "35b-a3b" in ml or "30b-a3b" in ml:

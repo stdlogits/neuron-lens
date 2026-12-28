@@ -614,18 +614,77 @@ class KQMatcher:
                 else:
                     from relp.layers.norms import _rope
                     F_n = len(s_c)
-                    parts = torch.empty((F_n, hd), device=K.device, dtype=K.dtype)
-                    f_chunk = max(1, (16 * 2**20) // max(1, n * hd))
-                    for f0 in range(0, F_n, f_chunk):
-                        f1 = min(f0 + f_chunk, F_n)
-                        b_rot = _rope(prep.b["q"]["A"][h[f0:f1], :, c[f0:f1]], prep.cos[t_s[f0:f1]], prep.sin[t_s[f0:f1]])
-                        b_at_u = _rope(b_rot[:, None, :].expand(-1, n, -1), prep.cos[None], -prep.sin[None])
-                        M_all = prep.scale * torch.einsum("fud,fdj->fuj", b_at_u, prep.b["k"]["A"][g[f0:f1]])
-                        MK = M_all * K[bi_s[f0:f1], :, g[f0:f1]]
-                        vk = valid_k[f0:f1]
-                        MK_bar = (MK * vk[:, :, None]).sum(1) / vk.sum(1).clamp_min(1).float()[:, None]
-                        fi = torch.arange(f1 - f0, device=K.device)
-                        parts[f0:f1] = q_val[f0:f1, None] * (MK[fi, s_c[f0:f1]] - MK_bar)
+                    MK_s = kq_neurons.pair_row(prep, h, c, t_s, s_c) * K[bi_s, s_c, g]
+                    b_vec = prep.b["q"]["A"][h, :, c]
+                    if prep.B is not None:
+                        b_vec = torch.einsum("fd,fde->fe", b_vec, prep.B[h])
+                    b_rot = _rope(b_vec, prep.cos[t_s], prep.sin[t_s])  # [F, hd]
+                    Ak = prep.b["k"]["A"]  # [G, hd, hd]
+                    m_rot, d_free, half = kq_neurons._rope_rot_mask(prep.cos, prep.sin, hd)
+                    MK_bar = torch.zeros((F_n, hd), device=K.device, dtype=K.dtype)
+                    if len(d_free):
+                        j_free = (Ak[:, d_free, :].abs().amax((0, 1)) > 0).nonzero(as_tuple=False).squeeze(1)
+                        if len(j_free):
+                            Ak_free = Ak[:, d_free, :][:, :, j_free]
+                            order_g = g.argsort()
+                            counts_g = torch.bincount(g, minlength=G).tolist()
+                            mk_free = K.new_empty(F_n, len(j_free))
+                            off = 0
+                            for g_i, cnt in enumerate(counts_g):
+                                if cnt:
+                                    idx = order_g[off:off + cnt]
+                                    M_free = (b_rot[idx][:, d_free] @ Ak_free[g_i]).mul_(prep.scale)
+                                    mk_free[idx] = M_free * Kbar[bi_s[idx], t_s[idx], g_i][:, j_free]
+                                    off += cnt
+                            MK_bar[:, j_free] = mk_free
+                    if len(m_rot):
+                        d_rot = torch.cat([m_rot, m_rot + half])
+                        j_rot = (Ak[:, d_rot, :].abs().amax((0, 1)) > 0).nonzero(as_tuple=False).squeeze(1)
+                        if len(j_rot):
+                            r, nj = len(m_rot), len(j_rot)
+                            cos_r, sin_r = prep.cos[:, m_rot], prep.sin[:, m_rot]  # [n, r]
+                            bg = bi_s * G + g
+                            order = bg.argsort()
+                            counts = torch.bincount(bg, minlength=B * G).tolist()
+                            spans = []
+                            off = 0
+                            for bg_id, cnt in enumerate(counts):
+                                if cnt:
+                                    spans.append((bg_id, off, off + cnt))
+                                    off += cnt
+                            b1_all, b2_all = b_rot[:, m_rot], b_rot[:, m_rot + half]
+                            mk_rot = K.new_zeros(F_n, nj)
+                            bg_chunk = max(1, (4 * 2**20) // max(1, n * r * nj))
+                            f_chunk = max(1, (8 * 2**20) // max(1, r * nj))
+                            for c0 in range(0, len(spans), bg_chunk):
+                                sub_sp = spans[c0:c0 + bg_chunk]
+                                u_bi = torch.tensor([x[0] // G for x in sub_sp], dtype=torch.long, device=K.device)
+                                u_g = torch.tensor([x[0] % G for x in sub_sp], dtype=torch.long, device=K.device)
+                                K_sub = K[u_bi, :, u_g][..., j_rot].clone()  # [C, n, nj]
+                                K_sub[:, 0] = 0
+                                cs_c = (cos_r[None, :, :, None] * K_sub[:, :, None, :]).cumsum(1)  # [C, n, r, nj]
+                                cs_s = (sin_r[None, :, :, None] * K_sub[:, :, None, :]).cumsum(1)  # [C, n, r, nj]
+                                del K_sub
+                                A1 = Ak[u_g][:, m_rot, :][:, :, j_rot]  # [C, r, nj]
+                                A2 = Ak[u_g][:, m_rot + half, :][:, :, j_rot]  # [C, r, nj]
+                                P1 = cs_c * A1[:, None] - cs_s * A2[:, None]
+                                P2 = cs_s * A1[:, None] + cs_c * A2[:, None]
+                                del cs_c, cs_s
+                                idx_c = order[sub_sp[0][1]:sub_sp[-1][2]]
+                                rep_c = torch.tensor([x[2] - x[1] for x in sub_sp], dtype=torch.long, device=K.device)
+                                loc_bg = torch.arange(len(sub_sp), device=K.device).repeat_interleave(rep_c)
+                                tl = t_s[idx_c]
+                                for f0 in range(0, len(idx_c), f_chunk):
+                                    f1 = min(f0 + f_chunk, len(idx_c))
+                                    sub = idx_c[f0:f1]
+                                    lb = loc_bg[f0:f1]
+                                    t_sub = tl[f0:f1]
+                                    rot_sum = (torch.einsum("fm,fmj->fj", b1_all[sub], P1[lb, t_sub])
+                                               + torch.einsum("fm,fmj->fj", b2_all[sub], P2[lb, t_sub]))
+                                    mk_rot[sub] = rot_sum * (prep.scale / t_sub.clamp_min(1).float())[:, None]
+                                del P1, P2
+                            MK_bar[:, j_rot] += mk_rot
+                    parts = q_val[:, None] * (MK_s - MK_bar)
                 pv, pj = parts.max(1)
                 partner = torch.where(ok, g * hd + pj, -1)
                 pk_val = K[bi_s, s_c, g, pj]

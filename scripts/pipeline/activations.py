@@ -341,13 +341,13 @@ class Collector:
                          "h_doc": torch.zeros((L, H, k), dtype=torch.int32, device=device),
                          "h_pos": torch.zeros((L, H, k), dtype=torch.int16, device=device),
                          "h_src": torch.zeros((L, H, k), dtype=torch.int16, device=device),
-                         "h_out": torch.zeros((L, H, k, d), dtype=torch.float16, device=device)}
+                         "h_out": torch.zeros((L, H, k, d), dtype=torch.float16)}
         if self.E and heads:  # each expert's top documents by its output's norm, the routing weight and output there
             self.top |= {"e_val": torch.full((L, self.E, k), -torch.inf, device=device),
                          "e_doc": torch.zeros((L, self.E, k), dtype=torch.int32, device=device),
                          "e_pos": torch.zeros((L, self.E, k), dtype=torch.int16, device=device),
                          "e_weight": torch.zeros((L, self.E, k), dtype=torch.float32, device=device),
-                         "e_out": torch.zeros((L, self.E, TYPICAL, d), dtype=torch.float16, device=device)}
+                         "e_out": torch.zeros((L, self.E, TYPICAL, d), dtype=torch.float16)}
         self.extra = {**({"expert_width": self.I} if self.E else {}),"first_val": torch.full((nl, P, FIRST_K, f), -torch.inf), "first_tok": torch.zeros((nl, P, FIRST_K, f), dtype=torch.int32),
                       "first_chat": torch.zeros(nl, f), "induction": torch.zeros(L, H), "duplicate": torch.zeros(L, H)}
         self.layers = model.layers
@@ -395,9 +395,11 @@ class Collector:
         self.flush_top()
         return {"total": self.total, "top": {k: v.cpu() for k, v in self.top.items()}, "extra": self.extra}
 
+    _CPU_TOP = ("h_out", "e_out")
+
     def load(self, state: dict) -> None:
         self.total = state["total"]
-        self.top = {k: v.to(self.dev) for k, v in state["top"].items()}
+        self.top = {k: (v.cpu() if k in self._CPU_TOP else v.to(self.dev)) for k, v in state["top"].items()}
         self.extra = state["extra"]
 
     def flush(self, slice_i: int) -> None:
@@ -722,19 +724,24 @@ class Collector:
         sel = torch.cat([self.top["e_val"][l], ev], 1).topk(TOP, dim=1).indices
         for k, new in (("e_val", ev), ("e_doc", self.ctx["doc"][None, :].expand(E, -1)), ("e_pos", epos), ("e_weight", ew)):
             self.top[k][l] = torch.cat([self.top[k][l], new.to(self.top[k].dtype)], 1).gather(1, sel)
-        # the outputs at the top TYPICAL: the kept ones (a list stays sorted), the new ones computed via batched GEMM
+        # the outputs at the top TYPICAL: stored on CPU, updated only when an expert enters top-TYPICAL
         s = sel[:, :TYPICAL]
         new = s >= TOP
         p = pair.gather(1, (s - TOP).clamp_min(0)).masked_fill(~new, -1)
-        out = self.top["e_out"][l].gather(1, s.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, self.d))
-        out = out.masked_fill(new[..., None], 0)
-        if M > 0:
-            has_p = p >= 0
-            W = mlp.experts.down_proj  # [E, d, I]
-            act_sel = act[p.clamp_min(0)]  # [E, TYPICAL, I]
-            new_out = torch.bmm(act_sel.to(W.dtype), W.transpose(1, 2)).float().half()
-            out = torch.where(has_p[..., None], new_out, out)
-        self.top["e_out"][l] = out
+        sp_cpu = torch.stack([s, p], 0).cpu()
+        s_cpu, p_cpu = sp_cpu[0], sp_cpu[1]
+        new_cpu = s_cpu >= TOP
+        if new_cpu.any() or (s_cpu != torch.arange(TYPICAL)).any():
+            out = self.top["e_out"][l].gather(1, s_cpu.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, self.d))
+            if new_cpu.any():
+                out = out.masked_fill(new_cpu[..., None], 0)
+                if M > 0:
+                    has_p = p_cpu >= 0
+                    if has_p.any():
+                        e_idx, k_idx = has_p.nonzero(as_tuple=True)
+                        p_sel = p_cpu[e_idx, k_idx].to(dev)
+                        out[e_idx, k_idx] = experts.outputs(mlp, e[p_sel], act[p_sel]).half().cpu()
+            self.top["e_out"][l] = out
 
     def no_input_norm(self, x: torch.Tensor) -> None:
         if self.mode == "main":
@@ -908,14 +915,18 @@ class Collector:
         rows = a[bi, hi, t].float()  # [B, H, T]: the attention rows there
         rows[..., 0] = -1.0
         src = rows.argmax(-1)
-        o = self._head_out(l, zh[bi, t, hi])
         vals = torch.cat([self.top["h_val"][l, :H], v.T], 1)  # [H, K + B]
         keep = vals.topk(TOP, dim=1).indices
         for k, new in (("h_val", v.T), ("h_doc", self.ctx["doc"][None, :].expand(H, -1)), ("h_pos", t.T.to(torch.int16)),
                        ("h_src", src.T.to(torch.int16))):
             self.top[k][l, :H] = torch.cat([self.top[k][l, :H], new], 1).gather(1, keep)
-        cand = torch.cat([self.top["h_out"][l, :H], o.half()], 1)
-        self.top["h_out"][l, :H] = cand.gather(1, keep[..., None].expand(-1, -1, self.d))
+        keep_cpu = keep.cpu()
+        if (keep_cpu >= TOP).any():
+            o = self._head_out(l, zh[bi, t, hi]).half().cpu()
+            cand = torch.cat([self.top["h_out"][l, :H], o], 1)
+            self.top["h_out"][l, :H] = cand.gather(1, keep_cpu[..., None].expand(-1, -1, self.d))
+        elif (keep_cpu != torch.arange(TOP)).any():
+            self.top["h_out"][l, :H] = self.top["h_out"][l, :H].gather(1, keep_cpu[..., None].expand(-1, -1, self.d))
         qv, kv = self.ctx["qv"], self.ctx["kv"]  # [B, T] float
         af = a if (inplace_a and a.dtype == torch.float32) else a.to(torch.float32, copy=True)
         self.seg["sink"][l, :H] += (af[..., 0] * qv[:, None]).sum((0, 2))
@@ -1352,6 +1363,10 @@ def collect(args, docs: list) -> dict[str, dict]:
                   f"{done / (time.perf_counter() - t0):.0f} tokens/s", flush=True)
     for s in active:
         cols[s].flush_top()
+        cols[s].top = {k: v.cpu() for k, v in cols[s].top.items()}
+        cols[s].seg.clear()
+        cols[s].stash.clear()
+    dev_util.empty_cache(device)
 
     # Every kept token alone: the first position (shared across all active sites).
     vocab_ids = kept() if args.docs is None else kept()[:1024]  # a smoke test's: a few

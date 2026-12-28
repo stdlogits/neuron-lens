@@ -3142,6 +3142,206 @@ def test_r6_firings_async_cpu_flusher_ring_parity_and_thread_safety(monkeypatch)
     assert eacc._flusher._thread is None
 
 
+# ---------------------------------------------------------------------------
+# R7-Fix-1: Perf P0 #1 (RoPE/NoPE prefix-sum factorization in KQMatcher.match_state & kq.ov_drivers)
+# ---------------------------------------------------------------------------
+
+
+def _make_rope_tables(T: int, hd: int, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
+    pos = torch.arange(T, dtype=torch.float32)
+    if mode == "full":
+        inv = 1.0 / (10000.0 ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
+        freqs = pos[:, None] * inv[None, :]
+        emb = torch.cat([freqs, freqs], dim=-1)
+        return emb.cos(), emb.sin()
+    if mode == "partial25":
+        rd = hd // 4
+        inv = 1.0 / (10000.0 ** (torch.arange(0, rd, 2, dtype=torch.float32) / rd))
+        freqs = pos[:, None] * inv[None, :]
+        emb = torch.cat([freqs, freqs], dim=-1)
+        return emb.cos(), emb.sin()
+    if mode == "proportional25":
+        # Gemma 4 global style: cos/sin have full width hd, with inv_freq == 0 on trailing 75% of half-dims.
+        half = hd // 2
+        n_rot = hd // 8
+        inv = torch.zeros(half, dtype=torch.float32)
+        inv[:n_rot] = 1.0 / (1000000.0 ** (torch.arange(0, 2 * n_rot, 2, dtype=torch.float32) / (2 * n_rot)))
+        freqs = pos[:, None] * inv[None, :]
+        emb = torch.cat([freqs, freqs], dim=-1)
+        return emb.cos(), emb.sin()
+    if mode == "zero_sin":
+        return torch.ones(T, hd, dtype=torch.float32), torch.zeros(T, hd, dtype=torch.float32)
+    raise ValueError(mode)
+
+
+def _make_basis(n_heads: int, hd: int, cos: torch.Tensor, sin: torch.Tensor, block_diag: bool,
+                g: torch.Generator) -> dict:
+    if block_diag:
+        m_rot, d_free, half = kq_neurons._rope_rot_mask(cos, sin, hd)
+        d_rot = torch.cat([m_rot, m_rot + half]) if len(m_rot) else torch.empty(0, dtype=torch.long)
+        n_r, n_f = len(d_rot), len(d_free)
+        A = torch.zeros(n_heads, hd, hd, dtype=torch.float32)
+        W = torch.zeros(n_heads, hd, hd, dtype=torch.float32)
+        for h in range(n_heads):
+            if n_r:
+                Qr = torch.linalg.qr(torch.randn(n_r, n_r, generator=g))[0]
+                A[h, d_rot[:, None], torch.arange(n_r)[None, :]] = Qr
+                W[h, torch.arange(n_r)[:, None], d_rot[None, :]] = Qr.T
+            if n_f:
+                Qf = torch.linalg.qr(torch.randn(n_f, n_f, generator=g))[0]
+                A[h, d_free[:, None], (n_r + torch.arange(n_f))[None, :]] = Qf
+                W[h, (n_r + torch.arange(n_f))[:, None], d_free[None, :]] = Qf.T
+    else:
+        A = torch.stack([torch.linalg.qr(torch.randn(hd, hd, generator=g))[0] for _ in range(n_heads)])
+        W = A.mT.contiguous()
+    mu = torch.randn(n_heads, hd, generator=g) * 0.2
+    return {"W": W, "A": A, "mu": mu, "live": torch.ones(n_heads * hd, dtype=torch.bool)}
+
+
+def test_r7_rope_prefix_sum_match_state_and_ov_drivers_parity():
+    """Perf P0 #1: Exact RoPE/NoPE prefix-sum factorization in ``KQMatcher.match_state`` and rotary/free block
+    split in ``kq_neurons.ov_drivers`` match brute-force references to ``< 1e-5`` across full RoPE, 25%
+    contiguous partial RoPE, Gemma-4 proportional RoPE (``cos.shape[-1] == hd`` with 75% zeros in ``sin``),
+    and degenerate zero-sin RoPE, for both block-diagonal and dense bases."""
+    from relp.layers.norms import _rope
+
+    fmod = _load_script("firings_mod_r7_w1", "scripts/pipeline/firings.py")
+    B, T, H, G, hd = 3, 18, 6, 2, 32
+    rep = H // G
+    scale = hd ** -0.5
+
+    for mode in ("full", "partial25", "proportional25", "zero_sin"):
+        cos, sin = _make_rope_tables(T, hd, mode)
+        for block_diag in (True, False):
+            g = torch.Generator().manual_seed(700 + hash((mode, block_diag)) % 1000)
+            bk = _make_basis(G, hd, cos, sin, block_diag, g)
+            bq = _make_basis(H, hd, cos, sin, block_diag, g)
+            basis = {"k": bk, "q": bq}
+
+            kn = torch.randn(B, T, G, hd, generator=g)
+            qn = torch.randn(B, T, H, hd, generator=g)
+            v = torch.randn(B, T, G, hd, generator=g)
+            sg = torch.sigmoid(torch.randn(B, T, H, hd, generator=g))
+            q_rot = _rope(qn, cos[None, :, None], sin[None, :, None])
+            k_rot = _rope(kn, cos[None, :, None], sin[None, :, None])
+            qn_g = q_rot.view(B, T, G, rep, hd).permute(0, 2, 3, 1, 4)
+            kn_g = k_rot.permute(0, 2, 3, 1).unsqueeze(2)
+            mask = torch.ones(T, T, dtype=torch.bool).tril()
+            p = ((qn_g @ kn_g) * scale).reshape(B, H, T, T).masked_fill(~mask, -torch.inf).softmax(-1)
+            o = (p.view(B, G, rep, T, T) @ v.permute(0, 2, 1, 3).unsqueeze(2)).permute(0, 3, 1, 2, 4).reshape(B, T, H, hd)
+            K, Q = kq_neurons.activations(basis, kn, qn)
+            K, Q = K.view(kn.shape), Q.view(qn.shape)
+            K0 = K.clone()
+            K0[:, 0] = 0
+            Kbar = K0.cumsum(1) / torch.arange(T).clamp_min(1)[None, :, None, None]
+            st = kq_neurons.State(
+                qn, kn, None, None, p, v, sg, o, K, Q, None, None, Kbar, rep, K,
+                0, False, cos, sin, q_rot, k_rot, basis, scale,
+            )
+
+            # 1. KQMatcher.match_state Q-site RoPE parity vs brute-force M_all reference
+            F_n = 48
+            bi_s = torch.randint(0, B, (F_n,), generator=g)
+            t_s = torch.randint(1, T, (F_n,), generator=g)
+            t_s[0] = 0  # edge case: t_s == 0 (no valid u in 1..t_s)
+            h_s = torch.randint(0, H, (F_n,), generator=g)
+            c_s = torch.randint(0, hd, (F_n,), generator=g)
+            pole_s = torch.randint(0, 2, (F_n,), generator=g)
+            nw_k, nw_q = G * hd, H * hd
+            off_q = 2 * nw_k
+            j_s = off_q + pole_s * nw_q + h_s * hd + c_s
+            rk_s = torch.arange(F_n, dtype=torch.long) % 4
+            docs = [torch.arange(T) for _ in range(B)]
+            tops = {
+                ("k", 0): (torch.zeros(2 * nw_k, 4, dtype=torch.long), torch.zeros(2 * nw_k, 4, dtype=torch.long), torch.zeros(2 * nw_k, 4)),
+                ("q", 0): (torch.zeros(2 * nw_q, 4, dtype=torch.long), torch.zeros(2 * nw_q, 4, dtype=torch.long), torch.zeros(2 * nw_q, 4)),
+            }
+            # Ensure unique (row, rank) slots so match_state writes don't overwrite each other
+            rows_q = pole_s * nw_q + h_s * hd + c_s
+            uniq_key = rows_q * 4 + rk_s
+            keep_u = []
+            seen_u = set()
+            for idx_u, uk in enumerate(uniq_key.tolist()):
+                if uk not in seen_u:
+                    seen_u.add(uk)
+                    keep_u.append(idx_u)
+            ku = torch.tensor(keep_u, dtype=torch.long)
+            bi_s, t_s, h_s, c_s, j_s, rk_s, rows_q = bi_s[ku], t_s[ku], h_s[ku], c_s[ku], j_s[ku], rk_s[ku], rows_q[ku]
+            lens = torch.full((B,), T, dtype=torch.long)
+
+            matcher = fmod.KQMatcher([0], tops, docs, "cpu")
+            matcher.match_state(0, st, lens, bi_s, t_s, j_s, rk_s, off_q, nw_k, nw_q)
+
+            # Brute-force reference for Q-site RoPE matching
+            g_s = h_s // rep
+            ar = torch.arange(T)
+            kap_t = kq_neurons.kap_at(st, bi_s, t_s, h_s, c_s)
+            valid_k = (ar[None] >= 1) & (ar[None] <= t_s[:, None])
+            kapbar_t = (kap_t * valid_k).sum(1) / valid_k.sum(1).clamp_min(1).float()
+            terms = (p[bi_s, h_s, t_s] * Q[bi_s, t_s, h_s, c_s][:, None] * (kap_t - kapbar_t[:, None])).masked_fill(
+                (ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0
+            )
+            best, s = terms.masked_fill((ar[None] >= t_s[:, None]) | (ar[None] == 0), -torch.inf).max(1)
+            ok = best > 0
+            s_c = s.clamp_min(0)
+            q_val = Q[bi_s, t_s, h_s, c_s]
+            b_rot_ref = _rope(bq["A"][h_s, :, c_s], cos[t_s], sin[t_s])
+            b_at_u_ref = _rope(b_rot_ref[:, None, :].expand(-1, T, -1), cos[None], -sin[None])
+            M_all_ref = scale * torch.einsum("fud,fdj->fuj", b_at_u_ref, bk["A"][g_s])
+            MK_ref = M_all_ref * K[bi_s, :, g_s]
+            MK_bar_ref = (MK_ref * valid_k[:, :, None]).sum(1) / valid_k.sum(1).clamp_min(1).float()[:, None]
+            fi_ref = torch.arange(len(s_c))
+            parts_ref = q_val[:, None] * (MK_ref[fi_ref, s_c] - MK_bar_ref)
+            pv_ref, pj_ref = parts_ref.max(1)
+            partner_ref = torch.where(ok, g_s * hd + pj_ref, -1)
+            pk_val_ref = K[bi_s, s_c, g_s, pj_ref]
+            partner_pole_ref = torch.where(ok, torch.where(pk_val_ref >= 0, 1, -1), 0)
+            q_logit_diff = q_val * (kap_t.gather(1, s_c[:, None])[:, 0] - kapbar_t)
+            pshare_ref = torch.where(ok, torch.where(q_logit_diff > 0, pv_ref / q_logit_diff, float("nan")), float("nan"))
+
+            got_o = matcher.out["q", 0]
+            assert torch.equal(got_o["partner"][rows_q, rk_s], partner_ref.int()), (mode, block_diag)
+            assert torch.equal(got_o["partner_pole"][rows_q, rk_s], partner_pole_ref.to(torch.int8)), (mode, block_diag)
+            got_ps = got_o["partner_share"][rows_q, rk_s]
+            assert torch.equal(got_ps.isnan(), pshare_ref.isnan()), (mode, block_diag)
+            fin = ~pshare_ref.isnan()
+            if fin.any():
+                max_ps_diff = (got_ps[fin] - pshare_ref[fin]).abs().max().item()
+                assert max_ps_diff < 1e-5, f"match_state {mode} bd={block_diag} partner_share diff {max_ps_diff}"
+
+            # 2. kq_neurons.ov_drivers RoPE parity vs brute-force reference
+            ch_s = torch.randint(0, hd, (len(bi_s),), generator=g)
+            qp, kp, q_mean, k_mean = kq_neurons.ov_drivers(st, bi_s, t_s, h_s, ch_s, return_k_mean=True)
+            w = p[bi_s, h_s, t_s] * (v[bi_s, :, g_s, ch_s] - o[bi_s, t_s, h_s, ch_s][:, None]) * sg[bi_s, t_s, h_s, ch_s][:, None]
+            Kg = K[bi_s, :, g_s]
+            k_w_ref = _rope(torch.einsum("fs,fsd->fd", w, k_rot[bi_s, :, g_s]), cos[t_s], -sin[t_s])
+            qp_ref = scale * Q[bi_s, t_s, h_s] * torch.einsum("fd,fdi->fi", k_w_ref, bq["A"][h_s])
+            q_mean_ref = scale * (bq["mu"][h_s] * k_w_ref).sum(-1)
+            q_at_s_ref = _rope(q_rot[bi_s, t_s, h_s][:, None, :].expand(-1, T, -1), cos[None], -sin[None])
+            wlam_ref = w[:, :, None] * (scale * torch.einsum("ftd,fdj->ftj", q_at_s_ref, bk["A"][g_s]))
+            kp_ref = torch.stack([(wlam_ref * Kg.clamp_min(0)).sum(1), (wlam_ref * Kg.clamp_max(0)).sum(1)], 1)
+            k_mean_ref = scale * (w * torch.einsum("ftd,fd->ft", q_at_s_ref, bk["mu"][g_s])).sum(1)
+
+            assert (qp - qp_ref).abs().max().item() < 1e-5, (mode, block_diag)
+            assert (kp - kp_ref).abs().max().item() < 1e-5, (mode, block_diag)
+            assert (q_mean - q_mean_ref).abs().max().item() < 1e-5, (mode, block_diag)
+            assert (k_mean - k_mean_ref).abs().max().item() < 1e-5, (mode, block_diag)
+            # Decomposition sum identity: Q parts + q_mean == K parts + k_mean
+            assert ((qp.sum(1) + q_mean) - (kp.sum((1, 2)) + k_mean)).abs().max().item() < 1e-4
+
+            # 3. pair_row grouped-by-g path parity (force large-F branch)
+            F_big = 4097  # F_big * 32 * 32 = 4,195,328 > 4 * 2**20
+            h_b = torch.randint(0, H, (F_big,), generator=g)
+            c_b = torch.randint(0, hd, (F_big,), generator=g)
+            t_b = torch.randint(0, T, (F_big,), generator=g)
+            s_b = torch.randint(0, T, (F_big,), generator=g)
+            pr_got = kq_neurons.pair_row(st, h_b, c_b, t_b, s_b)
+            b_ref = _rope(_rope(bq["A"][h_b, :, c_b], cos[t_b], sin[t_b]), cos[s_b], -sin[s_b])
+            pr_ref = scale * torch.einsum("fd,fdj->fj", b_ref, bk["A"][h_b // rep])
+            assert (pr_got - pr_ref).abs().max().item() < 1e-5, (mode, block_diag)
+
+
+
 
 
 

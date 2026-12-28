@@ -682,6 +682,25 @@ def lam_for_query(s: State, bi, tq, hq, c) -> torch.Tensor:
     return s.scale * torch.einsum("fd,ftd->ft", a_vec, q_unrot)
 
 
+def _rope_rot_mask(cos: torch.Tensor, sin: torch.Tensor, hd: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Active rotary half-indices ``m_rot`` (in ``[0, rd // 2)``), free (NoPE) coordinate indices ``d_free``
+    (in ``[0, hd)``), and ``half = rd // 2``. Handles full RoPE, contiguous partial RoPE, and Gemma 4's
+    non-contiguous proportional RoPE where ``cos.shape[-1] == hd`` with ``sin == 0`` on free coordinates."""
+    rd = int(cos.shape[-1])
+    half = rd // 2
+    rot_half = ((sin[:, :half].abs().amax(0) > 0)
+                | (sin[:, half:].abs().amax(0) > 0)
+                | ((cos[:, :half] - 1.0).abs().amax(0) > 0)
+                | ((cos[:, half:] - 1.0).abs().amax(0) > 0))
+    m_rot = rot_half.nonzero(as_tuple=False).squeeze(1)
+    rot_mask = torch.zeros(hd, dtype=torch.bool, device=cos.device)
+    if len(m_rot):
+        rot_mask[m_rot] = True
+        rot_mask[m_rot + half] = True
+    d_free = (~rot_mask).nonzero(as_tuple=False).squeeze(1)
+    return m_rot, d_free, half
+
+
 def pair_row(s: State, h, c, t, key_pos) -> torch.Tensor:
     """``[F, hd]``: exact row ``M_{h, c, :}(t − key_pos) = scale · (R_t B_h^T b_{h,c})ᵀ (R_{key_pos} A_g)``."""
     b_vec = s.b["q"]["A"][h, :, c]  # [F, hd]
@@ -690,7 +709,23 @@ def pair_row(s: State, h, c, t, key_pos) -> torch.Tensor:
     if s.cos is not None:
         from relp.layers.norms import _rope
         b_vec = _rope(_rope(b_vec, s.cos[t], s.sin[t]), s.cos[key_pos], -s.sin[key_pos])
-    return s.scale * torch.einsum("fd,fdj->fj", b_vec, s.b["k"]["A"][h // s.rep])
+    Ak = s.b["k"]["A"]
+    F_n, hd = b_vec.shape
+    if F_n == 0:
+        return b_vec.new_empty(0, Ak.shape[-1])
+    g = h // s.rep
+    if F_n * hd * Ak.shape[-1] <= 4 * 2**20:
+        return s.scale * torch.einsum("fd,fdj->fj", b_vec, Ak[g])
+    order = g.argsort()
+    counts = torch.bincount(g, minlength=Ak.shape[0]).tolist()
+    out = b_vec.new_empty(F_n, Ak.shape[-1])
+    off = 0
+    for g_i, cnt in enumerate(counts):
+        if cnt:
+            idx = order[off:off + cnt]
+            out[idx] = b_vec[idx] @ Ak[g_i]
+            off += cnt
+    return out.mul_(s.scale)
 
 
 def pair_col(s: State, hq, g, c, tq, slot) -> torch.Tensor:
@@ -772,10 +807,69 @@ def ov_drivers(s: State, bi, t, h, ch, *, return_k_mean: bool = False):
         k_w = torch.einsum("fde,fe->fd", s.B[h], k_w)
     qp = s.scale * s.Q[bi, t, h] * torch.einsum("fd,fdi->fi", k_w, s.b["q"]["A"][h])
     q_mean = s.scale * (s.b["q"]["mu"][h] * k_w).sum(-1)
-    q_at_s = _rope(s.q_rot[bi, t, h][:, None, :].expand(-1, s.cos.shape[0], -1), s.cos[None], -s.sin[None])  # [F, T, hd]
-    wlam = w[:, :, None] * (s.scale * torch.einsum("ftd,fdj->ftj", q_at_s, s.b["k"]["A"][g]))  # [F, T, hd]
-    kp = torch.stack([(wlam * Kg.clamp_min(0)).sum(1), (wlam * Kg.clamp_max(0)).sum(1)], 1)
+    F_n, T, hd = Kg.shape
+    kp = Kg.new_zeros(F_n, 2, hd)
+    k_mean = Kg.new_zeros(F_n) if return_k_mean else None
+    if F_n == 0:
+        return (qp, kp, q_mean, k_mean) if return_k_mean else (qp, kp, q_mean)
+    qr = s.q_rot[bi, t, h]  # [F, hd]
+    Ak = s.b["k"]["A"]  # [G, hd, hd]
+    mu_k = s.b["k"]["mu"] if return_k_mean else None
+    G = Ak.shape[0]
+    m_rot, d_free, half = _rope_rot_mask(s.cos, s.sin, hd)
+    order_g = g.argsort()
+    counts_g = torch.bincount(g, minlength=G).tolist()
+    if len(d_free):
+        j_free = (Ak[:, d_free, :].abs().amax((0, 1)) > 0).nonzero(as_tuple=False).squeeze(1)
+        if len(j_free):
+            Ak_free = Ak[:, d_free, :][:, :, j_free]  # [G, n_free, n_jfree]
+            lam_free = Kg.new_empty(F_n, len(j_free))
+            off = 0
+            for g_i, cnt in enumerate(counts_g):
+                if cnt:
+                    idx = order_g[off:off + cnt]
+                    lam_free[idx] = qr[idx][:, d_free] @ Ak_free[g_i]
+                    off += cnt
+            lam_free.mul_(s.scale)
+            Kg_f = Kg[:, :, j_free]
+            kp[:, 0, j_free] += lam_free * torch.einsum("fs,fsj->fj", w, Kg_f.clamp_min(0))
+            kp[:, 1, j_free] += lam_free * torch.einsum("fs,fsj->fj", w, Kg_f.clamp_max(0))
+        if return_k_mean:
+            k_mean += s.scale * w.sum(1) * (qr[:, d_free] * mu_k[g][:, d_free]).sum(-1)
+    if len(m_rot):
+        d_rot = torch.cat([m_rot, m_rot + half])
+        j_rot = (Ak[:, d_rot, :].abs().amax((0, 1)) > 0).nonzero(as_tuple=False).squeeze(1)
+        cos_r, sin_r = s.cos[:, m_rot], s.sin[:, m_rot]  # [T, r]
+        qr1, qr2 = qr[:, m_rot], qr[:, m_rot + half]  # [F, r]
+        n_jr = len(j_rot)
+        Ak_rot = Ak[:, d_rot, :][:, :, j_rot] if n_jr else None
+        kp_r0 = Kg.new_zeros(F_n, n_jr) if n_jr else None
+        kp_r1 = Kg.new_zeros(F_n, n_jr) if n_jr else None
+        f_chunk = max(1, (8 * 2**20) // max(1, T * max(2 * len(m_rot), n_jr)))
+        off = 0
+        for g_i, cnt in enumerate(counts_g):
+            if not cnt:
+                continue
+            idx_g = order_g[off:off + cnt]
+            off += cnt
+            for s0 in range(0, cnt, f_chunk):
+                idx = idx_g[s0:s0 + f_chunk]
+                q1, q2 = qr1[idx], qr2[idx]
+                q_at_s_rot = torch.cat([
+                    q1[:, None, :] * cos_r[None] + q2[:, None, :] * sin_r[None],
+                    q2[:, None, :] * cos_r[None] - q1[:, None, :] * sin_r[None],
+                ], dim=-1)  # [c, T, 2r]
+                w_c = w[idx]
+                if n_jr:
+                    wlam_r = w_c[:, :, None] * (q_at_s_rot @ Ak_rot[g_i]).mul_(s.scale)
+                    Kg_r = Kg[idx][:, :, j_rot]
+                    kp_r0[idx] = (wlam_r * Kg_r.clamp_min(0)).sum(1)
+                    kp_r1[idx] = (wlam_r * Kg_r.clamp_max(0)).sum(1)
+                if return_k_mean:
+                    k_mean[idx] += s.scale * (w_c * (q_at_s_rot @ mu_k[g_i, d_rot])).sum(1)
+        if n_jr:
+            kp[:, 0, j_rot] += kp_r0
+            kp[:, 1, j_rot] += kp_r1
     if return_k_mean:
-        k_mean = s.scale * (w * torch.einsum("ftd,fd->ft", q_at_s, s.b["k"]["mu"][g])).sum(1)
         return qp, kp, q_mean, k_mean
     return qp, kp, q_mean

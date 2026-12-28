@@ -36,7 +36,7 @@ against controls, and its limits; the methods are in [design.md](../design.md) a
 | **[QK neurons](qk-neurons.md)** | [§34](qk-neurons.md#34-qk-neurons-a-gated-deltanets-key-and-query-channels-are-units) | a Gated DeltaNet's key and query channels are units too, QK neurons: keys, queries and reads sit on the channels (a key on 5-16 of 128, against 42-45 rotated), blind raters prefer native units to rotated ones (AUC .67; about one in seven rated clean), S and R reads cover rows independently, a read splits exactly over the positions that wrote its slot, and a read of either sign retrieves the `+` key side's content, so each pole has a key column and a query column |
 
 Numbers are medians or means over a layer's poles unless stated. Each setup names its script: a pipeline stage
-(`scripts/NN_*.py`) or a check (`scripts/checks/`). Compact outputs are in `data/summary/`, and figures are drawn by
+(`scripts/pipeline/*.py`) or a check (`scripts/checks/`). Compact outputs are in `data/summary/`, and figures are drawn by
 `scripts/pipeline/figures.py`. Firings and token swaps are samples of what a unit does: a test against them says whether a read
 names that target, not whether the read is right (§4, §8).
 

@@ -150,6 +150,7 @@ for ``q_norm`` and ``k_norm``), and RoPE is per layer type.
     python scripts/pipeline/reads.py [--parts mlp,ov,qk,k,q,heads,experts] [--layers 0-35]
 """
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
@@ -532,6 +533,39 @@ def empty(cols: dict, name: str, n: int) -> None:
         put(cols, x, torch.full((n, TOP), -1, dtype=torch.int64), torch.full((n, TOP), float("nan")))
 
 
+def _scatter_reads(res: dict, live_cpu: torch.Tensor, f: int, keep: torch.Tensor, signs: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
+    """Scatter compacted ``layer_reads`` results over ``live_cpu`` into full ``[len(signs)*f, TOP]`` buffers."""
+    P = len(signs)
+    ids = torch.full((P * f, TOP), -1, dtype=keep.dtype)
+    probs = torch.full((P * f, TOP), float("nan"), dtype=torch.float32)
+    zids = torch.full((P * f, TOP), -1, dtype=keep.dtype)
+    z = torch.full((P * f, TOP), float("nan"), dtype=torch.float32)
+    if live_cpu.numel() > 0:
+        for i, s in enumerate(signs):
+            dst = live_cpu + i * f
+            ids[dst] = keep[res["ids"][s]]
+            probs[dst] = res["probs"][s]
+            zids[dst] = keep[res["zids"][s]]
+            z[dst] = res["z"][s]
+    return ids, probs, zids, z
+
+
+def _scatter_s_tops(res: dict, live_cpu: torch.Tensor, f: int, keep: torch.Tensor, signs: tuple[int, ...]) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """Scatter compacted ``s_tops`` results over ``live_cpu`` into full ``[len(signs)*f, TOP]`` buffers."""
+    P = len(signs)
+    out = {}
+    for kind in ("raw", "z"):
+        ids = torch.full((P * f, TOP), -1, dtype=keep.dtype)
+        val = torch.full((P * f, TOP), float("nan"), dtype=torch.float32)
+        if live_cpu.numel() > 0:
+            for i, s in enumerate(signs):
+                dst = live_cpu + i * f
+                ids[dst] = keep[res[kind, s][0]]
+                val[dst] = res[kind, s][1]
+        out[kind] = (ids, val)
+    return out
+
+
 def mlp_reads(layers: list[int], dev) -> None:
     """The MLP neurons' reads (``mlp_neurons/reads/L<layer>.parquet``)."""
     dev_util.enable_tf32(dev)
@@ -559,40 +593,82 @@ def mlp_reads(layers: list[int], dev) -> None:
             w_norm = wd.norm(dim=0).cpu()
             cos_gate_up = torch.full((f,), float("nan")) if b is None else (a * metric.vector(b, s2)).sum(1).cpu()
             cos_gate, cos_up = (x.cpu() for x in write_cosines(wd, a, b, lobe.to(dev), s2))
-            dead = torch.cat([w_norm == 0] * P)[:, None]  # a zero write, or a dead neuron's (weights under 1e-30: the norm underflows)
+            dead_w = w_norm == 0
+            dead = torch.cat([dead_w] * P)[:, None]  # a zero write, or a dead neuron's (weights under 1e-30: the norm underflows)
             cols["w_norm"] = pa.array(torch.cat([w_norm] * P).numpy())
             cols["cos_gate_up"] = pa.array(torch.cat([cos_gate_up] * P).numpy())
             cols["cos_write_gate"], cols["cos_write_up"] = pa.array(cos_gate.numpy()), pa.array(cos_up.numpy())
             cols["null_share"] = pa.array(torch.cat([((null.T @ wd).pow(2).sum(0) / wd.pow(2).sum(0).clamp_min(1e-30)).cpu()] * P).numpy())
             J_out_l = J_out_cond.get(layer)
-            r = layer_reads(wd, unembed, gamma, J_out_l, signs=SIGNS, k=TOP, kz=TOP,
-                            softcap=CAP, centre=CENTRE, moments=(J_out_l is None))
-            if J_out_l is not None:
-                skew, kurt = vocab_moments(wd, unembed, gamma, softcap=CAP, centre=CENTRE)
-            else:
-                skew, kurt = r["skew"], r["kurt"]
-            cols["vocab_skew"] = pa.array(torch.cat([s * skew for s in SIGNS]).numpy())
-            cols["vocab_kurt"] = pa.array(torch.cat([kurt] * P).numpy())
-            put_live(cols, "write_R", keep[by_sign(r["ids"])], by_sign(r["probs"]), dead)
-            put_live(cols, "write_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]), dead)
             K = K_out_raw[layer].to(dev)
             PK = _polar("out", layer, K, HS_out_o.get(layer)) @ K  # [d, d_in]: the footprints' rotation, U (§29)
-            sw = wd.T @ PK  # [f, d_in]: each write as a covector on the embeddings
-            s = s_tops(sw / sw.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, SIGNS, TOP)
-            for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
-                put_live(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]), dead)
+            if dead_w.any():
+                live_w_cpu = (~dead_w).nonzero(as_tuple=True)[0]
+                wd_live = wd[:, live_w_cpu.to(dev)]
+                r = layer_reads(wd_live, unembed, gamma, J_out_l, signs=SIGNS, k=TOP, kz=TOP,
+                                softcap=CAP, centre=CENTRE, moments=(J_out_l is None))
+                skew = torch.full((f,), float("nan"), dtype=torch.float32)
+                kurt = torch.full((f,), float("nan"), dtype=torch.float32)
+                if live_w_cpu.numel() > 0:
+                    if J_out_l is not None:
+                        sk_l, ku_l = vocab_moments(wd_live, unembed, gamma, softcap=CAP, centre=CENTRE)
+                    else:
+                        sk_l, ku_l = r["skew"], r["kurt"]
+                    skew[live_w_cpu] = sk_l
+                    kurt[live_w_cpu] = ku_l
+                w_ids, w_probs, w_zids, w_z = _scatter_reads(r, live_w_cpu, f, keep, SIGNS)
+                put_live(cols, "write_R", w_ids, w_probs, dead)
+                put_live(cols, "write_R_z", w_zids, w_z, dead)
+                sw_live = wd_live.T @ PK  # [n_live, d_in]: live writes as covectors on the embeddings
+                s_live = s_tops(sw_live / sw_live.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, SIGNS, TOP)
+                s_sc = _scatter_s_tops(s_live, live_w_cpu, f, keep, SIGNS)
+                for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
+                    put_live(cols, name, s_sc[kind][0], s_sc[kind][1], dead)
+                del wd_live, sw_live
+            else:
+                r = layer_reads(wd, unembed, gamma, J_out_l, signs=SIGNS, k=TOP, kz=TOP,
+                                softcap=CAP, centre=CENTRE, moments=(J_out_l is None))
+                if J_out_l is not None:
+                    skew, kurt = vocab_moments(wd, unembed, gamma, softcap=CAP, centre=CENTRE)
+                else:
+                    skew, kurt = r["skew"], r["kurt"]
+                put_live(cols, "write_R", keep[by_sign(r["ids"])], by_sign(r["probs"]), dead)
+                put_live(cols, "write_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]), dead)
+                sw = wd.T @ PK  # [f, d_in]: each write as a covector on the embeddings
+                s = s_tops(sw / sw.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, SIGNS, TOP)
+                for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
+                    put_live(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]), dead)
+            cols["vocab_skew"] = pa.array(torch.cat([s * skew for s in SIGNS]).numpy())
+            cols["vocab_kurt"] = pa.array(torch.cat([kurt] * P).numpy())
             orth = orthogonal_write(wd, a, b, s2)
             del wd
-            dead_orth = dead | torch.cat([(orth.norm(dim=0) == 0).cpu()] * P)[:, None]
-            r = layer_reads(orth, unembed, gamma, J_out_l, signs=SIGNS, k=TOP, kz=TOP,
-                            softcap=CAP, centre=CENTRE)
-            put_live(cols, "write_orth_R", keep[by_sign(r["ids"])], by_sign(r["probs"]), dead_orth)
-            put_live(cols, "write_orth_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]), dead_orth)
-            so = orth.T @ PK
-            s = s_tops(so / so.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, SIGNS, TOP)
-            for kind, name in (("raw", "write_orth_S"), ("z", "write_orth_S_z")):
-                put_live(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]), dead_orth)
-            del orth, so, K, PK
+            dead_o = dead_w | (orth.norm(dim=0) == 0).cpu()
+            dead_orth = torch.cat([dead_o] * P)[:, None]
+            if dead_o.any():
+                live_o_cpu = (~dead_o).nonzero(as_tuple=True)[0]
+                orth_live = orth[:, live_o_cpu.to(dev)]
+                r = layer_reads(orth_live, unembed, gamma, J_out_l, signs=SIGNS, k=TOP, kz=TOP,
+                                softcap=CAP, centre=CENTRE)
+                o_ids, o_probs, o_zids, o_z = _scatter_reads(r, live_o_cpu, f, keep, SIGNS)
+                put_live(cols, "write_orth_R", o_ids, o_probs, dead_orth)
+                put_live(cols, "write_orth_R_z", o_zids, o_z, dead_orth)
+                so_live = orth_live.T @ PK
+                s_live = s_tops(so_live / so_live.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, SIGNS, TOP)
+                s_sc = _scatter_s_tops(s_live, live_o_cpu, f, keep, SIGNS)
+                for kind, name in (("raw", "write_orth_S"), ("z", "write_orth_S_z")):
+                    put_live(cols, name, s_sc[kind][0], s_sc[kind][1], dead_orth)
+                del orth_live, so_live
+            else:
+                r = layer_reads(orth, unembed, gamma, J_out_l, signs=SIGNS, k=TOP, kz=TOP,
+                                softcap=CAP, centre=CENTRE)
+                put_live(cols, "write_orth_R", keep[by_sign(r["ids"])], by_sign(r["probs"]), dead_orth)
+                put_live(cols, "write_orth_R_z", keep[by_sign(r["zids"])], by_sign(r["z"]), dead_orth)
+                so = orth.T @ PK
+                s = s_tops(so / so.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, SIGNS, TOP)
+                for kind, name in (("raw", "write_orth_S"), ("z", "write_orth_S_z")):
+                    put_live(cols, name, keep[torch.cat([s[kind, x][0] for x in SIGNS])], torch.cat([s[kind, x][1] for x in SIGNS]), dead_orth)
+                del so
+            del orth, K, PK
             c = p["cov"]  # [P·f, d]: the read covectors, + poles then −
             del p
             J_mid = J_mid_raw[layer].to(dev)
@@ -607,16 +683,45 @@ def mlp_reads(layers: list[int], dev) -> None:
             del a_u
             v = metric.to_vector(rows, G)
             del G, rows, a, b, s2
-            dead = ((~torch.isfinite(c).all(1)) | (c.norm(dim=1) == 0)).cpu()[:, None]  # a zero read
-            reads = [layer_reads(v[i * f:(i + 1) * f].T, unembed, gamma, J_mid, signs=(1,), k=TOP, kz=TOP, softcap=CAP,
-                                 centre=CENTRE) for i in range(P)]
-            del v, J_mid
-            put_live(cols, "read_R", keep[torch.cat([r["ids"][1] for r in reads])], torch.cat([r["probs"][1] for r in reads]), dead)
-            put_live(cols, "read_R_z", keep[torch.cat([r["zids"][1] for r in reads])], torch.cat([r["z"][1] for r in reads]), dead)
-            cs = c @ K_mid_cond[layer].to(dev)
-            s = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), TOP)  # unit rows, as the R side's norm
-            for kind, name in (("raw", "read_S"), ("z", "read_S_z")):
-                put_live(cols, name, keep[s[kind, 1][0]], s[kind, 1][1], dead)
+            dead_r = ((~torch.isfinite(c).all(1)) | (c.norm(dim=1) == 0)).cpu()  # a zero read
+            dead = dead_r[:, None]
+            if dead_r.any():
+                r_ids_parts, r_probs_parts, r_zids_parts, r_z_parts = [], [], [], []
+                for i in range(P):
+                    vi = v[i * f:(i + 1) * f]
+                    dead_vi = dead_r[i * f:(i + 1) * f] & ((~torch.isfinite(vi).all(1)) | (vi.norm(dim=1) == 0)).cpu()
+                    if dead_vi.any():
+                        live_vi_cpu = (~dead_vi).nonzero(as_tuple=True)[0]
+                        ri = layer_reads(vi[live_vi_cpu.to(dev)].T, unembed, gamma, J_mid, signs=(1,), k=TOP, kz=TOP,
+                                         softcap=CAP, centre=CENTRE)
+                        p_ids, p_probs, p_zids, p_z = _scatter_reads(ri, live_vi_cpu, f, keep, (1,))
+                    else:
+                        ri = layer_reads(vi.T, unembed, gamma, J_mid, signs=(1,), k=TOP, kz=TOP, softcap=CAP, centre=CENTRE)
+                        p_ids, p_probs, p_zids, p_z = keep[ri["ids"][1]], ri["probs"][1], keep[ri["zids"][1]], ri["z"][1]
+                    r_ids_parts.append(p_ids)
+                    r_probs_parts.append(p_probs)
+                    r_zids_parts.append(p_zids)
+                    r_z_parts.append(p_z)
+                del v, J_mid
+                put_live(cols, "read_R", torch.cat(r_ids_parts), torch.cat(r_probs_parts), dead)
+                put_live(cols, "read_R_z", torch.cat(r_zids_parts), torch.cat(r_z_parts), dead)
+                live_c_cpu = (~dead_r).nonzero(as_tuple=True)[0]
+                cs_live = c[live_c_cpu.to(dev)] @ K_mid_cond[layer].to(dev)
+                s_live = s_tops(cs_live / cs_live.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), TOP)
+                s_sc = _scatter_s_tops(s_live, live_c_cpu, P * f, keep, (1,))
+                for kind, name in (("raw", "read_S"), ("z", "read_S_z")):
+                    put_live(cols, name, s_sc[kind][0], s_sc[kind][1], dead)
+                del cs_live
+            else:
+                reads = [layer_reads(v[i * f:(i + 1) * f].T, unembed, gamma, J_mid, signs=(1,), k=TOP, kz=TOP, softcap=CAP,
+                                     centre=CENTRE) for i in range(P)]
+                del v, J_mid
+                put_live(cols, "read_R", keep[torch.cat([r["ids"][1] for r in reads])], torch.cat([r["probs"][1] for r in reads]), dead)
+                put_live(cols, "read_R_z", keep[torch.cat([r["zids"][1] for r in reads])], torch.cat([r["z"][1] for r in reads]), dead)
+                cs = c @ K_mid_cond[layer].to(dev)
+                s = s_tops(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), TOP)  # unit rows, as the R side's norm
+                for kind, name in (("raw", "read_S"), ("z", "read_S_z")):
+                    put_live(cols, name, keep[s[kind, 1][0]], s[kind, 1][1], dead)
             write(cols, neuron_table("reads", layer))
             print(f"{time.strftime('%H:%M:%S')} MLP neurons L{layer}: {len(SIGNS) * f} poles in {time.perf_counter() - t0:.0f}s", flush=True)
         del J_out_cond, K_mid_cond, J_mid_raw, HR_mid_i, K_out_raw, HS_out_o
@@ -1202,7 +1307,75 @@ def heads(dev) -> None:
     (SUMMARY / f"reads_{STEM}.json").write_text(json.dumps(table))
 
 
-EXPERT_BLOCK = 2**27  # max fp32 entries per expert block (~512 MB), further bounded by device memory
+EXPERT_BLOCK = 2**28  # max fp32 entries per [eb, v_chunk, I] buffer (~1 GiB; peak B + A <= 2 GiB)
+EXPERT_V_CHUNK = 16384  # vocab tile width so eb=32 experts fit in <2 GB scratch at I=512 (32x fewer HBM reads)
+_EIG_MAX_PENDING = 3  # bound in-flight eig_pool layers (~<= 1.5 GB Host RAM with full GPU/CPU overlap)
+
+
+def _expert_ov_z(
+    X: torch.Tensor,
+    W_eff: torch.Tensor,
+    W_down: torch.Tensor,
+    dead_all: torch.Tensor,
+    read_stats: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    dev,
+    *,
+    v_chunk: int | None = None,
+    step: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Vocab-tiled per-token z ``[n_exp, V]`` fp16 for each read in ``read_stats``.
+    Tiles ``V`` in chunks of ``v_chunk`` (default ``EXPERT_V_CHUNK = 16384``) so ``eb = 32`` experts fit in
+    ``< 2 GB`` scratch, cutting ``X`` / ``ov_R`` / ``ov_S`` HBM reads 32x."""
+    n_exp, I, d = W_eff.shape
+    V = X.shape[0]
+    vc_max = min(V, EXPERT_V_CHUNK if v_chunk is None else v_chunk)
+    if step is None:
+        mem = dev_util.total_memory(dev)
+        eb_cap = min(EXPERT_BLOCK, mem // 64) if mem else EXPERT_BLOCK
+        eb_step = min(n_exp, max(1, eb_cap // max(1, vc_max * I)))
+    else:
+        eb_step = min(n_exp, max(1, step))
+    z = {k: torch.empty(n_exp, V, dtype=torch.float16) for k in read_stats}
+    for e0 in range(0, n_exp, eb_step):
+        e1 = min(e0 + eb_step, n_exp)
+        eb = e1 - e0
+        dead_e = dead_all[e0:e1]
+        if dead_e.all():
+            for k in read_stats:
+                z[k][e0:e1] = float("nan")
+            continue
+        We, Wd = W_eff[e0:e1], W_down[e0:e1]
+        We_T = We.reshape(eb * I, d).T
+        Wd_flat = Wd.transpose(0, 1).reshape(d, eb * I)
+        # Precompute per-expert-block mean/cov once across all vocab chunks.
+        per_read = {
+            k: (R, torch.einsum("d,edi->ei", R_bar, Wd),
+                torch.bmm(Wd.transpose(1, 2), torch.einsum("ab,ebi->eai", G_R, Wd)))
+            for k, (R, R_bar, G_R) in read_stats.items()
+        }
+        has_dead_e = bool(dead_e.any())
+        for v0 in range(0, V, vc_max):
+            v1 = min(v0 + vc_max, V)
+            vc = v1 - v0
+            B_v = (X[v0:v1] @ We_T).view(vc, eb, I)  # [vc, eb, I] contiguous
+            B_t = B_v.transpose(0, 1)  # [eb, vc, I] strided view (zero-copy for bmm)
+            for k, (R, abar, cov) in per_read.items():
+                B_cov = torch.bmm(B_t, cov)
+                B_cov.mul_(B_t)
+                var = B_cov.sum(-1)  # [eb, vc]
+                del B_cov
+                A_v = (R[v0:v1] @ Wd_flat).view(vc, eb, I)
+                A_v.mul_(B_v)
+                num = A_v.sum(-1).T - torch.bmm(B_t, abar[:, :, None]).squeeze(-1)  # [eb, vc]
+                del A_v
+                ze = num / var.clamp_min(1e-30).sqrt()
+                if has_dead_e:
+                    ze = ze.masked_fill(dead_e[:, None], float("nan"))
+                z[k][e0:e1, v0:v1] = ze.half().cpu()
+                del var, num, ze
+            del B_v, B_t
+        del We_T, Wd_flat, per_read
+    return z
 
 
 def _eigvals_workers() -> int:
@@ -1240,7 +1413,19 @@ def experts_reads(layers: list[int], dev) -> None:
     n_r_out = _r_out_count(R_FIT)
     chunked = _use_lens_chunks()
     chunk_sz = _lens_chunk_size(len(layers))
-    out, shared_out, pending = [], [], []
+    out, shared_out, pending = [], [], deque()
+
+    def _drain_one() -> None:
+        cols_p, n_exp_p, futs_p = pending.popleft()
+        for k in ("ov_R", "ov_S"):
+            sc = torch.full((n_exp_p,), float("nan"), dtype=torch.float32)
+            item = futs_p[k]
+            if item is not None:
+                live_cpu_p, flist = item
+                sc[live_cpu_p] = torch.tensor([f.result() for f in flist], dtype=torch.float32)
+            cols_p[f"{k}_copy"] = pa.array(sc.numpy())
+        out.append(pa.table(cols_p))
+
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -1373,46 +1558,19 @@ def experts_reads(layers: list[int], dev) -> None:
                             score_futs[k] = None
                         read_stats[k] = (R, R_bar, G_R)
                     del We_live, Wd_live
-                    z = {k: torch.zeros(n_exp, V, dtype=torch.float16) for k in reads}
-                    mem = dev_util.total_memory(dev)
-                    eb_cap = min(EXPERT_BLOCK, mem // 64) if mem else EXPERT_BLOCK
-                    step = max(1, eb_cap // (V * I))
-                    for e0 in range(0, n_exp, step):
-                        e1 = min(e0 + step, n_exp)
-                        eb = e1 - e0
-                        We, Wd = W_eff[e0:e1], W_down[e0:e1]
-                        dead_e = dead_all[e0:e1]
-                        B = (X @ We.reshape(-1, d).T).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
-                        Wd_flat = Wd.transpose(0, 1).reshape(d, eb * I)
-                        for k, (R, R_bar, G_R) in read_stats.items():
-                            abar = torch.einsum("d,edi->ei", R_bar, Wd)  # [eb, I]
-                            cov = torch.bmm(Wd.transpose(1, 2), torch.einsum("ab,ebi->eai", G_R, Wd))  # [eb, I, I]
-                            var = (torch.bmm(B, cov) * B).sum(-1)  # [eb, V]
-                            A = (R @ Wd_flat).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
-                            num = (A * B).sum(-1) - torch.bmm(B, abar[:, :, None]).squeeze(-1)
-                            ze = num / var.clamp_min(1e-30).sqrt()
-                            if dead_e.any():
-                                ze = ze.masked_fill(dead_e[:, None], float("nan"))
-                            z[k][e0:e1] = ze.half().cpu()
-                            del A, var, num, ze
-                        del B, Wd_flat
+                    z = _expert_ov_z(X, W_eff, W_down, dead_all, read_stats, dev)
                     del W_eff, W_down, read_stats, reads
                     for k in ("ov_R", "ov_S"):
                         lists(cols, k, z[k][None], keep, dev=dev)
                     pending.append((cols, n_exp, score_futs))
+                    while len(pending) >= _EIG_MAX_PENDING:
+                        _drain_one()
                     print(f"{time.strftime('%H:%M:%S')} experts L{layer}: {n_exp} in {time.perf_counter() - t0:.0f}s", flush=True)
                 del J_out_cond, K_mid_cond, J_mid_raw, HR_mid_i, K_out_raw, HS_out_o
                 if chunked:
                     gc.collect()
-            for cols, n_exp, score_futs in pending:
-                for k in ("ov_R", "ov_S"):
-                    sc = torch.full((n_exp,), float("nan"), dtype=torch.float32)
-                    item = score_futs[k]
-                    if item is not None:
-                        live_cpu, flist = item
-                        sc[live_cpu] = torch.tensor([f.result() for f in flist], dtype=torch.float32)
-                    cols[f"{k}_copy"] = pa.array(sc.numpy())
-                out.append(pa.table(cols))
+            while pending:
+                _drain_one()
     finally:
         torch.set_num_threads(prev_threads)
     if not out:

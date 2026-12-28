@@ -347,7 +347,7 @@ def _graph_degrees(model: str) -> _GraphDegrees:
         raise RuntimeError(
             f"graph directory {gdir} contains both coalesced L*.parquet and uncoalesced stage shards "
             f"for destination layer(s) {sample}{more}; coalesce the graph first (run graph.coalesce / "
-            f"index.py without --skip-coalesce) to avoid double-counting edges."
+            f"index.py without --no-coalesce) to avoid double-counting edges."
         )
 
     offsets, strides, site_poles, n_units = _build_unit_layout(model, files)

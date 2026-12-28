@@ -84,19 +84,20 @@ hd_dt = registry.half_dtype(tc)
 bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
 par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
 t_bytes = 4 if hd_dt != torch.bfloat16 else 2
+ple_v = int(getattr(tc, "vocab_size_per_layer_input", 0) or 0)
+ple_d = int(getattr(tc, "hidden_size_per_layer_input", 0) or 0)
 layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
-non_layer_gb = vocab * d * (1 if tied else 2) * bpe / (1 << 30)
+non_layer_gb = (vocab * d * (1 if tied else 2) + ple_v * ple_d * L) * bpe / (1 << 30)
 w_gb = layer_gb + non_layer_gb
-fit_work_gb = 26.0 if d >= 5120 else 13.0
-if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + fit_work_gb) > vram_gb:
-    avail = max(0.0, vram_gb - fit_work_gb - non_layer_gb)
+work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
+if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + work_gb) > vram_gb:
+    avail = max(0.0, vram_gb - work_gb - non_layer_gb)
     keep = max(0, min(L - 1, int(avail / (layer_gb / L))))
     gpu_w = layer_gb * keep / L + non_layer_gb
     offload_gb = layer_gb * (L - keep) / L
 else:
     gpu_w = w_gb if vram_gb > 0 else 0.0
     offload_gb = 0.0 if vram_gb > 0 else w_gb
-work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
 budget = max(0.0, 0.85 * vram_gb - gpu_w - work_gb) if vram_gb > 0 else 0.0
 is_bar = bool(getattr(tc, "routing_block_size", 0))
 r_targets = 4 if is_bar else 2
@@ -130,16 +131,21 @@ tc = registry.text_config(m) if rev == "main" else AutoConfig.from_pretrained(m,
 vram_gb = int(sys.argv[3])
 L = int(tc.num_hidden_layers)
 d = int(tc.hidden_size)
-work_gb = float(sys.argv[4]) if sys.argv[4] else (26.0 if d >= 5120 else 13.0)
+hd_dt = registry.half_dtype(tc)
+bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
+par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
+t_bytes = 4 if hd_dt != torch.bfloat16 else 2
+work_gb = float(sys.argv[4]) if sys.argv[4] else (((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0)
 n_exp = int(getattr(tc, "num_experts", 0) or 0)
 exp_w = int(getattr(tc, "moe_intermediate_size", 0) or 0)
 sh_w = int(getattr(tc, "shared_expert_intermediate_size", 0) or 0)
 mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(tc, "intermediate_size", 0) or 0)
 vocab = int(getattr(tc, "vocab_size", 0) or 0)
 tied = bool(getattr(tc, "tie_word_embeddings", False))
-bpe = 2 if registry.half_dtype(tc) in (torch.float16, torch.bfloat16) else 4
+ple_v = int(getattr(tc, "vocab_size_per_layer_input", 0) or 0)
+ple_d = int(getattr(tc, "hidden_size_per_layer_input", 0) or 0)
 layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
-non_layer_gb = vocab * d * (1 if tied else 2) * bpe / (1 << 30)
+non_layer_gb = (vocab * d * (1 if tied else 2) + ple_v * ple_d * L) * bpe / (1 << 30)
 total_gb = layer_gb + non_layer_gb
 if L > 1 and layer_gb > 0 and (total_gb + work_gb) > vram_gb:
     avail = max(0.0, vram_gb - work_gb - non_layer_gb)
@@ -244,11 +250,10 @@ for i in "${!specs[@]}"; do
         continue
     fi
     if [[ " ${flags[*]} " != *" --offload "* ]]; then
-        fit_work_gb=$(( model_d >= 5120 ? 26 : 13 ))
-        auto_offload="$(compute_offload "$model" "$rev" "$VRAM_GB" "$fit_work_gb")"
+        auto_offload="$(compute_offload "$model" "$rev" "$VRAM_GB")"
         if [ -n "$auto_offload" ]; then
             flags+=(--offload "$auto_offload")
-            echo "$(date '+%F %T') auto-offload $model: --offload $auto_offload (vram=${VRAM_GB}GB work=${fit_work_gb}GB)"
+            echo "$(date '+%F %T') auto-offload $model: --offload $auto_offload (vram=${VRAM_GB}GB)"
         fi
     fi
     dt_flags=()

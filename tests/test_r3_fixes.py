@@ -2385,3 +2385,964 @@ def test_r6_index_graph_degrees_rejects_mixed_coalesced_and_shards(tmp_path, mon
         idx_mod._graph_degrees("test/m")
 
 
+# ===========================================================================
+# R7-Fix-2 tests
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# R7-Fix-2.1: edges.py wnorm cache + dead-col skip + CPU outs no ping-pong + expert OutSpool
+# ---------------------------------------------------------------------------
+
+
+def test_r7_edges_wnorm_cache_and_dead_col_skip(monkeypatch, tmp_path):
+    """Perf P1 #4a: _WnormCache shares 1D fp32 vec_norm arrays across sites (compute -> compute_expert_edges
+    for 'mid', compute_head_edges -> compute_ov_edges / compute_read_edges for 'in') and skips ~has_act
+    columns before calling vec_norm (except l == m - 1 in compute where near needs all live-norm columns)."""
+    edges = _load_script("scripts/pipeline/edges.py", "r7_edges_wnorm")
+    torch.manual_seed(701)
+
+    L, H, d, f, E, I, k = 3, 2, 48, 28, 6, 4, 4
+    signs = (1, -1)
+    P_cnt = len(signs)
+    geo = [SimpleNamespace(layer=l, q_heads=H, head_dim=8, kd=8) for l in range(L)]
+
+    s2_by = {}
+    poles_by = []
+    ops_head = []
+    ops_exp = []
+    ov_by = []
+    read_by = []
+    act_top_exp = {}
+    for l in range(L):
+        for site in ("in", "mid", "out"):
+            a_m = torch.randn(d, d) * (0.15 / d ** 0.5)
+            s2_by[(site, l)] = a_m @ a_m.T + torch.eye(d) * (1.0 + 0.1 * l)
+        w = torch.randn(d, f)
+        w[:, 3] = 0.0
+        act = torch.rand(P_cnt * f) * 2.0 + 0.1
+        # 5 dead-activation columns (both poles 0) -> skipped before vec_norm when need_all=False!
+        for col_dead in (0, 2, 5, 11, 17):
+            act[col_dead] = act[f + col_dead] = 0.0
+        read = torch.randn(P_cnt * f, d)
+        read = read / edges.metric.cov_norm(read, s2_by[("mid", l)]).clamp_min(1e-30)
+        poles_by.append((w, act, read, s2_by[("mid", l)]))
+
+        oh = {"src": torch.randn(H, d, 8)}
+        for c in edges.CHANNELS:
+            oh[c] = torch.randn(H, 8, d)
+        ops_head.append(oh)
+        ops_exp.append({"L_in": torch.randn(E, I, I), "o": torch.randn(E, I, d), "r": torch.randn(E, d)})
+        act_top_exp[l] = torch.tensor([1.5, 0.0, 2.0, 1.1, 1.3, 0.9])
+
+        n_ov = 8
+        w_ov = torch.randn(d, n_ov)
+        act_ov = torch.rand(2 * n_ov) + 0.1
+        r_ov = {"v": torch.randn(n_ov, d)}
+        r_ov["v"] = r_ov["v"] / edges.metric.cov_norm(r_ov["v"], s2_by[("in", l)]).clamp_min(1e-30)
+        ov_by.append((w_ov, act_ov, r_ov, s2_by[("in", l)]))
+
+        rq = {s: torch.randn(8, d) for s in "kq"}
+        rq = {s: v / edges.metric.cov_norm(v, s2_by[("in", l)]).clamp_min(1e-30) for s, v in rq.items()}
+        read_by.append((rq, s2_by[("in", l)]))
+
+    exp_acts_p = tmp_path / "exp_acts.parquet"
+    pq.write_table(pa.table({
+        "layer": pa.array([l for l in range(L) for _ in range(E)], pa.int16()),
+        "act_top": pa.array([float(act_top_exp[l][e]) for l in range(L) for e in range(E)], pa.float32()),
+        "mean_cg": pa.array([[0.5] * I for _ in range(L * E)], pa.list_(pa.float32(), I)),
+        "mean_cu": pa.array([[0.5] * I for _ in range(L * E)], pa.list_(pa.float32(), I)),
+    }), exp_acts_p)
+    head_acts_p = tmp_path / "head_acts.parquet"
+    pq.write_table(pa.table({"act_top": pa.array([1.0] * (L * H), pa.float32())}), head_acts_p)
+
+    stats = (
+        torch.tensor([1.1, 1.3, 1.5]),
+        torch.tensor([1.0, 1.2, 1.4]),
+        torch.tensor([0.9, 1.0, 1.1]),
+        torch.tensor([1.0, 1.0, 1.0]),
+        torch.tensor([0.95, 1.05, 1.0]),
+    )
+    monkeypatch.setattr(edges, "SIGMAS", 1.2)
+    monkeypatch.setattr(edges, "SIGNS", signs)
+    monkeypatch.setattr(edges, "P", P_cnt)
+    monkeypatch.setattr(edges, "_bar_stats", lambda _dev: None)
+    monkeypatch.setattr(edges, "acts_path", lambda: tmp_path / "no_acts.pt")
+    monkeypatch.setattr(edges, "expert_table", lambda _name: exp_acts_p)
+    monkeypatch.setattr(edges, "head_table", lambda _name: head_acts_p)
+    monkeypatch.setattr(edges, "gridded", lambda arr: torch.from_numpy(arr).view(L, H))
+    monkeypatch.setattr(edges.geometry, "layout", lambda _m: geo)
+    monkeypatch.setattr(edges.geometry, "max_heads", lambda _m: H)
+    monkeypatch.setattr(edges.geometry, "parallel", lambda _m: False)
+    monkeypatch.setattr(edges.anatomy, "layer_parts", lambda _m, _l: SimpleNamespace(sparse=True))
+    monkeypatch.setattr(edges.registry, "text_config", lambda _m: SimpleNamespace(hidden_size=d))
+    monkeypatch.setattr(edges.experts, "width", lambda _m: f)
+    monkeypatch.setattr(edges.head_ops, "operators",
+                        lambda _m, g, _st, _ex, _d: {kk: vv.clone() for kk, vv in ops_head[g.layer].items()})
+    monkeypatch.setattr(edges, "expert_ops",
+                        lambda l, _d, _cg, _cu: {kk: vv.clone() for kk, vv in ops_exp[l].items()})
+    monkeypatch.setattr(edges.metric, "s2", lambda _m, site, l, _d: s2_by[(site, l)].clone())
+    monkeypatch.setattr(edges, "poles", lambda l, _d: tuple(t.clone() for t in poles_by[l]))
+    monkeypatch.setattr(edges, "write_poles", lambda l, _d: (poles_by[l][0].clone(), poles_by[l][1].clone()))
+    monkeypatch.setattr(edges, "ov_units", lambda l, _d: (ov_by[l][0].clone(), ov_by[l][1].clone(),
+                                                          {kk: vv.clone() for kk, vv in ov_by[l][2].items()},
+                                                          ov_by[l][3].clone()))
+    monkeypatch.setattr(edges, "read_units", lambda _kind, l, _d: ({kk: vv.clone() for kk, vv in read_by[l][0].items()},
+                                                                   read_by[l][1].clone()))
+    monkeypatch.setattr(edges.ov_neurons, "layers", lambda _m: [0, 1, 2])
+    monkeypatch.setattr(edges.ov_neurons, "width", lambda _m, _l=None: 8)
+    monkeypatch.setattr(edges.ov_neurons, "fitted", lambda _m, _l=None: True)
+    monkeypatch.setattr(edges.kq_neurons, "layers", lambda _m: [0, 1, 2])
+    monkeypatch.setattr(edges.kq_neurons, "width", lambda _m, _s, _l=None: 8)
+    monkeypatch.setattr(edges, "_use_bf16_gemm", lambda _d: False)
+
+    # Spy on metric.vec_norm and _vec_norm_linv to verify column counts and cross-site cache hits!
+    vec_norm_rows: list[int] = []
+    linv_rows: list[int] = []
+    orig_vn = edges.metric.vec_norm
+    orig_linv = edges._vec_norm_linv
+
+    def _spy_vn(w_T, s2):
+        vec_norm_rows.append(w_T.shape[0])
+        return orig_vn(w_T, s2)
+
+    def _spy_linv(w_T, L_inv):
+        linv_rows.append(w_T.shape[0])
+        return orig_linv(w_T, L_inv)
+
+    monkeypatch.setattr(edges.metric, "vec_norm", _spy_vn)
+    monkeypatch.setattr(edges, "_vec_norm_linv", _spy_linv)
+
+    cache = edges._WnormCache(keep_mid=True, keep_in=True)
+
+    # 1. compute() populates 'mid': (0,1) l==m-1 needs all f=28 cols; (0,2) l<m-1 skips 5 dead cols -> 23; (1,2) -> 28!
+    vec_norm_rows.clear()
+    ins_c, outs_c, _, _, prev_c = edges.compute(k, "cpu", stats=stats, wnorm_cache=cache)
+    assert vec_norm_rows == [f, f - 5, f], f"expected [28, 23, 28], got {vec_norm_rows}"
+    assert set(cache.mid.keys()) == {(0, 1), (0, 2), (1, 2)}
+
+    # 2. compute_expert_edges() hits 'mid' cache on EVERY (l, m) -> ZERO vec_norm calls!
+    vec_norm_rows.clear()
+    exp_cached = edges.compute_expert_edges(k, "cpu", stats, wnorm_cache=cache)
+    assert vec_norm_rows == [], f"expected 0 vec_norm calls in compute_expert_edges, got {vec_norm_rows}"
+
+    # Verify cached compute_expert_edges matches uncached bit-for-bit
+    exp_uncached = edges.compute_expert_edges(k, "cpu", stats, wnorm_cache=None)
+    for c_ch in ("o", "r"):
+        _assert_edge_lists_equal([exp_cached["x_in"][c_ch][m] for m in range(L)],
+                                 [exp_uncached["x_in"][c_ch][m] for m in range(L)], f"exp-cache-x_in-{c_ch}")
+        _assert_edge_lists_equal(exp_cached["n_out_expert"][c_ch], exp_uncached["n_out_expert"][c_ch], f"exp-cache-n_out-{c_ch}")
+
+    # 3. compute_head_edges() populates 'in' skipping 5 dead cols (23 each across 3 pairs)
+    vec_norm_rows.clear()
+    he_cached = edges.compute_head_edges(k, "cpu", stats, wnorm_cache=cache)
+    assert vec_norm_rows == [f - 5, f - 5, f - 5]
+    assert set(cache.in_.keys()) == {(0, 1), (0, 2), (1, 2)}
+
+    # 4. compute_ov_edges() and compute_read_edges("kq") hit 'in' cache for ALL MLP writes (only OV's 8 cols call linv!)
+    linv_rows.clear()
+    ov_cached = edges.compute_ov_edges(k, "cpu", stats, wnorm_cache=cache)
+    assert linv_rows == [8, 8, 8], f"expected only OV 8-col linv calls, got {linv_rows}"
+    linv_rows.clear()
+    kq_cached = edges.compute_read_edges("kq", k, "cpu", stats, wnorm_cache=cache)
+    assert linv_rows == [8, 8, 8], f"expected only OV 8-col linv calls, got {linv_rows}"
+
+    # Verify cached ov and kq match uncached bit-for-bit
+    ov_uncached = edges.compute_ov_edges(k, "cpu", stats, wnorm_cache=None)
+    kq_uncached = edges.compute_read_edges("kq", k, "cpu", stats, wnorm_cache=None)
+    _assert_edge_lists_equal([ov_cached["a_in"]["v"][m] for m in range(L)],
+                             [ov_uncached["a_in"]["v"][m] for m in range(L)], "ov-cache-a_in")
+    for s in "kq":
+        _assert_edge_lists_equal([kq_cached["q_in"][s][m] for m in range(L)],
+                                 [kq_uncached["q_in"][s][m] for m in range(L)], f"kq-cache-q_in-{s}")
+        _assert_edge_lists_equal(kq_cached["n_out"][s], kq_uncached["n_out"][s], f"kq-cache-n_out-{s}")
+
+
+@pytest.mark.parametrize("regime", ["sparse", "dense"])
+def test_r7_edges_compute_cpu_outs_no_pingpong(monkeypatch, regime: str):
+    """Perf P1 #4b: when outs_store == 'cpu' on a non-CPU device (MPS when available), compute() keeps outs[l]
+    on CPU for sparse blocks (updating touched rows in place with zero full-tensor GPU transfers), promotes lazily
+    only on dense blocks, and matches brute-force reference to <1e-5."""
+    edges = _load_script("scripts/pipeline/edges.py", "r7_edges_outs_cpu")
+    torch.manual_seed(710 if regime == "sparse" else 711)
+    dev = "mps" if torch.backends.mps.is_available() else "cpu"
+
+    L, k = 3, 6
+    signs = (1, -1)
+    P_cnt = len(signs)
+    if regime == "sparse":
+        d, f = 256, 48
+        cb_tile = P_cnt * f * P_cnt * 20
+    else:
+        d, f = 32, 32
+        cb_tile = P_cnt * f * P_cnt * 16
+        monkeypatch.setattr(edges, "SIGMAS", 1.0)
+
+    layer_data = []
+    for l in range(L):
+        a_m = torch.randn(d, d) * (0.2 / d ** 0.5)
+        s2 = a_m @ a_m.T + torch.eye(d) * (1.0 + 0.1 * l)
+        w = torch.randn(d, f)
+        read = torch.randn(P_cnt * f, d)
+        read = read / edges.metric.cov_norm(read, s2).clamp_min(1e-30)
+        act = torch.rand(P_cnt * f) * 2.0 + 0.1
+        act[0] = act[f + 0] = 0.0
+        w[:, 2] = 0.0
+        if regime == "sparse" and l > 0:
+            prev_w = layer_data[l - 1][0]
+            for ri, cj in [(0, 1), (3, 4), (f + 2, 1), (f + 7, 9)]:
+                v = prev_w[:, cj]
+                read[ri] = 0.75 * (v / v.norm()) + 0.25 * read[ri]
+                read[ri] = read[ri] / edges.metric.cov_norm(read[ri:ri + 1], s2).clamp_min(1e-30)
+        layer_data.append((w, act, read, s2))
+
+    stats = (
+        torch.tensor([1.1, 1.3, 1.5]),
+        torch.tensor([1.0, 1.0, 1.0]),
+        torch.tensor([0.9, 1.1, 1.0]),
+        torch.tensor([1.0, 1.0, 1.0]),
+        torch.tensor([1.0, 1.0, 1.0]),
+    )
+
+    monkeypatch.setattr(edges, "SIGNS", signs)
+    monkeypatch.setattr(edges, "P", P_cnt)
+    monkeypatch.setattr(edges, "_bar_stats", lambda _d: None)
+    monkeypatch.setattr(edges, "_tile", lambda _d: cb_tile)
+    # Force outs_store == "cpu" via tiny budget (limit = 0)
+    monkeypatch.setattr(edges, "_store_budget", lambda _d: 0)
+    monkeypatch.setattr(edges, "poles", lambda l, d_: tuple(t.to(d_) for t in layer_data[l]))
+
+    seen_out_devs: list[str] = []
+    orig_sp = edges._update_block_sparse
+    orig_dn = edges._update_block_dense
+
+    def _spy_sp(*a, **kw):
+        seen_out_devs.append(("sparse", a[11][0].device.type))
+        return orig_sp(*a, **kw)
+
+    def _spy_dn(*a, **kw):
+        seen_out_devs.append(("dense", a[13][0].device.type))
+        return orig_dn(*a, **kw)
+
+    monkeypatch.setattr(edges, "_update_block_sparse", _spy_sp)
+    monkeypatch.setattr(edges, "_update_block_dense", _spy_dn)
+
+    got_ins, got_outs, _, _, got_prev = edges.compute(k, dev, stats=stats)
+    ref_ins, ref_outs, ref_prev = _brute_force_compute(edges, layer_data, stats, k, signs)
+
+    assert seen_out_devs
+    if regime == "sparse":
+        # out_l stayed on CPU through every sparse block — zero full-tensor GPU transfers!
+        assert all(kind == "sparse" and dt == "cpu" for kind, dt in seen_out_devs)
+    else:
+        # dense fallback promoted out_l to dev
+        assert any(kind == "dense" and dt == torch.device(dev).type for kind, dt in seen_out_devs)
+
+    _assert_edge_lists_equal(got_ins, ref_ins, f"r7-outs-cpu-{regime}-in", atol=1e-5)
+    _assert_edge_lists_equal(got_outs, ref_outs, f"r7-outs-cpu-{regime}-out", atol=1e-5)
+    assert torch.allclose(got_prev[1:], ref_prev[1:], atol=1e-5)
+
+
+@pytest.mark.parametrize("use_bf16,use_stream", [(False, False), (False, True), (True, False)])
+def test_r7_edges_expert_spool_parity_and_cleanup(monkeypatch, tmp_path, use_bf16: bool, use_stream: bool):
+    """Perf P1 #4c: _OutSpool in compute_expert_edges keeps n_out_expert at 1 layer at a time, flushes to disk
+    and cleans up temp files, and matches brute-force Step 1 ('o' & 'r') to <1e-5 (fp32) / <5e-3 (bf16)."""
+    edges = _load_script("scripts/pipeline/edges.py", "r7_edges_spool")
+    torch.manual_seed(720)
+
+    L, H, E, I, d, k = 3, 2, 6, 4, 48, 4
+    f = E * I + 4
+    signs = (1, -1)
+    P_cnt = len(signs)
+    geo = [SimpleNamespace(layer=l, q_heads=H, head_dim=8, kd=8) for l in range(L)]
+
+    s2_by = {}
+    ops_head, ops_exp, poles_by = [], [], []
+    act_top_exp = {}
+    for l in range(L):
+        for site in ("in", "mid", "out"):
+            a_m = torch.randn(d, d) * (0.15 / d ** 0.5)
+            s2_by[(site, l)] = a_m @ a_m.T + torch.eye(d) * (1.0 + 0.05 * l)
+        oh = {"src": torch.randn(H, d, 8)}
+        for c in edges.CHANNELS:
+            oh[c] = torch.randn(H, 8, d)
+        ops_head.append(oh)
+        ops_exp.append({"L_in": torch.randn(E, I, I), "o": torch.randn(E, I, d), "r": torch.randn(E, d)})
+        w = torch.randn(d, f)
+        w[:, 2] = 0.0
+        act = torch.rand(P_cnt * f) * 2.0 + 0.2
+        act[0] = act[f + 0] = 0.0
+        read = torch.randn(P_cnt * f, d)
+        read = read / edges.metric.cov_norm(read, s2_by[("mid", l)]).clamp_min(1e-30)
+        poles_by.append((w, act, read, s2_by[("mid", l)]))
+        act_top_exp[l] = torch.tensor([1.5, 0.0, 2.0, 1.2, 0.8, 1.4])
+
+    exp_acts_p = tmp_path / "exp_acts.parquet"
+    pq.write_table(pa.table({
+        "layer": pa.array([l for l in range(L) for _ in range(E)], pa.int16()),
+        "act_top": pa.array([float(act_top_exp[l][e]) for l in range(L) for e in range(E)], pa.float32()),
+        "mean_cg": pa.array([[0.5] * I for _ in range(L * E)], pa.list_(pa.float32(), I)),
+        "mean_cu": pa.array([[0.5] * I for _ in range(L * E)], pa.list_(pa.float32(), I)),
+    }), exp_acts_p)
+    head_acts_p = tmp_path / "head_acts.parquet"
+    pq.write_table(pa.table({"act_top": pa.array([1.0] * (L * H), pa.float32())}), head_acts_p)
+
+    stats = (
+        torch.tensor([1.1, 1.3, 1.5]),
+        torch.tensor([1.0, 1.2, 1.4]),
+        torch.tensor([0.9, 1.0, 1.1]),
+        torch.tensor([1.0, -0.95, 1.0]),  # negative scalar exercises signed r channel too
+        torch.tensor([0.95, 1.05, 1.0]),
+    )
+    monkeypatch.setattr(edges, "SIGMAS", 1.2)
+    monkeypatch.setattr(edges, "SIGNS", signs)
+    monkeypatch.setattr(edges, "P", P_cnt)
+    monkeypatch.setattr(edges, "_bar_stats", lambda _dev: None)
+    monkeypatch.setattr(edges, "acts_path", lambda: tmp_path / "no_acts.pt")
+    monkeypatch.setattr(edges, "expert_table", lambda _name: exp_acts_p)
+    monkeypatch.setattr(edges, "head_table", lambda _name: head_acts_p)
+    monkeypatch.setattr(edges, "gridded", lambda arr: torch.from_numpy(arr).view(L, H))
+    monkeypatch.setattr(edges.geometry, "layout", lambda _m: geo)
+    monkeypatch.setattr(edges.geometry, "max_heads", lambda _m: H)
+    monkeypatch.setattr(edges.geometry, "parallel", lambda _m: False)
+    monkeypatch.setattr(edges.anatomy, "layer_parts", lambda _m, _l: SimpleNamespace(sparse=True))
+    monkeypatch.setattr(edges.registry, "text_config", lambda _m: SimpleNamespace(hidden_size=d))
+    monkeypatch.setattr(edges.experts, "width", lambda _m: f)
+    monkeypatch.setattr(edges.head_ops, "operators",
+                        lambda _m, g, _st, _ex, _d: {kk: vv.clone() for kk, vv in ops_head[g.layer].items()})
+    monkeypatch.setattr(edges, "expert_ops",
+                        lambda l, _d, _cg, _cu: {kk: vv.clone() for kk, vv in ops_exp[l].items()})
+    monkeypatch.setattr(edges.metric, "s2", lambda _m, site, l, _d: s2_by[(site, l)].clone())
+    monkeypatch.setattr(edges, "poles", lambda l, _d: tuple(t.clone() for t in poles_by[l]))
+    monkeypatch.setattr(edges, "write_poles", lambda l, _d: (poles_by[l][0].clone(), poles_by[l][1].clone()))
+    monkeypatch.setattr(edges, "_use_bf16_gemm", lambda _d: use_bf16)
+    # Tiny spool buffer forces Parquet disk flushes during the m loop!
+    monkeypatch.setattr(edges, "_SPOOL_BUF_BYTES", 256)
+
+    # Brute-force reference for Step 1 ('o' and 'r')
+    ref_x_in = {c: {m: edges._empty(E, k, "cpu") for m in range(L)} for c in ("o", "r")}
+    ref_n_out = {c: [edges._empty(P_cnt * f, k, "cpu") for _ in range(L)] for c in ("o", "r")}
+    for m in range(1, L):
+        s2_mid = s2_by[("mid", m)]
+        o_m, r_m = ops_exp[m]["o"], ops_exp[m]["r"]
+        o_flat = o_m.reshape(E * I, d)
+        rnorm, q2 = edges._recv_stats(o_m, s2_mid)
+        r_unit = r_m / edges.metric.cov_norm(r_m, s2_mid).clamp_min(1e-30)
+        fl_o1 = edges.cos_floor(1.0, q2, d, edges.SIGMAS)[:, None]
+        x_rows = m * E + torch.arange(E)
+        for l in range(m):
+            w_l, act_l = poles_by[l][0], poles_by[l][1]
+            gain = edges._path_gain(l, "mlp", m, "mid", stats[2], stats[3], stats[4], None) / stats[0][m].item()
+            wnorm = edges.metric.vec_norm(w_l.T, s2_mid).squeeze(1)
+            w_u = w_l / wnorm.clamp_min(1e-30)[None, :]
+            size = act_l * torch.cat([wnorm] * P_cnt)
+            cos_n = (o_flat @ w_u).view(E, I, f).norm(dim=1) / rnorm[:, None]
+            for p_idx in range(P_cnt):
+                cols = torch.arange(f) + p_idx * f
+                push = cos_n * size[cols][None, :] * abs(gain)
+                score = torch.where((cos_n >= fl_o1) & (push > 0), push, -1.0)
+                edges._both(score, push, cos_n, x_rows, l * P_cnt * f + cols, ref_x_in["o"][m],
+                            torch.arange(E), ref_n_out["o"][l], cols, k)
+            ref_x_in["r"][m], ref_n_out["r"][l] = _brute_force_pair(
+                edges, r_unit, w_l, act_l, signs, s2_mid, gain,
+                ref_x_in["r"][m], ref_n_out["r"][l], l * P_cnt * f, m * E, k, pre=(w_u, wnorm),
+            )
+
+    if use_stream:
+        st_dir = tmp_path / "stream"
+        st_dir.mkdir()
+        stream = edges._EdgeStream(st_dir)
+        try:
+            got = edges.compute_expert_edges(k, "cpu", stats, stream=stream)
+            assert got["n_out_expert"] is None
+            # Spool parquet files must all be unlinked after reduce()!
+            assert list(st_dir.glob("n_out_*.parquet")) == []
+            # Verify streamed mlp->expert outgoing rows match ref_n_out exactly
+            for m in range(1, L):
+                tab_m = stream.take(m)
+                for c in ("o", "r"):
+                    sub = tab_m.filter(edges.pa.compute.and_(
+                        edges.pa.compute.equal(tab_m.column("src_site"), "mlp"),
+                        edges.pa.compute.and_(
+                            edges.pa.compute.equal(tab_m.column("dst_site"), "expert"),
+                            edges.pa.compute.equal(tab_m.column("channel"), c),
+                        ),
+                    ))
+                    ref_parts = []
+                    mlp_u, mlp_p = edges._pole_arrays(f, signs)
+                    for l in range(m):
+                        s_, ids, push, cos = ref_n_out[c][l]
+                        ref_parts.append(edges.graph.from_unsigned_out(
+                            "mlp", l, mlp_u, mlp_p, "expert", ids, push, E,
+                            channel=c, mechanism="weight", aux=cos, valid=s_ > 0, filter_dst_layer=m,
+                        ))
+                    ref_tab = pa.concat_tables([t for t in ref_parts if t.num_rows > 0]) if any(t.num_rows > 0 for t in ref_parts) else edges.graph.empty_table()
+                    assert _edge_keys(sub) == _edge_keys(ref_tab)
+        finally:
+            stream.close()
+    else:
+        got = edges.compute_expert_edges(k, "cpu", stats)
+        for c in ("o", "r"):
+            if not use_bf16:
+                _assert_edge_lists_equal([got["x_in"][c][m] for m in range(L)],
+                                         [ref_x_in[c][m] for m in range(L)], f"spool-x_in-{c}", atol=1e-5)
+                _assert_edge_lists_equal(got["n_out_expert"][c], ref_n_out[c], f"spool-n_out-{c}", atol=1e-5)
+            else:
+                for l in range(L - 1):
+                    g_sc, g_id, _, g_cos = got["n_out_expert"][c][l]
+                    r_sc, r_id, _, r_cos = ref_n_out[c][l]
+                    both = (g_sc > 0) & (r_sc > 0) & (g_id == r_id)
+                    assert both.any()
+                    assert (g_cos[both] - r_cos[both]).abs().max().item() < 5e-3
+                    assert torch.allclose(g_sc[both], r_sc[both], rtol=5e-3, atol=5e-3)
+
+
+# ---------------------------------------------------------------------------
+# R7-Fix-2.2: edges_in_context.py sparse MoE single-sweep measure_layer_sparse
+# ---------------------------------------------------------------------------
+
+
+def test_r7_edges_in_context_sparse_single_sweep_parity(monkeypatch):
+    """Perf P1 #5: measure_layer_sparse sweeps upstream layers l=0..M-1 ONCE per layer M (not once per batch!),
+    evaluates unique c_b @ W_down[l] ([<= 64, f]) once and r_eff via active_write_reads on k active experts only,
+    matching batch-by-batch Model.sources() reference across all 16 PER_FIRING metrics to <1e-5."""
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as q35_moe
+    from neuron_lens.models import experts as exp_mod, geometry, registry
+    from neuron_lens.sources import stream as stream_mod
+    from neuron_lens.units import ov as ov_neurons
+
+    eic = _load_script("scripts/checks/edges_in_context.py", "r7_edges_in_context")
+    torch.manual_seed(730)
+
+    cfg = Qwen3_5MoeTextConfig(
+        vocab_size=48, hidden_size=24, num_hidden_layers=3,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=12,
+        linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=12, linear_value_head_dim=12,
+        linear_conv_kernel_dim=4,
+        layer_types=["full_attention", "full_attention", "full_attention"],
+        num_experts=6, num_experts_per_tok=2,
+        moe_intermediate_size=8, shared_expert_intermediate_size=6,
+    )
+    stack = q35_moe.Qwen3_5MoeTextModel(cfg).float().eval().requires_grad_(False)
+    fake_id = "test/tiny-qwen35-moe-r7"
+    geo = [
+        geometry.Layer(2, 2, 12, False, "full_attention", f"layers.{i}.", i, deltanet=False, gated=True)
+        for i in range(3)
+    ]
+
+    monkeypatch.setattr(stream_mod, "MODEL", fake_id)
+    monkeypatch.setattr(eic, "MODEL", fake_id)
+    monkeypatch.setattr(eic, "P", 2)
+    monkeypatch.setattr(eic, "SIGNS", (1, -1))
+    monkeypatch.setattr(geometry, "layout", lambda _m: geo)
+    monkeypatch.setattr(geometry, "max_heads", lambda _m: 2)
+    monkeypatch.setattr(geometry, "centred", lambda _m: False)
+    monkeypatch.setattr(geometry, "centre", lambda x, _m: x)
+    monkeypatch.setattr(ov_neurons, "layers", lambda _m: [])
+    monkeypatch.setattr(ov_neurons, "width", lambda _m, _l=None: 0)
+    monkeypatch.setattr(ov_neurons, "fitted", lambda _m, _l=None: False)
+    monkeypatch.setattr(registry, "text_config", lambda _m: cfg)
+
+    a_s2 = torch.randn(cfg.hidden_size, cfg.hidden_size) * 0.1
+    s2_fixed = a_s2 @ a_s2.T + torch.diag(torch.linspace(0.5, 2.0, cfg.hidden_size))
+    monkeypatch.setattr(eic.metric, "s2", lambda _m, _site, _layer, _dev: s2_fixed.to(_dev))
+    f = exp_mod.stack_width(stack)  # 6*8 + 6 = 54
+    lobe_vec = torch.ones(2 * f)
+    lobe_vec[3::7] = -1.0
+    monkeypatch.setattr(eic, "lobe_signs", lambda _layer: lobe_vec)
+
+    flow = stream_mod.Stream(stack)
+    m_obj = eic.Model.__new__(eic.Model)
+    m_obj.stack = stack
+    m_obj.dev = "cpu"
+    m_obj.flow = flow
+    m_obj.L = 3
+    m_obj.f = f
+    m_obj.H = flow.n_heads
+    m_obj.act_top = torch.rand(3, 2 * f) + 0.05
+    # Include a dead neuron (act_top == 0.0) to test exact fires_batch parity on inactive zeros!
+    m_obj.act_top[0, 1] = 0.0
+    m_obj.mlp_scale = torch.tensor([0.9, 1.1, 1.0])
+    m_obj._norms_M = None
+    m_obj._norms = None
+    m_obj._lobe = {}
+
+    M = 2
+    K = 8
+    n_docs = 12
+    docs = [torch.randint(0, cfg.vocab_size, (9,)) for _ in range(n_docs)]
+    neurons = [2, 19, 50]  # routed + shared expert neurons
+    # 3 neurons x 2 poles x 3 contexts, with some val == 0 skipped -> 11 active firings across 4 batches (batch_size=3)
+    doc = torch.randint(0, n_docs, (len(neurons), 2, 3))
+    pos = torch.randint(3, 9, (len(neurons), 2, 3))
+    val = torch.rand(len(neurons), 2, 3) + 0.1
+    val[0, 1, 2] = 0.0
+    val[2, 0, 1] = 0.0
+    val[1, 0, :] = 0.0  # makes unique (j, p) count U = 5 < 6!
+    rows = [(j, p, kk) for j in range(len(neurons)) for p in range(2) for kk in range(3) if val[j, p, kk] > 0]
+    assert len(rows) == 13
+    # Build listed edges with mix of layer 0, layer 1, shared expert, routed expert, dead neuron 1, and -1 pads
+    listed = torch.randint(0, M * 2 * f, (len(neurons), 2, K))
+    listed[0, 0, 0] = 1          # dead neuron act_top == 0 in L0 +pole
+    listed[0, 0, 1] = 50         # shared expert in L0 +pole
+    listed[0, 0, 2] = -1         # padded -1 slot
+    listed[2, 1, :] = -1         # all -1 slots (fire should be NaN!)
+
+    # Spy on prepare_down, layer_write_reads, active_write_reads
+    calls = {"prepare_down": 0, "layer_write_reads": [], "active_write_reads": []}
+    orig_pd = exp_mod.prepare_down
+    orig_lwr = exp_mod.layer_write_reads
+    orig_awr = exp_mod.active_write_reads
+
+    def _spy_pd(lay, dev):
+        calls["prepare_down"] += 1
+        return orig_pd(lay, dev)
+
+    def _spy_lwr(lay, r, w_down=None):
+        calls["layer_write_reads"].append(r.shape[0])
+        return orig_lwr(lay, r, w_down=w_down)
+
+    def _spy_awr(lay, r, exp, w_down=None):
+        calls["active_write_reads"].append(r.shape[0])
+        return orig_awr(lay, r, exp, w_down=w_down)
+
+    monkeypatch.setattr(exp_mod, "prepare_down", _spy_pd)
+    monkeypatch.setattr(exp_mod, "layer_write_reads", _spy_lwr)
+    monkeypatch.setattr(exp_mod, "active_write_reads", _spy_awr)
+
+    gen_sparse = torch.Generator().manual_seed(42)
+    j_s, p_s, k_s, got = m_obj.measure_layer_sparse(
+        M, neurons, doc, pos, val, listed, rows, docs, batch_size=3, gen=gen_sparse, K=K,
+    )
+
+    # Verify ONCE per upstream layer l=0..M-1 (M=2 calls total across 5 batches, NOT 5*2=10!)
+    assert calls["prepare_down"] == M
+    assert calls["layer_write_reads"] == [5, 5]  # U = 5 unique (neuron, pole) pairs, NOT N = 13!
+    assert calls["active_write_reads"] == [13, 13]
+
+    # Exact batch-by-batch reference using Model.sources() with identical RNG seed & batch_size=3
+    monkeypatch.setattr(exp_mod, "prepare_down", orig_pd)
+    monkeypatch.setattr(exp_mod, "layer_write_reads", orig_lwr)
+    monkeypatch.setattr(exp_mod, "active_write_reads", orig_awr)
+    gen_ref = torch.Generator().manual_seed(42)
+    ref_out = {name: torch.full((len(neurons), 2, 3), float("nan")) for name in eic.PER_FIRING}
+    for batch, seqs in eic.batches(rows, doc, pos, docs, batch_size=3):
+        B = len(batch)
+        j_idx = [j for j, _, _ in batch]
+        p_idx = [p for _, p, _ in batch]
+        k_idx = [kk for _, _, kk in batch]
+        pole = torch.tensor([float(eic.SIGNS[p]) for p in p_idx])
+        src = m_obj.sources(M, torch.tensor([neurons[j] for j in j_idx]), pole, seqs)
+        rand = torch.randint(0, M * 2 * f, (B, K), generator=gen_ref)
+        j_t, p_t = torch.tensor(j_idx), torch.tensor(p_idx)
+        val_t = val[j_idx, p_idx, k_idx].float()
+        c = src["mlp"]
+        heads_sum = src["heads"].sum(1)
+        mlp_sum = c.sum(1)
+        lst = listed[j_t, p_t]
+        ctrl = listed[(j_t + 1) % len(neurons), p_t]
+        in_l, fire_l, n_l = m_obj.fires_batch(src, lst)
+        in_r, fire_r, n_r = m_obj.fires_batch(src, rand)
+        big = c.abs().topk(K, dim=1).indices
+        big_pid = src["pid"].gather(1, big)
+        _, fire_big, _ = m_obj.fires_batch(src, big_pid)
+        rc = eic.average_ranks(c)
+        rho = eic._batched_pearson(eic.average_ranks(src["push"]), rc)
+        rho_cos = eic._batched_pearson(eic.average_ranks(src["cos"]), rc)
+        v = {
+            "emb": src["emb"], "heads": heads_sum, "mlp": mlp_sum,
+            "top": c.topk(K, dim=1).values.sum(1), "fire_top": fire_big.float().mean(1),
+            "listed": torch.where(in_l, c.gather(1, n_l), 0.0).sum(1),
+            "random": torch.where(in_r, c.gather(1, n_r), 0.0).sum(1),
+            "fire": fire_l.float().sum(1) / (lst >= 0).float().sum(1),
+            "fire_random": fire_r.float().mean(1),
+            "recall": (big_pid[:, :, None] == lst[:, None, :]).any(2).float().sum(1) / K,
+            "recall_ctrl": (big_pid[:, :, None] == ctrl[:, None, :]).any(2).float().sum(1) / K,
+            "rho": rho, "rho_cos": rho_cos, "gate_neg": (src["g"] < 0).float(),
+            "err": (src["emb"] + src["const"] + heads_sum + mlp_sum - 1).abs(),
+            "a_cat": pole * src["a"] / val_t,
+        }
+        for name in eic.PER_FIRING:
+            ref_out[name][j_idx, p_idx, k_idx] = v[name]
+
+    got_out = {name: torch.full((len(neurons), 2, 3), float("nan")) for name in eic.PER_FIRING}
+    for name in eic.PER_FIRING:
+        got_out[name][j_s, p_s, k_s] = got[name]
+
+    for name in eic.PER_FIRING:
+        g_t, r_t = got_out[name], ref_out[name]
+        assert torch.equal(g_t.isnan(), r_t.isnan()), f"{name}: NaN mask mismatch"
+        ok = ~r_t.isnan()
+        if ok.any():
+            diff = (g_t[ok] - r_t[ok]).abs().max().item()
+            assert diff < 1e-5, f"{name}: max diff = {diff}"
+
+
+# ---------------------------------------------------------------------------
+# R7-Fix-2.3: reads.py bounded eig_pool + vocab-tiled experts_reads + mlp_reads dead-col compaction
+# ---------------------------------------------------------------------------
+
+
+def test_r7_reads_experts_bounded_eig_pool_and_vocab_tiling_parity(monkeypatch, tmp_path):
+    """Perf P1 #6:
+    1. Vocab-tiled _expert_ov_z (v_chunk=17, step=3, dead + all-dead blocks) matches step=1, v_chunk=V to <1e-5;
+    2. experts_reads bounds pending eig_pool layers by draining oldest whenever len(pending) >= 3."""
+    reads = _load_script("scripts/pipeline/reads.py", "r7_reads_exp")
+    reads._clear_lens_caches()
+
+    # 1. Direct vocab-tiling parity vs step=1, full V
+    torch.manual_seed(740)
+    n_exp, I, d, V = 11, 12, 24, 67  # prime V and n_exp to exercise partial tail tiles!
+    X = torch.randn(V, d)
+    X = X / X.norm(dim=1, keepdim=True)
+    W_eff = torch.randn(n_exp, I, d) * 0.2
+    W_down = torch.randn(n_exp, d, I) * 0.2
+    dead_all = torch.zeros(n_exp, dtype=torch.bool)
+    dead_all[2] = True
+    dead_all[6:9] = True  # entire expert block [6:9] dead -> hits all-dead fast skip!
+    W_eff[dead_all] = 0.0
+
+    read_stats = {}
+    for k in ("ov_R", "ov_S"):
+        R = torch.randn(V, d)
+        R_bar = R.mean(0)
+        Rc = R - R_bar
+        G_R = (Rc.T @ Rc) / V
+        read_stats[k] = (R, R_bar, G_R)
+
+    z_ref = reads._expert_ov_z(X, W_eff, W_down, dead_all, read_stats, "cpu", v_chunk=V, step=1)
+    z_tiled = reads._expert_ov_z(X, W_eff, W_down, dead_all, read_stats, "cpu", v_chunk=17, step=3)
+    for k in ("ov_R", "ov_S"):
+        a, b = z_tiled[k].float(), z_ref[k].float()
+        assert torch.equal(a.isnan(), b.isnan())
+        ok = ~b.isnan()
+        # fp16 output precision (~1e-3 at large z, <1e-5 in fp32 -> compare fp16 directly or relative)
+        assert torch.allclose(a[ok], b[ok], rtol=2e-3, atol=1e-3)
+        # Also verify fp32 pre-half accuracy is < 1e-5 by checking exact formula on live slice
+        e_idx = 0
+        R, R_bar, G_R = read_stats[k]
+        B_ref = X @ W_eff[e_idx].T
+        A_ref = R @ W_down[e_idx]
+        abar = R_bar @ W_down[e_idx]
+        cov = W_down[e_idx].T @ G_R @ W_down[e_idx]
+        ze_ref = ((A_ref * B_ref).sum(-1) - B_ref @ abar) / ((B_ref @ cov) * B_ref).sum(-1).clamp_min(1e-30).sqrt()
+        assert (z_tiled[k][e_idx].float() - ze_ref.half().float()).abs().max().item() < 1e-5
+
+    # 2. Verify experts_reads bounds in-flight pending layers to < _EIG_MAX_PENDING (draining whenever len >= 3)
+    torch.manual_seed(741)
+    n_layers, E, I2, d2, V2 = 6, 4, 6, 16, 32
+    exp_acts_p = tmp_path / "exp_acts.parquet"
+    exp_reads_p = tmp_path / "exp_reads.parquet"
+    pq.write_table(pa.table({
+        "layer": pa.array([l for l in range(n_layers) for _ in range(E)], pa.int16()),
+        "unit": pa.array(list(range(E)) * n_layers, pa.int32()),
+        "mean_cg": pa.array([[0.3] * I2 for _ in range(n_layers * E)], pa.list_(pa.float32(), I2)),
+        "mean_cu": pa.array([[0.2] * I2 for _ in range(n_layers * E)], pa.list_(pa.float32(), I2)),
+    }), exp_acts_p)
+
+    keep = torch.arange(V2, dtype=torch.int64)
+    unembed = torch.randn(V2, d2).half()
+    gamma = torch.ones(d2)
+    emb = torch.randn(V2, d2).half()
+    w_by_l = {
+        l: {"gate": torch.randn(E * I2, d2), "up": torch.randn(E * I2, d2), "write": torch.randn(d2, E * I2)}
+        for l in range(n_layers)
+    }
+    router_w = torch.randn(E, d2)
+    eye_d = torch.eye(d2)
+
+    monkeypatch.setattr(reads, "readout", lambda _dev, with_null=False: (keep, unembed, gamma, None, emb))
+    monkeypatch.setattr(reads, "expert_table", lambda name: exp_acts_p if name == "acts" else exp_reads_p)
+    monkeypatch.setattr(reads.geometry, "layout", lambda _m: [SimpleNamespace(q_heads=2)] * n_layers)
+    monkeypatch.setattr(reads.geometry, "centre", lambda x, _m: x)
+    monkeypatch.setattr(reads.anatomy, "skeleton", lambda _m: (None, SimpleNamespace(layers=[SimpleNamespace()] * n_layers)))
+    monkeypatch.setattr(reads.anatomy, "layer_parts", lambda _m, _l: SimpleNamespace(n2="post_attention_layernorm"))
+    monkeypatch.setattr(reads.anatomy, "module", lambda _lay, _name: None)
+    monkeypatch.setattr(reads.projections, "_weights", lambda *_a, **_kw: {"r": router_w.clone()})
+    monkeypatch.setattr(reads.projections, "norm_scale", lambda *_a, **_kw: None)
+    monkeypatch.setattr(reads, "directions", lambda _m, l, _d: {k: v.clone() for k, v in w_by_l[l].items()})
+    monkeypatch.setattr(reads, "_r_out_count", lambda _fit: n_layers)
+    monkeypatch.setattr(reads, "_use_lens_chunks", lambda: False)
+    monkeypatch.setattr(reads, "_fetch_cond_lens", lambda _k, _f, layers, _d: {l: eye_d.clone() for l in layers})
+    monkeypatch.setattr(reads, "_fetch_raw_lens", lambda _k, _f, layers: {l: eye_d.clone() for l in layers})
+    monkeypatch.setattr(reads, "_fetch_hess", lambda _k, _f, layers, hess_side="in": {l: eye_d.clone() for l in layers})
+    monkeypatch.setattr(reads, "_read_metric", lambda *_a, **_kw: eye_d.clone())
+    monkeypatch.setattr(reads, "_polar", lambda *_a, **_kw: eye_d.clone())
+    monkeypatch.setattr(reads, "TOP", 4)
+    monkeypatch.setattr(reads, "put", lambda cols, name, ids, vals: cols.__setitem__(f"{name}_ids", pa.array(ids.tolist())))
+
+    # Instrument deque in reads.py to track peak pending length across the 6 layers
+    max_pending_seen = 0
+    popleft_calls = 0
+
+    class _TrackedDeque(reads.deque):
+        def append(self, x):
+            nonlocal max_pending_seen
+            super().append(x)
+            max_pending_seen = max(max_pending_seen, len(self))
+
+        def popleft(self):
+            nonlocal popleft_calls
+            popleft_calls += 1
+            return super().popleft()
+
+    monkeypatch.setattr(reads, "deque", _TrackedDeque)
+    reads.experts_reads(list(range(n_layers)), "cpu")
+    assert max_pending_seen == reads._EIG_MAX_PENDING == 3
+    assert popleft_calls == n_layers
+    tab = pq.read_table(exp_reads_p)
+    assert tab.num_rows == n_layers * E
+    assert np.all(np.isfinite(tab.column("ov_R_copy").to_numpy()))
+    assert np.all(np.isfinite(tab.column("ov_S_copy").to_numpy()))
+
+
+def test_r7_reads_mlp_dead_column_compaction_exact_parity(monkeypatch, tmp_path):
+    """Perf P2 #8 part 2: mlp_reads compacts ~dead columns before layer_reads / s_tops / vocab_moments and
+    scatters back into full [P*f, ...] buffers with bit-exact parity vs uncompacted computation."""
+    reads = _load_script("scripts/pipeline/reads.py", "r7_reads_mlp")
+    reads._clear_lens_caches()
+    torch.manual_seed(750)
+
+    d, f, V = 24, 16, 48
+    signs = (1, -1)
+    P_cnt = len(signs)
+    keep = torch.arange(100, 100 + V, dtype=torch.int64)
+    unembed = torch.randn(V, d).half()
+    gamma = torch.ones(d)
+    null = torch.randn(d, 2)
+    emb = torch.randn(V, d).half()
+    eye_d = torch.eye(d)
+    a_m = torch.randn(d, d) * 0.1
+    s2 = a_m @ a_m.T + torch.eye(d)
+    # Isolate dims 0, 1 in s2 so an axis-aligned column 5 projects to exact 0.0 under orthogonal_write
+    s2[:2, :] = 0.0
+    s2[:, :2] = 0.0
+    s2[0, 0] = 1.0
+    s2[1, 1] = 1.0
+
+    wd = torch.randn(d, f)
+    a = torch.randn(f, d)
+    b = torch.randn(f, d)
+    # Dead write columns (0, 3, 9), dead read neurons (0, 3, 12), and orth-dead column (5: exact e_0 in span{e_0, e_1})
+    for j in (0, 3, 9):
+        wd[:, j] = 0.0
+    for j in (0, 3, 12):
+        a[j] = 0.0
+        b[j] = 0.0
+    a[5] = 0.0
+    a[5, 0] = 1.0
+    b[5] = 0.0
+    b[5, 1] = 1.0
+    wd[:, 5] = 0.0
+    wd[0, 5] = 1.0
+    lobe = torch.ones(P_cnt * f)
+    lobe[4] = -1.0
+    a_u = a / reads.metric.cov_norm(a, s2).clamp_min(1e-30)
+    b_u = b / reads.metric.cov_norm(b, s2).clamp_min(1e-30)
+    cov = reads.read_rows(a_u, b_u, lobe)
+    # Mark one extra read pole non-finite (only - pole of neuron 7)
+    cov[f + 7] = float("nan")
+
+    J_out = torch.randn(d, d) * 0.2 + eye_d
+    K_mid = torch.randn(d, d) * 0.2 + eye_d
+    J_mid = torch.randn(d, d) * 0.2 + eye_d
+    K_out = torch.randn(d, d) * 0.2 + eye_d
+    vocab_list = [f"t{i}" for i in range(100 + V)]
+
+    from neuron_lens.data import catalog as cat_mod
+    monkeypatch.setattr(cat_mod, "vocab", lambda _m=cat_mod.MODEL: vocab_list)
+    monkeypatch.setattr(reads, "SIGNS", signs)
+    monkeypatch.setattr(reads, "CAP", None)
+    monkeypatch.setattr(reads, "CENTRE", False)
+    monkeypatch.setattr(reads, "TOP", 6)
+    monkeypatch.setattr(reads, "readout", lambda _dev, with_null=True: (keep, unembed, gamma, null, emb))
+    monkeypatch.setattr(reads, "_r_out_count", lambda _fit: 2)
+    monkeypatch.setattr(reads, "_use_lens_chunks", lambda: False)
+    monkeypatch.setattr(reads, "_fetch_cond_lens", lambda kind, _f, layers, _d: {l: (J_out if kind == "R_out" else K_mid).clone() for l in layers})
+    monkeypatch.setattr(reads, "_fetch_raw_lens", lambda kind, _f, layers: {l: (J_mid if kind == "R_mid" else K_out).clone() for l in layers})
+    monkeypatch.setattr(reads, "_fetch_hess", lambda _k, _f, layers, hess_side="in": {l: eye_d.clone() for l in layers})
+    monkeypatch.setattr(reads, "_read_metric", lambda *_a, **_kw: eye_d.clone())
+    monkeypatch.setattr(reads, "_polar", lambda *_a, **_kw: eye_d.clone())
+    monkeypatch.setattr(reads, "lobe_signs", lambda _l: lobe.clone())
+    monkeypatch.setattr(reads, "poles", lambda _m, _l, _lb, _d: {
+        "write": wd.clone(), "a": a.clone(), "b": b.clone(), "s2": s2.clone(), "cov": cov.clone(),
+    })
+    monkeypatch.setattr(reads, "neuron_keys", lambda layer, width: {
+        "site": pa.array(["mlp"] * (P_cnt * width), pa.string()),
+        "layer": pa.array([layer] * (P_cnt * width), pa.int16()),
+        "unit": pa.array(list(range(width)) * P_cnt, pa.int32()),
+        "pole": pa.array([s for s in signs for _ in range(width)], pa.int8()),
+    })
+
+    out_path = tmp_path / "mlp_L00.parquet"
+    monkeypatch.setattr(reads, "neuron_table", lambda _t, _l: out_path)
+
+    seen_widths = {"layer_reads": [], "s_tops": [], "vocab_moments": []}
+    orig_lr, orig_st, orig_vm = reads.layer_reads, reads.s_tops, reads.vocab_moments
+
+    def _spy_lr(vecs, *a, **kw):
+        seen_widths["layer_reads"].append(vecs.shape[1])
+        return orig_lr(vecs, *a, **kw)
+
+    def _spy_st(cv, *a, **kw):
+        seen_widths["s_tops"].append(cv.shape[0])
+        return orig_st(cv, *a, **kw)
+
+    def _spy_vm(vecs, *a, **kw):
+        seen_widths["vocab_moments"].append(vecs.shape[1])
+        return orig_vm(vecs, *a, **kw)
+
+    monkeypatch.setattr(reads, "layer_reads", _spy_lr)
+    monkeypatch.setattr(reads, "s_tops", _spy_st)
+    monkeypatch.setattr(reads, "vocab_moments", _spy_vm)
+
+    reads.mlp_reads([0], "cpu")
+    got_tab = pq.read_table(out_path)
+
+    # Verify compaction actually ran: write has 13 live cols, orth has 12 live cols, read_R has 13 live per pole,
+    # read_S has 2*16 - 7 = 25 live rows!
+    assert seen_widths["vocab_moments"] == [13]
+    assert seen_widths["layer_reads"] == [13, 12, 13, 13]
+    assert seen_widths["s_tops"] == [13, 12, 25]
+
+    # Exact uncompacted reference
+    ref_cols = {}
+    dead_w = torch.cat([(wd.norm(dim=0) == 0).cpu()] * P_cnt)[:, None]
+    r_ref = orig_lr(wd, unembed, gamma, J_out, signs=signs, k=6, kz=6, softcap=None, centre=False)
+    sk_ref, ku_ref = orig_vm(wd, unembed, gamma, softcap=None, centre=False)
+    ref_cols["vocab_skew"] = torch.cat([s * sk_ref for s in signs]).numpy()
+    ref_cols["vocab_kurt"] = torch.cat([ku_ref] * P_cnt).numpy()
+    reads.put_live(ref_cols, "write_R", keep[reads.by_sign(r_ref["ids"], signs)], reads.by_sign(r_ref["probs"], signs), dead_w)
+    reads.put_live(ref_cols, "write_R_z", keep[reads.by_sign(r_ref["zids"], signs)], reads.by_sign(r_ref["z"], signs), dead_w)
+    PK = K_out
+    sw = wd.T @ PK
+    s_ref = orig_st(sw / sw.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, 6)
+    for kind, name in (("raw", "write_S"), ("z", "write_S_z")):
+        reads.put_live(ref_cols, name, keep[torch.cat([s_ref[kind, x][0] for x in signs])],
+                       torch.cat([s_ref[kind, x][1] for x in signs]), dead_w)
+    orth = reads.orthogonal_write(wd, a, b, s2)
+    dead_o = dead_w | torch.cat([(orth.norm(dim=0) == 0).cpu()] * P_cnt)[:, None]
+    ro_ref = orig_lr(orth, unembed, gamma, J_out, signs=signs, k=6, kz=6, softcap=None, centre=False)
+    reads.put_live(ref_cols, "write_orth_R", keep[reads.by_sign(ro_ref["ids"], signs)], reads.by_sign(ro_ref["probs"], signs), dead_o)
+    reads.put_live(ref_cols, "write_orth_R_z", keep[reads.by_sign(ro_ref["zids"], signs)], reads.by_sign(ro_ref["z"], signs), dead_o)
+    so = orth.T @ PK
+    so_ref = orig_st(so / so.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, signs, 6)
+    for kind, name in (("raw", "write_orth_S"), ("z", "write_orth_S_z")):
+        reads.put_live(ref_cols, name, keep[torch.cat([so_ref[kind, x][0] for x in signs])],
+                       torch.cat([so_ref[kind, x][1] for x in signs]), dead_o)
+    a_g = a / ((a @ eye_d) * a).sum(1, keepdim=True).clamp_min(1e-30).sqrt()
+    b_g = b / ((b @ eye_d) * b).sum(1, keepdim=True).clamp_min(1e-30).sqrt()
+    v_ref = reads.metric.to_vector(reads.read_rows(a_g, b_g, lobe), eye_d)
+    dead_r = ((~torch.isfinite(cov).all(1)) | (cov.norm(dim=1) == 0)).cpu()[:, None]
+    rr_ref = [orig_lr(v_ref[i * f:(i + 1) * f].T, unembed, gamma, J_mid, signs=(1,), k=6, kz=6, softcap=None, centre=False)
+              for i in range(P_cnt)]
+    reads.put_live(ref_cols, "read_R", keep[torch.cat([r["ids"][1] for r in rr_ref])],
+                   torch.cat([r["probs"][1] for r in rr_ref]), dead_r)
+    reads.put_live(ref_cols, "read_R_z", keep[torch.cat([r["zids"][1] for r in rr_ref])],
+                   torch.cat([r["z"][1] for r in rr_ref]), dead_r)
+    cs = cov @ K_mid
+    sr_ref = orig_st(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30), emb, (1,), 6)
+    for kind, name in (("raw", "read_S"), ("z", "read_S_z")):
+        reads.put_live(ref_cols, name, keep[sr_ref[kind, 1][0]], sr_ref[kind, 1][1], dead_r)
+
+    for col in ("vocab_skew", "vocab_kurt"):
+        g_np = got_tab.column(col).to_numpy()
+        r_np = ref_cols[col]
+        np.testing.assert_array_equal(np.isnan(g_np), np.isnan(r_np))
+        np.testing.assert_allclose(g_np[~np.isnan(r_np)], r_np[~np.isnan(r_np)], atol=1e-6)
+    for base in ("write_R", "write_R_z", "write_S", "write_S_z",
+                 "write_orth_R", "write_orth_R_z", "write_orth_S", "write_orth_S_z",
+                 "read_R", "read_R_z", "read_S", "read_S_z"):
+        assert got_tab.column(f"{base}_ids").combine_chunks().equals(ref_cols[f"{base}_ids"]), base
+        assert got_tab.column(f"{base}_str").combine_chunks().equals(ref_cols[f"{base}_str"]), base
+        gv = got_tab.column(f"{base}_val").combine_chunks().flatten().to_numpy(zero_copy_only=False)
+        rv = ref_cols[f"{base}_val"].flatten().to_numpy(zero_copy_only=False)
+        np.testing.assert_array_equal(np.isnan(gv), np.isnan(rv))
+        np.testing.assert_allclose(gv[~np.isnan(rv)], rv[~np.isnan(rv)], atol=1e-6)
+
+    # All-dead layer edge case must not crash (vocab_moments skipped cleanly, all -1 / NaN)
+    monkeypatch.setattr(reads, "poles", lambda _m, _l, _lb, _d: {
+        "write": torch.zeros(d, f), "a": torch.zeros(f, d), "b": torch.zeros(f, d),
+        "s2": s2.clone(), "cov": torch.zeros(P_cnt * f, d),
+    })
+    out_dead = tmp_path / "mlp_dead.parquet"
+    monkeypatch.setattr(reads, "neuron_table", lambda _t, _l: out_dead)
+    reads.mlp_reads([0], "cpu")
+    dead_tab = pq.read_table(out_dead)
+    assert np.all(np.isnan(dead_tab.column("vocab_skew").to_numpy()))
+    assert all(s == "" for s in dead_tab.column("write_R_str").to_pylist())
+
+
+# ---------------------------------------------------------------------------
+# R7-Fix-2.4: catalog.joined vectorized PyArrow bit-for-bit exactness
+# ---------------------------------------------------------------------------
+
+
+def test_r7_catalog_joined_vectorized_bit_exact(monkeypatch):
+    """Perf P2 #8 part 1: vectorized catalog.joined is 100% bit-for-bit identical to the Python reference
+    across all edge cases (all -1, mixed -1, empty rows, k=0, k=1, empty string/Unicode/whitespace/pipe tokens)."""
+    from neuron_lens.data import catalog as cat_mod
+
+    v_test = [
+        "hello",
+        " world",
+        "⏎",
+        "␍",
+        "",            # empty token string
+        " ",           # single space
+        "\t  ",        # tabs + spaces
+        "中文",         # CJK
+        "a | b",       # literal separator inside token
+        "🚀λ∑",        # multi-byte Unicode / emoji
+    ]
+    fake_model = "test/joined-edge-cases"
+    monkeypatch.setattr(cat_mod, "vocab", lambda _m=cat_mod.MODEL: v_test)
+
+    def _ref(ids: torch.Tensor, k: int = 8) -> pa.Array:
+        return pa.array([" | ".join(v_test[i] for i in row if i >= 0) for row in ids[:, :k].tolist()], type=pa.string())
+
+    cases = [
+        # Mixed valid, all -1, single valid, leading/middle/trailing -1, empty token, whitespace, Unicode, pipe token
+        (torch.tensor([
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            [-1, 0, -1, 7, -1, 9, -1, -1, -1, -1],
+            [4, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            [4, 4, -1, -1, -1, -1, -1, -1, -1, -1],
+            [8, 5, 6, 2, -1, 3, 7, 9, 0, 1],
+            [-1, -1, -1, -1, -1, -1, -1, 0, -1, -1],
+            [-1, -1, -1, -1, -1, -1, -1, -1, 0, 1],  # all -1 in first k=8, valid past k=8!
+        ], dtype=torch.int64), 8),
+        # int32 tensor + non-contiguous slice
+        (torch.tensor([[9, -1, 7, 2], [-1, -1, -1, -1], [0, 8, -1, 5]], dtype=torch.int32)[:, ::2], 8),
+        # k == 1 (mix of valid and -1)
+        (torch.tensor([[0, 1], [-1, 2], [4, -1], [9, 8]], dtype=torch.int64), 1),
+        # k == 0
+        (torch.tensor([[0, 1], [-1, -1]], dtype=torch.int64), 0),
+        # zero columns
+        (torch.empty((3, 0), dtype=torch.int64), 8),
+        # zero rows (with width 8 and width 0)
+        (torch.empty((0, 8), dtype=torch.int64), 8),
+        (torch.empty((0, 0), dtype=torch.int64), 8),
+        # single row all -1
+        (torch.tensor([[-1, -1, -1]], dtype=torch.int64), 3),
+        # no -1 at all (fast path skipping all_neg if_else)
+        (torch.tensor([[0, 1, 7], [9, 8, 2]], dtype=torch.int64), 3),
+    ]
+
+    for ids, k in cases:
+        got = cat_mod.joined(ids, k=k, model=fake_model)
+        ref = _ref(ids, k=k)
+        assert got.type == pa.string()
+        assert got.null_count == 0
+        assert got.equals(ref), f"mismatch for shape={tuple(ids.shape)}, k={k}: got={got.to_pylist()} vs ref={ref.to_pylist()}"
+
+    # Cache invalidation when vocab() returns a new list object for the same model key
+    v_test2 = ["NEW0", "NEW1"]
+    monkeypatch.setattr(cat_mod, "vocab", lambda _m=cat_mod.MODEL: v_test2)
+    got2 = cat_mod.joined(torch.tensor([[0, -1, 1]], dtype=torch.int64), k=3, model=fake_model)
+    assert got2.to_pylist() == ["NEW0 | NEW1"]
+
+
+

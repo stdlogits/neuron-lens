@@ -324,9 +324,40 @@ def column(table: pa.Table, name: str, k: int | None = None) -> torch.Tensor:
     return torch.from_numpy(arr[:, :k].copy())
 
 
-def joined(ids: torch.Tensor, k: int = 8, model: str = MODEL) -> pa.Array:
+_VOCAB_PA_CACHE: dict[str, tuple[list[str], pa.Array]] = {}
+
+
+def _vocab_pa(model: str = MODEL) -> pa.Array:
+    """Cached Arrow string array matching ``vocab(model)``, invalidated automatically if ``vocab(model)`` changes."""
     v = vocab(model)
-    return pa.array([" | ".join(v[i] for i in row if i >= 0) for row in ids[:, :k].tolist()])
+    cached = _VOCAB_PA_CACHE.get(model)
+    if cached is not None and cached[0] is v:
+        return cached[1]
+    arr = pa.array(v, type=pa.string())
+    _VOCAB_PA_CACHE[model] = (v, arr)
+    return arr
+
+
+def joined(ids: torch.Tensor, k: int = 8, model: str = MODEL) -> pa.Array:
+    """Join the first ``k`` non-negative token ids per row with ``" | "`` (vectorized in PyArrow)."""
+    arr = ids[:, :k].detach().cpu().numpy()
+    n, w = arr.shape
+    if n == 0:
+        return pa.array([], type=pa.string())
+    if w == 0:
+        return pc.fill_null(pa.nulls(n, type=pa.string()), "")
+    v_pa = _vocab_pa(model)
+    neg = arr < 0
+    if w == 1:
+        col0 = v_pa.take(pa.array(arr[:, 0], mask=neg[:, 0]))
+        return pc.fill_null(col0, "")
+    cols = [v_pa.take(pa.array(arr[:, j], mask=neg[:, j])) for j in range(w)]
+    # PyArrow's binary_join_element_wise(null_handling="skip") omits rows where every input column is null;
+    # replacing column 0 with "" on all-negative rows preserves exact row count and "" output.
+    all_neg = neg.all(axis=1)
+    if all_neg.any():
+        cols[0] = pc.if_else(pa.array(all_neg), "", cols[0])
+    return pc.binary_join_element_wise(*cols, " | ", null_handling="skip")
 
 
 def put(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor, model: str = MODEL) -> None:

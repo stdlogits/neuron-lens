@@ -2039,4 +2039,204 @@ def test_geometry_detects_sparse_layer_after_dense_layer_0(monkeypatch):
     assert g["expert_width"] == 768
 
 
+# ---------------------------------------------------------------- 7. R7-Fix-3 regression tests
+
+def test_upload_tables_deletes_v3_shards_and_refreshes_manifest(tmp_path, monkeypatch):
+    """Catalog P1 #1 & #2: upload_tables refreshes manifest.json (including causal/causal.pt) and deletes v3.0 shards."""
+    from neuron_lens.data import metadata
+
+    model = "Sauers/daughter-eim1"
+    stem = "daughter-eim1"
+    data_dir = tmp_path / "data"
+    cat_dir = data_dir / "catalog" / stem
+    (cat_dir / "graph").mkdir(parents=True)
+    pq.write_table(pa.table({"x": [1]}), cat_dir / "graph" / "L00.parquet")
+    (data_dir / "causal").mkdir(parents=True)
+    causal_pt = data_dir / "causal" / f"{stem}-causal.pt"
+    causal_pt.write_bytes(b"causal-bytes")
+
+    monkeypatch.setattr(publish, "DATA", data_dir)
+    monkeypatch.setattr(metadata, "DATA", data_dir)
+    monkeypatch.setattr(publish, "catalog_dir", lambda m=model: cat_dir)
+    monkeypatch.setattr(metadata, "catalog_dir", lambda m=model: cat_dir)
+    monkeypatch.setattr(publish.registry, "counts_path", lambda m=model: data_dir / "missing_counts.pt")
+    monkeypatch.setattr(metadata.registry, "counts_path", lambda m=model: data_dir / "missing_counts.pt")
+
+    manifest_calls: list[str] = []
+    real_write_manifest = metadata.write_manifest
+
+    def spy_write_manifest(m=model):
+        manifest_calls.append(m)
+        return real_write_manifest(m)
+
+    monkeypatch.setattr(publish.metadata, "write_manifest", spy_write_manifest)
+
+    class DummyApi:
+        def __init__(self):
+            self.commits = []
+            self.uploads = []
+
+        def create_repo(self, *a, **k): pass
+        def create_branch(self, *a, **k): pass
+
+        def create_commit(self, *a, **kw):
+            self.commits.append(kw)
+
+        def upload_folder(self, **kw):
+            self.uploads.append(kw)
+
+    dummy_api = DummyApi()
+    monkeypatch.setattr(publish, "HfApi", lambda: dummy_api)
+
+    # 1. upload_tables(..., ["all"]) with coalesced graph refreshes manifest.json (with causal/causal.pt) and deletes v3.0 shards
+    publish.upload_tables(model, ["all"])
+    assert manifest_calls == [model]
+    manifest = json.loads((cat_dir / "manifest.json").read_text())
+    assert "causal/causal.pt" in manifest["tables"]
+    assert manifest["tables"]["causal/causal.pt"]["bytes"] == len(b"causal-bytes")
+
+    assert len(dummy_api.commits) == 1
+    commit_paths = [op.path_in_repo for op in dummy_api.commits[0]["operations"]]
+    assert f"{stem}/causal/causal.pt" in commit_paths
+
+    assert len(dummy_api.uploads) == 1
+    del_pats = dummy_api.uploads[0]["delete_patterns"]
+    for pat in (
+        "graph/context_*.parquet",
+        "graph/weights_*.parquet",
+        "*/edges/*.parquet",
+        "*/sources/*.parquet",
+        "heads/edges.parquet",
+        "heads/sources.parquet",
+        "experts/edges.parquet",
+        "experts/sources.parquet",
+    ):
+        assert pat in del_pats, pat
+
+    # 2. upload_tables(..., ["files"]) also refreshes manifest.json and commits it alongside causal/causal.pt
+    manifest_calls.clear()
+    dummy_api.commits.clear()
+    dummy_api.uploads.clear()
+    publish.upload_tables(model, ["files"])
+    assert manifest_calls == [model]
+    assert len(dummy_api.uploads) == 0
+    assert len(dummy_api.commits) == 1
+    files_paths = [op.path_in_repo for op in dummy_api.commits[0]["operations"]]
+    assert f"{stem}/manifest.json" in files_paths
+    assert f"{stem}/causal/causal.pt" in files_paths
+
+    # 3. upload_tables(..., ["index"]) with coalesced graph also passes all v3.0 delete_patterns
+    dummy_api.uploads.clear()
+    publish.upload_tables(model, ["index"])
+    assert len(dummy_api.uploads) == 1
+    for pat in ("*/edges/*.parquet", "*/sources/*.parquet", "heads/edges.parquet", "experts/sources.parquet"):
+        assert pat in dummy_api.uploads[0]["delete_patterns"]
+
+
+def test_upload_lenses_cov_deletes_legacy_scale_pt(tmp_path, monkeypatch):
+    """Catalog P1 #1: upload_lenses(..., ('cov',)) passes delete_patterns=['scale.pt'] when cov.pt is staged."""
+    model = "Sauers/daughter-eim1"
+    data_dir = tmp_path / "data"
+    summary_dir = tmp_path / "summary"
+    summary_dir.mkdir()
+
+    monkeypatch.setattr(publish, "DATA", data_dir)
+    monkeypatch.setattr(publish, "SUMMARY", summary_dir)
+
+    def fake_write_cov(m, out: Path):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "cov.pt").write_bytes(b"cov")
+        return {"docs": 8, "split": "0.01-0.02"}
+
+    def fake_write_kq(m, out: Path):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "kq-basis.pt").write_bytes(b"kq")
+        return True
+
+    monkeypatch.setattr(publish, "write_cov", fake_write_cov)
+    monkeypatch.setattr(publish, "write_kq_basis", fake_write_kq)
+
+    class DummyApi:
+        def __init__(self):
+            self.uploads = []
+
+        def create_repo(self, *a, **k): pass
+        def create_branch(self, *a, **k): pass
+
+        def upload_folder(self, **kw):
+            self.uploads.append(kw)
+
+    dummy_api = DummyApi()
+    monkeypatch.setattr(publish, "HfApi", lambda: dummy_api)
+
+    publish.upload_lenses(model, ("cov",))
+    assert len(dummy_api.uploads) == 1
+    assert dummy_api.uploads[0]["allow_patterns"] == ["cov.pt"]
+    assert dummy_api.uploads[0]["delete_patterns"] == ["scale.pt"]
+
+    # Non-cov upload does NOT delete scale.pt
+    dummy_api.uploads.clear()
+    publish.upload_lenses(model, ("kq",))
+    assert len(dummy_api.uploads) == 1
+    assert dummy_api.uploads[0]["delete_patterns"] is None
+
+
+def test_daughter_lens_card_ungated_relu_reads_table():
+    """Catalog P2 #1: Daughter lens_card reads_table shows ungated ReLU input row, not gate and up rows."""
+    f_d = facts.family_facts("daughter")
+    assert f_d, "release_daughter-eim1.json must exist in data/summary/"
+    card = lens_card.lens_card("daughter", f_d, "2026-12-28")
+    assert "| an MLP neuron's read direction (its input row, ungated ReLU) | layer `L`'s MLP input | `r-lens/mid.pt` | `s-lens/mid.pt` |" in card
+    assert "gate and up rows" not in card
+
+
+def test_sprout_catalog_card_limits_ov_gates_qk_sentence_on_has_qk():
+    """Catalog P2 #2: Sprout 1.1 without tga-micro (has_qk == False) must not mention QK neurons in Limits."""
+    f_full = _sprout_records()
+    f_no_tga = {m: x for m, x in f_full.items() if "tga-micro" not in m}
+
+    card_no_qk = catalog_card.catalog_card("sprout-1.1", f_no_tga, "abc1234567", "2026-12-28")
+    limits_no_qk = card_no_qk.split("## Limits", 1)[1].split("## License", 1)[0]
+    assert "A DeltaNet channel's value row" in limits_no_qk
+    assert "QK neuron" not in limits_no_qk
+
+    card_with_qk = catalog_card.catalog_card("sprout-1.1", f_full, "abc1234567", "2026-12-28")
+    limits_with_qk = card_with_qk.split("## Limits", 1)[1].split("## License", 1)[0]
+    assert "A DeltaNet channel's value row" in limits_with_qk
+    assert "A QK neuron's write is its slot's content" in limits_with_qk
+
+
+def test_r7_p2_index_error_msg_findings_readme_and_head_seek(tmp_path, monkeypatch):
+    """Catalog P2 #3 & #4: index.py cites --no-coalesce, findings README cites scripts/pipeline/*.py, head_seek uses head_grid."""
+    import importlib.util
+
+    # 1. index.py error message cites --no-coalesce (and not --skip-coalesce)
+    spec = importlib.util.spec_from_file_location("index_r7", str(ROOT / "scripts/pipeline/index.py"))
+    mod_idx = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod_idx)
+
+    gdir = tmp_path / "graph"
+    gdir.mkdir()
+    pq.write_table(pa.table({"a": [1]}), gdir / "L00.parquet")
+    pq.write_table(pa.table({"a": [1]}), gdir / "weights_mlp_L00.parquet")
+    monkeypatch.setattr(mod_idx.graph, "graph_dir", lambda m: gdir)
+    with pytest.raises(RuntimeError, match=r"--no-coalesce") as excinfo:
+        mod_idx._graph_degrees("Sauers/daughter-eim1")
+    assert "--skip-coalesce" not in str(excinfo.value)
+
+    # 2. docs/findings/README.md updated from scripts/NN_*.py to scripts/pipeline/*.py
+    readme = (ROOT / "docs" / "findings" / "README.md").read_text()
+    assert "scripts/pipeline/*.py" in readme
+    assert "scripts/NN_*.py" not in readme
+
+    # 3. head_seek.py uses max_heads / head_grid / gridded and no geo[0].q_heads or .view(L, H)
+    hs = (ROOT / "scripts" / "checks" / "head_seek.py").read_text()
+    assert "geometry.max_heads(MODEL)" in hs
+    assert "geometry.head_grid(MODEL)" in hs
+    assert "gridded(" in hs
+    assert "geo[0].q_heads" not in hs
+    assert ".view(L, H)" not in hs
+
+
+
 

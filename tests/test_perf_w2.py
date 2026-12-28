@@ -1843,4 +1843,329 @@ def test_r6_activations_mlp_layers_inplace_past_chunked_tables_and_worker_cap(tm
     assert res["qk"]["meta"]["unit_layers"] == [0, 2]
 
 
+# ---------------------------------------------------------------------------
+# R7-Fix-1: Perf P0 #2 (fit_bases H-chunking), Perf P0 #3 (ops work_gb + Gemma 4 PLE),
+#           Perf P2 #7 (activations CPU h_out/e_out, post-flush reclaim, ACTS_BATCH=16, _neuron_layer closure)
+# ---------------------------------------------------------------------------
+
+
+def test_r7_fit_bases_head_chunking_bit_identical_and_vram_sizing(monkeypatch):
+    """Perf P0 #2: ``_head_chunk_size`` sizes chunks from free CUDA VRAM and ``_fit_heads_chunked``
+    matches unchunked ``kq_neurons.fit_heads`` bit-for-bit across full and split-mask fits."""
+    fb = _load_script("fit_bases_mod_r7", "scripts/pipeline/fit_bases.py")
+
+    # 1. VRAM chunk sizing formula
+    with patch("torch.cuda.is_available", return_value=True), \
+         patch("torch.cuda.mem_get_info", return_value=(40 * 2**30, 80 * 2**30)):
+        # N=500000, hd=512 -> N*hd*12 = 3.072e9, 0.45*40GiB = 19.33e9 -> floor = 6
+        assert fb._head_chunk_size(500_000, 32, 512, "cuda:0") == 6
+        # Ample VRAM -> capped at min(H, 16)
+        assert fb._head_chunk_size(50_000, 32, 64, "cuda:0") == 16
+        assert fb._head_chunk_size(50_000, 8, 64, "cuda:0") == 8
+    with patch("torch.cuda.is_available", return_value=True), \
+         patch("torch.cuda.mem_get_info", return_value=(100 * 2**20, 80 * 2**30)):
+        # Tight VRAM -> clamps to 1
+        assert fb._head_chunk_size(500_000, 32, 512, "cuda:0") == 1
+    assert fb._head_chunk_size(500_000, 32, 512, "cpu") == 16
+    assert fb._head_chunk_size(500_000, 6, 512, "cpu") == 6
+
+    # 2. Bit-identical output vs unchunked fit_heads (both full and partial-rotary split_mask)
+    g = torch.Generator().manual_seed(702)
+    N, H, hd = 240, 8, 8
+    X = torch.randn(N, H, hd, generator=g).pow(3)  # heavy-tailed non-Gaussian for fast ICA convergence
+    parity = torch.arange(N) % 2
+    rot_mask = torch.tensor([True, True, False, False, True, True, False, False])
+
+    orig_fit = fb.kq_neurons.fit_heads
+    for fit_kw in ({}, {"split_mask": rot_mask, "split_name": "rotary"}):
+        ref = orig_fit(X, parity, dev="cpu", **fit_kw)
+        calls = []
+        monkeypatch.setattr(fb, "_head_chunk_size", lambda n, h, d, dev: 3)
+        monkeypatch.setattr(fb.kq_neurons, "fit_heads", lambda x_, p_, **kw: (calls.append(x_.shape[1]), orig_fit(x_, p_, **kw))[1])
+        got = fb._fit_heads_chunked(X, parity, "cpu", **fit_kw)
+        assert calls == [3, 3, 2]
+        assert len(got) == len(ref) == H
+        for h_i, (a, b) in enumerate(zip(got, ref)):
+            assert set(a.keys()) == set(b.keys())
+            assert a["rank"] == b["rank"] and a["iters"] == b["iters"]
+            for k in ("live",):
+                assert torch.equal(a[k], b[k]), f"head {h_i} key {k}"
+            for k in ("filters", "patterns", "mean", "stability", "kurtosis", "skew"):
+                assert torch.allclose(a[k], b[k], atol=1e-12, rtol=1e-12), f"head {h_i} key {k} max diff {(a[k] - b[k]).abs().max()}"
+                assert torch.equal(a[k].float(), b[k].float()), f"head {h_i} fp32 {k} mismatch"
+            if "rotary" in b:
+                assert torch.equal(a["rotary"], b["rotary"])
+
+
+def test_r7_ops_work_gb_formula_gemma4_ple_and_sparse_acts_batch():
+    """Perf P0 #3 + P2 #7 in ``scripts/ops/{fit_queue,multi_gpu_queue,catalog_queue}.sh``:
+    - Exact ``work_gb`` formula replaces hardcoded ``26/13`` in all 3 scripts.
+    - Gemma 4 PLE (``vocab_size_per_layer_input * hidden_size_per_layer_input * L * bpe``) is included in
+      ``non_layer_gb`` in ``fit_queue.sh`` and ``multi_gpu_queue.sh``.
+    - ``ACTS_BATCH`` drops to ``16`` for ``sparse=1`` on ``< 100 GB`` GPUs in ``catalog_queue.sh``."""
+    fit_sh = Path("scripts/ops/fit_queue.sh").read_text()
+    mg_sh = Path("scripts/ops/multi_gpu_queue.sh").read_text()
+    cat_sh = Path("scripts/ops/catalog_queue.sh").read_text()
+
+    for name, src in (("fit_queue.sh", fit_sh), ("multi_gpu_queue.sh", mg_sh), ("catalog_queue.sh", cat_sh)):
+        assert "26.0 if d >= 5120 else 13.0" not in src, name
+        assert "26.0 if dm >= 5120 else 13.0" not in src, name
+        assert "model_d >= 5120 ? 26 : 13" not in src, name
+        assert "367.0 + 96.0" in src, name
+    assert "vocab_size_per_layer_input" in fit_sh and "hidden_size_per_layer_input" in fit_sh
+    assert "vocab_size_per_layer_input" in mg_sh and "hidden_size_per_layer_input" in mg_sh
+
+    for path in ("scripts/ops/fit_queue.sh", "scripts/ops/multi_gpu_queue.sh", "scripts/ops/catalog_queue.sh"):
+        subprocess.run(["bash", "-n", path], check=True)
+
+    # Extract compute_offload from multi_gpu_queue.sh and test exact work_gb + PLE behavior
+    ns: dict = {}
+    co_start = mg_sh.index("def compute_offload(")
+    co_end = mg_sh.index("\nEXCLUDED_ALL =", co_start)
+    exec(mg_sh[co_start:co_end], ns)
+    co = ns["compute_offload"]
+
+    def _work_gb(d: int, par_mult: int = 1, t_bytes: int = 2) -> float:
+        return ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
+
+    # Gemma 4 12B with PLE (262144 * 256 * 48 * 2 = 6.0 GiB) on 48 GB GPU -> receives --offload cleanly (44)!
+    w_g4 = _work_gb(3840)
+    keep_g4_ple_48 = co(48, 48, 3840, 15360, 262144, True, w_g4, 2, 262144, 256)
+    assert keep_g4_ple_48 == 44
+    # Gemma 4 12B without PLE (hidden_size_per_layer_input=0) on 40 GB GPU -> offloads (39); on 48 GB fits (43.7 <= 48)
+    assert co(40, 48, 3840, 15360, 262144, True, w_g4, 2, 262144, 0) == 39
+    assert co(48, 48, 3840, 15360, 262144, True, w_g4, 2, 262144, 0) is None
+    # Gemma 4 E4B (PLE = 5.25 GiB) on 24 GB GPU -> offloads cleanly
+    keep_e4b_24 = co(24, 42, 2560, 10240, 262144, True, _work_gb(2560), 2, 262144, 256)
+    assert keep_e4b_24 is not None and 0 < keep_e4b_24 < 42
+    # Pythia-6.9B (par_mult=2, t_bytes=4 -> work_gb=59.875) on 48 GB GPU -> offloads (0)
+    assert co(48, 32, 4096, 16384, 50432, False, _work_gb(4096, 2, 4), 2) == 0
+
+    # Verify fit_queue.sh compute_offload() directly via monkeypatched registry.text_config
+    fq_co = fit_sh[fit_sh.index("compute_offload() {"):fit_sh.index("\nfit() {")]
+    py_body = fq_co[fq_co.index("<<'EOF'\n") + 8:fq_co.index("\nEOF")]
+    test_driver = (
+        "import sys, torch\n"
+        "from types import SimpleNamespace\n"
+        "from neuron_lens.models import registry\n"
+        "cfg = SimpleNamespace(num_hidden_layers=48, hidden_size=3840, intermediate_size=15360, "
+        "vocab_size=262144, tie_word_embeddings=True, vocab_size_per_layer_input=262144, "
+        "hidden_size_per_layer_input=256, use_parallel_residual=False, dtype=torch.bfloat16)\n"
+        "registry.text_config = lambda m: cfg\n"
+        "registry.half_dtype = lambda tc: torch.bfloat16\n"
+        "sys.argv = ['t', 'google/gemma-4-12B', 'main', '48', '']\n"
+        + py_body
+    )
+    out = subprocess.check_output(["python", "-c", test_driver], text=True).strip()
+    assert out == "44"
+
+    # Verify catalog_queue.sh ACTS_BATCH drops to 16 for sparse=1 on < 100 GB GPUs
+    a_start = cat_sh.index('    if [ -n "$ACTS_BATCH_USER" ]; then')
+    a_end = cat_sh.index('    if [ -n "$DRIVERS_BATCH_USER" ]; then', a_start)
+    acts_src = cat_sh[a_start:a_end]
+
+    def _run_ab(vram_gb, sparse, n, d, layer_mb=10000, non_layer_mb=1000):
+        cmd = (f'ACTS_BATCH_USER="" VRAM_GB={vram_gb} sparse={sparse} n={n} d={d} '
+               f'layer_mb={layer_mb} non_layer_mb={non_layer_mb}\n{acts_src}\necho "$ACTS_BATCH"\n')
+        return int(subprocess.check_output(["bash", "-c", cmd], text=True).strip())
+
+    assert _run_ab(80, 1, 40, 2048) == 16    # 35B-A3B / 30B-A3B on 80 GB: 32 -> 16!
+    assert _run_ab(48, 1, 40, 2048) == 16    # sparse on 48 GB: 16!
+    assert _run_ab(141, 1, 40, 2048) == 64   # sparse on >= 100 GB H200: 64
+    assert _run_ab(80, 0, 36, 4096) == 64    # dense 8B on 80 GB: 64
+    assert _run_ab(80, 0, 28, 2560) == 128   # small dense on 80 GB: 128
+
+
+def test_r7_activations_cpu_out_buffers_post_flush_reclaim_and_ngram_closure(tmp_path, monkeypatch):
+    """Perf P2 #7 + ``_neuron_layer`` closure regression test:
+    1. ``h_out`` and ``e_out`` stay on CPU; ``attention()`` / ``expert()`` skip ``_head_out`` /
+       ``experts.outputs`` when no candidate beats the top threshold, and update identically when beaten.
+    2. ``activations.py`` moves ``top`` to CPU and clears ``seg`` right after ``flush_top()`` before ``first``.
+    3. ``_neuron_layer`` with real non-empty ``ngrams.mine_pass`` + ``ngrams.format_layer`` decodes valid
+       vocab IDs cleanly without closure shadowing from ``for k, v in acc.items()``."""
+    import pyarrow.parquet as pq
+    from neuron_lens.models import experts as exp_mod
+
+    act_mod = _load_script("activations_mod_r7", "scripts/pipeline/activations.py")
+
+    # 1. Source check: post-flush CPU offload & seg clear happen BEFORE the first-position pass
+    src = Path("scripts/pipeline/activations.py").read_text()
+    pos_reclaim = src.index('cols[s].seg.clear()')
+    pos_first = src.index('c.mode = "first"')
+    assert pos_reclaim < pos_first
+    assert '_CPU_TOP = ("h_out", "e_out")' in src
+
+    # 2. attention() skips _head_out when no batch doc beats top-TOP, and updates h_out when beaten
+    torch.manual_seed(707)
+    B, T, H, hd, d = 2, 20, 2, 4, 8
+    head_out_calls = []
+    col = SimpleNamespace(
+        dev=torch.device("cpu"),
+        mode="main",
+        heads=True,
+        H=H,
+        d=d,
+        edges=act_mod.EDGES,
+        geo=[SimpleNamespace(q_heads=H, head_dim=hd)],
+        gram=[torch.eye(hd).unsqueeze(0).expand(H, -1, -1).clone()],
+        layers=[SimpleNamespace()],
+        stash={},
+        ctx={},
+        seg={
+            "n": torch.zeros((), dtype=torch.int32),
+            "h_n": torch.zeros((), dtype=torch.int32),
+            "n_q": torch.zeros(()), "n_k": torch.zeros(()),
+            "pairs": torch.zeros(64), "occ": torch.zeros(64),
+            "h_sum": torch.zeros(1, H), "h_sumsq": torch.zeros(1, H),
+            "h_count": torch.zeros(1, act_mod.NB, H, dtype=torch.int32),
+            "sink": torch.zeros(1, H), "self": torch.zeros(1, H), "prev": torch.zeros(1, H),
+            "recv": torch.zeros(1, H, 64), "offset": torch.zeros(1, H, act_mod.SEQ),
+        },
+        top={
+            "h_val": torch.full((1, H, act_mod.TOP), 100.0),  # already very high threshold!
+            "h_doc": torch.zeros((1, H, act_mod.TOP), dtype=torch.int32),
+            "h_pos": torch.zeros((1, H, act_mod.TOP), dtype=torch.int16),
+            "h_src": torch.zeros((1, H, act_mod.TOP), dtype=torch.int16),
+            "h_out": torch.zeros((1, H, act_mod.TOP, d), dtype=torch.float16),
+        },
+    )
+    col._head_out = lambda l, zh_sel: (head_out_calls.append(l), torch.ones(H, zh_sel.shape[0], d))[1]
+    ids = torch.randint(0, 64, (B, T))
+    mask = torch.ones(B, T, dtype=torch.long)
+    act_mod.Collector.batch(col, ids, mask, torch.tensor([1, 2], dtype=torch.int32), all_full=True)
+    col.stash[0] = torch.randn(B, T, H * hd) * 0.1  # norm << 100.0 -> will NOT beat threshold
+    attn_w = torch.softmax(torch.randn(B, H, T, T), dim=-1)
+    with patch.object(act_mod.projections, "attn_scale", return_value=None):
+        act_mod.Collector.attention(col, 0, attn_w, None)
+    assert head_out_calls == []  # skipped _head_out completely!
+    # Now lower threshold so new batch DOES beat top-TOP -> _head_out is called and CPU h_out updated
+    col.top["h_val"].fill_(-torch.inf)
+    col.stash[0] = torch.randn(B, T, H * hd)
+    with patch.object(act_mod.projections, "attn_scale", return_value=None):
+        act_mod.Collector.attention(col, 0, attn_w, None)
+    assert head_out_calls == [0]
+    assert col.top["h_out"].device.type == "cpu"
+    assert (col.top["h_out"][0, :, :B] == 1.0).all()
+
+    # 3. expert() skips experts.outputs(norms=False) when no expert beats top-TYPICAL
+    E, I = 4, 6
+    lay = _make_fake_sparse_layer(E, I, d, k=2, Is=0, seed=708)
+    ecol = SimpleNamespace(
+        dev=torch.device("cpu"), mode="main", heads=True, E=E, I=I, d=d,
+        edges=act_mod.EDGES, layers=[lay], ctx={},
+        seg={
+            "n": torch.zeros((), dtype=torch.int32), "h_n": torch.zeros((), dtype=torch.int32),
+            "n_q": torch.zeros(()), "n_k": torch.zeros(()),
+            "pairs": torch.zeros(64), "occ": torch.zeros(64),
+            "e_n": torch.zeros(1, E, dtype=torch.int32), "e_w": torch.zeros(1, E),
+            "e_cg": torch.zeros(1, E * I), "e_cu": torch.zeros(1, E * I),
+            "e_sum": torch.zeros(1, E), "e_sumsq": torch.zeros(1, E),
+            "e_count": torch.zeros(1, act_mod.NB, E, dtype=torch.int32),
+        },
+        top={
+            "e_val": torch.full((1, E, act_mod.TOP), 1e6),
+            "e_doc": torch.zeros((1, E, act_mod.TOP), dtype=torch.int32),
+            "e_pos": torch.zeros((1, E, act_mod.TOP), dtype=torch.int16),
+            "e_weight": torch.zeros((1, E, act_mod.TOP)),
+            "e_out": torch.zeros((1, E, act_mod.TYPICAL, d), dtype=torch.float16),
+        },
+    )
+    act_mod.Collector.batch(ecol, ids, mask, torch.tensor([1, 2], dtype=torch.int32), all_full=True)
+    cap_r = {}
+    tap = exp_mod.Tap(lay.mlp, lambda r: cap_r.__setitem__("r", r))
+    try:
+        with torch.inference_mode():
+            lay.mlp(torch.randn(B, T, d))
+    finally:
+        tap.remove()
+    out_full_calls = []
+    orig_outputs = exp_mod.outputs
+    with patch.object(act_mod.experts, "outputs", side_effect=lambda m, e_, a_, norms=False: (
+            out_full_calls.append(norms), orig_outputs(m, e_, a_, norms=norms))[1]):
+        act_mod.Collector.expert(ecol, 0, cap_r["r"], filtered=False)
+    assert out_full_calls == [True]  # only norms=True called; vector projection skipped!
+
+    # 4. _neuron_layer with REAL non-empty ng (ngrams.mine_pass + ngrams.format_layer) regression test!
+    class _VocabTok:
+        def __init__(self, n=32):
+            self._t = [f"w{i}" for i in range(n)]
+
+        def decode(self, ids):
+            return "".join(self._t[i] for i in ids)
+
+        def batch_decode(self, seqs):
+            return [self.decode(s) for s in seqs]
+
+    tok = _VocabTok(32)
+    S, f, K, n_docs, doc_len = 2, 6, act_mod.TOP, 20, 16
+    g = torch.Generator().manual_seed(709)
+    # Build docs where motif [5, 6, 7] recurs at pos 6 of docs 0..7 so ngrams.mine_pass finds a real trigger!
+    doc_rows = torch.randint(10, 30, (n_docs, doc_len), dtype=torch.int32, generator=g)
+    for di in range(8):
+        doc_rows[di, 4:7] = torch.tensor([5, 6, 7], dtype=torch.int32)
+    flat = doc_rows.reshape(-1)
+    start = torch.arange(0, (n_docs + 1) * doc_len, doc_len, dtype=torch.int64)
+    count_t = torch.randint(1, 15, (S, 1, 2, act_mod.NB, f), dtype=torch.int32, generator=g)
+    n_t = count_t[:, 0, :, :, 0].sum((-1, -2)).to(torch.int64)
+    val_t = torch.full((1, 2, K, f), -torch.inf)
+    doc_t = torch.zeros((1, 2, K, f), dtype=torch.int32)
+    pos_t = torch.zeros((1, 2, K, f), dtype=torch.int16)
+    gate_t = torch.ones((1, 2, K, f))
+    for u in range(f):
+        for j in range(8):
+            val_t[0, 0, j, u] = 5.0 - 0.1 * j
+            doc_t[0, 0, j, u] = j
+            pos_t[0, 0, j, u] = 6  # fires on token 7 right after [5, 6]
+    saved = {
+        "meta": {"model": "test/r7-ng-closure", "layers": [0, 0]},
+        "tokens": flat,
+        "doc_start": start,
+        "state": {
+            "total": {
+                "n": n_t,
+                "count": count_t,
+                "sum": torch.randn(S, 1, f, dtype=torch.float64, generator=g),
+                "sumsq": torch.rand(S, 1, f, dtype=torch.float64, generator=g) * 10.0 + 5.0,
+            },
+            "top": {"val": val_t, "doc": doc_t, "pos": pos_t, "gate": gate_t},
+            "extra": {
+                "first_val": torch.rand(1, 2, act_mod.FIRST_K, f, generator=g),
+                "first_tok": torch.randint(0, 32, (1, 2, act_mod.FIRST_K, f), dtype=torch.int32, generator=g),
+                "first_chat": torch.randn(1, f, generator=g),
+            },
+        },
+    }
+    real_ng = ngrams.mine_pass(saved, [0], [(f, np.arange(f))], 32)
+    p_out = tmp_path / "acts_r7_ng.parquet"
+    monkeypatch.setattr(act_mod, "SLICES", ("s0", "s1"))
+    monkeypatch.setattr(act_mod, "MODEL", "test/r7-ng-closure")
+    monkeypatch.setattr(act_mod, "tokenizer", lambda m=None: tok)
+    monkeypatch.setattr(act_mod, "vocab", lambda m=None: tok._t)
+    monkeypatch.setattr(act_mod.geometry, "layout", lambda m: [SimpleNamespace(gated=False, deltanet=False, gate_act="silu")])
+    monkeypatch.setattr(act_mod, "site_signs", lambda m, s: (1, -1))
+    monkeypatch.setattr(act_mod, "neuron_keys", lambda l, fw, site="mlp": {"unit": __import__("pyarrow").array(list(range(2 * fw)))})
+    monkeypatch.setattr(act_mod, "neuron_table", lambda kind, l, site="mlp": p_out)
+
+    act_mod._SAVED.clear()
+    act_mod._SAVED["s"] = saved
+    act_mod._SAVED["ng"] = real_ng
+    act_mod._SAVED["vocab"] = tok._t
+    act_mod._SAVED["vocab_repr"] = [repr(x) for x in tok._t]
+    try:
+        act_mod._neuron_layer(0)
+    finally:
+        act_mod._SAVED.clear()
+
+    tbl = pq.read_table(p_out)
+    ng_strs = tbl.column("peak_ngrams").to_pylist()
+    ng_modes = tbl.column("ngram_mode").to_numpy()
+    ng_lifts = tbl.column("ngram_lift").to_numpy()
+    # Every + pole (rows 0..f-1) must have a real non-empty formatted n-gram containing decoded vocab tokens!
+    for u in range(f):
+        assert ng_strs[u], f"unit {u} got empty peak_ngrams"
+        assert "w7" in ng_strs[u] and ("w5" in ng_strs[u] or "w6" in ng_strs[u]), ng_strs[u]
+        assert ng_modes[u] > 0.5 and ng_lifts[u] > 1.0
+
+
+
 

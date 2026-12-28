@@ -89,6 +89,34 @@ def _is_oom(exc: BaseException) -> bool:
     )
 
 
+def _head_chunk_size(N: int, H: int, hd: int, device) -> int:
+    """Heads per ``kq_neurons.fit_heads`` call, sized from current free CUDA VRAM (default ``min(16, H)``)."""
+    if H <= 1:
+        return max(1, H)
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            return max(1, min(H, 16, int(free_bytes * 0.45) // max(1, N * hd * 12)))
+        except RuntimeError:
+            pass
+    return min(16, H)
+
+
+def _fit_heads_chunked(X: torch.Tensor, parity: torch.Tensor, device, **fit_kw) -> list[dict]:
+    """Run ``kq_neurons.fit_heads`` in VRAM-bounded chunks along the head axis ``H``, concatenating per-chunk lists."""
+    N, H, hd = int(X.shape[0]), int(X.shape[1]), int(X.shape[2])
+    if H == 0:
+        return []
+    h_chunk = _head_chunk_size(N, H, hd, device)
+    if h_chunk >= H:
+        return kq_neurons.fit_heads(X, parity, dev=device, **fit_kw)
+    heads: list[dict] = []
+    for h0 in range(0, H, h_chunk):
+        heads.extend(kq_neurons.fit_heads(X[:, h0:h0 + h_chunk], parity, dev=device, **fit_kw))
+    return heads
+
+
 def _default_ram_gb() -> float:
     """Auto-size host RAM budget (GiB) per capture group from ``HOST_RAM_PER_GPU_GB`` or system RAM,
     reserving headroom for model weights and boundary states."""
@@ -395,13 +423,13 @@ def main() -> None:
                 else:
                     fit_kw = {}
                 try:
-                    heads = kq_neurons.fit_heads(X, parity, dev=args.device, **fit_kw)
+                    heads = _fit_heads_chunked(X, parity, args.device, **fit_kw)
                 except Exception as exc:
                     if lm is not None and _is_oom(exc):
                         del lm, stack
                         lm = stack = None
                         dev_util.empty_cache(args.device)
-                        heads = kq_neurons.fit_heads(X, parity, dev=args.device, **fit_kw)
+                        heads = _fit_heads_chunked(X, parity, args.device, **fit_kw)
                     else:
                         raise
                 rows = []

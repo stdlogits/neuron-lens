@@ -246,16 +246,15 @@ def balance(n_layers: int, lpg: int) -> int:
     return (n_layers + n_g - 1) // n_g
 
 # 1. fit_lenses --lens cov,R,S host RAM estimate
-fit_work_gb = 26.0 if d >= 5120 else 13.0
-if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + fit_work_gb) > vram_gb:
-    avail = max(0.0, vram_gb - fit_work_gb - non_layer_gb)
+work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
+if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + work_gb) > vram_gb:
+    avail = max(0.0, vram_gb - work_gb - non_layer_gb)
     keep = max(0, min(L - 1, int(avail / (layer_gb / L))))
     gpu_w = layer_gb * keep / L + non_layer_gb
     fit_offload_gb = layer_gb * (L - keep) / L
 else:
     gpu_w = w_gb if vram_gb > 0 else 0.0
     fit_offload_gb = 0.0 if vram_gb > 0 else w_gb
-work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
 budget = max(0.0, 0.85 * vram_gb - gpu_w - work_gb) if vram_gb > 0 else 0.0
 r_targets = 4 if is_bar else 2
 r_layers = L if is_bar else max(1, L - 1)
@@ -479,7 +478,7 @@ for i in "${!specs[@]}"; do
     elif [ "$VRAM_GB" -lt 100 ] && [ "$n" -ge 60 ] && [ "$d" -ge 5120 ]; then
         ACTS_BATCH=16
     elif [ "$VRAM_GB" -lt 100 ] && [ "$sparse" = 1 ]; then
-        ACTS_BATCH=32
+        ACTS_BATCH=16
     elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2560 ]; then
         ACTS_BATCH=128
     elif [ "$VRAM_GB" -ge 48 ]; then

@@ -138,6 +138,9 @@ def reads_table(fam: str) -> str:
         rows[-1] = "| what an attention head writes | layer `L`'s output (beside the MLP's write) | `r-lens/lens.pt` | `s-lens/out.pt` |"
         rows[3] = ("| an MLP neuron's read direction (its input row) | layer `L`'s input, which is layer `L − 1`'s output | "
                    "`r-lens/mid.pt` | `s-lens/mid.pt` |")
+    if fam == "daughter":
+        rows[3] = ("| an MLP neuron's read direction (its input row, ungated ReLU) | layer `L`'s MLP input | "
+                   "`r-lens/mid.pt` | `s-lens/mid.pt` |")
     return "\n".join(rows)
 
 
