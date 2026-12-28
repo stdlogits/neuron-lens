@@ -142,7 +142,7 @@ def vocab_moments(
     for s in range(0, t.shape[1], chunk):
         lg = (t[:, s:s + chunk].T.to(unembed.dtype) @ unembed.T).float()
         if softcap:
-            lg = torch.tanh(lg / softcap) * softcap
+            lg.div_(softcap).tanh_().mul_(softcap)
         c = lg - lg.mean(1, keepdim=True)
         c2 = c * c
         var = c2.mean(1)
@@ -218,22 +218,40 @@ def layer_reads(
         mem = _dev.total_memory(unembed.device)
         cap_entries = min(WHOLE, mem // 16) if mem else WHOLE
         f64 = _dev.f64_device(unembed.device)
+        same_f64 = f64 == unembed.device
+        mom_chunk = min(chunk, 512) if (mem is not None and mem <= 28 << 30) or not same_f64 else chunk
         live = torch.isfinite(t).all(0) & (t.norm(dim=0) > 0)
         n_live = int(live.sum())
         logits = t.T.to(unembed.dtype) @ unembed.T if unembed.shape[0] * n <= cap_entries else None
         total = torch.zeros(unembed.shape[0], device=f64, dtype=torch.float64)
         sq = torch.zeros_like(total)
-        for s in range(0, n, chunk):
-            e = min(s + chunk, n)
+        for s in range(0, n, mom_chunk):
+            e = min(s + mom_chunk, n)
             lg = (logits[s:e].float() if logits is not None else (t[:, s:e].T.to(unembed.dtype) @ unembed.T).float())
-            lg = torch.tanh(lg / softcap) * softcap
-            if logits is not None:
+            lg.div_(softcap).tanh_().mul_(softcap)
+            if logits is not None and logits.dtype != torch.float32:
                 logits[s:e] = lg.to(logits.dtype)
             ls = live[s:e]
             if ls.any():
-                lgl = (lg[ls] if not ls.all() else lg).to(f64).double()
-                total += lgl.sum(0)
-                sq += lgl.pow(2).sum(0)
+                # When logits is already fp32, lg aliases logits[s:e]; do not square it in-place when ls.all().
+                can_sq_inplace = (not ls.all()) or (logits is None) or (logits.dtype != torch.float32)
+                lgl = lg if ls.all() else lg[ls]
+                if same_f64:
+                    total.add_(lgl.sum(0, dtype=torch.float64))
+                    if can_sq_inplace:
+                        lgl.square_()
+                        sq.add_(lgl.sum(0, dtype=torch.float64))
+                    else:
+                        sq.add_(lgl.square().sum(0, dtype=torch.float64))
+                else:
+                    total.add_(lgl.sum(0).to(f64).double())
+                    if can_sq_inplace:
+                        lgl.square_()
+                        sq.add_(lgl.sum(0).to(f64).double())
+                    else:
+                        sq.add_(lgl.square().sum(0).to(f64).double())
+                del lgl
+            del lg
         if n_live > 0:
             mean64 = total / n_live
             mean = mean64.float().to(unembed.device)
@@ -245,8 +263,9 @@ def layer_reads(
         def block(s: int) -> torch.Tensor:
             if logits is not None:
                 return logits[s:s + chunk].float()
-            lg = t[:, s:s + chunk].T.to(unembed.dtype) @ unembed.T
-            return (torch.tanh(lg.float() / softcap) * softcap).to(lg.dtype).float()
+            lg = (t[:, s:s + chunk].T.to(unembed.dtype) @ unembed.T).float()
+            lg.div_(softcap).tanh_().mul_(softcap)
+            return lg.to(unembed.dtype).float()
     out = {"ids": {s: [] for s in signs}, "probs": {s: [] for s in signs},
            "zids": {s: [] for s in signs}, "z": {s: [] for s in signs}}
     if moments:

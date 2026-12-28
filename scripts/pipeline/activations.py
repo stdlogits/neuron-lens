@@ -181,6 +181,22 @@ def _pending_budget(device, n_sites: int = 1) -> int:
     return total // max(1, n_sites)
 
 
+def _can_defer_bytes(device, n_bytes: int, max_tight_bytes: int = 512 * 2**20) -> bool:
+    """Whether ``n_bytes`` of deferred GPU pre-projection buffers (``_h_zh`` / ``_e_act``) fit comfortably on ``device``."""
+    if n_bytes <= 0:
+        return False
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        free_b, total_b = torch.cuda.mem_get_info(dev)
+        if total_b < 28 * 2**30 and n_bytes > max_tight_bytes:
+            return False
+        return n_bytes <= max(max_tight_bytes, free_b // 4) and n_bytes <= free_b // 2
+    if dev.type == "mps":
+        total_b = dev_util.total_memory(dev)
+        return total_b is None or n_bytes <= total_b // 8
+    return True
+
+
 def _publish_dn_set(pending, specs: dict, geo: list) -> set[tuple[int, str]]:
     """``(layer, side)`` pairs a heads collector should publish into ``shared_dn`` for pending DeltaNet K/Q/QK collectors."""
     return {(l, s) for s in pending if s in ("k", "q", "qk") for l in specs[s][0] if geo[l].deltanet}
@@ -295,7 +311,8 @@ def buffers(L: int, nl: int, f: int, E: int, I: int, H: int, kvh: int, hd: int, 
 class Collector:
     def __init__(self, model, n_slices: int, device, layers: list[int] | None = None, heads: bool = True,
                  site: str = "mlp", batch_docs: int = 32, pending_budget: int | None = None,
-                 shared_dn: dict | None = None, publish_dn: set[tuple[int, str]] | None = None):
+                 shared_dn: dict | None = None, publish_dn: set[tuple[int, str]] | None = None,
+                 defer_out: bool | None = None):
         """``site``: the units the neuron buffers hold, the MLP neurons or (without the heads) a gated mixer's OV neurons
         (``ov``, ``neuron_lens.ov_neurons``) or a DeltaNet's QK neurons' sided channels (``qk``,
         ``neuron_lens.qk_neurons``: ``2W`` columns, the key sides then the query sides)."""
@@ -369,6 +386,23 @@ class Collector:
                     ag = float(layer.attn_gain())
                     sc = ag if sc is None else sc * ag
                 self.wo_scale.append(sc)
+        self._h_zh: list[torch.Tensor] | None = None
+        if heads:
+            h_zh_bytes = sum(g.q_heads * TOP * g.head_dim * self.wo_mod[l].weight.element_size()
+                             for l, g in enumerate(self.geo))
+            if defer_out is True or (defer_out is None and _can_defer_bytes(device, h_zh_bytes)):
+                self._h_zh = [torch.zeros((g.q_heads, TOP, g.head_dim), dtype=self.wo_mod[l].weight.dtype, device=device)
+                              for l, g in enumerate(self.geo)]
+        self._e_act: list[torch.Tensor | None] | None = None
+        if self.E and heads:
+            e_act_bytes = sum(self.E * TYPICAL * self.I * lay.mlp.experts.down_proj.element_size()
+                              for lay in model.layers if experts.sparse(lay))
+            if defer_out is True or (defer_out is None and _can_defer_bytes(device, e_act_bytes)):
+                self._e_act = [
+                    torch.zeros((self.E, TYPICAL, self.I), dtype=lay.mlp.experts.down_proj.dtype, device=device)
+                    if experts.sparse(lay) else None
+                    for lay in model.layers
+                ]
         self.first_pos = 0  # the token's position in the first-position and repeated passes (1 after <bos>)
         self.edges, self.bins = EDGES.to(device), bf16_bins().to(device)
         self.batch_docs = batch_docs
@@ -391,9 +425,36 @@ class Collector:
         self.merge_every = max(1, min(max_every, self.pending_budget // max(1, self.bytes_per_batch)))
         return self.merge_every
 
+    @torch.inference_mode()
+    def project_outputs(self, *, release: bool = False) -> None:
+        """Project deferred GPU pre-projection buffers (``_h_zh``, ``_e_act``) into CPU ``top["h_out"]`` /
+        ``top["e_out"]`` once per layer. Pass ``release=True`` after the main loop to free device buffers."""
+        if self._h_zh is not None:
+            for l, zh_l in enumerate(self._h_zh):
+                H = self.geo[l].q_heads
+                self.top["h_out"][l, :H] = self._head_out(l, zh_l.transpose(0, 1)).half().cpu()
+            if release:
+                self._h_zh = None
+        if self._e_act is not None:
+            for l, act_l in enumerate(self._e_act):
+                if act_l is None:
+                    continue
+                E, K, I = act_l.shape
+                e_ids = torch.arange(E, device=act_l.device).repeat_interleave(K)
+                out = experts.outputs(self.layers[l].mlp, e_ids, act_l.reshape(E * K, I))
+                self.top["e_out"][l] = out.view(E, K, self.d).half().cpu()
+            if release:
+                self._e_act = None
+
     def state(self) -> dict:
         self.flush_top()
-        return {"total": self.total, "top": {k: v.cpu() for k, v in self.top.items()}, "extra": self.extra}
+        self.project_outputs(release=False)
+        out = {"total": self.total, "top": {k: v.cpu() for k, v in self.top.items()}, "extra": self.extra}
+        if self._h_zh is not None:
+            out["h_zh"] = [t.cpu() for t in self._h_zh]
+        if self._e_act is not None:
+            out["e_act"] = [None if t is None else t.cpu() for t in self._e_act]
+        return out
 
     _CPU_TOP = ("h_out", "e_out")
 
@@ -401,6 +462,17 @@ class Collector:
         self.total = state["total"]
         self.top = {k: (v.cpu() if k in self._CPU_TOP else v.to(self.dev)) for k, v in state["top"].items()}
         self.extra = state["extra"]
+        if self._h_zh is not None:
+            if "h_zh" in state:
+                self._h_zh = [t.to(device=self.dev, dtype=cur.dtype) for t, cur in zip(state["h_zh"], self._h_zh)]
+            else:
+                self._h_zh = None
+        if self._e_act is not None:
+            if "e_act" in state:
+                self._e_act = [None if cur is None else t.to(device=self.dev, dtype=cur.dtype)
+                               for t, cur in zip(state["e_act"], self._e_act)]
+            else:
+                self._e_act = None
 
     def flush(self, slice_i: int) -> None:
         for k, (_, _, per) in self.spec.items():
@@ -724,24 +796,42 @@ class Collector:
         sel = torch.cat([self.top["e_val"][l], ev], 1).topk(TOP, dim=1).indices
         for k, new in (("e_val", ev), ("e_doc", self.ctx["doc"][None, :].expand(E, -1)), ("e_pos", epos), ("e_weight", ew)):
             self.top[k][l] = torch.cat([self.top[k][l], new.to(self.top[k].dtype)], 1).gather(1, sel)
-        # the outputs at the top TYPICAL: stored on CPU, updated only when an expert enters top-TYPICAL
+        # the outputs at the top TYPICAL: keep compact pre-projection act [E, TYPICAL, I] on GPU (0 syncs) and project
+        # once at checkpoint/finalize, falling back to changed-row CPU updates when tight VRAM or resuming legacy state
         s = sel[:, :TYPICAL]
         new = s >= TOP
         p = pair.gather(1, (s - TOP).clamp_min(0)).masked_fill(~new, -1)
-        sp_cpu = torch.stack([s, p], 0).cpu()
-        s_cpu, p_cpu = sp_cpu[0], sp_cpu[1]
-        new_cpu = s_cpu >= TOP
-        if new_cpu.any() or (s_cpu != torch.arange(TYPICAL)).any():
-            out = self.top["e_out"][l].gather(1, s_cpu.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, self.d))
-            if new_cpu.any():
-                out = out.masked_fill(new_cpu[..., None], 0)
-                if M > 0:
-                    has_p = p_cpu >= 0
-                    if has_p.any():
-                        e_idx, k_idx = has_p.nonzero(as_tuple=True)
-                        p_sel = p_cpu[e_idx, k_idx].to(dev)
-                        out[e_idx, k_idx] = experts.outputs(mlp, e[p_sel], act[p_sel]).half().cpu()
-            self.top["e_out"][l] = out
+        e_act = getattr(self, "_e_act", None)
+        if e_act is not None and e_act[l] is not None:
+            act_l = e_act[l]
+            out_act = act_l.gather(1, s.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, I))
+            if M > 0:
+                has_p = p >= 0
+                new_act = act[p.clamp_min(0)].to(act_l.dtype)
+                out_act = torch.where(has_p[..., None], new_act, out_act.masked_fill(new[..., None], 0))
+            else:
+                out_act = out_act.masked_fill(new[..., None], 0)
+            e_act[l] = out_act
+        else:
+            sp_cpu = torch.stack([s, p], 0).cpu()
+            s_cpu, p_cpu = sp_cpu[0], sp_cpu[1]
+            changed = (s_cpu != torch.arange(TYPICAL)).any(1)
+            if changed.any():
+                ch_e = changed.nonzero(as_tuple=False).squeeze(1)
+                s_ch, p_ch = s_cpu[ch_e], p_cpu[ch_e]
+                new_ch = s_ch >= TOP
+                out_ch = self.top["e_out"][l, ch_e].gather(
+                    1, s_ch.clamp_max(TYPICAL - 1)[..., None].expand(-1, -1, self.d)
+                )
+                if new_ch.any():
+                    out_ch = out_ch.masked_fill(new_ch[..., None], 0)
+                    if M > 0:
+                        has_p = p_ch >= 0
+                        if has_p.any():
+                            ei, ki = has_p.nonzero(as_tuple=True)
+                            p_sel = p_ch[ei, ki].to(dev)
+                            out_ch[ei, ki] = experts.outputs(mlp, e[p_sel], act[p_sel]).half().cpu()
+                self.top["e_out"][l, ch_e] = out_ch
 
     def no_input_norm(self, x: torch.Tensor) -> None:
         if self.mode == "main":
@@ -920,13 +1010,23 @@ class Collector:
         for k, new in (("h_val", v.T), ("h_doc", self.ctx["doc"][None, :].expand(H, -1)), ("h_pos", t.T.to(torch.int16)),
                        ("h_src", src.T.to(torch.int16))):
             self.top[k][l, :H] = torch.cat([self.top[k][l, :H], new], 1).gather(1, keep)
-        keep_cpu = keep.cpu()
-        if (keep_cpu >= TOP).any():
-            o = self._head_out(l, zh[bi, t, hi]).half().cpu()
-            cand = torch.cat([self.top["h_out"][l, :H], o], 1)
-            self.top["h_out"][l, :H] = cand.gather(1, keep_cpu[..., None].expand(-1, -1, self.d))
-        elif (keep_cpu != torch.arange(TOP)).any():
-            self.top["h_out"][l, :H] = self.top["h_out"][l, :H].gather(1, keep_cpu[..., None].expand(-1, -1, self.d))
+        h_zh = getattr(self, "_h_zh", None)
+        if h_zh is not None:
+            zh_new = zh[bi, t, hi].transpose(0, 1).to(h_zh[l].dtype)  # [H, B, hd]
+            h_zh[l] = torch.cat([h_zh[l], zh_new], 1).gather(1, keep[..., None].expand(-1, -1, hd))
+        else:
+            keep_cpu = keep.cpu()
+            changed = (keep_cpu != torch.arange(TOP)).any(1)
+            if changed.any():
+                ch_h = changed.nonzero(as_tuple=False).squeeze(1)
+                if (keep_cpu >= TOP).any():
+                    o = self._head_out(l, zh[bi, t, hi]).half().cpu()
+                    cand_ch = torch.cat([self.top["h_out"][l, ch_h], o[ch_h]], 1)
+                    self.top["h_out"][l, ch_h] = cand_ch.gather(1, keep_cpu[ch_h, :, None].expand(-1, -1, self.d))
+                else:
+                    self.top["h_out"][l, ch_h] = self.top["h_out"][l, ch_h].gather(
+                        1, keep_cpu[ch_h, :, None].expand(-1, -1, self.d)
+                    )
         qv, kv = self.ctx["qv"], self.ctx["kv"]  # [B, T] float
         af = a if (inplace_a and a.dtype == torch.float32) else a.to(torch.float32, copy=True)
         self.seg["sink"][l, :H] += (af[..., 0] * qv[:, None]).sum((0, 2))
@@ -1363,6 +1463,7 @@ def collect(args, docs: list) -> dict[str, dict]:
                   f"{done / (time.perf_counter() - t0):.0f} tokens/s", flush=True)
     for s in active:
         cols[s].flush_top()
+        cols[s].project_outputs(release=True)
         cols[s].top = {k: v.cpu() for k, v in cols[s].top.items()}
         cols[s].seg.clear()
         cols[s].stash.clear()

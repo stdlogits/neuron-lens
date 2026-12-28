@@ -498,7 +498,10 @@ def head_reads_text(m: str, j: dict) -> str:
     first, last = list(b)[0], list(b)[-1]
     lab = band_label(m)
     lf, ll = lab.get(first, first), lab.get(last, last)
-    return (f"For {name(m)}, `qk_self_S_med` finds duplicate-token heads at AUROC {j['qk_self_S_auroc']:.2f}. `qk_S` agrees with "
+    auroc = j.get("qk_self_S_auroc", float("nan"))
+    dup = (f"For {name(m)}, `qk_self_S_med` finds duplicate-token heads at AUROC {auroc:.2f}. "
+           if math.isfinite(auroc) else f"For {name(m)}, ")
+    return (f"{dup}`qk_S` agrees with "
             f"the attention tokens receive in context (`qk_ctx_rho` past +0.2) for {pct(b[first]['ctx'][2])} of "
             f"{lf}'s heads (another head's read: {pct(b[first]['ctx'][3])}) and {pct(b[last]['ctx'][2])} "
             f"of {ll}'s ({pct(b[last]['ctx'][3])}); {pct(b[last]['align'][2])} of {ll}'s heads "

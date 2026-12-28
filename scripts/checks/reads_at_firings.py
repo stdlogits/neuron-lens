@@ -208,11 +208,14 @@ def _mean_z_chunk(K: int, d: int) -> int:
 
 
 def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch.Tensor,
-           perm: torch.Tensor, cap: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+           perm: torch.Tensor, cap: float | None = None,
+           antisymmetric: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Each row's mean z over its usable tokens, where a token's score under a row is
     ``table[token] · vecs[row]`` (passed through ``cap · tanh(x / cap)`` when ``cap`` is given, as Gemma 4's
     logits), z-scored per token across the rows; and the same for the rows in ``perm`` order, scored on each
-    row's own tokens (the mismatched pairs)."""
+    row's own tokens (the mismatched pairs). When ``antisymmetric=True`` (``vecs[half:] == -vecs[:half]``) and
+    the live mask is symmetric, moments run on the first half alone (mean is identically 0 for odd softcap or
+    linear scores)."""
     # a zero row reads nothing (a DeltaNet channel's taps summing to zero; a dead neuron, 41% of Qwen3.5-35B-A3B's
     # layer-0 expert neurons, whose weights under 1e-30 underflow its norm), and normalising one gives NaN, which would poison every token's moments
     dev = vecs.device
@@ -222,24 +225,68 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
     if n == 0:
         nan = torch.full((len(vecs),), torch.nan)
         return nan, nan.clone()
+    half_n = len(vecs) // 2
+    use_anti = (
+        antisymmetric
+        and len(vecs) % 2 == 0
+        and half_n > 0
+        and bool(live[:half_n].equal(live[half_n:]))
+    )
     if cap is None:
-        mean, std = _linear_stats(vecs.T, table, floor=1e-12)
+        if use_anti:
+            tf = vecs[:half_n].float().T
+            lh = live[:half_n]
+            if not lh.all():
+                tf = tf[:, lh]
+            n_h = tf.shape[1]
+            G = torch.zeros(table.shape[1], table.shape[1], device=dev, dtype=torch.float32)
+            for s in range(0, n_h, 16384):
+                tc = tf[:, s:s + 16384]
+                G.addmm_(tc, tc.T)
+            G.div_(n_h)
+            mean = torch.zeros(len(table), device=dev, dtype=torch.float32)
+            var = torch.empty(len(table), device=dev, dtype=torch.float32)
+            for s in range(0, len(table), 16384):
+                u = table[s:s + 16384].float()
+                var[s:s + 16384] = ((u @ G) * u).sum(-1)
+            std = var.clamp_min(1e-12).sqrt()
+        else:
+            mean, std = _linear_stats(vecs.T, table, floor=1e-12)
     else:
         f64 = dev_util.f64_device(dev)
-        s1 = torch.zeros(len(table), device=f64, dtype=torch.float64)
+        same_f64 = f64 == dev
+        mem = dev_util.total_memory(dev)
+        mom_chunk = min(CHUNK, 512) if (mem is not None and mem <= 28 << 30) or not same_f64 else CHUNK
+        rows_end = half_n if use_anti else len(vecs)
+        n_mom = int(live[:rows_end].sum())
+        s1 = None if use_anti else torch.zeros(len(table), device=f64, dtype=torch.float64)
         s2 = torch.zeros(len(table), device=f64, dtype=torch.float64)
-        for s in range(0, len(vecs), CHUNK):
-            sc = (vecs[s:s + CHUNK] @ table.T).float()
-            sc = torch.tanh(sc / cap) * cap
-            ls = live[s:s + CHUNK]
-            if not ls.all():
-                sc = sc[ls]
-            sc64 = sc.to(f64, torch.float64)
-            s1 += sc64.sum(0)
-            s2 += sc64.pow(2).sum(0)
-        mean64 = s1 / n
-        mean = mean64.to(dev, torch.float32)
-        std = (s2 / n - mean64.pow(2)).clamp_min(1e-12).sqrt().to(dev, torch.float32)
+        for s in range(0, rows_end, mom_chunk):
+            e = min(s + mom_chunk, rows_end)
+            ls = live[s:e]
+            if not ls.any():
+                continue
+            v_blk = vecs[s:e] if ls.all() else vecs[s:e][ls]
+            sc = (v_blk @ table.T).float()
+            sc.div_(cap).tanh_().mul_(cap)
+            if same_f64:
+                if s1 is not None:
+                    s1.add_(sc.sum(0, dtype=torch.float64))
+                sc.square_()
+                s2.add_(sc.sum(0, dtype=torch.float64))
+            else:
+                if s1 is not None:
+                    s1.add_(sc.sum(0).to(f64).double())
+                sc.square_()
+                s2.add_(sc.sum(0).to(f64).double())
+            del sc
+        if use_anti:
+            mean = torch.zeros(len(table), device=dev, dtype=torch.float32)
+            std = (s2 / n_mom).clamp_min(1e-12).sqrt().to(dev, torch.float32)
+        else:
+            mean64 = s1 / n_mom
+            mean = mean64.to(dev, torch.float32)
+            std = (s2 / n_mom - mean64.pow(2)).clamp_min(1e-12).sqrt().to(dev, torch.float32)
     t = tok.clamp_min(0)
     n_ok = ok.sum(1)
     denom = n_ok.clamp_min(1)
@@ -255,7 +302,7 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
             ok_c = ok[s:e].to(dev, non_blocking=True)
             g = torch.einsum("ckd,cd->ck", table[tt], v[s:e]).float()
             if cap is not None:
-                g = torch.tanh(g / cap) * cap
+                g.div_(cap).tanh_().mul_(cap)
             stat_gpu[s:e] = (((g - mean[tt]) / std[tt]) * ok_c).sum(1)
         stat = stat_gpu.cpu() / denom
         out.append(torch.where(enough & live_v, stat, torch.nan))
@@ -460,12 +507,13 @@ def mlp(dev) -> tuple[list[str], dict]:
             cs = c @ K_mid[ci].to(dev)
             del p, K, PK
             poled = lambda x: half(torch.cat([sg * x for sg in SIGNS]))  # a write's poles
-            stats = {"write_R": mean_z(poled(r), unembed, k_nxt, ok_nxt, perm, cap=CAP),
-                     "write_S": mean_z(poled(sw), emb, k_cur, ok_cur, perm),
+            anti = SIGNS == (1, -1)
+            stats = {"write_R": mean_z(poled(r), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti),
+                     "write_S": mean_z(poled(sw), emb, k_cur, ok_cur, perm, antisymmetric=anti),
                      "read_R": mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm, cap=CAP),
                      "read_S": mean_z(half(cs / cs.norm(dim=1, keepdim=True).clamp_min(1e-30)), emb, k_cur, ok_cur, perm),
-                     "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm, cap=CAP),
-                     "write_orth_S": mean_z(poled(so), emb, k_cur, ok_cur, perm)}
+                     "write_orth_R": mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti),
+                     "write_orth_S": mean_z(poled(so), emb, k_cur, ok_cur, perm, antisymmetric=anti)}
             row = detectors(layer, fr)
             score(stats, row, silent, unit_q)
             per.append(row)
@@ -523,8 +571,8 @@ def ov(dev, shared: dict | None = None) -> tuple[list[str], dict]:
             K_in = K_out[layer - 1].to(dev) if layer else None  # the S-lens to the attention's input (L0: the embeddings)
             sv = unit(u["value"] @ K_in) if K_in is not None else unit(u["value"])
             stats = {"value_S": mean_z(signed(sv, val_sign), emb, k_sum, k_sum >= 0, perm),
-                     "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm, cap=CAP),
-                     "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm)}
+                     "write_R": mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm, cap=CAP, antisymmetric=True),
+                     "write_S": mean_z(poled(sw), emb, fr["cur"], fr["ok_cur"], perm, antisymmetric=True)}
             if u["gate"] is not None:
                 sg = unit(u["gate"] @ K_in) if K_in is not None else unit(u["gate"])
                 stats["gate_S"] = mean_z(signed(sg, gate_sign), emb, fr["cur"], fr["ok_cur"], perm)
@@ -536,7 +584,7 @@ def ov(dev, shared: dict | None = None) -> tuple[list[str], dict]:
                 k_look = torch.where(t >= 0, kidx[t.clamp_min(0)], -1)
                 ok_look = fr["fired"] & (k_look >= 0)
                 stats |= {"value_S_looked": mean_z(signed(sv, val_sign), emb, k_look, ok_look, perm),
-                          "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm, cap=CAP)}
+                          "write_R_looked": mean_z(poled(r), unembed, k_look, ok_look, perm, cap=CAP, antisymmetric=True)}
             if layer or is_bar:  # the read rows as vectors in the metric through the R-lens from the attention's input
                 J = J_in[layer].to(dev)
                 G = _get_read_metric_in(layer, J, s2, R_in_si.get(layer))
@@ -628,12 +676,12 @@ def kq_site(site: str, dev) -> tuple[list[str], dict, dict]:
                 live = kq_neurons.basis(MODEL, layer)[site]["live"].to(dev)
                 c = torch.where(live[:, None], c, 0)
                 cs = unit(c @ K_in) if K_in is not None else unit(c)
-                stats["read_S"] = mean_z(half(torch.cat([cs, -cs])), emb, fr["cur"], fr["ok_cur"], perm)
+                stats["read_S"] = mean_z(half(torch.cat([cs, -cs])), emb, fr["cur"], fr["ok_cur"], perm, antisymmetric=True)
                 if has_r_in and k_drv is not None:
                     J = J_in[layer].to(dev)
                     G = _get_read_metric_in(layer, J, None, R_in_si.get(layer))
                     rr = rms_norm_columns(transport(metric.to_vector(c, G).T, J), gamma, centre=CENTRE).T
-                    stats["read_R"] = mean_z(half(torch.cat([rr, -rr])), unembed, k_drv, k_drv >= 0, perm, cap=CAP)
+                    stats["read_R"] = mean_z(half(torch.cat([rr, -rr])), unembed, k_drv, k_drv >= 0, perm, cap=CAP, antisymmetric=True)
                 grid_rows = torch.cat([torch.arange(f), W + torch.arange(f)])
 
             fir_p = neuron_table("firings", layer, site=site)

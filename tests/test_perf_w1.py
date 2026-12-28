@@ -2440,23 +2440,13 @@ def test_r4_firings_standalone_heads_and_ram_plan_and_ops(monkeypatch):
 
 
 def test_r5_experts_chunked_two_half_layer_write_reads_parity(monkeypatch):
-    """Perf P0 #1: ``layer_write_reads`` pre-splits ``r`` into ``r_hi``/``r_lo`` before expanding and chunks
-    experts to <= 64 MiB scratch, matching fp32 reference to < 1e-4 (with and without shared expert)."""
+    """``layer_write_reads`` pre-splits ``r`` into ``r_hi``/``r_lo`` and runs chunked dense ``torch.mm``
+    against packed ``W[e0:e1]`` (<= _DOWN_SCRATCH_BYTES), matching fp32 reference to < 1e-4."""
     from neuron_lens.models import experts as experts_mod
 
     g = torch.Generator().manual_seed(501)
     E, D, I = 8, 16, 12
     n_r = 10
-
-    def _fake_grouped_mm(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None):
-        offs_l = offs.cpu().tolist()
-        out = torch.empty(mat_a.shape[0], mat_b.shape[-1], dtype=out_dtype or mat_a.dtype)
-        s = 0
-        for gi, e in enumerate(offs_l):
-            if e > s:
-                out[s:e] = (mat_a[s:e].float() @ mat_b[gi].float()).to(out.dtype)
-            s = e
-        return out
 
     for Is in (6, 0):
         ex = torch.nn.Module()
@@ -2478,26 +2468,26 @@ def test_r5_experts_chunked_two_half_layer_write_reads_parity(monkeypatch):
         w_ref = lay.mlp.experts.down_proj.float()
         ref = experts_mod.layer_write_reads(lay, r, w_down=w_ref)
 
-        # Force 2 experts/chunk via _TWO_HALF_SCRATCH_BYTES and simulate _grouped_mm_bf16_fp32_out=True
+        # Force 2 experts/chunk via _DOWN_SCRATCH_BYTES and simulate _mm_bf16_fp32_out=True
         calls = []
 
-        def _spy_gmm(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None):
+        def _spy_mm(mat_a, mat_b, *, out_dtype=None):
             calls.append((mat_a.dtype, tuple(mat_a.shape), tuple(mat_b.shape), out_dtype))
-            return _fake_grouped_mm(mat_a, mat_b, offs=offs, bias=bias, out_dtype=out_dtype)
+            return (mat_a.float() @ mat_b.float()).to(out_dtype or mat_a.dtype)
 
-        monkeypatch.setattr(experts_mod, "_grouped_mm_bf16_fp32_out", lambda dev: True)
-        monkeypatch.setattr(experts_mod, "_TWO_HALF_SCRATCH_BYTES", 2 * n_r * D * 2)
-        monkeypatch.setattr(torch.nn.functional, "grouped_mm", _spy_gmm)
+        monkeypatch.setattr(experts_mod, "_mm_bf16_fp32_out", lambda dev: True)
+        monkeypatch.setattr(experts_mod, "_DOWN_SCRATCH_BYTES", 2 * 2 * D * I)
+        monkeypatch.setattr(torch, "mm", _spy_mm)
 
         got = experts_mod.layer_write_reads(lay, r, w_down=None)
         assert got.shape == ref.shape and got.dtype == torch.float32
         max_err = (got - ref).abs().max().item()
         assert max_err < 1e-4, f"Is={Is} max_err={max_err}"
-        # 8 experts / 2 per chunk = 4 chunks * 2 halves = 8 grouped_mm calls, all bf16 inputs & fp32 out
+        # 8 experts / 2 per chunk = 4 chunks * 2 halves = 8 dense torch.mm calls, all bf16 inputs & fp32 out
         assert len(calls) == 8
-        assert all(dt == torch.bfloat16 and b_sh[0] == 2 and odt == torch.float32 for dt, _, b_sh, odt in calls)
+        assert all(dt == torch.bfloat16 and b_sh == (D, 2 * I) and odt == torch.float32 for dt, _, b_sh, odt in calls)
 
-        # Empty r returns empty [0, E*I + sh_w] without calling grouped_mm
+        # Empty r returns empty [0, E*I + sh_w] without calling torch.mm
         calls.clear()
         empty_out = experts_mod.layer_write_reads(lay, r[:0], w_down=None)
         assert empty_out.shape == (0, E * I + Is) and empty_out.dtype == torch.float32
@@ -3339,6 +3329,438 @@ def test_r7_rope_prefix_sum_match_state_and_ov_drivers_parity():
             b_ref = _rope(_rope(bq["A"][h_b, :, c_b], cos[t_b], sin[t_b]), cos[s_b], -sin[s_b])
             pr_ref = scale * torch.einsum("fd,fdj->fj", b_ref, bk["A"][h_b // rep])
             assert (pr_got - pr_ref).abs().max().item() < 1e-5, (mode, block_diag)
+
+
+# --------------------------------------------------------------------------- Round 8 Wave 1 tests
+
+
+def test_r8_w1_kq_matcher_rope_gemm_mk_bar_parity():
+    """Round 8 Wave 1 P0 #1: ``KQMatcher.match_state`` RoPE ``MK_bar`` uses the exact GEMM contraction
+    (zero 4D ``[C, n, r, nj]`` intermediates) and matches the reference 4D cumsum formula to ``<= 1e-5`` across
+    full RoPE, partial RoPE, Gemma 4 proportional RoPE, bilinear ``B``, and ``t_f == 0`` / ``t_f == 1`` / ``n == 1``."""
+    from relp.layers.norms import _rope
+
+    src = Path("scripts/pipeline/firings.py").read_text()
+    assert "bg_chunk" not in src and "cs_c =" not in src and "cs_s =" not in src
+
+    fmod = _load_script("firings_mod_r8_w1", "scripts/pipeline/firings.py")
+
+    def _ref_4d_match_q(prep, bi_s, t_s, h_s, c_s):
+        p, K, Q, Kbar = prep.p, prep.K, prep.Q, prep.Kbar
+        B, n, G, hd = K.shape
+        ar = torch.arange(n, device=K.device)
+        g = h_s // prep.rep
+        kap_t = kq_neurons.kap_at(prep, bi_s, t_s, h_s, c_s)
+        valid_k = (ar[None] >= 1) & (ar[None] <= t_s[:, None])
+        kapbar_t = (kap_t * valid_k).sum(1) / valid_k.sum(1).clamp_min(1).float()
+        terms = p[bi_s, h_s, t_s] * Q[bi_s, t_s, h_s, c_s][:, None] * (kap_t - kapbar_t[:, None])
+        terms = terms.masked_fill((ar[None] > t_s[:, None]) | (ar[None] == 0), 0.0)
+        best, s = terms.masked_fill((ar[None] >= t_s[:, None]) | (ar[None] == 0), -torch.inf).max(1)
+        ok = best > 0
+        s_c = s.clamp_min(0)
+        q_val = Q[bi_s, t_s, h_s, c_s]
+        F_n = len(s_c)
+        MK_s = kq_neurons.pair_row(prep, h_s, c_s, t_s, s_c) * K[bi_s, s_c, g]
+        b_vec = prep.b["q"]["A"][h_s, :, c_s]
+        if prep.B is not None:
+            b_vec = torch.einsum("fd,fde->fe", b_vec, prep.B[h_s])
+        b_rot = _rope(b_vec, prep.cos[t_s], prep.sin[t_s])
+        Ak = prep.b["k"]["A"]
+        m_rot, d_free, half = kq_neurons._rope_rot_mask(prep.cos, prep.sin, hd)
+        MK_bar = torch.zeros((F_n, hd), device=K.device, dtype=K.dtype)
+        if len(d_free):
+            j_free = (Ak[:, d_free, :].abs().amax((0, 1)) > 0).nonzero(as_tuple=False).squeeze(1)
+            if len(j_free):
+                M_free = prep.scale * torch.einsum("fd,fdj->fj", b_rot[:, d_free], Ak[g][:, d_free, :][:, :, j_free])
+                MK_bar[:, j_free] = M_free * Kbar[bi_s, t_s, g][:, j_free]
+        if len(m_rot):
+            d_rot = torch.cat([m_rot, m_rot + half])
+            j_rot = (Ak[:, d_rot, :].abs().amax((0, 1)) > 0).nonzero(as_tuple=False).squeeze(1)
+            if len(j_rot):
+                cos_r, sin_r = prep.cos[:, m_rot], prep.sin[:, m_rot]
+                K_sub = K[bi_s, :, g][..., j_rot].clone()
+                K_sub[:, 0] = 0
+                cs_c = (cos_r[None, :, :, None] * K_sub[:, :, None, :]).cumsum(1)
+                cs_s = (sin_r[None, :, :, None] * K_sub[:, :, None, :]).cumsum(1)
+                A1 = Ak[g][:, m_rot, :][:, :, j_rot]
+                A2 = Ak[g][:, m_rot + half, :][:, :, j_rot]
+                P1 = cs_c * A1[:, None] - cs_s * A2[:, None]
+                P2 = cs_s * A1[:, None] + cs_c * A2[:, None]
+                fi = torch.arange(F_n)
+                b1, b2 = b_rot[:, m_rot], b_rot[:, m_rot + half]
+                rot_sum = (torch.einsum("fm,fmj->fj", b1, P1[fi, t_s])
+                           + torch.einsum("fm,fmj->fj", b2, P2[fi, t_s]))
+                MK_bar[:, j_rot] += rot_sum * (prep.scale / t_s.clamp_min(1).float())[:, None]
+        parts = q_val[:, None] * (MK_s - MK_bar)
+        pv, pj = parts.max(1)
+        partner = torch.where(ok, g * hd + pj, -1)
+        pk_val = K[bi_s, s_c, g, pj]
+        partner_pole = torch.where(ok, torch.where(pk_val >= 0, 1, -1), 0)
+        q_logit_diff = q_val * (kap_t.gather(1, s_c[:, None])[:, 0] - kapbar_t)
+        pshare = torch.where(ok, torch.where(q_logit_diff > 0, pv / q_logit_diff, float("nan")), float("nan"))
+        return partner.int(), partner_pole.to(torch.int8), pshare.float()
+
+    B, H, G, hd = 3, 6, 2, 32
+    rep = H // G
+    scale = hd ** -0.5
+
+    cases = [
+        ("full", 16, True, False),
+        ("full", 16, False, True),
+        ("partial25", 16, True, False),
+        ("partial25", 16, False, False),
+        ("proportional25", 16, True, False),
+        ("proportional25", 16, False, False),
+        ("full", 1, False, False),  # edge case: n == 1
+    ]
+    for ci, (mode, T, block_diag, use_bilin) in enumerate(cases):
+        cos, sin = _make_rope_tables(T, hd, mode)
+        gen = torch.Generator().manual_seed(8000 + ci)
+        bk = _make_basis(G, hd, cos, sin, block_diag, gen)
+        bq = _make_basis(H, hd, cos, sin, block_diag, gen)
+        basis = {"k": bk, "q": bq}
+        B_mat = torch.randn(H, hd, hd, generator=gen) * 0.2 if use_bilin else None
+
+        kn = torch.randn(B, T, G, hd, generator=gen)
+        qn = torch.randn(B, T, H, hd, generator=gen)
+        q_in = qn if B_mat is None else torch.einsum("bthk,hke->bthe", qn, B_mat)
+        q_rot = _rope(q_in, cos[None, :, None], sin[None, :, None])
+        k_rot = _rope(kn, cos[None, :, None], sin[None, :, None])
+        qn_g = q_rot.view(B, T, G, rep, hd).permute(0, 2, 3, 1, 4)
+        kn_g = k_rot.permute(0, 2, 3, 1).unsqueeze(2)
+        mask = torch.ones(T, T, dtype=torch.bool).tril()
+        p = ((qn_g @ kn_g) * scale).reshape(B, H, T, T).masked_fill(~mask, -torch.inf).softmax(-1)
+        K, Q = kq_neurons.activations(basis, kn, qn)
+        K, Q = K.view(kn.shape), Q.view(qn.shape)
+        K0 = K.clone()
+        K0[:, 0] = 0
+        Kbar = K0.cumsum(1) / torch.arange(T).clamp_min(1)[None, :, None, None]
+        st = kq_neurons.State(
+            qn, kn, None, None, p, None, None, None, K, Q, None, None, Kbar, rep, K,
+            0, False, cos, sin, q_rot, k_rot, basis, scale, B=B_mat,
+        )
+
+        F_n = 40
+        bi_s = torch.randint(0, B, (F_n,), generator=gen)
+        if T == 1:
+            t_s = torch.zeros(F_n, dtype=torch.long)
+        else:
+            t_s = torch.randint(0, T, (F_n,), generator=gen)
+            t_s[0] = 0
+            t_s[1] = 1
+        h_s = torch.randint(0, H, (F_n,), generator=gen)
+        c_s = torch.randint(0, hd, (F_n,), generator=gen)
+        pole_s = torch.randint(0, 2, (F_n,), generator=gen)
+        nw_k, nw_q = G * hd, H * hd
+        off_q = 2 * nw_k
+        rk_s = torch.arange(F_n, dtype=torch.long) % 4
+        rows_q = pole_s * nw_q + h_s * hd + c_s
+        seen, keep_u = set(), []
+        for idx_u, uk in enumerate((rows_q * 4 + rk_s).tolist()):
+            if uk not in seen:
+                seen.add(uk)
+                keep_u.append(idx_u)
+        ku = torch.tensor(keep_u, dtype=torch.long)
+        bi_s, t_s, h_s, c_s, pole_s, rk_s, rows_q = (
+            x[ku] for x in (bi_s, t_s, h_s, c_s, pole_s, rk_s, rows_q)
+        )
+        j_s = off_q + rows_q
+
+        docs = [torch.arange(T) for _ in range(B)]
+        tops = {
+            ("k", 0): (torch.zeros(2 * nw_k, 4, dtype=torch.long), torch.zeros(2 * nw_k, 4, dtype=torch.long), torch.zeros(2 * nw_k, 4)),
+            ("q", 0): (torch.zeros(2 * nw_q, 4, dtype=torch.long), torch.zeros(2 * nw_q, 4, dtype=torch.long), torch.zeros(2 * nw_q, 4)),
+        }
+        matcher = fmod.KQMatcher([0], tops, docs, "cpu")
+        matcher.match_state(0, st, torch.full((B,), T, dtype=torch.long), bi_s, t_s, j_s, rk_s, off_q, nw_k, nw_q)
+        p_ref, pp_ref, ps_ref = _ref_4d_match_q(st, bi_s, t_s, h_s, c_s)
+
+        got = matcher.out["q", 0]
+        assert torch.equal(got["partner"][rows_q, rk_s], p_ref), (mode, T, block_diag, use_bilin)
+        assert torch.equal(got["partner_pole"][rows_q, rk_s], pp_ref), (mode, T, block_diag, use_bilin)
+        got_ps = got["partner_share"][rows_q, rk_s]
+        assert torch.equal(got_ps.isnan(), ps_ref.isnan()), (mode, T, block_diag, use_bilin)
+        fin = ~ps_ref.isnan()
+        if fin.any():
+            assert (got_ps[fin] - ps_ref[fin]).abs().max().item() <= 1e-5, (mode, T, block_diag, use_bilin)
+
+
+def test_r8_w1_activations_deferred_head_and_expert_outputs_parity_and_resume(monkeypatch):
+    """Round 8 Wave 1 P0 #2: ``Collector.attention`` (per-layer ``_h_zh``) and ``Collector.expert``
+    (per-layer ``_e_act``) eliminate per-batch ``.cpu()`` syncs and projections, match CPU-direct
+    reference bit-for-bit (including variable ``H``/``hd``, ``attn_scale``, ``wo_centred``, ``wo_scale``,
+    routing weights, mid-run checkpoint save+resume, and legacy resume), and release buffers on finalize."""
+    from unittest.mock import patch
+    from neuron_lens.models import experts as exp_mod
+
+    act_mod = _load_script("activations_mod_r8_w1", "scripts/pipeline/activations.py")
+    torch.manual_seed(8100)
+
+    # ---- Part A: Collector.attention with variable H/hd (Gemma 4-style), attn_scale, wo_centred, wo_scale ----
+    d = 16
+    layer_shapes = [(4, 6), (2, 10)]  # heterogeneous (H, hd) across 2 layers
+    L_h, max_H = len(layer_shapes), max(h for h, _ in layer_shapes)
+    wo_mods = [torch.nn.Linear(H * hd, d, bias=False).to(torch.bfloat16) for H, hd in layer_shapes]
+    wo_scales = [torch.linspace(0.5, 1.5, d), None]
+    wo_centred = [True, False]
+    grams = []
+    for l, (H, hd) in enumerate(layer_shapes):
+        w = wo_mods[l].weight.detach().float().view(d, H, hd)
+        grams.append(torch.einsum("dhi,dhj->hij", w, w))
+
+    def _make_head_col(defer: bool):
+        col = act_mod.Collector.__new__(act_mod.Collector)
+        col.dev = torch.device("cpu")
+        col.mode = "main"
+        col.heads = True
+        col.L, col.H, col.d = L_h, max_H, d
+        col.E, col.I = 0, 0
+        col.edges = act_mod.EDGES
+        col.geo = [SimpleNamespace(q_heads=H, head_dim=hd) for H, hd in layer_shapes]
+        col.gram = grams
+        col.wo_mod = wo_mods
+        col.wo_centred = wo_centred
+        col.wo_scale = wo_scales
+        col.layers = [SimpleNamespace() for _ in range(L_h)]
+        col.pending_top = {}
+        col.stash = {}
+        col.ctx = {}
+        col.extra = {}
+        col.total = {}
+        col.seg = {
+            "n": torch.zeros((), dtype=torch.int32),
+            "h_n": torch.zeros((), dtype=torch.int32),
+            "n_q": torch.zeros(()), "n_k": torch.zeros(()),
+            "pairs": torch.zeros(64), "occ": torch.zeros(64),
+            "h_sum": torch.zeros(L_h, max_H), "h_sumsq": torch.zeros(L_h, max_H),
+            "h_count": torch.zeros(L_h, act_mod.NB, max_H, dtype=torch.int32),
+            "sink": torch.zeros(L_h, max_H), "self": torch.zeros(L_h, max_H), "prev": torch.zeros(L_h, max_H),
+            "recv": torch.zeros(L_h, max_H, 64), "offset": torch.zeros(L_h, max_H, act_mod.SEQ),
+        }
+        col.top = {
+            "h_val": torch.full((L_h, max_H, act_mod.TOP), -torch.inf),
+            "h_doc": torch.zeros((L_h, max_H, act_mod.TOP), dtype=torch.int32),
+            "h_pos": torch.zeros((L_h, max_H, act_mod.TOP), dtype=torch.int16),
+            "h_src": torch.zeros((L_h, max_H, act_mod.TOP), dtype=torch.int16),
+            "h_out": torch.zeros((L_h, max_H, act_mod.TOP, d), dtype=torch.float16),
+        }
+        col._h_zh = (
+            [torch.zeros((H, act_mod.TOP, hd), dtype=wo_mods[l].weight.dtype) for l, (H, hd) in enumerate(layer_shapes)]
+            if defer else None
+        )
+        col._e_act = None
+        return col
+
+    # Run 5 batches (B=20 -> 100 docs > TOP=64) so top-TOP genuinely evicts and reorders entries
+    batches = []
+    for bi in range(5):
+        B, T = 20, 22
+        ids = torch.randint(0, 64, (B, T))
+        mask = torch.ones(B, T, dtype=torch.long)
+        if bi == 2:
+            mask[0, 12:] = 0  # doc with no position >= HEAD_FROM
+            mask[1, 19:] = 0
+        docs = torch.arange(bi * B, (bi + 1) * B, dtype=torch.int32)
+        per_l = []
+        for l, (H, hd) in enumerate(layer_shapes):
+            z = torch.randn(B, T, H * hd)
+            a = torch.softmax(torch.randn(B, H, T, T), dim=-1)
+            sc = torch.rand(B, T) + 0.5 if l == 0 else None
+            per_l.append((z, a, sc))
+        batches.append((ids, mask, docs, per_l))
+
+    def _run_head_batches(col, batch_list):
+        with torch.inference_mode():
+            for ids, mask, docs, per_l in batch_list:
+                col.batch(ids, mask, docs)
+                for l, (z, a, sc) in enumerate(per_l):
+                    col.stash[l] = z
+                    with patch.object(act_mod.projections, "attn_scale", return_value=sc):
+                        col.attention(l, a, None)
+
+    col_ref = _make_head_col(defer=False)
+    col_def = _make_head_col(defer=True)
+    head_calls = []
+    orig_head_out = act_mod.Collector._head_out
+    col_def._head_out = lambda l, zh_sel: (head_calls.append(l), orig_head_out(col_def, l, zh_sel))[1]
+
+    _run_head_batches(col_ref, batches)
+    _run_head_batches(col_def, batches)
+    assert head_calls == []  # ZERO _head_out calls during forward loop!
+    col_def.project_outputs(release=True)
+    assert head_calls == [0, 1]  # projected ONCE per layer!
+    assert col_def._h_zh is None
+    assert "h_zh" not in col_def.state()
+
+    for k in ("h_val", "h_doc", "h_pos", "h_src", "h_out"):
+        assert torch.equal(col_def.top[k], col_ref.top[k]), f"head deferred vs ref mismatch in {k}"
+
+    # Mid-run save + resume (split after batch 2): deferred->deferred and legacy->deferred
+    import copy
+    col_p1 = _make_head_col(defer=True)
+    _run_head_batches(col_p1, batches[:2])
+    ckpt = copy.deepcopy(col_p1.state())
+    assert "h_zh" in ckpt
+    # 1. Deferred resume
+    col_res_def = _make_head_col(defer=True)
+    col_res_def.load(copy.deepcopy(ckpt))
+    assert col_res_def._h_zh is not None
+    _run_head_batches(col_res_def, batches[2:])
+    col_res_def.project_outputs(release=True)
+    assert torch.equal(col_res_def.top["h_out"], col_ref.top["h_out"])
+    # 2. Legacy checkpoint (no h_zh) resumed into a Collector with defer=True
+    legacy_ckpt = {k: v for k, v in copy.deepcopy(ckpt).items() if k != "h_zh"}
+    col_res_leg = _make_head_col(defer=True)
+    col_res_leg.load(legacy_ckpt)
+    assert col_res_leg._h_zh is None  # gracefully switched to CPU-direct
+    _run_head_batches(col_res_leg, batches[2:])
+    col_res_leg.project_outputs(release=True)
+    assert torch.equal(col_res_leg.top["h_out"], col_ref.top["h_out"])
+
+    # ---- Part B: Collector.expert with deferred _e_act vs CPU-direct reference + checkpoint resume ----
+    E, I, d_e, k_top = 6, 8, 16, 2
+    torch.manual_seed(8200)
+
+    class _FakeExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = E
+            self.intermediate_dim = I
+            self.gate_up_proj = torch.nn.Parameter(torch.randn(E, 2 * I, d_e, dtype=torch.bfloat16) * 0.2)
+            self.down_proj = torch.nn.Parameter(torch.randn(E, d_e, I, dtype=torch.bfloat16) * 0.2)
+            self.act_fn = torch.nn.SiLU()
+
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            return hidden_states
+
+    class _FakeSparseMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _FakeExperts()
+            self.gate = torch.nn.Linear(d_e, E, bias=False).to(torch.bfloat16)
+
+        def forward(self, x):
+            B, T, _ = x.shape
+            xb = x.to(torch.bfloat16)
+            logits = self.gate(xb.reshape(-1, d_e)).float()
+            w, idx = torch.softmax(logits, dim=-1).topk(k_top, dim=-1)
+            w = w / w.sum(dim=-1, keepdim=True)
+            return self.experts(xb.reshape(-1, d_e), idx, w).view(B, T, d_e)
+
+    lay = SimpleNamespace(mlp=_FakeSparseMLP())
+
+    def _make_exp_col(defer: bool):
+        col = act_mod.Collector.__new__(act_mod.Collector)
+        col.dev = torch.device("cpu")
+        col.mode = "main"
+        col.heads = True
+        col.L, col.E, col.I, col.d = 1, E, I, d_e
+        col.edges = act_mod.EDGES
+        col.layers = [lay]
+        col.pending_top = {}
+        col.stash = {}
+        col.ctx = {}
+        col.extra = {}
+        col.total = {}
+        col.seg = {
+            "n": torch.zeros((), dtype=torch.int32),
+            "h_n": torch.zeros((), dtype=torch.int32),
+            "n_q": torch.zeros(()), "n_k": torch.zeros(()),
+            "pairs": torch.zeros(64), "occ": torch.zeros(64),
+            "e_n": torch.zeros(1, E, dtype=torch.int32),
+            "e_w": torch.zeros(1, E),
+            "e_cg": torch.zeros(1, E * I),
+            "e_cu": torch.zeros(1, E * I),
+            "e_sum": torch.zeros(1, E),
+            "e_sumsq": torch.zeros(1, E),
+            "e_count": torch.zeros(1, act_mod.NB, E, dtype=torch.int32),
+        }
+        col.top = {
+            "e_val": torch.full((1, E, act_mod.TOP), -torch.inf),
+            "e_doc": torch.zeros((1, E, act_mod.TOP), dtype=torch.int32),
+            "e_pos": torch.zeros((1, E, act_mod.TOP), dtype=torch.int16),
+            "e_weight": torch.zeros((1, E, act_mod.TOP)),
+            "e_out": torch.zeros((1, E, act_mod.TYPICAL, d_e), dtype=torch.float16),
+        }
+        col._h_zh = None
+        col._e_act = [torch.zeros((E, act_mod.TYPICAL, I), dtype=lay.mlp.experts.down_proj.dtype)] if defer else None
+        return col
+
+    exp_batches = []
+    for bi in range(5):
+        B, T = 16, 10
+        ids = torch.randint(0, 64, (B, T))
+        mask = torch.ones(B, T, dtype=torch.long)
+        if bi == 3:
+            mask[:, 1:] = 0  # edge case: M == 0 valid routed pairs in this batch
+        elif bi == 1:
+            mask[0, 5:] = 0
+        docs = torch.arange(bi * B, (bi + 1) * B, dtype=torch.int32)
+        x = torch.randn(B, T, d_e)
+        cap = {}
+        tap = exp_mod.Tap(lay.mlp, lambda r: cap.__setitem__("r", r))
+        try:
+            with torch.inference_mode():
+                lay.mlp(x)
+        finally:
+            tap.remove()
+        exp_batches.append((ids, mask, docs, cap["r"]))
+
+    def _run_exp_batches(col, batch_list):
+        with torch.inference_mode():
+            for ids, mask, docs, r in batch_list:
+                col.batch(ids, mask, docs)
+                col.expert(0, r, filtered=False)
+
+    ecol_ref = _make_exp_col(defer=False)
+    ecol_def = _make_exp_col(defer=True)
+    _run_exp_batches(ecol_ref, exp_batches)
+
+    vec_calls = []
+    orig_outputs = exp_mod.outputs
+    with patch.object(act_mod.experts, "outputs", side_effect=lambda m, e_, a_, norms=False: (
+            vec_calls.append(norms), orig_outputs(m, e_, a_, norms=norms))[1]):
+        _run_exp_batches(ecol_def, exp_batches)
+        assert all(vec_calls)  # ONLY norms=True during forward loop; ZERO norms=False vector projections!
+        vec_calls.clear()
+        ecol_def.project_outputs(release=True)
+        assert vec_calls == [False]  # projected ONCE at finalize!
+    assert ecol_def._e_act is None
+    assert "e_act" not in ecol_def.state()
+
+    for k in ("e_val", "e_doc", "e_pos", "e_weight", "e_out"):
+        assert torch.equal(ecol_def.top[k], ecol_ref.top[k]), f"expert deferred vs ref mismatch in {k}"
+
+    # Mid-run save + resume (split after batch 2): deferred->deferred and legacy->deferred
+    ecol_p1 = _make_exp_col(defer=True)
+    _run_exp_batches(ecol_p1, exp_batches[:2])
+    eckpt = copy.deepcopy(ecol_p1.state())
+    assert "e_act" in eckpt
+    ecol_res_def = _make_exp_col(defer=True)
+    ecol_res_def.load(copy.deepcopy(eckpt))
+    assert ecol_res_def._e_act is not None
+    _run_exp_batches(ecol_res_def, exp_batches[2:])
+    ecol_res_def.project_outputs(release=True)
+    assert torch.equal(ecol_res_def.top["e_out"], ecol_ref.top["e_out"])
+
+    elegacy = {k: v for k, v in copy.deepcopy(eckpt).items() if k != "e_act"}
+    ecol_res_leg = _make_exp_col(defer=True)
+    ecol_res_leg.load(elegacy)
+    assert ecol_res_leg._e_act is None
+    _run_exp_batches(ecol_res_leg, exp_batches[2:])
+    ecol_res_leg.project_outputs(release=True)
+    assert torch.equal(ecol_res_leg.top["e_out"], ecol_ref.top["e_out"])
+
+    # Tight-VRAM guard check: < 28 GB card rejects > 512 MB buffer, allows <= 512 MB when free RAM suffices
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (6 * 2**30, 24 * 2**30))
+    assert act_mod._can_defer_bytes("cuda:0", 256 * 2**20) is True
+    assert act_mod._can_defer_bytes("cuda:0", 600 * 2**20) is False
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (400 * 2**20, 24 * 2**30))
+    assert act_mod._can_defer_bytes("cuda:0", 256 * 2**20) is False
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (12 * 2**30, 80 * 2**30))
+    assert act_mod._can_defer_bytes("cuda:0", 600 * 2**20) is True
+
 
 
 

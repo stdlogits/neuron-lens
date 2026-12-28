@@ -550,8 +550,9 @@ def kq_neurons_text(fam: str, f: dict) -> str:
             "Sprout 1.1's bilinear and Token-Gated Attention layers carry natural per-channel **K** and **Q** neurons "
             "(`k-neurons-<table>`, `q-neurons-<table>`, keyed `(site, layer, unit, pole)` with `head` and `channel`; "
             "no ICA basis needed). In `sprout-1.1-btga-bgdn-{pico,nano,micro}`, per-head bilinear QK matrices `B_h` "
-            "decouple keys and queries on **all 16 layers** (12 bGDN + 4 bTGA); in `sprout-1.1-tga-micro`, natural K "
-            "and Q neurons cover the 4 TGA layers while the 12 Gated DeltaNet layers carry `qk_neurons`."
+            "decouple keys and queries on **all 16 layers** (12 bGDN — summing the 4-tap causal `conv1d` like QK "
+            "neurons — + 4 bTGA); in `sprout-1.1-tga-micro`, natural K and Q neurons cover the 4 TGA layers while "
+            "the 12 Gated DeltaNet layers carry `qk_neurons`."
         )
         read_loc = (
             "at layer `L`'s mixer input (`attn_router` output) through `r-lens/in.pt` as a vector in the metric "
@@ -804,8 +805,9 @@ the model say, here and later (its centred embedding row through `T`, read by th
 `tokens/units.parquet` inverts every unit site's token lists into one compact table with columns
 `(token, token_str, role, site, rank, layer, unit, pole, value)`, partitioned per `(token, role, site, rank)` across 5
 roles: `write_R`, `write_R_z`, `read_S`, `read_R_z`, and `drivers` (default `top_k = 32` units per token per role per
-site across `mlp`, `ov`, `qk`, `k`, `q`, `head`, `expert`, so rare sites aren't crowded out by MLP neurons; `head` and
-`expert` `ov_R` z-scores map to `write_R_z`). For `qk` neurons, input roles (`read_S`, `read_R_z`, `drivers`) index the
+site across `mlp`, `ov`, `qk`, `k`, `q`, `head`, `expert`, so rare sites aren't crowded out by MLP neurons; `ov`
+`value_S`/`value_R_z` map to `read_S`/`read_R_z`, `head` `qk_S`/`qk_self_R`/`ov_R` map to `read_S`/`read_R_z`/`write_R_z`,
+and `expert` `router_S`/`router_R_z`/`ov_R` map to `read_S`/`read_R_z`/`write_R_z`). For `qk` neurons, input roles (`read_S`, `read_R_z`, `drivers`) index the
 key side (`side="k"` from `reads`/`drivers`), while write roles (`write_R`, `write_R_z`) index the query side's firing
 writes (`side="q"` from `firings`). Enables instant `token → units → graph → token` queries by `token_str` or `token`
 without scanning per-layer shards.
@@ -1314,8 +1316,9 @@ unified `graph` table below.
 3. **Activity & structure:** `act_top`, `act_max`, `rate`, `cur_mode`, split `next_mode` (token-after mode) and
    `src_mode` (attended-token mode for heads), `w_norm`, and structural indices (`head`, `channel`, `kv_head`).
 4. **Lineage (when present):** folded pruning counterparts (`parent_unit`, `parent_status`, `child_unit`, `child_status`).
-5. **Graph degrees & hubness:** `deg_in_weight`, `deg_out_weight`, `hub_weight_out`, `deg_in_ctx`, `hub_ctx_out`
-   (unbounded count of downstream units driven via `context_driven`, `context_through`, or `context_feed`),
+5. **Graph degrees & hubness:** `deg_in_weight`, `deg_out_weight`, `hub_weight_out` (counting both `weight` and
+   `bilinear_M` K↔Q pairings), `deg_in_ctx`, `hub_ctx_out` (unbounded count of downstream units driven via
+   `context_driven`, `context_through`, or `context_feed`, excluding `context_match`/`context_with`),
    `max_push_in`, `max_push_out`, `max_share_in`, `max_share_out`.
 
 How each site maps into `units.parquet`'s shared columns:

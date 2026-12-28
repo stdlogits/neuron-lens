@@ -2167,5 +2167,324 @@ def test_r7_activations_cpu_out_buffers_post_flush_reclaim_and_ngram_closure(tmp
         assert ng_modes[u] > 0.5 and ng_lifts[u] > 1.0
 
 
+# ---------------------------------------------------------------------------
+# Round 8 Wave 2: dynamic acts_groups_plan + uncapped fgroups_lpg, in-place
+# softcap fp64 reduction + antisymmetric mean_z, dense bf16 layer_write_reads
+# ---------------------------------------------------------------------------
+
+
+def _run_acts_groups_plan(L, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, vram_gb,
+                          fnl_mb=None, sum_ov=0, sum_k=0, sum_q=0, sum_qk=0, gated=None):
+    script = Path("scripts/ops/catalog_queue.sh").read_text()
+    start = script.index("acts_groups_plan() {")
+    end = script.index("\ndrivers_groups_plan() {", start)
+    fn_src = script[start:end]
+    fnl = non_layer_mb if fnl_mb is None else fnl_mb
+    gt = has_dn if gated is None else gated
+    cmd = (
+        f"{fn_src}\n"
+        f"acts_groups_plan {L} {mlp_w} {sparse} {has_dn} {layer_mb} {non_layer_mb} {vram_gb} "
+        f"{fnl} {sum_ov} {sum_k} {sum_q} {sum_qk} {gt}\n"
+    )
+    out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=True).stdout.strip()
+    return out.split()
+
+
+def test_r8_catalog_queue_acts_groups_plan_and_uncapped_fgroups():
+    """Round 8 W2 #1:
+    - ``acts_groups_plan`` dynamically packs sparse ``activations.py`` passes from VRAM + weight/collector sizes.
+    - ``ram_plan`` drops the hardcoded ``min(5, ...)`` cap on sparse ``fgroups_lpg`` when host RAM is known
+      (keeping 5 as unknown-RAM fallback) and balances groups cleanly across passes."""
+    subprocess.run(["bash", "-n", "scripts/ops/catalog_queue.sh"], check=True)
+    script = Path("scripts/ops/catalog_queue.sh").read_text()
+    assert "acts_groups_plan" in script
+    assert 'groups_of "$n" $(( (n + 3) / 4 ))' not in script
+
+    def _assert_covers(groups, L):
+        covered = []
+        for g in groups:
+            a, b = (int(x) for x in g.split("-"))
+            assert 0 <= a <= b < L
+            covered.extend(range(a, b + 1))
+        assert covered == list(range(L)), f"bad coverage {groups} for L={L}"
+
+    # Qwen3-30B-A3B exact skeleton stats (L=48, mlp_w=98304, layer_mb=57048, non_layer_mb=1187, fnl_mb=1187)
+    q30 = (48, 98304, 1, 0, 57048, 1187, 1187, 196608, 24576, 196608, 0, 0)
+    # Qwen3.5-35B-A3B exact skeleton stats (L=40, mlp_w=131584, layer_mb=64169, non_layer_mb=1940, fnl_mb=1940)
+    q35 = (40, 131584, 1, 1, 64169, 1940, 1940, 163840, 5120, 40960, 61440, 1)
+    # OLMoE-1B-7B (~13 GB)
+    olmoe = (16, 65536, 1, 0, 13000, 400, 400, 32768, 32768, 32768, 0, 0)
+
+    for vram in (24, 48, 80, 141, 192):
+        for spec in (q30, q35, olmoe):
+            L, mlp_w, sp, dn, lmb, nlmb, fnl, sov, sk, sq, sqk, gt = spec
+            gs = _run_acts_groups_plan(L, mlp_w, sp, dn, lmb, nlmb, vram, fnl, sov, sk, sq, sqk, gt)
+            _assert_covers(gs, L)
+
+    # 30B-A3B: 1 pass on 80/141/192 GB H100/H200/B200; 4-group fallback when model exceeds 24/48 GB
+    for vram in (80, 141, 192):
+        L, mlp_w, sp, dn, lmb, nlmb, fnl, sov, sk, sq, sqk, gt = q30
+        assert _run_acts_groups_plan(L, mlp_w, sp, dn, lmb, nlmb, vram, fnl, sov, sk, sq, sqk, gt) == ["0-47"]
+    for vram in (24, 48):
+        L, mlp_w, sp, dn, lmb, nlmb, fnl, sov, sk, sq, sqk, gt = q30
+        assert len(_run_acts_groups_plan(L, mlp_w, sp, dn, lmb, nlmb, vram, fnl, sov, sk, sq, sqk, gt)) == 4
+
+    # 35B-A3B: 2 passes on 80 GB H100 (gi=0 holds non-MLP collectors + MLP layers; gi=1 holds rest), 1 pass on 141/192 GB
+    L, mlp_w, sp, dn, lmb, nlmb, fnl, sov, sk, sq, sqk, gt = q35
+    g35_80 = _run_acts_groups_plan(L, mlp_w, sp, dn, lmb, nlmb, 80, fnl, sov, sk, sq, sqk, gt)
+    assert len(g35_80) == 2
+    g0_sz = int(g35_80[0].split("-")[1]) + 1
+    g1_sz = int(g35_80[1].split("-")[1]) - int(g35_80[1].split("-")[0]) + 1
+    assert g0_sz <= g1_sz  # gi=0 carries non-MLP collector overhead so holds <= gi=1 MLP layers
+    for vram in (141, 192):
+        assert _run_acts_groups_plan(L, mlp_w, sp, dn, lmb, nlmb, vram, fnl, sov, sk, sq, sqk, gt) == ["0-39"]
+
+    # OLMoE-1B-7B fits in 1 pass even on 24 GB / 48 GB GPUs
+    L, mlp_w, sp, dn, lmb, nlmb, fnl, sov, sk, sq, sqk, gt = olmoe
+    for vram in (24, 48, 80):
+        assert _run_acts_groups_plan(L, mlp_w, sp, dn, lmb, nlmb, vram, fnl, sov, sk, sq, sqk, gt) == ["0-15"]
+
+    # Dense models always stay 1 pass
+    assert _run_acts_groups_plan(36, 12288, 0, 0, 14000, 2400, 24) == ["0-35"]
+
+    # Uncapped & balanced sparse fgroups_lpg in ram_plan
+    _, fg_30_192, _ = _run_catalog_ram_plan(48, 2048, 98304, 1, 0, 57048, 1187, 80, 192, firings_non_layer_mb=1187)
+    assert fg_30_192 == 10  # 5 balanced passes instead of 10!
+    _, fg_30_128, _ = _run_catalog_ram_plan(48, 2048, 98304, 1, 0, 57048, 1187, 80, 128, firings_non_layer_mb=1187)
+    assert fg_30_128 == 6   # 8 passes instead of 10!
+    _, fg_35_192, _ = _run_catalog_ram_plan(40, 2048, 131584, 1, 1, 64169, 1940, 80, 192, firings_non_layer_mb=1940)
+    assert fg_35_192 == 7   # 6 balanced passes instead of 8!
+    _, fg_35_128, _ = _run_catalog_ram_plan(40, 2048, 131584, 1, 1, 64169, 1940, 80, 128, firings_non_layer_mb=1940)
+    assert fg_35_128 == 4   # stays safely bounded at 128 GB/GPU
+    # Unknown host RAM (0) preserves fallback of 5
+    _, fg_30_unk, _ = _run_catalog_ram_plan(48, 2048, 98304, 1, 0, 57048, 1187, 80, 0, firings_non_layer_mb=1187)
+    assert fg_30_unk == 5
+
+
+def test_r8_softcap_inplace_fp64_reduction_and_antisymmetric_mean_z(monkeypatch):
+    """Round 8 W2 #2:
+    - ``reads_at_firings.mean_z`` eliminates full ``[chunk, V]`` fp64 copies via in-place softcap + direct
+      fp64 reduction, halves moment work when ``antisymmetric=True`` with symmetric ``live``, and falls back
+      to full moments when ``live`` is asymmetric.
+    - ``readout.layer_reads`` eliminates full ``[chunk, V]`` fp64 copies for ``softcap is not None`` while
+      preserving ``logits`` (when materialized) and exact parity against a naive fp64 reference."""
+    import importlib.util
+    from neuron_lens.units import readout as readout_mod
+
+    spec = importlib.util.spec_from_file_location("reads_at_firings_r8", "scripts/checks/reads_at_firings.py")
+    raf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(raf)
+
+    def _naive_mean_z(vecs, table, tok, ok, perm, cap):
+        live = torch.isfinite(vecs).all(1) & (vecs.float().norm(dim=1) > 0)
+        vecs_c = torch.where(live[:, None], vecs, 0)
+        sc = (vecs_c[live].float() @ table.float().T).double()
+        if cap is not None:
+            sc = torch.tanh(sc / cap) * cap
+        mean = sc.mean(0).float()
+        std = sc.var(0, unbiased=False).clamp_min(1e-12).sqrt().float()
+        t = tok.clamp_min(0)
+        n_ok = ok.sum(1)
+        denom = n_ok.clamp_min(1)
+        enough = n_ok >= raf.MIN_FIRINGS
+        out = []
+        for v, lv in ((vecs_c, live), (vecs_c[perm], live[perm])):
+            g = torch.einsum("ckd,cd->ck", table[t].float(), v.float())
+            if cap is not None:
+                g = torch.tanh(g / cap) * cap
+            stat = (((g - mean[t]) / std[t]) * ok).sum(1) / denom
+            out.append(torch.where(enough & lv, stat, torch.nan))
+        return out[0], out[1]
+
+    g = torch.Generator().manual_seed(802)
+    N_half, D, V, K = 32, 24, 96, 8
+    N = 2 * N_half
+    table = torch.randn(V, D, generator=g)
+    tok = torch.randint(0, V, (N, K), generator=g)
+    ok = torch.rand(N, K, generator=g) > 0.2
+    ok[:, :4] = True
+    perm = torch.cat([torch.randperm(N_half, generator=g), N_half + torch.randperm(N_half, generator=g)])
+
+    # Force multi-chunk moment accumulation
+    monkeypatch.setattr(raf, "CHUNK", 11)
+
+    # 1a. General non-antisymmetric vectors with dead/NaN rows, softcap=30.0
+    vecs_gen = torch.randn(N, D, generator=g) * 5.0
+    vecs_gen[3] = 0.0
+    vecs_gen[19, 0] = float("nan")
+    rm, rn = _naive_mean_z(vecs_gen, table, tok, ok, perm, cap=30.0)
+    gm, gn = raf.mean_z(vecs_gen, table, tok, ok, perm, cap=30.0, antisymmetric=False)
+    assert torch.allclose(gm, rm, atol=1e-5, equal_nan=True)
+    assert torch.allclose(gn, rn, atol=1e-5, equal_nan=True)
+
+    # 1b. Antisymmetric vectors with symmetric live mask (cap=30.0 and cap=None)
+    v_pos = torch.randn(N_half, D, generator=g) * 5.0
+    v_pos[5] = 0.0
+    v_pos[11, 2] = float("nan")
+    vecs_sym = torch.cat([v_pos, -v_pos], dim=0)
+    for cap in (30.0, None):
+        rm, rn = _naive_mean_z(vecs_sym, table, tok, ok, perm, cap=cap)
+        gm, gn = raf.mean_z(vecs_sym, table, tok, ok, perm, cap=cap, antisymmetric=True)
+        assert torch.allclose(gm, rm, atol=1e-5, equal_nan=True), f"sym cap={cap}"
+        assert torch.allclose(gn, rn, atol=1e-5, equal_nan=True), f"sym cap={cap}"
+
+    # 1c. Antisymmetric=True with ASYMMETRIC live mask (row 2 dead, row N_half+2 live): must fall back to full moments!
+    vecs_asym = torch.cat([v_pos, -v_pos], dim=0)
+    vecs_asym[2] = 0.0
+    for cap in (30.0, None):
+        rm, rn = _naive_mean_z(vecs_asym, table, tok, ok, perm, cap=cap)
+        gm, gn = raf.mean_z(vecs_asym, table, tok, ok, perm, cap=cap, antisymmetric=True)
+        assert torch.allclose(gm, rm, atol=1e-5, equal_nan=True), f"asym fallback cap={cap}"
+        assert torch.allclose(gn, rn, atol=1e-5, equal_nan=True), f"asym fallback cap={cap}"
+
+    # 1d. Small-VRAM (<= 28 GB) chunk cap path still matches exactly
+    monkeypatch.setattr(raf.dev_util, "total_memory", lambda d: 24 << 30)
+    gm_sm, gn_sm = raf.mean_z(vecs_sym, table, tok, ok, perm, cap=30.0, antisymmetric=True)
+    rm_sm, rn_sm = _naive_mean_z(vecs_sym, table, tok, ok, perm, cap=30.0)
+    assert torch.allclose(gm_sm, rm_sm, atol=1e-5, equal_nan=True)
+    assert torch.allclose(gn_sm, rn_sm, atol=1e-5, equal_nan=True)
+
+    # 2. readout.layer_reads with softcap=30.0 (both materialized logits and streaming WHOLE=0 paths)
+    vecs_r = torch.randn(D, 28, generator=g) * 4.0
+    vecs_r[:, 7] = 0.0  # dead column
+    unembed = torch.randn(V, D, generator=g)
+    gamma = torch.ones(D) + 0.1 * torch.randn(D, generator=g)
+    t_norm = readout_mod.rms_norm_columns(vecs_r, gamma)
+    live_r = torch.isfinite(t_norm).all(0) & (t_norm.norm(dim=0) > 0)
+    lg_ref = torch.tanh((t_norm.T @ unembed.T).double() / 30.0) * 30.0
+    mean_r = lg_ref[live_r].mean(0).float()
+    std_r = lg_ref[live_r].var(0, unbiased=False).clamp_min(1e-8).sqrt().float()
+    lg_f32 = lg_ref.float()
+    z_ref = (lg_f32 - mean_r) / std_r
+    c_ref = lg_f32 - lg_f32.mean(1, keepdim=True)
+    c2_ref = c_ref * c_ref
+    var_ref = c2_ref.mean(1)
+    skew_ref = (c2_ref * c_ref).mean(1) / var_ref.pow(1.5)
+    kurt_ref = (c2_ref * c2_ref).mean(1) / (var_ref * var_ref)
+
+    for whole_cap in (2**32, 0):
+        monkeypatch.setattr(readout_mod, "WHOLE", whole_cap)
+        res = readout_mod.layer_reads(
+            vecs_r, unembed, gamma, signs=(1, -1), k=5, kz=4, chunk=9, softcap=30.0, moments=True,
+        )
+        for sign in (1, -1):
+            zt = z_ref.topk(4, dim=1, largest=(sign == 1))
+            z_vals = zt.values if sign == 1 else -zt.values
+            assert torch.equal(res["zids"][sign], zt.indices)
+            assert torch.allclose(res["z"][sign], z_vals, atol=1e-5)
+            slg = lg_f32 if sign == 1 else -lg_f32
+            top, idx = slg.topk(5, dim=1)
+            probs_ref = (top - slg.logsumexp(1, keepdim=True)).exp()
+            assert torch.equal(res["ids"][sign], idx)
+            assert torch.allclose(res["probs"][sign], probs_ref, atol=1e-5)
+        assert torch.allclose(res["skew"][live_r], skew_ref[live_r], atol=1e-5)
+        assert torch.allclose(res["kurt"][live_r], kurt_ref[live_r], atol=1e-5)
+
+    # 3. MPS (not same_f64) parity for both mean_z and layer_reads (fp16 unembed) when MPS is available
+    if torch.backends.mps.is_available():
+        mps = torch.device("mps")
+        gm_m, gn_m = raf.mean_z(vecs_sym.to(mps), table.to(mps), tok, ok, perm, cap=30.0, antisymmetric=True)
+        rm_m, rn_m = _naive_mean_z(vecs_sym, table, tok, ok, perm, cap=30.0)
+        assert torch.allclose(gm_m, rm_m, atol=1e-4, equal_nan=True)
+        assert torch.allclose(gn_m, rn_m, atol=1e-4, equal_nan=True)
+        for whole_cap in (2**32, 0):
+            monkeypatch.setattr(readout_mod, "WHOLE", whole_cap)
+            res_m = readout_mod.layer_reads(
+                vecs_r.to(mps), unembed.to(mps, torch.float16), gamma.to(mps),
+                signs=(1, -1), k=5, kz=4, chunk=9, softcap=30.0, moments=True,
+            )
+            assert torch.allclose(res_m["z"][1], z_ref.topk(4, dim=1, largest=True).values, atol=2e-2)
+            assert torch.allclose(res_m["skew"][live_r], skew_ref[live_r], atol=2e-2)
+
+    # 4. Callsite audit: poled / cat([cs, -cs]) / cat([rr, -rr]) pass antisymmetric, while asymmetric read_R/signed do not
+    raf_src = Path("scripts/checks/reads_at_firings.py").read_text()
+    assert 'mean_z(poled(r), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti)' in raf_src
+    assert 'mean_z(poled(ro), unembed, k_nxt, ok_nxt, perm, cap=CAP, antisymmetric=anti)' in raf_src
+    assert 'mean_z(poled(r), unembed, fr["nxt"], fr["ok_nxt"], perm, cap=CAP, antisymmetric=True)' in raf_src
+    assert 'mean_z(half(torch.cat([rr, -rr])), unembed, k_drv, k_drv >= 0, perm, cap=CAP, antisymmetric=True)' in raf_src
+    assert 'mean_z(half(rr), unembed, k_drv, k_drv >= 0, perm, cap=CAP)' in raf_src
+
+
+def test_r8_experts_layer_write_reads_dense_bf16_mm_parity(monkeypatch):
+    """Round 8 W2 #3: ``experts.layer_write_reads`` replaces E-fold input expansion + ``F.grouped_mm``
+    with packed ``[d, ne * I]`` dense two-half bf16 ``torch.mm(..., out_dtype=torch.float32)`` (and bounded
+    fp32 block ``r @ W_blk`` fallback), matching an explicit per-expert fp32 loop."""
+    from neuron_lens.models import experts as experts_mod
+
+    g = torch.Generator().manual_seed(803)
+    E, D, I, n_r = 8, 32, 12, 10
+
+    def _ref_loop(lay, r):
+        pw = None if not hasattr(lay, "post_attention_layernorm") else lay.post_attention_layernorm.weight.float()
+        rr = r.float() if pw is None else r.float() * pw
+        W = lay.mlp.experts.down_proj.float()
+        parts = [rr @ W[e] for e in range(W.shape[0])]
+        sh = getattr(lay.mlp, "shared_expert", None)
+        if sh is not None:
+            parts.append(rr @ sh.down_proj.weight.float())
+        return torch.cat(parts, dim=1)
+
+    for Is in (6, 0):
+        ex = torch.nn.Module()
+        ex.num_experts = E
+        ex.intermediate_dim = I
+        ex.down_proj = torch.nn.Parameter((torch.randn(E, D, I, generator=g) / (D ** 0.5)).bfloat16())
+        mlp_m = torch.nn.Module()
+        mlp_m.experts = ex
+        if Is > 0:
+            sh_m = torch.nn.Module()
+            sh_m.down_proj = torch.nn.Linear(Is, D, bias=False)
+            with torch.no_grad():
+                sh_m.down_proj.weight.copy_(torch.randn(D, Is, generator=g) / (D ** 0.5))
+            sh_m.down_proj.weight.data = sh_m.down_proj.weight.data.bfloat16()
+            mlp_m.shared_expert = sh_m
+        lay = torch.nn.Module()
+        lay.mlp = mlp_m
+        # Unit-scaled read rows so two-half bf16 matches fp32 to <= 1e-5
+        r = torch.randn(n_r, D, generator=g) / (D ** 0.5)
+        ref = _ref_loop(lay, r)
+
+        # 1. Dense bf16 two-half torch.mm path (force 3 experts/block via _DOWN_SCRATCH_BYTES)
+        calls = []
+        orig_mm = torch.mm
+
+        def _spy_mm(a, b, *, out_dtype=None, **kw):
+            if out_dtype is not None:
+                calls.append((a.dtype, tuple(a.shape), b.dtype, tuple(b.shape), b.is_contiguous(), out_dtype))
+                return (a.float() @ b.float()).to(out_dtype)
+            return orig_mm(a, b, **kw)
+
+        monkeypatch.setattr(experts_mod, "_mm_bf16_fp32_out", lambda dev: True)
+        monkeypatch.setattr(experts_mod, "_DOWN_SCRATCH_BYTES", 3 * 2 * D * I)
+        monkeypatch.setattr(torch, "mm", _spy_mm)
+
+        got = experts_mod.layer_write_reads(lay, r, w_down=None)
+        assert got.shape == ref.shape and got.dtype == torch.float32
+        max_err = (got - ref).abs().max().item()
+        assert max_err <= 1e-5, f"Is={Is} dense bf16 mm max_err={max_err}"
+        # 8 experts / 3 per block = 3 blocks (3, 3, 2) * 2 halves = 6 dense mm calls, zero E-fold r expansion!
+        assert len(calls) == 6
+        assert all(
+            adt == torch.bfloat16 and ash == (n_r, D) and bdt == torch.bfloat16
+            and bsh[0] == D and b_contig and odt == torch.float32
+            for adt, ash, bdt, bsh, b_contig, odt in calls
+        )
+        assert [c[3][1] for c in calls] == [3 * I, 3 * I, 3 * I, 3 * I, 2 * I, 2 * I]
+
+        # Empty r returns [0, E*I + Is] without calling torch.mm
+        calls.clear()
+        empty = experts_mod.layer_write_reads(lay, r[:0], w_down=None)
+        assert empty.shape == (0, E * I + Is) and empty.dtype == torch.float32
+        assert calls == []
+
+        # 2. Fallback bounded fp32 block path (_mm_bf16_fp32_out=False)
+        monkeypatch.setattr(experts_mod, "_mm_bf16_fp32_out", lambda dev: False)
+        monkeypatch.setattr(experts_mod, "_DOWN_SCRATCH_BYTES", 2 * 4 * D * I)
+        got_fb = experts_mod.layer_write_reads(lay, r, w_down=None)
+        assert got_fb.shape == ref.shape and got_fb.dtype == torch.float32
+        assert (got_fb - ref).abs().max().item() < 1e-6
+
+
+
 
 

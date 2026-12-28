@@ -342,6 +342,7 @@ def layer_rows(lay, scale: torch.Tensor | None = None) -> dict:
 _DOWN_SCRATCH_BYTES = 128 * 2**20  # max fp32 expert-block scratch when casting/streaming down_proj
 _TWO_HALF_SCRATCH_BYTES = 64 * 2**20  # max bf16 expanded-input scratch per expert chunk in layer_write_reads
 _BF16_FP32_GROUPED_MM_CACHE: dict[tuple[str, int | None], bool] = {}
+_BF16_FP32_MM_CACHE: dict[tuple[str, int | None], bool] = {}
 
 
 def _same_device(t: torch.Tensor, dev) -> bool:
@@ -350,6 +351,26 @@ def _same_device(t: torch.Tensor, dev) -> bool:
         t.device.type == d.type and d.index is None
         and (d.type != "cuda" or t.device.index == torch.cuda.current_device())
     )
+
+
+def _mm_bf16_fp32_out(dev) -> bool:
+    """Whether ``torch.mm(bf16, bf16, out_dtype=torch.float32)`` is supported on ``dev`` (cached per device)."""
+    d = torch.device(dev)
+    if d.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(d)[0] < 8:
+        return False
+    key = (d.type, d.index if d.index is not None else torch.cuda.current_device())
+    cached = _BF16_FP32_MM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        a = torch.zeros(1, 16, dtype=torch.bfloat16, device=d)
+        b = torch.zeros(16, 16, dtype=torch.bfloat16, device=d)
+        out = torch.mm(a, b, out_dtype=torch.float32)
+        ok = out.dtype == torch.float32
+    except (RuntimeError, NotImplementedError, TypeError):
+        ok = False
+    _BF16_FP32_MM_CACHE[key] = ok
+    return ok
 
 
 def _grouped_mm_bf16_fp32_out(dev) -> bool:
@@ -427,19 +448,18 @@ def layer_write_reads(lay, r: torch.Tensor, w_down: torch.Tensor | None = None) 
     if _same_device(W, dev) and W.dtype == torch.float32:
         out = torch.einsum("nd,edi->nei", r, W).flatten(1)
         return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)], 1)
-    if w_down is None and _same_device(W, dev) and W.dtype == torch.bfloat16 and _grouped_mm_bf16_fp32_out(dev):
+    if w_down is None and _same_device(W, dev) and W.dtype == torch.bfloat16 and _mm_bf16_fp32_out(dev):
         r_hi = r.bfloat16()
         r_lo = (r - r_hi.float()).bfloat16()
-        blk_e = max(1, _TWO_HALF_SCRATCH_BYTES // max(1, n_r * d * 2))
+        blk_e = max(1, _DOWN_SCRATCH_BYTES // max(1, 2 * d * I))
         out = torch.empty(n_r, E * I + sh_w, device=dev, dtype=torch.float32)
         for e0 in range(0, E, blk_e):
             e1 = min(e0 + blk_e, E)
-            ne = e1 - e0
-            r_hi_exp = r_hi.unsqueeze(0).expand(ne, -1, -1).reshape(ne * n_r, d)
-            r_lo_exp = r_lo.unsqueeze(0).expand(ne, -1, -1).reshape(ne * n_r, d)
-            offs = torch.arange(1, ne + 1, dtype=torch.int32, device=dev) * n_r
-            res = _two_half_bf16_grouped_mm(r_hi_exp, W[e0:e1], offs, r_lo=r_lo_exp)
-            out[:, e0 * I:e1 * I] = res.view(ne, n_r, I).transpose(0, 1).reshape(n_r, ne * I)
+            W_blk = W[e0:e1].permute(1, 0, 2).contiguous().view(d, (e1 - e0) * I)
+            acc = torch.mm(r_hi, W_blk, out_dtype=torch.float32)
+            acc.add_(torch.mm(r_lo, W_blk, out_dtype=torch.float32))
+            out[:, e0 * I:e1 * I] = acc
+            del W_blk, acc
         if sh is not None:
             out[:, E * I:] = r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)
         return out
@@ -447,8 +467,9 @@ def layer_write_reads(lay, r: torch.Tensor, w_down: torch.Tensor | None = None) 
     out = torch.empty(n_r, E * I + sh_w, device=dev, dtype=torch.float32)
     for e0 in range(0, E, blk_e):
         e1 = min(e0 + blk_e, E)
-        W_blk = W[e0:e1].to(dev, torch.float32, non_blocking=True)
-        out[:, e0 * I:e1 * I] = torch.einsum("nd,edi->nei", r, W_blk).flatten(1)
+        W_blk = W[e0:e1].to(dev, torch.float32, non_blocking=True).permute(1, 0, 2).reshape(d, (e1 - e0) * I)
+        out[:, e0 * I:e1 * I] = r @ W_blk
+        del W_blk
     if sh is not None:
         out[:, E * I:] = r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)
     return out

@@ -240,6 +240,11 @@ def system_prompt(side: str) -> str:
         raise SystemExit(f"no reading plan for {NAME} in plans.PLANS")
     examples = PROMPT[side].read_text().strip() if PROMPT[side].exists() else ""
     text = TEMPLATE[side].read_text().replace("{model}", MODEL.split("/")[-1]).replace("{examples}", examples)
+    if side == "mlp" and geometry.n_poles(MODEL) == 1:
+        text = text.replace(
+            "which has two poles. Describe each pole separately",
+            "which has one pole (+). Describe it",
+        ).replace("One line per pole (two per card)", "One line per pole (one per card)")
     return re.sub(r"\n{3,}", "\n\n", text)
 
 

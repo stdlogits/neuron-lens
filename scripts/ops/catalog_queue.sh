@@ -19,9 +19,10 @@
 # edges into graph/), with the released OV neurons' acts and firings fetched beside the tables it keeps.
 # After edges/tokens/reads/firings finish, scripts/pipeline/index.py coalesces graph/*_L*.parquet -> graph/L*.parquet,
 # builds units.parquet and tokens/units.parquet, and refreshes layers.parquet and manifest.json.
-# A sparse model runs 06 and 07 in layer groups of a quarter of its layers on <100 GB GPUs, and 17's MLP neurons in groups of
-# FIRINGS_LAYERS (default 5 for sparse, 16 for dense n>=40 & d>=5120) layers. 17, edges_in_context, and causal_lens compute
-# --offload dynamically from VRAM_GB and the model's weight size (or honor OFFLOAD / OV_OFFLOAD).
+# A sparse model sizes 06 (acts_groups_plan) and 07 (drivers_groups_plan) layer groups dynamically from VRAM_GB and model
+# weight/collector footprints, and 17's MLP neurons dynamically from host RAM (ram_plan; fallback 5 when host RAM is
+# unknown, or FIRINGS_LAYERS). 17, edges_in_context, and causal_lens compute --offload dynamically from VRAM_GB and the
+# model's weight size (or honor OFFLOAD / OV_OFFLOAD).
 #
 # A failed GPU pass skips the rest of its model; after those, a failure is logged and the queue carries on (exiting non-zero
 # if any model failed). Rerun to resume: a finished stage leaves logs/<stage>_<model>.done and is skipped. MEDIA=1 also
@@ -289,9 +290,10 @@ mlp_oh = 56000.0 if sparse else 48000.0
 mlp_per_layer_gb = (24.0 * mlp_w * d + mlp_oh * mlp_w) / (1 << 30)
 if sparse:
     if host_ram_gb > 0:
-        fgroups_lpg = max(1, min(5, int(max(0.0, lim - f_base_gb) / max(mlp_per_layer_gb, 1e-6))))
+        fgroups_lpg = max(1, min(L, int(max(0.0, lim - f_base_gb) / max(mlp_per_layer_gb, 1e-6))))
     else:
-        fgroups_lpg = 5
+        fgroups_lpg = min(L, 5)
+    fgroups_lpg = balance(L, fgroups_lpg)
 else:
     fgroups_lpg = L
     if L >= 60 and d >= 5120 and mlp_w >= 20000:
@@ -341,6 +343,61 @@ compute_offload() {  # compute_offload <vram_gb> <layers> <layer_mb> <non_layer_
     [ "$keep" -ge "$n" ] && keep=$(( n - 1 ))
     [ "$keep" -lt 0 ] && keep=0
     echo "$keep"
+}
+acts_groups_plan() {  # acts_groups_plan <L> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb> [firings_non_layer_mb] [sum_ov] [sum_k] [sum_q] [sum_qk] [gated]: prints space-separated a-b layer groups for activations.py
+    python - "$@" <<'EOF'
+import sys
+L, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, vram_gb = map(int, sys.argv[1:8])
+fnl_mb = int(sys.argv[8]) if len(sys.argv) > 8 else non_layer_mb
+sum_ov = int(sys.argv[9]) if len(sys.argv) > 9 else 0
+sum_k = int(sys.argv[10]) if len(sys.argv) > 10 else 0
+sum_q = int(sys.argv[11]) if len(sys.argv) > 11 else 0
+sum_qk = int(sys.argv[12]) if len(sys.argv) > 12 else 0
+gated = int(sys.argv[13]) if len(sys.argv) > 13 else has_dn
+if not sparse or vram_gb <= 0 or L <= 1:
+    print(f"0-{L - 1}")
+    sys.exit(0)
+# Model weights kept on GPU after `del lm` (layers + decoder-stack non-layer params in half precision).
+embed_mb = min(non_layer_mb, fnl_mb / 2.0) if fnl_mb > 0 else float(non_layer_mb)
+model_gb = (layer_mb + embed_mb) / 1024.0
+# Per-MLP-layer Collector GPU buffers: seg (sum+sumsq+count=672 B) + top (val+doc+pos+gate=14*2*64=1792 B) = 2464 B/neuron.
+mlp_per_l_gb = (mlp_w * 2464.0) / (1 << 30)
+# gi=0 non-MLP collectors on GPU: heads/experts (recv + e_cg/e_cu + misc) + extra sites (ov, qk, k, q).
+heads_exp_gb = 0.032 * L + (8.0 * L * mlp_w) / (1 << 30) + 0.30
+ov_bpe = 2464.0 if gated else 1952.0
+extra_gb = (sum_ov * ov_bpe + sum_qk * 4928.0 + (sum_k + sum_q) * 1952.0) / (1 << 30)
+non_mlp_gb = heads_exp_gb + extra_gb
+# Safety headroom matching drivers_groups_plan (6/7 GiB floor, >=10% of VRAM on larger cards) for CUDA ctx + forward pass + pending top-k.
+headroom_gb = max(7.0 if has_dn else 6.0, 0.10 * vram_gb)
+vram_lim = vram_gb - headroom_gb
+avail = vram_lim - model_gb
+avail0 = avail - non_mlp_gb
+if avail <= 0:
+    q = max(1, (L + 3) // 4)
+    print(" ".join(f"{a}-{min(L - 1, a + q - 1)}" for a in range(0, L, q)))
+    sys.exit(0)
+cap0 = int(max(0.0, avail0) / max(mlp_per_l_gb, 1e-9))
+cap_rest = max(1, int(avail / max(mlp_per_l_gb, 1e-9)))
+if cap0 >= L:
+    print(f"0-{L - 1}")
+    sys.exit(0)
+l0 = max(1, min(L - 1, cap0))
+rem = L - l0
+n_rest = (rem + cap_rest - 1) // cap_rest
+n_tot = 1 + n_rest
+g0 = max(1, min(cap0 if cap0 >= 1 else 1, (L + n_tot - 1) // n_tot))
+if L - g0 > n_rest * cap_rest:
+    g0 = max(1, L - n_rest * cap_rest)
+rem = L - g0
+out = [f"0-{g0 - 1}"]
+base, extra = divmod(rem, n_rest)
+cur = g0
+for i in range(n_rest):
+    sz = base + (1 if i < extra else 0)
+    out.append(f"{cur}-{cur + sz - 1}")
+    cur += sz
+print(" ".join(out))
+EOF
 }
 drivers_groups_plan() {  # drivers_groups_plan <layers> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb>: prints balanced layer group size for drivers.py
     local n="$1" mlp_w="$2" sparse="$3" has_dn="$4" layer_mb="$5" non_layer_mb="$6" vram_gb="$7"
@@ -527,12 +584,11 @@ for i in "${!specs[@]}"; do
             [ "$(ls "data/catalog/$s/mlp_neurons/$1"/L*.parquet 2> /dev/null | wc -l)" -ge "$n" ]
         fi
     }
-    groups=("0-$((n - 1))")
-    [ "$sparse" = 1 ] && [ "$VRAM_GB" -lt 100 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
+    read -ra groups <<< "$(acts_groups_plan "$n" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB" "$firings_non_layer_mb" "$sum_ov" "$sum_k" "$sum_q" "$sum_qk" "$gated")"
     drivers_lpg="$(drivers_groups_plan "$n" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB")"
     drivers_groups=("0-$((n - 1))")
     [ "$drivers_lpg" -lt "$n" ] && read -ra drivers_groups <<< "$(groups_of "$n" "$drivers_lpg")"
-    fgroups=("${groups[@]}")
+    fgroups=("0-$((n - 1))")
     if [ -n "${FIRINGS_LAYERS:-}" ]; then
         read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
     elif [ "$plan_fg_lpg" -lt "$n" ]; then
@@ -583,7 +639,7 @@ for i in "${!specs[@]}"; do
     else
         src_batch=8
     fi
-    echo "$(date '+%F %T') model $m (fam=$fam acts=$ACTS_BATCH drivers=$DRIVERS_BATCH firings=$FIRINGS_BATCH src=$src_batch firings_offload=${firings_offload[1]:-none} causal_offload=${causal_offload[1]:-none} dgroups=${#drivers_groups[@]} fgroups=${#fgroups[@]} fused_groups=${#fused_groups[@]})"
+    echo "$(date '+%F %T') model $m (fam=$fam acts=$ACTS_BATCH drivers=$DRIVERS_BATCH firings=$FIRINGS_BATCH src=$src_batch firings_offload=${firings_offload[1]:-none} causal_offload=${causal_offload[1]:-none} agroups=${#groups[@]} dgroups=${#drivers_groups[@]} fgroups=${#fgroups[@]} fused_groups=${#fused_groups[@]})"
     if [ "${APPEND-}" = qk ]; then  # QK neurons into a released catalog, and the tables that gain their columns
         { [ "$released" = released ] && [ "$qk" = 1 ]; } ||
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=qk takes a released catalog with QK neurons"; continue; }
