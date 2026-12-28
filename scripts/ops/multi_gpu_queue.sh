@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Dynamic LPT (longest-processing-time-first) multi-GPU work-stealing queue across all GPUs on a box.
-# Sorts models largest-first (MoEs -> 27B/32B -> 12B/14B -> 7B/9B -> medium -> small) so big models start immediately
+# Sorts models largest-first (MoEs -> 12B/14B -> 7B/9B -> medium -> small) so big models start immediately
 # and small models backfill the tail, keeping every GPU busy right to the end.
-# Note: Sauers/daughter-eim1 is excluded from --all (it uses its own custom/daughter/reads.py flow and runs in ~1 min on CPU).
+# Note: Sauers/daughter-eim1 (CPU-only custom/daughter/reads.py flow, ~1 min) and the two large dense models
+# (Qwen/Qwen3-32B, Qwen/Qwen3.5-27B) are excluded from --all; pass them explicitly if needed.
 #
 # Usage:
 #   FIT="cov R S" FRESH=1 UPLOAD=1 DROP=1 bash scripts/ops/multi_gpu_queue.sh --all
@@ -53,12 +54,13 @@ def compute_offload(vram_gb: int, L: int, dm: int, mlp: int, vocab: int, tied: b
     per_layer_gb = layer_gb / L
     return max(0, min(L - 1, int(avail / per_layer_gb)))
 
+EXCLUDED_ALL = {"Qwen/Qwen3-32B", "Qwen/Qwen3.5-27B"}
 rows = []
 for fam, models in FAMILY_MODELS.items():
     if fam == "daughter":
         continue
     for m in models:
-        if "daughter" in m.lower():
+        if "daughter" in m.lower() or m in EXCLUDED_ALL:
             continue
         p = Path(f"data/summary/release_{registry.stem(m)}.json")
         d = json.loads(p.read_text()) if p.exists() else {}
