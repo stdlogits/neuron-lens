@@ -56,17 +56,19 @@ def main() -> None:
     out = {}
     for layer in kq_neurons.layers(MODEL):
         geo = geometry.layout(MODEL)[layer]
-        hd, rep = geo.head_dim, geo.q_heads // geo.kv_heads
+        hd = geo.kd
+        qh = geo.kv_heads if geo.deltanet else geo.q_heads
+        rep = qh // geo.kv_heads
         inv = geometry.layer_inv_freq(extra_inv, MODEL, layer) if extra_inv is not None else None
         Rbar = None
         if inv is not None and st_off is not None:
-            off = st_off[layer, :geo.q_heads].float()
-            Rbar = rope_mean(off / off.sum(-1, keepdim=True), inv, hd)
+            off = st_off[layer, :qh].float()
+            Rbar = rope_mean(off, inv, hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
         M, beta = (x.double().numpy() for x in kq_neurons.pairs(MODEL, layer, Rbar=Rbar))
         b = kq_neurons.basis(MODEL, layer)
         live_k, live_q = b["k"]["live"].view(-1, hd).numpy(), b["q"]["live"].view(-1, hd).numpy()
         rows = []
-        for h in range(geo.q_heads):
+        for h in range(qh):
             g = h // rep
             m = M[h][live_q[h]][:, live_k[g]]
             s = stats(m)

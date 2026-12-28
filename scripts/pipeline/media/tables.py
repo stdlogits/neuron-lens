@@ -48,6 +48,7 @@ import torch
 from huggingface_hub import hf_hub_download
 
 from neuron_lens import device as dev_util
+from neuron_lens.data import metadata
 from neuron_lens.models import plans, projections, registry
 from neuron_lens.data.catalog import (
     MODEL,
@@ -75,7 +76,8 @@ SHOW_SD = 3.0  # a read patch's grey scale: ± this many standard deviations
 
 
 def released(sub: str, file: str) -> dict:
-    return torch.load(hf_hub_download(registry.homes(MODEL)[0], f"{registry.stem(MODEL)}/{sub}/{file}"),
+    repo, _, rev = registry.homes(MODEL)
+    return torch.load(hf_hub_download(repo, f"{registry.stem(MODEL)}/{sub}/{file}", revision=rev),
                       weights_only=True, map_location="cpu", mmap=True)
 
 
@@ -85,8 +87,9 @@ def embedder(modality: str):
     if modality == "audio":
         w = tensors(MODEL, ["model.embed_audio.embedding_projection.weight"])["model.embed_audio.embedding_projection.weight"].float()
         return lambda u: u.float() @ w.to(u.device)
-    names = ["model.embed_vision.embedding_projection.weight"] + [f"model.vision_embedder.{n}.weight" for n in
-                                                                  ("pos_norm", "patch_ln2", "patch_dense", "patch_ln1")]
+    names = ["model.embed_vision.multimodal_embedder.embedding_projection.weight"] + [
+        f"model.embed_vision.{n}.weight" for n in ("pos_norm", "patch_ln2", "patch_dense", "patch_ln1")
+    ]
     w = {k.split(".")[-2]: v.float() for k, v in tensors(MODEL, names).items()}
     centre = lambda v: v - v.mean(-1, keepdim=True)  # noqa: E731
 
@@ -231,6 +234,7 @@ def main() -> None:
         print(f"{modality}: done in {time.perf_counter() - t_mod:.0f}s; write_R e.g. {v[int(keep[r['ids'][1][0, 0]])]!r}", flush=True)
     if args.layers is None and args.modality == "image,audio":
         summarize()
+    metadata.write_manifest(MODEL)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""What K and Q neurons' matches pair (findings §35): at every top firing, the position on the other side of the channel's
+"""What K and Q neurons' matches pair (``docs/design.md``): at every top firing, the position on the other side of the channel's
 strongest pairing (``17_firings.py --parts kq``, ``match_pos``) against a uniformly drawn earlier position as control.
 
 Per layer and side, the share of firings whose match is

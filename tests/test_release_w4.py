@@ -83,6 +83,7 @@ def _sprout_records() -> dict[str, dict]:
             },
             "scale": {"docs": 512, "split": "0.01-0.02"},
             "configs": cfgs,
+            "format_version": "4.0",
             "docs": 64000,
             "positions": 15000000,
             "kept": 32000,
@@ -1210,3 +1211,832 @@ def test_readme_agents_and_design_r3_doc_updates():
         "graph/L<m>.parquet",
     ):
         assert required in design, f"missing v4.0 documentation {required!r} in docs/design.md"
+
+
+# ---------------------------------------------------------------- R4-Fix-3 regression tests
+
+
+def test_upload_lenses_honors_branch_override(tmp_path, monkeypatch):
+    """Correctness P1 #2: upload_lenses and --lenses --branch honor the branch override."""
+    calls: dict[str, list] = {"create_repo": [], "create_branch": [], "upload_folder": []}
+
+    class FakeApi:
+        def create_repo(self, repo, **kw):
+            calls["create_repo"].append((repo, kw))
+
+        def create_branch(self, repo, **kw):
+            calls["create_branch"].append((repo, kw))
+
+        def upload_folder(self, **kw):
+            calls["upload_folder"].append(kw)
+
+    def fake_write_cov(model, out):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "cov.pt").write_bytes(b"cov")
+        return {"docs": 512, "split": "0.01-0.02"}
+
+    monkeypatch.setattr(publish, "HfApi", FakeApi)
+    monkeypatch.setattr(publish, "homes", lambda m: ("stdlogits/rs-lenses-qwen3", "stdlogits/neuron-lens-qwen3", "v4.0"))
+    monkeypatch.setattr(publish, "DATA", tmp_path)
+    monkeypatch.setattr(publish, "write_cov", fake_write_cov)
+    monkeypatch.setattr(publish, "record", lambda *a, **kw: {})
+
+    publish.upload_lenses("Qwen/Qwen3-0.6B", ("cov",), branch="staging-custom")
+    assert calls["create_branch"][-1] == ("stdlogits/rs-lenses-qwen3", {"branch": "staging-custom", "exist_ok": True})
+    assert calls["upload_folder"][-1]["revision"] == "staging-custom"
+
+    # Without explicit branch, falls back to homes(model)[2]
+    publish.upload_lenses("Qwen/Qwen3-0.6B", ("cov",))
+    assert calls["create_branch"][-1] == ("stdlogits/rs-lenses-qwen3", {"branch": "v4.0", "exist_ok": True})
+    assert calls["upload_folder"][-1]["revision"] == "v4.0"
+
+    # CLI --lenses ... --branch ... forwards args.branch
+    captured = []
+    monkeypatch.setattr(publish, "upload_lenses", lambda m, s, b=None: captured.append((m, s, b)))
+    monkeypatch.setattr(sys, "argv", ["publish.py", "--lenses", "r,cov", "--branch", "cli-branch"])
+    publish.main()
+    assert captured == [(publish.MODEL, ("r", "cov"), "cli-branch")]
+
+
+def test_catalog_put_forwards_model_and_daughter_dead_ov_masking(tmp_path, monkeypatch):
+    """Catalog P1 #1 & #2: catalog.put forwards model=, and daughter/reads.py masks dead synthetic OV channels."""
+    import numpy as np
+    from neuron_lens.data import catalog
+    from neuron_lens.models.custom.daughter import reads as d_reads
+
+    # 1. catalog.put forwards model= to joined/vocab
+    monkeypatch.setattr(catalog, "vocab", lambda m=catalog.MODEL: [f"{m}:t{i}" for i in range(16)])
+    cols: dict = {}
+    ids = torch.tensor([[1, 2, -1]])
+    vals = torch.tensor([[0.9, 0.5, float("nan")]])
+    catalog.put(cols, "tok", ids, vals, model="Sauers/daughter-eim1")
+    assert cols["tok_str"].to_pylist() == ["Sauers/daughter-eim1:t1 | Sauers/daughter-eim1:t2"]
+
+    # 2. _top_desc masks dead rows cleanly
+    scores = torch.arange(2 * 128, dtype=torch.float32).view(2, 128)
+    dead = torch.tensor([False, True])
+    di, dv, ds = d_reads._top_desc(scores, k=4, dead=dead)
+    assert (di[0] >= 0).all() and torch.isfinite(dv[0]).all() and ds[0].as_py() != ""
+    assert (di[1] == -1).all() and torch.isnan(dv[1]).all() and ds[1].as_py() == ""
+
+    # 3. End-to-end build_daughter_tables with a synthetic 1-layer model & mixed live/dead OV channels
+    model_id = "Sauers/daughter-eim1"
+    d, f, V, n_ov, H = 8, 10, 80, 4, 2
+    cat_root = tmp_path / "catalog" / "daughter-eim1"
+    fits_root = tmp_path / "fits"
+    acts_root = tmp_path / "acts"
+    fits_root.mkdir(parents=True)
+    acts_root.mkdir(parents=True)
+
+    # Save a tiny copy fit and acts file
+    acc = d_reads.CopyAccumulator(1, d, V)
+    acc.n_docs = [1, 1]
+    for k_sum, t_sum in acc.sums.items():
+        acc.sums[k_sum] = torch.randn_like(t_sum)
+    torch.save({"state": acc.state()}, fits_root / "copy-daughter-eim1-L1-daughter.pt")
+    torch.save({"state": {"top": {"h_out": torch.randn(1, H, 24, d)}}}, acts_root / "daughter-eim1.pt")
+
+    class FakeTok:
+        def decode(self, ids_list):
+            return f"D{ids_list[0]}"
+
+    class FakeCfg:
+        num_hidden_layers = 1
+        hidden_size = d
+
+    torch.manual_seed(0)
+    sd = {
+        "model.embed_tokens.weight": torch.randn(V, d),
+        "pointer_q.weight": torch.randn(d, d),
+        "pointer_k.weight": torch.randn(d, d),
+        "input_meaning": torch.randn(d, 128),
+        "output_meaning": torch.randn(d, 128),
+        "descriptors": torch.rand(128, V) * 0.2,
+    }
+    live_ov = torch.tensor([True, False, True, False])
+    ov_write = torch.randn(d, n_ov) * live_ov[None, :].float()
+    ov_val = torch.randn(n_ov, d) * live_ov[:, None].float()
+
+    monkeypatch.setattr(d_reads, "FITS", fits_root)
+    monkeypatch.setattr(d_reads, "catalog_dir", lambda m=catalog.MODEL: cat_root)
+    monkeypatch.setattr(d_reads, "kept", lambda m=catalog.MODEL: torch.arange(V))
+    monkeypatch.setattr(d_reads.daughter, "load_tokenizer", lambda m: FakeTok())
+    monkeypatch.setattr(d_reads.daughter, "state_dict", lambda m: sd)
+    monkeypatch.setattr(d_reads.registry, "text_config", lambda m: FakeCfg())
+    monkeypatch.setattr(d_reads.lenses, "fits", lambda m: ("r_fit", "s_fit"))
+    monkeypatch.setattr(d_reads.lenses, "conditioned_lens", lambda m, k, fit: [torch.eye(d)])
+    monkeypatch.setattr(d_reads.mlp_neurons, "writes", lambda m, layer: torch.randn(d, f))
+    monkeypatch.setattr(d_reads.mlp_neurons, "directions", lambda m, layer: {"gate": torch.randn(f, d)})
+
+    from neuron_lens.units import ov as ov_neurons
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [0])
+    monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: True)
+    monkeypatch.setattr(ov_neurons, "basis", lambda m, layer: {"live": live_ov})
+    monkeypatch.setattr(ov_neurons, "directions", lambda m, layer: {"write": ov_write, "value": ov_val})
+    monkeypatch.setattr(ov_neurons, "head_channel", lambda m, layer: (torch.tensor([0, 0, 1, 1]), torch.tensor([0, 1, 0, 1])))
+    monkeypatch.setattr(d_reads, "head_keys", lambda m: {
+        "site": pa.array(["head"] * H, pa.string()),
+        "layer": pa.array([0] * H, pa.int16()),
+        "unit": pa.array(list(range(H)), pa.int32()),
+        "pole": pa.array([0] * H, pa.int8()),
+        "kv_head": pa.array(list(range(H)), pa.int16()),
+    })
+    monkeypatch.setattr(d_reads, "write_heads", lambda cols, path, model=catalog.MODEL: d_reads.write(cols, path))
+    monkeypatch.setattr(d_reads, "neuron_keys", lambda layer, width, model=catalog.MODEL, site="mlp": {
+        "site": pa.array([site] * (width if site == "mlp" else 2 * width), pa.string()),
+        "layer": pa.array([layer] * (width if site == "mlp" else 2 * width), pa.int16()),
+        "unit": pa.array(list(range(width)) * (1 if site == "mlp" else 2), pa.int32()),
+        "pole": pa.array(([1] * width) if site == "mlp" else ([1] * width + [-1] * width), pa.int8()),
+    })
+    monkeypatch.setattr(d_reads, "site_signs", lambda m, site: (1,) if site == "mlp" else (1, -1))
+    monkeypatch.setattr(catalog, "vocab", lambda m=catalog.MODEL: [f"{m}:c{i}" for i in range(V)])
+
+    d_reads.build_daughter_tables(model_id=model_id, device="cpu")
+
+    # Check MLP decoded with Daughter's model_id (not default Qwen3-8B)
+    mlp_t = pq.read_table(cat_root / "mlp_neurons" / "copy_reads" / "L00.parquet").to_pydict()
+    for col in ("write_full_R_str", "write_full_R_z_str", "copy_after_str", "copy_after_z_str",
+                "copy_target_str", "copy_target_z_str"):
+        assert all(f"{model_id}:c" in s for s in mlp_t[col]), (col, mlp_t[col])
+
+    # Check OV dead channels masked across BOTH +1 and -1 poles (indices 1, 3, 5, 7)
+    ov_t = pq.read_table(cat_root / "ov_neurons" / "copy_reads" / "L00.parquet").to_pydict()
+    dead_rows = [1, 3, 5, 7]
+    live_rows = [0, 2, 4, 6]
+    for r in dead_rows:
+        assert np.isnan(ov_t["copy_gate"][r])
+        assert all(np.isnan(x) for x in ov_t["copy_lag"][r])
+        assert ov_t["copy_lag_top"][r] == -1
+        assert np.isnan(ov_t["copy_lag_val"][r])
+        for name in ("write_full_R", "write_full_R_z", "copy_after", "copy_after_z", "copy_target", "copy_target_z",
+                     "write_desc", "read_desc"):
+            assert all(x == -1 for x in ov_t[f"{name}_ids"][r]), (name, r)
+            assert all(np.isnan(x) for x in ov_t[f"{name}_val"][r]), (name, r)
+            assert ov_t[f"{name}_str"][r] == "", (name, r)
+    for r in live_rows:
+        assert np.isfinite(ov_t["copy_gate"][r])
+        assert ov_t["copy_lag_top"][r] >= 0
+        assert np.isfinite(ov_t["copy_lag_val"][r])
+        for name in ("write_full_R", "write_full_R_z", "copy_after", "copy_after_z", "copy_target", "copy_target_z"):
+            assert all(x >= 0 for x in ov_t[f"{name}_ids"][r])
+            assert all(np.isfinite(x) for x in ov_t[f"{name}_val"][r])
+            assert f"{model_id}:c" in ov_t[f"{name}_str"][r]
+        for name in ("write_desc", "read_desc"):
+            assert all(x >= 0 for x in ov_t[f"{name}_ids"][r])
+            assert ov_t[f"{name}_str"][r] != ""
+
+
+def test_media_tables_vision_keys_revision_and_manifest_hooks(monkeypatch):
+    """Correctness P1 #1 + Catalog P1 #3: Gemma 4 vision keys, revision=, and write_manifest calls."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("media_tables_r4", str(ROOT / "scripts/pipeline/media/tables.py"))
+    mt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mt)
+
+    # 1. embedder("image") requests exact Gemma 4 vision keys and maps [2, d] -> [2, 48, 48, 3]
+    seen_names: list[str] = []
+    d_model, d_vis, d_pix = 16, 8, mt.SIDE * mt.SIDE * 3
+
+    def fake_tensors(model, names):
+        seen_names.extend(names)
+        return {
+            "model.embed_vision.multimodal_embedder.embedding_projection.weight": torch.randn(d_model, d_vis),
+            "model.embed_vision.pos_norm.weight": torch.ones(d_vis),
+            "model.embed_vision.patch_ln2.weight": torch.ones(d_vis),
+            "model.embed_vision.patch_dense.weight": torch.randn(d_vis, d_pix),
+            "model.embed_vision.patch_ln1.weight": torch.ones(d_pix),
+        }
+
+    monkeypatch.setattr(mt, "tensors", fake_tensors)
+    to_px = mt.embedder("image")
+    assert seen_names == [
+        "model.embed_vision.multimodal_embedder.embedding_projection.weight",
+        "model.embed_vision.pos_norm.weight",
+        "model.embed_vision.patch_ln2.weight",
+        "model.embed_vision.patch_dense.weight",
+        "model.embed_vision.patch_ln1.weight",
+    ]
+    assert to_px(torch.randn(2, d_model)).shape == (2, mt.SIDE, mt.SIDE, 3)
+
+    # 2. released() forwards revision=registry.homes(MODEL)[2]
+    dl_calls = []
+    monkeypatch.setattr(mt.registry, "homes", lambda m: ("stdlogits/rs-lenses-gemma4", "stdlogits/neuron-lens-gemma4", "v4.0"))
+    monkeypatch.setattr(mt, "hf_hub_download", lambda repo, fname, **kw: dl_calls.append((repo, fname, kw)) or "fake.pt")
+    monkeypatch.setattr(mt.torch, "load", lambda path, **kw: {"ok": True})
+    assert mt.released("image/s-lens", "mid.pt") == {"ok": True}
+    assert dl_calls == [("stdlogits/rs-lenses-gemma4", f"{mt.registry.stem(mt.MODEL)}/image/s-lens/mid.pt", {"revision": "v4.0"})]
+
+    # 3. All three Gemma 4 media producers call metadata.write_manifest(MODEL)
+    for rel in ("scripts/pipeline/media/tables.py", "scripts/pipeline/media/optimised.py", "scripts/checks/head_media.py"):
+        src = (ROOT / rel).read_text()
+        assert "metadata.write_manifest(MODEL)" in src, f"missing write_manifest in {rel}"
+
+
+def test_r4_checks_cards_and_docs_fixes(monkeypatch):
+    """Catalog P1 #4–#7, Correctness P2 #4, and Catalog P2 #8–#11."""
+    # Pythia catalog card K/Q write_loc uses r-lens/lens.pt / s-lens/out.pt (parallel blocks)
+    from neuron_lens.units import kq as kq_neurons
+
+    m_py = "EleutherAI/pythia-1b"
+    f_py = {
+        m_py: {
+            "model": m_py,
+            "dir": "pythia-1b",
+            "layers": 16,
+            "d_model": 2048,
+            "mlp_neurons": 8192,
+            "heads": 8,
+            "lenses": {"text": {"R_docs": 512, "R": "0.01-0.05", "R_mid": "0.01-0.05", "R_target": 14,
+                                "S_docs": 512, "S_mid": "0.01-0.05", "S_out": "0.01-0.05",
+                                "HR_out": "0.02-0.06", "HR_mid": "0.02-0.07", "HS_mid": "0.03-0.08", "HS_out": "0.03-0.09"}},
+            "scale": {"docs": 512, "split": "0.01-0.01"},
+            "configs": [
+                ["units", "pythia-1b/units.parquet", "units", 1000],
+                ["mlp-neurons-acts", "pythia-1b/mlp_neurons/acts/*.parquet", "mlp", 131072],
+                ["k-neurons-acts", "pythia-1b/k_neurons/acts/*.parquet", "k", 65536],
+                ["q-neurons-acts", "pythia-1b/q_neurons/acts/*.parquet", "q", 65536],
+                ["heads-acts", "pythia-1b/heads/acts.parquet", "heads", 128],
+                ["tokens-reads", "pythia-1b/tokens/reads.parquet", "tokens", 30000],
+            ],
+            "docs": 64000,
+            "positions": 15000000,
+            "kept": 30000,
+            "held": {"lenses": True, "catalog": True},
+        }
+    }
+    monkeypatch.setattr(kq_neurons, "fitted_layers", lambda m: [0, 1] if m == m_py else [])
+    py_c = catalog_card.catalog_card("pythia", f_py, "abc1234567", "2026-12-28")
+    kq_sec = py_c.split("## K and Q neurons", 1)[1].split("## ", 1)[0]
+    assert "through `W_O` (`r-lens/lens.pt` / `s-lens/out.pt`)" in kq_sec
+    assert "r-lens/mid.pt" not in kq_sec
+
+    # Checks scripts fixes
+    head_seek = (ROOT / "scripts/checks/head_seek.py").read_text()
+    assert "off / off.sum" not in head_seek
+    assert "layer_rope_attn_scale(MODEL, layer)" in head_seek
+    assert "if Rbar is not None else Kv" in head_seek
+
+    kq_pairs = (ROOT / "scripts/checks/kq_pairs.py").read_text()
+    assert "off / off.sum" not in kq_pairs
+    assert "hd = geo.kd" in kq_pairs
+    assert "qh = geo.kv_heads if geo.deltanet else geo.q_heads" in kq_pairs
+    assert "layer_rope_attn_scale(MODEL, layer)" in kq_pairs
+
+    depth_reads = (ROOT / "scripts/checks/depth_reads.py").read_text()
+    assert 'P = geometry.n_poles(MODEL) if args.site == "mlp" else 2' in depth_reads
+    assert "if P > 1:" in depth_reads
+    assert "1 if (P == 1 or i < f) else -1" in depth_reads
+
+    token_rows = (ROOT / "scripts/checks/token_rows.py").read_text()
+    assert "registry.is_bar(MODEL) or registry.is_daughter(MODEL)" in token_rows
+    assert "if 0 < L < target" in token_rows
+
+    lineage_src = (ROOT / "scripts/checks/lineage.py").read_text()
+    assert 'site != "ov" or not ov_neurons.fitted(MODEL, layer)' in lineage_src
+
+    for rel in ("scripts/checks/relabel_check.py", "scripts/checks/simulate_labels.py", "scripts/checks/lobe_reads.py"):
+        src = (ROOT / rel).read_text()
+        assert "silent_floor(" in src, rel
+        assert "labels.SILENT" not in src, rel
+        assert "SILENT = 0.05" not in src, rel
+
+    # Docs, metadata, activations.py strings, fit_queue.sh
+    design = (ROOT / "docs/design.md").read_text()
+    assert "`pipeline/reads.py --parts k,q`" in design
+    assert "`pipeline/reads.py --parts kq`" not in design
+    assert "`qk_self_S_med` and `qk_self_R_med`" in design
+    assert "512 stratified DCLM documents (128, 256, and 384 tokens" in design
+
+    ov_md = (ROOT / "docs/findings/ov-neurons.md").read_text()
+    assert "ov_neurons/sources" not in ov_md
+    assert "ov_neurons/firings" in ov_md and "graph/L*.parquet" in ov_md
+
+    ctx_md = (ROOT / "docs/findings/units-in-context.md").read_text()
+    assert "heads/sources" not in ctx_md
+    assert "heads/firings.parquet" in ctx_md and "graph/L*.parquet" in ctx_md
+
+    cit = (ROOT / "CITATION.cff").read_text()
+    for token in ("nine open model families", "30B-A3B", "Olmo Hybrid", "Olmicro", "12B", "Sprout 1.1", "Daughter", "OV", "QK"):
+        assert token in cit, f"{token!r} missing from CITATION.cff"
+
+    pyp = (ROOT / "pyproject.toml").read_text()
+    assert "nine open model families" in pyp and "OV, QK, K, Q" in pyp
+
+    act = (ROOT / "scripts/pipeline/activations.py").read_text()
+    assert "softmax attention without RoPE" not in act
+    assert "``out_top``" not in act and "``out_max``" not in act
+
+    fq = (ROOT / "scripts/ops/fit_queue.sh").read_text()
+    assert "4.0 home on the Hub" in fq and "3.0 home on the Hub" not in fq
+
+
+# ---------------------------------------------------------------- R5-Fix-3 regression tests
+
+
+def test_media_image_basis_adjoint_parity():
+    """Correctness P1 #2: basis(lm, 'image') uses diag(w) @ C so v @ M matches pixel_reads() to < 1e-5."""
+    from types import SimpleNamespace
+    from neuron_lens.data import media
+
+    torch.manual_seed(42)
+    d_model, d_vis, d_pix = 20, 8, 48 * 48 * 3
+
+    def _param(t: torch.Tensor):
+        return SimpleNamespace(weight=t)
+
+    # Deliberately non-uniform LayerNorm weights so diag(w) @ C != C @ diag(w)
+    w_proj = torch.randn(d_model, d_vis) / (d_model ** 0.5)
+    w_pos = torch.linspace(0.5, 2.5, d_vis)
+    w_ln2 = torch.linspace(2.0, 0.3, d_vis)
+    w_dense = torch.randn(d_vis, d_pix) / (d_vis ** 0.5)
+    w_ln1 = torch.linspace(0.4, 3.0, d_pix)
+
+    ev = SimpleNamespace(
+        multimodal_embedder=SimpleNamespace(embedding_projection=_param(w_proj)),
+        pos_norm=_param(w_pos),
+        patch_ln2=_param(w_ln2),
+        patch_dense=_param(w_dense),
+        patch_ln1=_param(w_ln1),
+    )
+    lm = SimpleNamespace(model=SimpleNamespace(embed_vision=ev))
+
+    v = torch.randn(4, d_model)
+    expected = media.pixel_reads(lm, v)  # [4, 48, 48, 3]
+    M = media._image_map(lm)             # [d_model, d_pix]
+    via_M = (v.double() @ M).float().reshape(-1, 48, 48, 3)
+
+    assert (via_M - expected).abs().max().item() < 1e-5
+
+    # Subspace parity via basis(lm, 'image'): projecting onto the rank=(d_vis-1) left singular subspace preserves pixel_reads
+    B = media.basis(lm, "image")
+    rank = d_vis - 1
+    B_live = B[:rank]
+    v_proj = (v @ B_live.T) @ B_live
+    via_basis = media.pixel_reads(lm, v_proj)
+    assert (via_basis - expected).abs().max().item() < 1e-5
+
+    # Sensitivity check: the old buggy C @ diag(w) order disagrees significantly
+    C = lambda n: torch.eye(n, dtype=torch.float64) - 1.0 / n
+    M_buggy = (w_proj.double() @ (C(d_vis) * w_pos.double()) @ (C(d_vis) * w_ln2.double())
+               @ w_dense.double() @ (C(d_pix) * w_ln1.double()))
+    via_buggy = (v.double() @ M_buggy).float().reshape(-1, 48, 48, 3)
+    assert (via_buggy - expected).abs().max().item() > 1e-2
+
+
+def test_media_optimised_and_figures_rank_by_abs_label_z(tmp_path, monkeypatch):
+    """Correctness P1 #3: negative poles with large |label_z| rank ahead of weaker positive poles."""
+    import importlib.util
+    import pandas as pd
+
+    spec_opt = importlib.util.spec_from_file_location("media_opt_r5", str(ROOT / "scripts/pipeline/media/optimised.py"))
+    mod_opt = importlib.util.module_from_spec(spec_opt)
+    spec_opt.loader.exec_module(mod_opt)
+
+    df = pd.DataFrame({
+        "layer": [0, 0, 0, 0, 0],
+        "unit": [1, 2, 3, 4, 5],
+        "pole": [-1, 1, -1, 1, -1],
+        "label": ["neg_huge", "pos_med", "neg_big", "pos_small", "unsig_giant"],
+        "label_z": [-12.5, 5.0, -8.2, 2.0, -30.0],
+        "sig": [True, True, True, True, False],
+        "stable": [True, True, True, True, True],
+    })
+    picked = mod_opt.select_poles(df, per_layer=2)
+    assert picked["label"].tolist() == ["neg_huge", "neg_big"]
+    assert picked["pole"].tolist() == [-1, -1]
+
+    # figures.optimised_picks ranks by |label_z| too
+    spec_fig = importlib.util.spec_from_file_location("figures_r5", str(ROOT / "scripts/pipeline/figures.py"))
+    mod_fig = importlib.util.module_from_spec(spec_fig)
+    spec_fig.loader.exec_module(mod_fig)
+
+    opt_dir = tmp_path / "mlp_neurons"
+    opt_dir.mkdir(parents=True)
+    opt_df = pd.DataFrame({
+        "layer": [1, 2, 3, 4],
+        "unit": [10, 11, 12, 13],
+        "pole": [-1, 1, -1, 1],
+        "label": ["neg_top", "pos_mid", "neg_second", "pos_low"],
+        "label_z": [-14.0, 6.0, -9.5, 3.0],
+        "gain": [0.5, 0.4, 0.3, 0.2],
+    })
+    pq.write_table(pa.Table.from_pandas(opt_df), opt_dir / "image_optimised.parquet")
+    monkeypatch.setattr(mod_fig, "catalog_dir", lambda m=None: tmp_path)
+
+    picks, _ = mod_fig.optimised_picks("image")
+    assert [p.label for p in picks] == ["neg_top", "neg_second", "pos_mid"]
+    assert [p.pole for p in picks] == [-1, -1, 1]
+
+
+def test_catalog_card_labels_taken_and_null_space_clauses(monkeypatch):
+    """Catalog P1 #1: sprout-1.1/pythia taken prose, and conditionalized null-space clauses for K/Q and OV."""
+    from neuron_lens.units import ov as ov_neurons
+
+    # 1. Sprout 1.1: own base-model taken prose; NO null-space clauses on natural OV or natural K/Q
+    f_sp = _sprout_records()
+    m_sp = "stdlogits/sprout-1.1-tga-micro"
+    f_sp[m_sp]["configs"] += [
+        ["mlp-neurons-labels", f"{f_sp[m_sp]['dir']}/mlp_neurons/labels/*.parquet", "mlp labels", 10],
+        ["ov-neurons-labels", f"{f_sp[m_sp]['dir']}/ov_neurons/labels/*.parquet", "ov labels", 10],
+        ["k-neurons-labels", f"{f_sp[m_sp]['dir']}/k_neurons/labels/*.parquet", "k labels", 10],
+        ["q-neurons-labels", f"{f_sp[m_sp]['dir']}/q_neurons/labels/*.parquet", "q labels", 10],
+    ]
+    sp_labels = catalog_card.labels_text("sprout-1.1", f_sp)
+    assert "the model itself (the four variants are base models, each labelled from its own cards)" in sp_labels
+    assert "null-space poles" not in sp_labels
+
+    # 2. Pythia: own base-model taken prose
+    m_py = "EleutherAI/pythia-160m"
+    f_py = {
+        m_py: {
+            "model": m_py,
+            "dir": "pythia-160m",
+            "configs": [["mlp-neurons-labels", "pythia-160m/mlp_neurons/labels/*.parquet", "mlp labels", 10]],
+        }
+    }
+    py_labels = catalog_card.labels_text("pythia", f_py)
+    assert "the model itself (each size is a base model, labelled from its own cards)" in py_labels
+
+    # 3. Olmo Hybrid (has 8 ungated softmax layers with fitted synthetic OV + K/Q): emits null-space clause on OV & K/Q
+    m_oh = "allenai/Olmo-Hybrid-7B"
+    f_oh = {
+        m_oh: {
+            "model": m_oh,
+            "dir": "olmo-hybrid-7b",
+            "configs": [
+                ["ov-neurons-acts", "olmo-hybrid-7b/ov_neurons/acts/*.parquet", "ov acts", 400000],
+                ["ov-neurons-labels", "olmo-hybrid-7b/ov_neurons/labels/*.parquet", "ov labels", 400000],
+                ["k-neurons-labels", "olmo-hybrid-7b/k_neurons/labels/*.parquet", "k labels", 61440],
+                ["q-neurons-labels", "olmo-hybrid-7b/q_neurons/labels/*.parquet", "q labels", 61440],
+            ],
+        }
+    }
+    oh_labels = catalog_card.labels_text("olmo-hybrid", f_oh)
+    ov_sec = oh_labels.split("### `ov-neurons-labels`", 1)[1].split("### `k-neurons-labels`", 1)[0]
+    k_sec = oh_labels.split("### `k-neurons-labels`", 1)[1].split("### `q-neurons-labels`", 1)[0]
+    q_sec = oh_labels.split("### `q-neurons-labels`", 1)[1]
+    assert "null-space poles (`live = false`) are left empty" in ov_sec
+    assert "null-space poles (`live = false`) are left empty" in k_sec
+    assert "null-space poles (`live = false`) are left empty" in q_sec
+
+    # 4. Qwen3.5 & Olmicro (all layers gated, no fitted OV): NO null-space clause on OV
+    for fam, model, stem in (
+        ("qwen3.5", "Qwen/Qwen3.5-2B", "qwen3.5-2b"),
+        ("olmicro", "allenai/olmicro-275m-base", "olmicro-275m-base"),
+    ):
+        monkeypatch.setattr(ov_neurons, "fitted", lambda m, l: False)
+        f_g = {
+            model: {
+                "model": model,
+                "dir": stem,
+                "configs": [
+                    ["ov-neurons-labels", f"{stem}/ov_neurons/labels/*.parquet", "ov labels", 100],
+                ],
+            }
+        }
+        txt = catalog_card.labels_text(fam, f_g)
+        assert "null-space poles" not in txt, fam
+
+
+def test_qk_poles_and_b5_mixed_version_guard():
+    """Catalog P1 #2: _qk_poles halves only v4.0 long-format records; b5_configs_yaml rejects mixed v3/v4 families."""
+    m_a = "Qwen/Qwen3.5-2B"
+    m_b = "Qwen/Qwen3.5-4B"
+    rec_v4 = {
+        "model": m_a,
+        "dir": "qwen3.5-2b",
+        "format_version": "4.0",
+        "configs": [["qk-neurons-acts", "qwen3.5-2b/qk_neurons/acts/*.parquet", "qk acts", 4000]],
+    }
+    rec_pre4 = {
+        "model": m_b,
+        "dir": "qwen3.5-4b",
+        "configs": [["qk-neurons-acts", "qwen3.5-4b/qk_neurons/acts/*.parquet", "qk acts", 4000]],
+    }
+    assert catalog_card._qk_poles(m_a, rec_v4) == 2000
+    assert catalog_card._qk_poles(m_b, rec_pre4) == 4000
+    assert catalog_card._qk_poles(m_b, {**rec_pre4, "format_version": "3.0"}) == 4000
+
+    # Uniform v4.0 and uniform pre-4.0 both succeed
+    assert "config_name: qk-neurons-acts" in catalog_card.b5_configs_yaml("qwen3.5", {m_a: rec_v4})
+    assert "config_name: qk-neurons-acts" in catalog_card.b5_configs_yaml("qwen3.5", {m_b: rec_pre4})
+
+    # Mixed v4.0 + pre-4.0 raises ValueError
+    with pytest.raises(ValueError, match=r"mixes format v4\.0.*pre-4\.0"):
+        catalog_card.b5_configs_yaml("qwen3.5", {m_a: rec_v4, m_b: rec_pre4})
+
+
+def test_provenance_rules_family_aware_sprout_vs_qwen35(tmp_path, monkeypatch):
+    """Catalog P1 #3: provenance() emits Sprout 1.1's sigmoid/BAR/QK-SiLU/bilinear rules while keeping Qwen3.5 intact."""
+    monkeypatch.setattr(facts, "CORPUS_DIR", tmp_path)
+    (tmp_path / "dclm.provenance.json").write_text(json.dumps({
+        "repo": "HuggingFaceFW/dclm_100BT-shuffled",
+        "revision": "deadbeef",
+        "rows": [0, 512],
+    }))
+    acc = {"n_docs": [256, 256], "weights": [256.0, 256.0]}
+    base_meta = {
+        "corpus": "dclm.jsonl",
+        "lens": "R",
+        "rows_sha256": "a" * 64,
+        "seq_len": 384,
+        "seq_lens": [128, 256, 384],
+        "dtype": "bfloat16",
+    }
+
+    p_sp = facts.provenance({**base_meta, "model": "stdlogits/sprout-1.1-btga-bgdn-micro"}, acc, "out", split_half=[0.01])
+    cfg_sp = json.loads(p_sp["config_json"])
+    rules_sp = cfg_sp["rules"]
+    assert rules_sp["deltanet_o_norm"] == (
+        "true derivative; norm(o)·sigmoid(g) uses true product rule; g_proj reads input norm's true derivative"
+    )
+    assert "bar_routers" in rules_sp
+    assert "qk_silu" in rules_sp
+    assert "bilinear_qk" in rules_sp
+    assert "silu(z)" not in json.dumps(rules_sp)
+
+    p_q35 = facts.provenance({**base_meta, "model": "Qwen/Qwen3.5-2B"}, acc, "out", split_half=[0.01])
+    cfg_q35 = json.loads(p_q35["config_json"])
+    assert cfg_q35["rules"] == facts.RULES
+    assert "silu(z)" in cfg_q35["rules"]["deltanet_o_norm"]
+    assert "bar_routers" not in cfg_q35["rules"]
+
+
+def test_r5_catalog_p2_citation_bibtex_cards_and_docstrings():
+    """Catalog P2 #1-#5: CITATION.cff, BibTeX sync, QK map / bilinear_M / shared_start / layers / feeds_ov, and §35."""
+    # P2 #1: CITATION.cff ranges
+    cit = (ROOT / "CITATION.cff").read_text()
+    assert "Olmicro (275M to 2.7B)" in cit
+    assert "Qwen3.5\n  (0.8B to 35B-A3B)" in cit or "Qwen3.5 (0.8B to 35B-A3B)" in cit
+    assert "16M to 1B" not in cit
+    assert "(0.8B to 9B)" not in cit
+
+    # P2 #2: README.md and docs/for-ai-assistants.md BibTeX blocks synced to CITATION.cff
+    for rel in ("README.md", "docs/for-ai-assistants.md"):
+        txt = (ROOT / rel).read_text()
+        assert "every MLP neuron, attention head, expert, and mixer channel of open language models" in txt, rel
+        assert "author = {a9lim and treetowntree}" in txt, rel
+        assert "author = {a9lim and treetown}" not in txt, rel
+
+    # P2 #3 & #4: catalog_card QK map prose (Sprout 1.1, NoPE, RoPE), bilinear_M, shared_start, layers, no feeds_ov
+    f_sp = _sprout_records()
+    sp_c = catalog_card.catalog_card("sprout-1.1", f_sp, "abc1234567", "2026-12-28")
+    assert "`q̃ᵀ B_h k̃`" in sp_c
+    assert "`q̃ᵀ R̄ k̃`" not in sp_c
+    assert "`M = scale · B_h`" in sp_c
+    assert "`feeds_ov`" not in sp_c
+    assert "context_feed" in sp_c
+    assert "Parquet schema metadata" in sp_c
+
+    # Daughter & Olmicro NoPE heads QK map
+    f_d = facts.family_facts("daughter")
+    d_c = catalog_card.catalog_card("daughter", f_d, "abc1234567", "2026-12-28")
+    assert "`q̃ᵀ k̃` (no RoPE" in d_c
+    assert "`q̃ᵀ R̄ k̃`" not in d_c
+    assert "`feeds_ov`" not in d_c
+
+    # Sparse experts-shared mentions shared_start
+    f_q35_moe = {
+        "Qwen/Qwen3.5-35B-A3B": {
+            "model": "Qwen/Qwen3.5-35B-A3B",
+            "dir": "qwen3.5-35b-a3b",
+            "experts": 256,
+            "expert_width": 512,
+            "configs": [["mlp-neurons-acts", "qwen3.5-35b-a3b/mlp_neurons/acts/*.parquet", "mlp", 100]],
+        }
+    }
+    exp_txt = catalog_card.experts_text(f_q35_moe)
+    assert "`shared_start`" in exp_txt
+
+    # P2 #5: no dangling 'findings §35' in the three docstrings
+    for rel in ("scripts/pipeline/fit_bases.py", "scripts/pipeline/labels.py", "scripts/checks/kq_matches.py"):
+        src = (ROOT / rel).read_text()
+        assert "findings §35" not in src, rel
+        assert "docs/design.md" in src, rel
+
+
+# ---------------------------------------------------------------- 6. R6-Fix-3 regression tests
+
+def test_fit_dtype_persistence_hub_facts_lens_card_and_design_doc(tmp_path, monkeypatch):
+    """Catalog P1 #2: fit_dtype persists from write_lenses/hub_facts into release_<model>.json and renders truthfully."""
+    model = "Sauers/daughter-eim1"
+    stem = "daughter-eim1"
+    fits_dir = tmp_path / "fits"
+    fits_dir.mkdir()
+    out_dir = tmp_path / "out"
+    summary_dir = tmp_path / "summary"
+    summary_dir.mkdir()
+    d, L = 32, 2
+
+    def _make_lens_fit(lens_name: str, dtype: str):
+        targets = ("out", "mid") if lens_name == "R" else ("mid", "out")
+        sums = {(t, h): torch.eye(d).unsqueeze(0).repeat(L, 1, 1) for t in targets for h in (0, 1)}
+        return {
+            "meta": {
+                "lens": lens_name,
+                "model": model,
+                "layers": L,
+                "model_layers": L,
+                "corpus": "daughter.jsonl",
+                "rows_sha256": "0" * 64,
+                "seq_len": 128,
+                "dtype": dtype,
+            },
+            "state": {"sums": sums, "n_docs": [4, 4], "weights": [4.0, 4.0]},
+        }
+
+    def _make_hess_fit(side: str):
+        targets = ("out", "mid") if side == "r" else ("mid", "out")
+        sums = {(t, sd, h): torch.eye(d).unsqueeze(0).repeat(L, 1, 1)
+                for t in targets for sd in ("out", "in") for h in (0, 1)}
+        return {
+            "meta": {"lens": f"hess_{side}", "model": model, "layers": L, "model_layers": L},
+            "state": {"sums": sums, "n_docs": [4, 4], "weights": [4.0, 4.0]},
+        }
+
+    torch.save(_make_lens_fit("R", "fp8"), fits_dir / f"r-{stem}-L{L}-daughter.pt")
+    torch.save(_make_hess_fit("r"), fits_dir / f"hess-r-{stem}-L{L}-daughter.pt")
+    torch.save(_make_lens_fit("S", "bfloat16"), fits_dir / f"s-{stem}-L{L}-daughter.pt")
+    torch.save(_make_hess_fit("s"), fits_dir / f"hess-s-{stem}-L{L}-daughter.pt")
+
+    monkeypatch.setattr(publish, "FITS", fits_dir)
+    monkeypatch.setattr(publish, "CORPUS_DIR", tmp_path)
+    monkeypatch.setattr(facts, "CORPUS_DIR", tmp_path)
+    monkeypatch.setattr(publish, "SUMMARY", summary_dir)
+    monkeypatch.setattr(publish, "carry", lambda m, files, out: False)
+    (tmp_path / "daughter.provenance.json").write_text(json.dumps({"model": model, "n": 8}))
+
+    # 1. write_lenses prefers r_meta["dtype"] over s_meta["dtype"]
+    wf = publish.write_lenses(model, out_dir, sides=("r", "s"), carry_media=False)
+    assert wf["text"]["fit_dtype"] == "fp8"
+    rec = publish.record(model, lenses=wf, write=True)
+    assert rec["lenses"]["text"]["fit_dtype"] == "fp8"
+    on_disk = json.loads((summary_dir / f"release_{stem}.json").read_text())
+    assert on_disk["lenses"]["text"]["fit_dtype"] == "fp8"
+
+    # S-only write_lenses falls back to s_meta["dtype"]
+    wf_s = publish.write_lenses(model, tmp_path / "out_s", sides=("s",), carry_media=False)
+    assert wf_s["text"]["fit_dtype"] == "bfloat16"
+
+    # record() keeps R's fit_dtype when an S-only update arrives over an existing R record
+    rec_after_s = publish.record(model, lenses=wf_s, write=False)
+    assert rec_after_s["lenses"]["text"]["fit_dtype"] == "fp8"
+
+    # 2. side_facts + hub_facts read fit_dtype from provenance["config_json"] with R > S precedence
+    from fsspec.implementations.local import LocalFileSystem
+    fs = LocalFileSystem()
+    r_sf = publish.side_facts(fs, str(out_dir), "r")
+    s_sf = publish.side_facts(fs, str(out_dir), "s")
+    assert r_sf["fit_dtype"] == "fp8"
+    assert s_sf["fit_dtype"] == "bfloat16"
+
+    # Patch HfFileSystem to point hub_facts at local staged out_dir
+    class _FakeHfFs(LocalFileSystem):
+        def open(self, path, *a, **kw):
+            rel = path.split(f"/{stem}/", 1)[-1]
+            return super().open(str(out_dir / rel), *a, **kw)
+
+        def exists(self, path, **kw):
+            return False
+
+    monkeypatch.setattr(publish, "HfFileSystem", _FakeHfFs)
+    hf_rec = publish.hub_facts(model, write=False)
+    assert hf_rec["lenses"]["text"]["fit_dtype"] == "fp8"
+
+    # Fallback to S when R lacks fit_dtype
+    r_hdr = torch.load(out_dir / "r-lens" / "lens.pt", weights_only=False)
+    r_mid = torch.load(out_dir / "r-lens" / "mid.pt", weights_only=False)
+    for d_pt, fname in ((r_hdr, "lens.pt"), (r_mid, "mid.pt")):
+        cfg = json.loads(d_pt["provenance"]["config_json"])
+        cfg.pop("fit_dtype", None)
+        d_pt["provenance"]["config_json"] = json.dumps(cfg)
+        torch.save(d_pt, out_dir / "r-lens" / fname)
+    hf_fallback = publish.hub_facts(model, write=False)
+    assert hf_fallback["lenses"]["text"]["fit_dtype"] == "bfloat16"
+
+    # 3. lens_card renders all fit_dtype variants truthfully
+    f_all_fp8 = _sprout_records()
+    for x in f_all_fp8.values():
+        x["lenses"]["text"]["fit_dtype"] = "fp8"
+    c_fp8 = lens_card.lens_card("sprout-1.1", f_all_fp8, "2026-12-28")
+    assert "stochastic-rounded fp8 (bf16 weights, fp32 primal and sums) on one H100" in c_fp8
+
+    f_mixed = _sprout_records()
+    keys = list(f_mixed)
+    f_mixed[keys[0]]["lenses"]["text"]["fit_dtype"] = "bfloat16"
+    for k in keys[1:]:
+        f_mixed[k]["lenses"]["text"]["fit_dtype"] = "fp8"
+    c_mixed = lens_card.lens_card("sprout-1.1", f_mixed, "2026-12-28")
+    assert "bf16 or stochastic-rounded fp8 (bf16 weights, fp32 sums) on one H100" in c_mixed
+
+    f_bf16 = _sprout_records()
+    for x in f_bf16.values():
+        x["lenses"]["text"]["fit_dtype"] = "bfloat16"
+    c_bf16 = lens_card.lens_card("sprout-1.1", f_bf16, "2026-12-28")
+    assert "bf16 on one H100 with fp32 sums" in c_bf16
+
+    f_fp16 = _sprout_records()
+    for x in f_fp16.values():
+        x["lenses"]["text"]["fit_dtype"] = "float16"
+    c_fp16 = lens_card.lens_card("sprout-1.1", f_fp16, "2026-12-28")
+    assert "fp16 on one H100 with fp32 sums" in c_fp16
+
+    f_fp32 = _sprout_records()
+    for x in f_fp32.values():
+        x["lenses"]["text"]["fit_dtype"] = "float32"
+    c_fp32 = lens_card.lens_card("sprout-1.1", f_fp32, "2026-12-28")
+    assert "\n- fp32, by hand-written layer maps" in c_fp32
+
+    # 4. docs/design.md documents fit_queue.sh auto-FP8 without contradiction
+    design = (ROOT / "docs" / "design.md").read_text()
+    assert "**FP8 is not.**" not in design
+    assert "fit_queue.sh" in design
+    assert "DTYPE=auto" in design
+    assert "--dtype fp8" in design
+    assert "--dtype bf16" in design
+
+
+def test_plan_text_gemma4_ov_r_every_depth_and_ai_assistants_qk_anchor():
+    """Catalog P2 #3 & #4: plan_text avoids redundant 'ov_R through L13 and ov_R after'; §34 anchor fixed."""
+    for m in ("google/gemma-4-12B", "google/gemma-4-12B-it"):
+        txt = facts.plan_text(m)
+        assert "a head's output reads with `ov_R` at every depth" in txt
+        assert "through L13 and `ov_R` after" not in txt
+        assert "from L33 its query reads what its position is about to say (`qk_self_R`)" in txt
+
+    q8 = facts.plan_text("Qwen/Qwen3-8B")
+    assert "a head's output reads with `ov_S` through L8 and `ov_R` after" in q8
+
+    doc = (ROOT / "docs" / "for-ai-assistants.md").read_text()
+    assert "#34-qk-neurons-a-gated-deltanets-key-and-query-channels-are-units" in doc
+    assert "#34-qk-neurons-a-gated-deltanets-memory-slots" not in doc
+
+
+def test_media_optimised_zero_safe_normalizations():
+    """Correctness P2 #2: all 4 normalization denominators in optimised.py stay finite on all-zero r0/w/opt."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("media_opt_r6", str(ROOT / "scripts/pipeline/media/optimised.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. init_w with row 0 all-zero, row 1 nonzero (image and audio)
+    for modality in ("image", "audio"):
+        r0 = torch.zeros(2, 16)
+        r0[1] = torch.linspace(-1.0, 1.0, 16)
+        w, k = mod.init_w(r0, modality)
+        assert torch.isfinite(w).all(), modality
+        assert (w[0] == 0).all(), modality
+
+        # 2. perturb forward & backward with row 0 all-zero, row 1 nonzero
+        x = torch.rand(2, mod.SLOTS + 2, 16)
+        r = (k * torch.tanh(w))
+        y = mod.perturb(x, r, modality)
+        assert torch.isfinite(y).all(), modality
+        y.sum().backward()
+        assert w.grad is not None and torch.isfinite(w.grad).all(), modality
+
+    # 3. normalize_wave with row 0 all-zero, row 1 nonzero
+    opt = torch.zeros(2, 64)
+    opt[1] = torch.linspace(-2.0, 2.0, 64)
+    o = mod.normalize_wave(opt)
+    assert torch.isfinite(o).all()
+    assert (o[0] == 0).all()
+    assert torch.isclose(o[1].pow(2).mean().sqrt(), torch.tensor(1.0), atol=1e-5)
+
+
+def test_head_media_uses_registry_cap():
+    """Correctness P2 #3: head_media.py applies Gemma 4 softcap via registry.cap."""
+    from neuron_lens.models import registry
+
+    src = (ROOT / "scripts" / "checks" / "head_media.py").read_text()
+    assert "lg = registry.cap(MODEL, (unembed @ t.half()).float())" in src
+    capped = registry.cap("google/gemma-4-12B", torch.tensor([-1000.0, 0.0, 1000.0]))
+    assert torch.allclose(capped, torch.tensor([-30.0, 0.0, 30.0]), atol=1e-4)
+
+
+def test_geometry_detects_sparse_layer_after_dense_layer_0(monkeypatch):
+    """Correctness P2 #5: publish.geometry() scans all stack.layers for a sparse layer, not only layer 0."""
+    from types import SimpleNamespace
+
+    dense_l0 = SimpleNamespace(mlp=SimpleNamespace())
+    sparse_l1 = SimpleNamespace(mlp=SimpleNamespace(experts=SimpleNamespace(num_experts=64, intermediate_dim=768)))
+    fake_stack = SimpleNamespace(layers=[dense_l0, sparse_l1])
+    fake_cfg = SimpleNamespace(num_hidden_layers=2, hidden_size=512)
+    fake_geo = [SimpleNamespace(q_heads=8), SimpleNamespace(q_heads=8)]
+
+    monkeypatch.setattr(publish.registry, "text_config", lambda m: fake_cfg)
+    monkeypatch.setattr(publish.registry, "stem", lambda m: "hybrid-moe")
+    monkeypatch.setattr(publish.model_geo, "layout", lambda m: fake_geo)
+    monkeypatch.setattr(publish.model_geo, "max_heads", lambda m: 8)
+    monkeypatch.setattr(publish.anatomy, "skeleton", lambda m: (None, fake_stack))
+    monkeypatch.setattr(publish.experts, "stack_width", lambda s: 64 * 768)
+    monkeypatch.setattr(publish.experts, "sparse", lambda l: hasattr(l.mlp, "experts"))
+
+    g = publish.geometry("org/hybrid-moe")
+    assert g["experts"] == 64
+    assert g["expert_width"] == 768
+
+
+

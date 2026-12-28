@@ -56,6 +56,43 @@ def keep_top(ids: torch.Tensor, vals: torch.Tensor, new_ids: torch.Tensor, new_v
     return ai.gather(1, best), av.gather(1, best)
 
 
+def append_with_compact(dst: dict, m_t: torch.Tensor, r_t: torch.Tensor,
+                        wid: torch.Tensor, wl: torch.Tensor) -> None:
+    """Append compact ``(rows_i32 [F_m], wid_i32 [F_m, K])`` per layer ``m`` to ``dst[m]`` (4 B/entry vs 12 B expanded)."""
+    pos = wl > 0
+    has_row = pos.any(1)
+    if not has_row.any():
+        return
+    has_row_cpu = has_row.cpu()
+    m_c = m_t[has_row_cpu] if m_t.device.type == "cpu" else m_t[has_row].cpu()
+    r_c = (r_t[has_row_cpu] if r_t.device.type == "cpu" else r_t[has_row].cpu()).to(torch.int32)
+    wid_c = torch.where(pos[has_row], wid[has_row], -1).to(torch.int32).cpu()
+    for m in m_c.unique().tolist():
+        at_m = m_c == m
+        wm = wid_c[at_m]
+        valid_cols = (wm >= 0).any(0).nonzero()
+        if len(valid_cols):
+            k_max = int(valid_cols[-1].item()) + 1
+            dst[m].append((r_c[at_m], wm[:, :k_max].contiguous()))
+
+
+def expand_with(wit: list[tuple[torch.Tensor, torch.Tensor]], lo: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand one layer's compact ``(rows_i32 [F_m], wid_i32 [F_m, K])`` (or legacy 1D ``(r, i)``) entries for ``fires_with``."""
+    rs, ids = [], []
+    for r_e, i_e in wit:
+        if i_e.dim() == 2:
+            n_idx, j_idx = (i_e >= 0).nonzero(as_tuple=True)
+            if len(n_idx):
+                rs.append((r_e[n_idx].long() - lo).to(torch.int32))
+                ids.append(i_e[n_idx, j_idx].to(torch.int32))
+        elif len(i_e):
+            rs.append((r_e.long() - lo).to(torch.int32))
+            ids.append(i_e.to(torch.int32))
+    if not rs:
+        return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32)
+    return (rs[0] if len(rs) == 1 else torch.cat(rs)), (ids[0] if len(ids) == 1 else torch.cat(ids))
+
+
 class _DocPicked:
     """Zero-copy per-document view into a batch's ``experts.Picked`` (for batched ``HeadSources.run``)."""
 
@@ -231,8 +268,8 @@ class HeadSources:
             scale, B_mat, key_shift = m.scale, m.B, m.shift
         else:
             query = h % g * inv.shape[0] + t
-            q, p, k, v = m.qr[kv, query].float(), m.p[kv, query, :t + 1].float(), m.kr[kv, :t + 1].float(), m.vn[kv, :t + 1].float()
-            pv = p @ v
+            k_src = m.kr if hasattr(m, "kr") else m.kc
+            q, p, k = m.qr[kv, query].float(), m.p[kv, query, :t + 1].float(), k_src[kv, :t + 1].float()
             if m.wqkv is not None:  # GPT-NeoX's fused projection: per head the query, key, value rows
                 W, B = m.wqkv.view(-1, 3, hd, m.wqkv.shape[-1]), at.query_key_value.bias
                 Wq, Wk, Wv = W[h, 0], W[kv, 1], W[kv, 2]
@@ -242,7 +279,18 @@ class HeadSources:
                 Wq = m.wq[2 * h * hd:(2 * h + 1) * hd] if m.gate_in_q else rows_fn(m.wq, h)  # gated: the query rows, then the gate's
                 Wk, Wv = rows_fn(m.wk, kv), rows_fn(m.wk if m.wv is None else m.wv, kv)
                 bias_fn = lambda mod, i: None if mod is None or mod.bias is None else rows_fn(mod.bias.float(), i)
-                bq, bk, bv = bias_fn(at.q_proj, h), bias_fn(at.k_proj, kv), bias_fn(getattr(at, "v_proj", None) or at.k_proj, kv)
+                bq = (None if at.q_proj.bias is None else at.q_proj.bias.float()[2 * h * hd:(2 * h + 1) * hd]) if m.gate_in_q else bias_fn(at.q_proj, h)
+                bk, bv = bias_fn(at.k_proj, kv), bias_fn(getattr(at, "v_proj", None) or at.k_proj, kv)
+            if hasattr(m, "vn"):
+                pv = p @ m.vn[kv, :t + 1].float()
+            elif m.o is not None:
+                pv = m.o[t, h * hd:(h + 1) * hd].float()
+            elif xn is not None:
+                v_h = F.linear(xn[:t + 1].float(), Wv.float(), bv)
+                vn_mod = getattr(at, "v_norm", None)
+                pv = p @ (_normed(vn_mod, v_h)[0] if vn_mod is not None else v_h)
+            else:
+                pv = p @ m.vc[kv, :t + 1].float()
             sg_row = None if m.sg is None else m.sg[t, h * hd:(h + 1) * hd]
             rv_t, rq_t, rk_t, wqn, wkn = m.rv, m.rq, m.rk, m.wqn, m.wkn
             q_silu_d, k_silu_d = m.q_silu_d, m.k_silu_d
@@ -584,15 +632,7 @@ class HeadSources:
                 if W:
                     self.ov[name][m].append((it_r_cpu[at_m], ai_c[at_m], av_c[at_m]))
         self.count.index_add_(0, fw_r_cpu, torch.ones(N_fw))
-        n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-        if len(n_w):
-            n_w_c = n_w.cpu()
-            fw_M_w = fw_M_cpu[n_w_c]
-            fw_r_w = fw_r_cpu[n_w_c]
-            wid_w = wid[n_w, j_w].int().cpu()
-            for m in fw_M_w.unique().tolist():
-                at_m = fw_M_w == m
-                self.sparse["with"][m].append((fw_r_w[at_m], wid_w[at_m]))
+        append_with_compact(self.sparse["with"], fw_M_cpu, fw_r_cpu, wid, wl)
 
     @torch.inference_mode()
     def finish_batch(self, cap: dict, state: dict, T: int) -> None:
@@ -722,7 +762,7 @@ class HeadSources:
                             pid_w = l * P * f + col_w
                         wid[s:e], wl[s:e] = keep_top(wid[s:e], wl[s:e], pid_w, torch.where(fires_w, ir_w, 0.0), RANK_WITH)
                 if it0 < N_it:
-                    w_down = experts.down_fp32(flow.layers[l], R_flat.device)
+                    w_down = experts.prepare_down(flow.layers[l], R_flat.device)
                     ms_l = cap.get(("mlp", l))
                     it_step = max(1, (16 * 2**20) // max(1, P * f))
                     sp_chunk = max(1, (16 * 2**20) // max(1, k_ex * I))
@@ -871,7 +911,7 @@ class HeadSources:
                             xn = _normed(_input_norm(lay), y)[0]
                             mix = attention_map(self.stack, M, xn)
                             for t, r in b_items:
-                                self.collect_firing(state, mix, M, b, r, t, inv)
+                                self.collect_firing(state, mix, M, b, r, t, inv, xn=xn)
                 cap.pop(("y", M), None)
             self.finish_batch(cap, state, T)
         for x in hooks:
@@ -954,12 +994,12 @@ class HeadSources:
                                                 W, 2, channel=ch, mechanism="context_driven"))
         wit = self.sparse["with"].get(layer, [])
         if wit:
-            r = torch.cat([x[0].long() for x in wit]) - lo
-            ids, lift, co = fires_with(r, torch.cat([x[1] for x in wit]), n, self.rate.cpu(), self.rate_floor,
-                                       L * P * f, hi - lo)
-            parts.append(graph.from_pole_in("mlp", dst_site, layer, dst_units, dst_poles,
-                                            ids[row_idx], lift[row_idx], f, P,
-                                            channel=with_channel, mechanism="context_with", aux=co[row_idx]))
+            r, i_w = expand_with(wit, lo)
+            if len(i_w):
+                ids, lift, co = fires_with(r, i_w, n, self.rate.cpu(), self.rate_floor, L * P * f, hi - lo)
+                parts.append(graph.from_pole_in("mlp", dst_site, layer, dst_units, dst_poles,
+                                                ids[row_idx], lift[row_idx], f, P,
+                                                channel=with_channel, mechanism="context_with", aux=co[row_idx]))
         nonempty = [t for t in parts if t.num_rows > 0]
         return pa.concat_tables(nonempty) if nonempty else graph.empty_table()
 

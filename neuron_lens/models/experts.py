@@ -29,7 +29,7 @@ import torch
 import torch.nn.functional as F
 
 from neuron_lens.models import anatomy
-from relp.rules import act_factor
+from relp.rules import act_factor, norm_weight
 
 
 class Routed(NamedTuple):
@@ -328,58 +328,147 @@ def layer_rows(lay, scale: torch.Tensor | None = None) -> dict:
     ex, I = mlp.experts, mlp.experts.intermediate_dim
     sh = getattr(mlp, "shared_expert", None)
     post = mlp_norm(lay)
+    pw = None if post is None else norm_weight(post)
     out = {"gate": Rows(lambda ex=ex, I=I: ex.gate_up_proj[:, :I],
                         None if sh is None else (lambda sh=sh: sh.gate_proj.weight), scale),
            "up": Rows(lambda ex=ex, I=I: ex.gate_up_proj[:, I:],
                       None if sh is None else (lambda sh=sh: sh.up_proj.weight), scale),
            "write": Rows(lambda ex=ex: ex.down_proj.transpose(1, 2),
                          None if sh is None else (lambda sh=sh: sh.down_proj.weight.T),
-                         None if post is None else post.weight.float())}
+                         None if pw is None else pw.float())}
     return out
+
+
+_DOWN_SCRATCH_BYTES = 128 * 2**20  # max fp32 expert-block scratch when casting/streaming down_proj
+_TWO_HALF_SCRATCH_BYTES = 64 * 2**20  # max bf16 expanded-input scratch per expert chunk in layer_write_reads
+_BF16_FP32_GROUPED_MM_CACHE: dict[tuple[str, int | None], bool] = {}
+
+
+def _same_device(t: torch.Tensor, dev) -> bool:
+    d = torch.device(dev)
+    return t.device == d or (
+        t.device.type == d.type and d.index is None
+        and (d.type != "cuda" or t.device.index == torch.cuda.current_device())
+    )
+
+
+def _grouped_mm_bf16_fp32_out(dev) -> bool:
+    """Whether ``F.grouped_mm(bf16, bf16, out_dtype=torch.float32)`` is supported on ``dev`` (cached per device)."""
+    d = torch.device(dev)
+    if d.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(d)[0] < 8:
+        return False
+    key = (d.type, d.index if d.index is not None else torch.cuda.current_device())
+    cached = _BF16_FP32_GROUPED_MM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        a = torch.zeros(1, 16, dtype=torch.bfloat16, device=d)
+        b = torch.zeros(1, 16, 16, dtype=torch.bfloat16, device=d)
+        offs = torch.tensor([1], dtype=torch.int32, device=d)
+        out = F.grouped_mm(a, b, offs=offs, out_dtype=torch.float32)
+        ok = out.dtype == torch.float32
+    except RuntimeError:
+        ok = False
+    _BF16_FP32_GROUPED_MM_CACHE[key] = ok
+    return ok
+
+
+def _two_half_bf16_grouped_mm(
+    r_ord: torch.Tensor,
+    W_bf16: torch.Tensor,
+    offs: torch.Tensor,
+    r_lo: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Two-half bf16 ``F.grouped_mm`` with fp32 output (14-bit mantissa precision > TF32, zero fp32 weight cast).
+    Pass pre-split ``(r_hi, W_bf16, offs, r_lo)`` to avoid expanding fp32 inputs before splitting."""
+    if r_lo is None:
+        r_hi = r_ord.bfloat16()
+        r_lo = (r_ord - r_hi.float()).bfloat16()
+    else:
+        r_hi = r_ord if r_ord.dtype == torch.bfloat16 else r_ord.bfloat16()
+    return (F.grouped_mm(r_hi, W_bf16, offs=offs, out_dtype=torch.float32)
+            + F.grouped_mm(r_lo, W_bf16, offs=offs, out_dtype=torch.float32))
 
 
 def down_fp32(lay, dev) -> torch.Tensor:
     """``[E, d, I]`` fp32 expert down-projection weights on ``dev`` (zero-copy when already resident in fp32)."""
     W = lay.mlp.experts.down_proj
-    d = torch.device(dev)
-    same_dev = W.device == d or (
-        W.device.type == d.type and d.index is None
-        and (d.type != "cuda" or W.device.index == torch.cuda.current_device())
-    )
-    return W if (same_dev and W.dtype == torch.float32) else W.to(d, torch.float32, non_blocking=True)
+    return W if (_same_device(W, dev) and W.dtype == torch.float32) else W.to(dev, torch.float32, non_blocking=True)
+
+
+def prepare_down(lay, dev) -> torch.Tensor | None:
+    """Return ``down_proj`` directly when zero-copy fp32 on ``dev``, else ``None`` so ``active_write_reads`` /
+    ``layer_write_reads`` avoid allocating a full-layer ``1.07 GB`` fp32 copy (using two-half bf16 or bounded
+    expert-block streaming, and gathering only active experts when CPU-offloaded)."""
+    W = lay.mlp.experts.down_proj
+    if _same_device(W, dev) and W.dtype == torch.float32:
+        return W
+    return None
 
 
 def layer_write_reads(lay, r: torch.Tensor, w_down: torch.Tensor | None = None) -> torch.Tensor:
     """``[n, f]``: each read row ``r`` ``[n, d]`` against every neuron's write of a loaded sparse layer, ``r · w_m``,
     without the ``[d, f]`` write matrix (one product per expert block of the model's own weights). Pass pre-upcast
-    ``w_down`` ``[E, d, I]`` fp32 on ``r.device`` to hoist the transfer/cast across chunks."""
+    ``w_down`` ``[E, d, I]`` fp32 on ``r.device`` to reuse it directly; with ``w_down=None`` and half/offloaded weights,
+    streams in bounded ``<= 128 MiB`` fp32 expert blocks (zero full-layer ``1.07 GB`` copy)."""
     from neuron_lens.models.projections import mlp_norm
     mlp = lay.mlp
     post = mlp_norm(lay)
+    pw = None if post is None else norm_weight(post)
     dev = r.device
-    r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
+    r = r.float() if pw is None else r.float() * pw.to(dev, torch.float32)
     W = mlp.experts.down_proj if w_down is None else w_down  # [E, d, I]
-    # non_blocking: a host tensor crosses in its half dtype and upcasts on the GPU; a blocking copy converts on the CPU
-    # first, 0.32 s against 0.011 s for an offloaded layer of Qwen3.5-35B-A3B's experts (the weights bit for bit the same)
-    W = W if (W.device == dev and W.dtype == torch.float32) else W.to(dev, torch.float32, non_blocking=True)
-    out = torch.einsum("nd,edi->nei", r, W).flatten(1)
+    E, d, I = W.shape
     sh = getattr(mlp, "shared_expert", None)
-    return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)], 1)
+    sh_w = 0 if sh is None else sh.down_proj.weight.shape[1]
+    n_r = len(r)
+    if n_r == 0:
+        return torch.empty(0, E * I + sh_w, device=dev, dtype=torch.float32)
+    if _same_device(W, dev) and W.dtype == torch.float32:
+        out = torch.einsum("nd,edi->nei", r, W).flatten(1)
+        return out if sh is None else torch.cat([out, r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)], 1)
+    if w_down is None and _same_device(W, dev) and W.dtype == torch.bfloat16 and _grouped_mm_bf16_fp32_out(dev):
+        r_hi = r.bfloat16()
+        r_lo = (r - r_hi.float()).bfloat16()
+        blk_e = max(1, _TWO_HALF_SCRATCH_BYTES // max(1, n_r * d * 2))
+        out = torch.empty(n_r, E * I + sh_w, device=dev, dtype=torch.float32)
+        for e0 in range(0, E, blk_e):
+            e1 = min(e0 + blk_e, E)
+            ne = e1 - e0
+            r_hi_exp = r_hi.unsqueeze(0).expand(ne, -1, -1).reshape(ne * n_r, d)
+            r_lo_exp = r_lo.unsqueeze(0).expand(ne, -1, -1).reshape(ne * n_r, d)
+            offs = torch.arange(1, ne + 1, dtype=torch.int32, device=dev) * n_r
+            res = _two_half_bf16_grouped_mm(r_hi_exp, W[e0:e1], offs, r_lo=r_lo_exp)
+            out[:, e0 * I:e1 * I] = res.view(ne, n_r, I).transpose(0, 1).reshape(n_r, ne * I)
+        if sh is not None:
+            out[:, E * I:] = r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)
+        return out
+    blk_e = max(1, _DOWN_SCRATCH_BYTES // max(1, 4 * d * I))
+    out = torch.empty(n_r, E * I + sh_w, device=dev, dtype=torch.float32)
+    for e0 in range(0, E, blk_e):
+        e1 = min(e0 + blk_e, E)
+        W_blk = W[e0:e1].to(dev, torch.float32, non_blocking=True)
+        out[:, e0 * I:e1 * I] = torch.einsum("nd,edi->nei", r, W_blk).flatten(1)
+    if sh is not None:
+        out[:, E * I:] = r @ sh.down_proj.weight.to(dev, torch.float32, non_blocking=True)
+    return out
 
 
 def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor,
                        w_down: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``(routed [N, k, I], shared [N, Is] | None)``: read rows ``r`` ``[N, d]`` against only the ``k`` active
     experts ``exp`` ``[N, k]`` (and the shared expert, if any) of a loaded sparse layer, avoiding dense ``[N, E·I]``
-    products and full-layer weight upcasts. Pass pre-upcast ``w_down`` ``[E, d, I]`` fp32 on ``r.device`` to use the
-    single-kernel ``F.grouped_mm`` path on CUDA without per-chunk transfers or host syncs."""
+    products and full-layer weight upcasts. When ``W`` is CPU-offloaded (or half on SM80+ CUDA) and fewer than
+    ``E // 2`` experts are active, gathers and transfers/upcasts only ``W[active_e]`` in bounded ``<= 128 MiB``
+    blocks; when ``F.grouped_mm(bf16, bf16, out_dtype=fp32)`` is available, runs two-half bf16 directly on ``W``."""
     from neuron_lens.models.projections import mlp_norm
     mlp = lay.mlp
     post = mlp_norm(lay)
+    pw = None if post is None else norm_weight(post)
     dev = r.device
-    r = r.float() if post is None else r.float() * post.weight.to(dev, torch.float32)
+    r = r.float() if pw is None else r.float() * pw.to(dev, torch.float32)
     W = mlp.experts.down_proj if w_down is None else w_down  # [E, d, I]
-    E, _, I = W.shape
+    E, d, I = W.shape
     N, k = exp.shape
     if N == 0 or k == 0:
         dots = torch.empty(N, k, I, device=dev, dtype=torch.float32)
@@ -387,9 +476,48 @@ def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor,
         flat_e = exp.reshape(-1)
         order = torch.argsort(flat_e, stable=True)
         r_idx = order // k
-        if W.is_cuda and W.device == dev and W.dtype == torch.float32 and torch.cuda.get_device_capability(dev)[0] >= 8:
+        same_dev = _same_device(W, dev)
+        sm80 = dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.get_device_capability(dev)[0] >= 8
+        if sm80 and same_dev and W.dtype == torch.float32:
             offs = torch.bincount(flat_e, minlength=E).cumsum(0).to(torch.int32)
             packed = F.grouped_mm(r[r_idx], W, offs=offs)
+        elif sm80 and same_dev and w_down is None and W.dtype == torch.bfloat16 and _grouped_mm_bf16_fp32_out(dev):
+            offs = torch.bincount(flat_e, minlength=E).cumsum(0).to(torch.int32)
+            r_hi = r.bfloat16()
+            r_lo = (r - r_hi.float()).bfloat16()
+            packed = _two_half_bf16_grouped_mm(r_hi[r_idx], W, offs, r_lo=r_lo[r_idx])
+        elif sm80:
+            counts_t = torch.bincount(flat_e, minlength=E)
+            counts_cpu = counts_t.cpu().tolist()
+            active_e = [e for e, c in enumerate(counts_cpu) if c > 0]
+            blk_e = max(1, _DOWN_SCRATCH_BYTES // max(1, 4 * d * I))
+            packed = torch.empty(N * k, I, device=dev, dtype=torch.float32)
+            if len(active_e) < E // 2:
+                # Sparse active-expert gather: transfer/upcast ONLY active experts (5-10x less PCIe when offloaded).
+                active_c = [counts_cpu[e] for e in active_e]
+                p0 = 0
+                for a0 in range(0, len(active_e), blk_e):
+                    a1 = min(a0 + blk_e, len(active_e))
+                    sub_c = active_c[a0:a1]
+                    n_tok = sum(sub_c)
+                    p1 = p0 + n_tok
+                    idx_e = torch.tensor(active_e[a0:a1], dtype=torch.long, device=W.device)
+                    W_blk = W[idx_e].to(dev, torch.float32, non_blocking=True)
+                    sub_offs = torch.tensor(sub_c, dtype=torch.int32, device=dev).cumsum(0)
+                    packed[p0:p1] = F.grouped_mm(r[r_idx[p0:p1]], W_blk, offs=sub_offs)
+                    p0 = p1
+            else:
+                offs_all = counts_t.cumsum(0)
+                offs_cpu = offs_all.cpu().tolist()
+                for e0 in range(0, E, blk_e):
+                    e1 = min(e0 + blk_e, E)
+                    p0 = 0 if e0 == 0 else offs_cpu[e0 - 1]
+                    p1 = offs_cpu[e1 - 1]
+                    if p0 == p1:
+                        continue
+                    W_blk = W[e0:e1].to(dev, torch.float32, non_blocking=True)
+                    sub_offs = (offs_all[e0:e1] - p0).to(torch.int32)
+                    packed[p0:p1] = F.grouped_mm(r[r_idx[p0:p1]], W_blk, offs=sub_offs)
         else:
             counts = torch.bincount(flat_e, minlength=E).tolist()
             packed = torch.empty(N * k, I, device=dev, dtype=torch.float32)
@@ -397,7 +525,7 @@ def active_write_reads(lay, r: torch.Tensor, exp: torch.Tensor,
             for e, c in enumerate(counts):
                 if c:
                     we = W[e]
-                    if we.device != dev or we.dtype != torch.float32:
+                    if not _same_device(we, dev) or we.dtype != torch.float32:
                         we = we.to(dev, torch.float32, non_blocking=True)
                     packed[s:s + c] = r[r_idx[s:s + c]] @ we
                     s += c

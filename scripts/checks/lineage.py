@@ -764,7 +764,7 @@ def unit_tables(ch: dict) -> tuple[list[str], dict]:
     lines, counts = [], {}
     for site, names in UNIT_ROWS.items():
         width = (ov_neurons if site == "ov" else qk_neurons).width
-        layers = [layer for layer in range(L) if width(MODEL, layer)]
+        layers = [layer for layer in range(L) if width(MODEL, layer) and (site != "ov" or not ov_neurons.fitted(MODEL, layer))]
         if not layers:
             continue
         c = {"status": dict.fromkeys(STATUS[:3], 0), "by": dict.fromkeys(names, 0), "all": 0, "flipped": 0, "units": 0}

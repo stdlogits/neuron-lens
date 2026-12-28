@@ -329,11 +329,11 @@ def joined(ids: torch.Tensor, k: int = 8, model: str = MODEL) -> pa.Array:
     return pa.array([" | ".join(v[i] for i in row if i >= 0) for row in ids[:, :k].tolist()])
 
 
-def put(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
+def put(cols: dict, name: str, ids: torch.Tensor, val: torch.Tensor, model: str = MODEL) -> None:
     """One token list's columns: ``<name>_ids`` (int32), ``<name>_val`` (tf32-rounded float32), ``<name>_str``."""
     cols[f"{name}_ids"] = fixed(ids.to(torch.int32))
     cols[f"{name}_val"] = fixed(round_tf32(val))
-    cols[f"{name}_str"] = joined(ids)
+    cols[f"{name}_str"] = joined(ids, model=model)
 
 
 def neuron_keys(layer: int, f: int, model: str = MODEL, site: str = "mlp", *, side: str | None = None) -> dict:

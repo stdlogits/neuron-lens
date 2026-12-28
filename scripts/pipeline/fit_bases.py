@@ -1,5 +1,5 @@
 """The fitted bases of K neurons and Q neurons, a softmax attention layer's key and query channels as units
-(``neuron_lens.kq_neurons``; findings §35; pipeline stage 19, before ``06_activations.py --site k`` and ``--site q``).
+(``neuron_lens.kq_neurons``; ``docs/design.md``; pipeline stage 19, before ``06_activations.py --site k`` and ``--site q``).
 
 Keys and queries after their norms, from every ``--stride``-th activation document (``catalog.documents``: every slice,
 in proportion) at positions 1 on (position 0, the sink, holds an outlier key in every coordinate), one forward pass in

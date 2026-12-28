@@ -15,7 +15,7 @@ row plays the gate's part (``gate``; no ``up``), each neuron has one pole (``geo
 import torch
 
 from neuron_lens.estimator import metric
-from neuron_lens.models import anatomy
+from neuron_lens.models import anatomy, projections
 from neuron_lens.models.geometry import centre, layout
 from neuron_lens.models.projections import norm_scale
 from neuron_lens.models.registry import text_config
@@ -92,7 +92,8 @@ def writes(model_id: str, layer: int, dev="cpu") -> torch.Tensor:
         sh_name = pre + "shared_expert.down_proj.weight"
         if sh_name in keys:
             write = torch.cat([write, tensors(model_id, [sh_name])[sh_name].float().to(dev)], 1)
-        return write
+        bg = projections.branch_gain(model_id, layer, "mlp")
+        return write if bg == 1.0 else bg * write
     nm = mlp_names(model_id, layer)
     want = [nm[k] for k in ("down", "post", "scalar") if k in nm]
     w = {k: v.float().to(dev) for k, v in tensors(model_id, sorted(want)).items()}
@@ -101,6 +102,9 @@ def writes(model_id: str, layer: int, dev="cpu") -> torch.Tensor:
         write = norm_scale(model_id, lay, p.post2, dev)[:, None] * write
     if "scalar" in nm:
         write = w[nm["scalar"]].reshape(()) * write
+    bg = projections.branch_gain(model_id, layer, "mlp")
+    if bg != 1.0:
+        write = bg * write
     return centre(write, model_id, 0)
 
 
@@ -121,6 +125,9 @@ def directions(model_id: str, layer: int, dev="cpu") -> dict:
             write = torch.cat([write, w["shared_down"]], 1)
         if g is not None:
             gate, up = gate * g, up * g
+        bg = projections.branch_gain(model_id, layer, "mlp")
+        if bg != 1.0:
+            write = bg * write
         return {"write": write, "gate": gate, "up": up}
     nm = mlp_names(model_id, layer)
     w = {k: v.float().to(dev) for k, v in tensors(model_id, sorted(nm.values())).items()}
@@ -130,6 +137,9 @@ def directions(model_id: str, layer: int, dev="cpu") -> dict:
         write = norm_scale(model_id, lay, p.post2, dev)[:, None] * write
     if "scalar" in nm:
         write = w[nm["scalar"]].reshape(()) * write
+    bg = projections.branch_gain(model_id, layer, "mlp")
+    if bg != 1.0:
+        write = bg * write
     rows = {k: w[nm[k]] if g is None else w[nm[k]] * g for k in ("gate", "up") if k in nm}
     return {"write": centre(write, model_id, 0), **{k: centre(v, model_id) for k, v in rows.items()}}
 

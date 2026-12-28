@@ -332,6 +332,23 @@ def _graph_degrees(model: str) -> _GraphDegrees:
     files = sorted(gdir.glob("*.parquet"))
     if not files:
         return _GraphDegrees.empty()
+    coalesced_layers: set[int] = set()
+    shard_layers: set[int] = set()
+    for p in files:
+        stem = p.stem
+        if stem.startswith("L") and stem[1:].isdigit():
+            coalesced_layers.add(int(stem[1:]))
+        elif "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
+            shard_layers.add(int(stem.rsplit("_L", 1)[1]))
+    overlap = sorted(coalesced_layers & shard_layers)
+    if overlap:
+        sample = ", ".join(f"L{l:02d}" for l in overlap[:8])
+        more = f" (+{len(overlap) - 8} more)" if len(overlap) > 8 else ""
+        raise RuntimeError(
+            f"graph directory {gdir} contains both coalesced L*.parquet and uncoalesced stage shards "
+            f"for destination layer(s) {sample}{more}; coalesce the graph first (run graph.coalesce / "
+            f"index.py without --skip-coalesce) to avoid double-counting edges."
+        )
 
     offsets, strides, site_poles, n_units = _build_unit_layout(model, files)
     L_eff = strides.shape[1]
@@ -838,7 +855,7 @@ def build_units_index(model: str = MODEL) -> Path:
                         label_aux=_str_col(lb_l, "routed", n),
                         label_conf=_nanmean_confs(lb_l, ("fires_conf", "routed_conf", "writes_conf"), n),
                         labelled_on=_str_col(lb_l, "labelled_on", n),
-                        live=~silent, w_norm=nan_f, head=neg1_16, channel=neg1_16, kv_head=neg1_16,
+                        live=np.ones(n, dtype=bool), w_norm=nan_f, head=neg1_16, channel=neg1_16, kv_head=neg1_16,
                         parent_unit=neg1_32, parent_status=empty_s, child_unit=neg1_32, child_status=empty_s,
                         deg=deg,
                     ))

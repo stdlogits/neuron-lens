@@ -153,8 +153,11 @@ def _bar_forward_with_perturbation(
 def test_estimates_match_brute_force(monkeypatch, bilinear: bool):
     """All 6 BAR targets (``S_mid``, ``S_out``, ``R_out``, ``R_mid``, ``R_in``, ``R_attn``) match brute-force
     autograd Jacobians under ``relp_rules`` with chunked DeltaNet."""
+    from relp import ops as _ops
     from relp.layers import deltanet as _dn
     monkeypatch.setattr(_dn, "CHUNK", 5)
+    if hasattr(_ops, "CHUNK"):
+        monkeypatch.setattr(_ops, "CHUNK", 5)
 
     model = tiny_lm(bilinear=bilinear, seed=1 if bilinear else 2).model
     ids = torch.randint(0, V, (SKIP_FIRST + 7,))

@@ -23,8 +23,8 @@ from neuron_lens.data.catalog import (
     neuron_table,
 )
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
-from neuron_lens.sources.heads import HeadSources
-from neuron_lens.sources.ov import OVSources
+from neuron_lens.sources.heads import HeadSources, append_with_compact, expand_with
+from neuron_lens.sources.ov import OVSources, _prune_top
 from neuron_lens.sources.stream import (
     RANK,
     _input_norm,
@@ -183,6 +183,8 @@ class QKSources(OVSources):
                     self.buf.append((self.feeds[m], rows[q_idx][keep_sel], ids, v))
         if has_k:
             vec[k_idx] = qk_neurons.key_writes(prep, bi[k_idx], t[k_idx], n[k_idx], lens=getattr(self, "_bs_lens", None)).flatten(1) @ Wo.T
+        if self.flow.bar:
+            vec = vec * self.flow.attn_gains[m]
         self.wbuf.append((m, j, vec / rms[:, None], rank < N_CONTEXTS))
         return at, sh
 
@@ -278,10 +280,27 @@ class KQSources(OVSources):
         self.accumulators(per)
         self.feeds = defaultdict(list)  # per layer: (rows, OV neuron pole ids, shares)
         d = self.flow.all_heads.shape[0]
-        self.write = {l: torch.zeros(per, d) for l in layers}  # per layer and grid row, residual write sum (feeds_ov @ W_O)
+        self._write_widths = {l: (kq_neurons.width(MODEL, "k", l), kq_neurons.width(MODEL, "q", l)) for l in layers}
+        self.write = {l: torch.zeros(2 * (fk + fq), d) for l, (fk, fq) in self._write_widths.items()}  # per layer actual width
         self.docs, self.buf, self.wbuf = None, [], []
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
         self.at = None
+
+    def _layer_widths(self, layer: int) -> tuple[int, int]:
+        lw = getattr(self, "_write_widths", None)
+        if lw is not None and layer in lw:
+            return lw[layer]
+        return kq_neurons.width(MODEL, "k", layer), kq_neurons.width(MODEL, "q", layer)
+
+    def _write_idx(self, layer: int, j: torch.Tensor) -> torch.Tensor:
+        """Map grid row indices ``j`` of ``layer`` to compact ``self.write[layer]`` indices ``[0, 2*(f_k + f_q))``."""
+        fk, fq = self._layer_widths(layer)
+        nk, nq = max(self.nw["k"], 1), max(self.nw["q"], 1)
+        is_q = j >= self.off["q"]
+        jq = j - self.off["q"]
+        idx_k = (j // nk) * fk + (j % nk)
+        idx_q = 2 * fk + (jq // nq) * fq + (jq % nq)
+        return torch.where(is_q, idx_q, idx_k)
 
     def grid_rows(self, layer: int, side: str) -> torch.Tensor:
         """``[2 f]``: a side's table rows (``+`` poles first) as rows of the layer's grid."""
@@ -442,8 +461,11 @@ class KQSources(OVSources):
                         heads = h_s[:, None] * rep + torch.arange(rep, device=dev)
                         ids = ((heads * dv)[..., None] + units).flatten(1)
                         p2 = f_s.pow(2)
-                        self.buf.append((self.feeds[m], rows[at[sp]], m * 2 * self.W + ids + self.W * (f_s < 0),
-                                         p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+                        f_ids, f_vals = _prune_top(m * 2 * self.W + ids + self.W * (f_s < 0),
+                                                   p2 / p2.sum(1, keepdim=True).clamp_min(1e-30))
+                        self.buf.append((self.feeds[m], rows[at[sp]], f_ids, f_vals))
+            if self.flow.bar:
+                vec = vec * self.flow.attn_gains[m]
             self.wbuf.append((m, j, vec / rms[:, None]))
             return
         hd = prep.o.shape[-1]
@@ -469,8 +491,9 @@ class KQSources(OVSources):
                         f_s = f[sp]
                         ids = (h[sp] * hd)[:, None] + units
                         p2 = f_s.pow(2)
-                        self.buf.append((self.feeds[m], rows[at[sp]], m * 2 * self.W + ids + self.W * (f_s < 0),
-                                         p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+                        f_ids, f_vals = _prune_top(m * 2 * self.W + ids + self.W * (f_s < 0),
+                                                   p2 / p2.sum(1, keepdim=True).clamp_min(1e-30))
+                        self.buf.append((self.feeds[m], rows[at[sp]], f_ids, f_vals))
             else:
                 f = kq_neurons.k_feeds(prep, b_, t_, h, u % hd, lens=lens).flatten(1)  # [F, rep · hd]
                 vec[at] = _proj_by_head(f, h, Wo_k)
@@ -481,19 +504,25 @@ class KQSources(OVSources):
                         heads = h[sp][:, None] * rep + torch.arange(rep, device=dev)
                         ids = ((heads * hd)[..., None] + units).flatten(1)
                         p2 = f_s.pow(2)
-                        self.buf.append((self.feeds[m], rows[at[sp]], m * 2 * self.W + ids + self.W * (f_s < 0),
-                                         p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
+                        f_ids, f_vals = _prune_top(m * 2 * self.W + ids + self.W * (f_s < 0),
+                                                   p2 / p2.sum(1, keepdim=True).clamp_min(1e-30))
+                        self.buf.append((self.feeds[m], rows[at[sp]], f_ids, f_vals))
+        if self.flow.bar:
+            vec = vec * self.flow.attn_gains[m]
         self.wbuf.append((m, j, vec / rms[:, None]))
 
     def flush(self) -> None:
         super().flush()
         for m, j, v in self.wbuf:
-            self.write[m].index_add_(0, j.cpu(), v.cpu())
+            self.write[m].index_add_(0, self._write_idx(m, j.cpu()), v.cpu())
         self.wbuf = []
 
     def means(self, layer: int, side: str, count: torch.Tensor) -> torch.Tensor:
         """``[2f, d]``: mean residual writes of ``side`` (``"k"`` or ``"q"``) at layer ``layer`` over its top firings."""
-        return self.write[layer][self.grid_rows(layer, side)] / count.clamp_min(1)[:, None]
+        fk, fq = self._layer_widths(layer)
+        w = self.write[layer]
+        sl = slice(0, 2 * fk) if side == "k" else slice(2 * fk, 2 * (fk + fq))
+        return w[sl] / count.clamp_min(1)[:, None]
 
     @torch.inference_mode()
     def run(self, docs: list[torch.Tensor], batch_docs: int = 32, accs: dict | None = None, matcher=None) -> None:
@@ -655,14 +684,7 @@ class KQSources(OVSources):
                 self.ov["x"][m].append((rows_c[at_m], ai_c[at_m], av_c[at_m]))
             self.count.index_add_(0, rows_c, torch.ones(Fs))
             wid, wl = s["with"]
-            n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-            if len(n_w):
-                m_w = Ms[n_w].cpu()
-                r_w = Fr_s[n_w].cpu()
-                i_w = wid[n_w, j_w].int().cpu()
-                for m in m_w.unique().tolist():
-                    at_m = m_w == m
-                    self.sparse["with"][m].append((r_w[at_m], i_w[at_m]))
+            append_with_compact(self.sparse["with"], Ms, Fr_s, wid, wl)
             if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
                 print(f"{time.strftime('%H:%M:%S')} {self.what} sources: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "
                       f"{hi} firings, {time.perf_counter() - t0:.0f}s", flush=True)
@@ -683,10 +705,13 @@ class KQSources(OVSources):
         ov_ids, ov_vals = mean_top(self.ov["x"].get(layer, []), nc, L * 2 * W, lo) if W else (None, None)
         wit = self.sparse["with"].get(layer, [])
         if wit:
-            r_w = torch.cat([x[0].long() for x in wit]) - lo
-            with_ids, with_lift, with_co = fires_with(
-                r_w, torch.cat([x[1] for x in wit]), n, self.rate.cpu(), self.rate_floor, L * P * f, hi - lo
-            )
+            r_w, i_w = expand_with(wit, lo)
+            if len(i_w):
+                with_ids, with_lift, with_co = fires_with(
+                    r_w, i_w, n, self.rate.cpu(), self.rate_floor, L * P * f, hi - lo
+                )
+            else:
+                with_ids = with_lift = with_co = None
         else:
             with_ids = with_lift = with_co = None
         has_ov = ov_neurons.has_ov(MODEL, layer)

@@ -187,12 +187,16 @@ Fused projections and CUDA graphs gave nothing more.
   bf16-rounded weights move late layers' attention by up to 0.2 in probability, and put Pythia-1.4B's R-lens 20% from
   fp32; in fp16 both lenses are within 0.2% of fp32 (1.4B, one document). Each tangent enters a sublayer's map at unit
   maximum and leaves it rescaled (the maps are linear), so fp16's range holds.
-- **FP8 is not.** Row-scaled FP8 products are 1.5× faster but put the estimate 3.8% (R) and 4.5% (S)
-  from fp32, mostly as a bias from the rounded weights that does not average over documents (the
-  mean of four keeps 3.6% of the 3.8%). At equal time it ends worse than bf16. Stochastic rounding (`--dtype fp8`,
-  the MLPs' and the mixers' projections, each value rounded up or down in proportion so the bias averages out) stays
-  off: on Qwen3.5-2B at 512 tokens it gains nothing (5.8 s a document against bf16's 5.7, the DeltaNet derivative,
-  which it leaves in bf16, dominating) and sits 1.8% from bf16 over three documents.
+- **Deterministic FP8 is biased; stochastic-rounded FP8 (`--dtype fp8`) is auto-enabled on Hopper+.** Deterministic
+  row-scaled FP8 products are 1.5× faster but put the estimate 3.8% (R) and 4.5% (S) from fp32, mostly as a bias from
+  the rounded weights that does not average over documents (the mean of four keeps 3.6% of the 3.8%). Stochastic
+  rounding (`--dtype fp8`, rounding values up or down in proportion on the Jacobian matmuls so bias averages out across
+  documents) keeps weights in bf16, the primal forward pass and accumulator sums in fp32, and DeltaNet derivatives in
+  bf16/fp32. `scripts/ops/fit_queue.sh` (`DTYPE=auto`) auto-enables `--dtype fp8` for bf16 models on Hopper+ GPUs
+  (compute capability ≥ 8.9), while `--dtype bf16` (or `DTYPE=bf16`) overrides it; on smaller DeltaNet-heavy models
+  (e.g. Qwen3.5-2B at 512 tokens, 5.8 s vs bf16's 5.7 s, 1.8% from bf16 over three documents), the DeltaNet derivative
+  dominates runtime so bf16 runs at similar speed. Each fit records its actual `fit_dtype` in lens provenance and in
+  `release_<model>.json`.
 - **Multiplying out the gated MLP (`relp.layers.mlp` contraction) saves 20-30%.** One `[d, d]` matrix per row, `W_d (diag(cg) W_g + diag(cu) W_u)`, built 16 rows at a time, makes each tangent one `d × d` product where the map costs three
   through `d_ff`. On one H100, s per document with and without: Qwen3-8B R 13.65 / 17.06, S 13.81 / 17.28; Gemma 4 R 18.79 / 25.13, S 17.89 / 25.53. Dense gated MLPs only, at Gemma 4's S-lens peak of 52 GiB (the same as without).
 - **Offload.** A stack whose layers don't fit on the GPU beside a fit's working set keeps its first `--offload N`
@@ -325,7 +329,7 @@ A head's token maps are read between its own read and write points (§10): a tok
   earlier copies of `v`, the QK half of copy suppression), from L1. The query reads what a position says, so it takes the R-lens; the
   key and the value read what a position holds, so they take the S-lens (the lens rule holds: R `out` at
   `L − 1`). The diagonal's z come from the mean and covariance of the keys' projections, as OV's. The
-  scalar columns `qk_self_S` and `qk_self_R` are each diagonal's median over tokens; `qk_ctx_rho` and
+  scalar columns `qk_self_S_med` and `qk_self_R_med` are each diagonal's median over tokens; `qk_ctx_rho` and
   `qk_ov_rho`: Spearman of `qk_S` with the attention tokens receive in context, and with `ov_R`.
 
 ## Reading OV neurons
@@ -367,7 +371,7 @@ exact drivers, the delta rule continued from the memory and convolution state ea
 queries, and ungated pre-`o_proj` outputs (`kq-basis.pt` and `ov-basis.pt`), block-splitting rotary RoPE coordinates
 from free NoPE coordinates (or shifted/unshifted half-keys on Daughter) so rotary pairs never mix with non-rotary ones.
 On Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` all 16 layers; `tga-micro` 4 TGA layers), natural per-channel K and Q units
-need no ICA fit. `pipeline/reads.py --parts kq` reads each K and Q neuron pole's row through both lenses (`read_R`,
+need no ICA fit. `pipeline/reads.py --parts k,q` reads each K and Q neuron pole's row through both lenses (`read_R`,
 `read_S`, `_z`), recording basis statistics (`live`, `stability`, `kurtosis`, `skew`, `rotary`) plus `beta` on K
 neurons (the mean query's pull on the channel). `pipeline/activations.py --site k,q` collects activation statistics,
 `pipeline/drivers.py` exact drivers, and `pipeline/firings.py --parts kq` firing-averaged reads (`write_R`/`write_S` via
@@ -588,9 +592,9 @@ tables, tests and conventions are Qwen3-8B's, with these differences:
   logits before it (the cap keeps each token's order). Every document starts with `<bos>`, the
   attention sink, so activation statistics leave out position 0 and the `first_*` columns are at
   position 1. The kept tokens are 123,774 of 262,144 (the same corpora, 92.6M Gemma tokens).
-- **Lenses.** Fitted as Qwen3-8B's, on the same 1,000 DCLM documents, at about 16 s a document per lens
-  on one H100. Split-half differences are 0.01-0.12 by layer for the R-lens (median about 0.05,
-  largest early) and 0.01-0.07 for the S-lens.
+- **Lenses.** Fitted as Qwen3-8B's, on the same 512 stratified DCLM documents (128, 256, and 384 tokens; earlier
+  3.x fits used 1,000 128-token documents, at about 16 s a document per lens on one H100). Split-half differences are
+  0.01-0.12 by layer for the R-lens (median about 0.05, largest early) and 0.01-0.07 for the S-lens.
 - **Corpora.** The activation slices are Qwen3-8B's rows at the same revisions, except that the chat
   slice is rendered as plain `User:` / `Assistant:` turns (the base model has no chat template), in
   its own file, `act-chat-gemma-4-12b.jsonl`; `first_chat` is on the first token of `User:`.

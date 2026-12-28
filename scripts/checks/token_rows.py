@@ -78,12 +78,16 @@ def main() -> None:
     centre = geometry.centred(MODEL)
     del w, E
     R_fit, S_fit = lenses.fits(MODEL)
+    target = n - 1 if (whole or registry.is_bar(MODEL) or registry.is_daughter(MODEL)) else n - 2
     K_out_raw, J_out_raw = lenses.raw_lens(MODEL, "S_out", S_fit), lenses.raw_lens(MODEL, "R_out", R_fit)
-    T_raw = K_out_raw[n - (1 if whole else 2)].float()
-    consistency = {} if whole else {L: round(((J_out_raw[L].float() @ K_out_raw[L].float() - T_raw).norm() / T_raw.norm()).item(), 3)
-                                    for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 3})}
+    T_raw = K_out_raw[target].float()
+    consistency = {} if whole else {
+        L: round(((J_out_raw[L].float() @ K_out_raw[L].float() - T_raw).norm() / T_raw.norm()).item(), 3)
+        for L in sorted({1, 3, n // 4, n // 2, 3 * n // 4, n - 3})
+        if 0 < L < target
+    }
     del K_out_raw, J_out_raw, T_raw
-    T = lenses.conditioned_lens(MODEL, "S_out", S_fit)[n - (1 if whole else 2)].float()  # embeddings → the penultimate layer's output, the R-lens's target
+    T = lenses.conditioned_lens(MODEL, "S_out", S_fit)[target].float()  # embeddings → the R-lens's target
     maps = {"logit": None, "E2E": T.to(dev), "E2E-I": (T - torch.eye(len(T))).to(dev)}
     rows, cols = single(tok, ROWS, pos), single(tok, COLS, pos)
     res = {"model": MODEL, "tied": tied, "fits": [R_fit, S_fit], "consistency": consistency, "forward": {}, "backward": {}}

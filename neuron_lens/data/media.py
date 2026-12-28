@@ -148,18 +148,24 @@ def audio_reads(lm, u: torch.Tensor) -> torch.Tensor:
     return u.float().cpu() @ lm.model.embed_audio.embedding_projection.weight.float().cpu()
 
 
+def _image_map(lm) -> torch.Tensor:
+    """``[d_model, 48*48*3]`` fp64 linearised ``embedding ← pixels`` map under RelP's LN rule
+    (each LayerNorm is ``diag(γ) @ C``, so covector pullback ``u @ M`` matches ``pixel_reads``)."""
+    ev = lm.model.embed_vision
+    w = lambda m: m.weight.double().cpu()
+    C = lambda n: torch.eye(n, dtype=torch.float64) - 1.0 / n
+    d = w(ev.multimodal_embedder.embedding_projection)
+    return (d @ (w(ev.pos_norm)[:, None] * C(d.shape[1])) @ (w(ev.patch_ln2)[:, None] * C(d.shape[1]))
+            @ w(ev.patch_dense) @ (w(ev.patch_ln1)[:, None] * C(ev.patch_dense.weight.shape[1])))
+
+
 def basis(lm, modality: str) -> torch.Tensor:
     """``[k, d]`` orthonormal source directions that span what the modality's embedder reaches
     (images: the top 2,048 left singular vectors of ``embedding ← pixels``, rank 2,041; audio:
     the 640-dimensional column space of ``W_audio``)."""
     if modality == "audio":
         return torch.linalg.qr(lm.model.embed_audio.embedding_projection.weight.double().cpu())[0].T.float()
-    ev = lm.model.embed_vision
-    w = lambda m: m.weight.double().cpu()
-    C = lambda n: torch.eye(n, dtype=torch.float64) - 1.0 / n
-    d = w(ev.multimodal_embedder.embedding_projection)
-    M = d @ (C(d.shape[1]) * w(ev.pos_norm)) @ (C(d.shape[1]) * w(ev.patch_ln2)) @ w(ev.patch_dense) \
-        @ (C(ev.patch_dense.weight.shape[1]) * w(ev.patch_ln1))
+    M = _image_map(lm)
     U, S, _ = torch.linalg.svd(M, full_matrices=False)
     k = 2048
     if int((S > 1e-6 * S[0]).sum()) > k:

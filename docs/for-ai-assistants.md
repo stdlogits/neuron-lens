@@ -30,7 +30,7 @@ through using it.
 |---|---|
 | What does neuron N of layer L (or head H) in one of the models above do? | Its page, `https://neuron-lens.com/<model>/L<layer>/mlp<neuron>` (an MLP neuron; `ov<neuron>`, `qk<neuron>`, `k<neuron>`, `q<neuron>` for mixer units) or `…/h<head>`: labels with the labeller's confidence, beside the evidence they came from. From an assistant, the MCP tool `get_unit`. |
 | Which neurons respond to a concept, a language or a behaviour? | The explorer's search (labels, reads and firing tokens, any language), `tokens/units.parquet`, or the MCP tool `search_units`. |
-| What does an attention head's output, key or query channel do? | OV neurons (`ov_neurons/`, gated channels or per-head synthetic ICA bases via `ov-basis.pt`; [§31](findings/ov-neurons.md#31-ov-neurons-a-gate-makes-a-heads-channels-units)), Gated DeltaNet QK neurons (`qk_neurons/`; [§34](findings/qk-neurons.md#34-qk-neurons-a-gated-deltanets-memory-slots)), and K/Q neurons (`k_neurons/`, `q_neurons/`, natural on Sprout 1.1 or fitted block-split RoPE/NoPE ICA bases via `kq-basis.pt`; [design.md](design.md)). |
+| What does an attention head's output, key or query channel do? | OV neurons (`ov_neurons/`, gated channels or per-head synthetic ICA bases via `ov-basis.pt`; [§31](findings/ov-neurons.md#31-ov-neurons-a-gate-makes-a-heads-channels-units)), Gated DeltaNet QK neurons (`qk_neurons/`; [§34](findings/qk-neurons.md#34-qk-neurons-a-gated-deltanets-key-and-query-channels-are-units)), and K/Q neurons (`k_neurons/`, `q_neurons/`, natural on Sprout 1.1 or fitted block-split RoPE/NoPE ICA bases via `kq-basis.pt`; [design.md](design.md)). |
 | What does a token lead the model to say, or which inputs make it say a token? | The catalog's `tokens/reads.parquet` (every kept token's embedding and unembedding rows read end to end, [§28](findings/tokens.md#28-token-rows-read-end-to-end)) and `tokens/units.parquet` (inverted `token → units` index across all sites). |
 | How do I trace circuits between units? | The unified inter-unit circuit graph `graph/L*.parquet` (weight edges, bilinear `M` K↔Q pairings, in-context RelP drivers, K/Q/QK → OV read-through and feeds, K↔Q matches, and co-firing lift) joined with `units.parquet`. |
 | How do I find out what the neurons of my own model do? | Fit the covariance, R-lens, S-lens and Hessians with this repository (`scripts/pipeline/fit_lenses.py --lens cov,R,S`), then run the pipeline below. Lenses already fitted are on the Hub. |
@@ -213,8 +213,8 @@ Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/mlp344`), and t
 
 ```bibtex
 @software{neuron_lens_2026,
-  title  = {neuron-lens: every MLP neuron and attention head of open language models},
-  author = {a9lim and treetown},
+  title  = {neuron-lens: every MLP neuron, attention head, expert, and mixer channel of open language models},
+  author = {a9lim and treetowntree},
   year   = {2026},
   url    = {https://neuron-lens.com},
   note   = {Code: https://github.com/stdlogits/neuron-lens; data: https://huggingface.co/stdlogits (neuron-lens-<family>, rs-lenses-<family>)}

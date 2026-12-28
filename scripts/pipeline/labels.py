@@ -34,7 +34,7 @@ top contexts with the token that wrote most of what it read marked). The writes 
 into ``qk_neurons/labels``. The prompt is ``scripts/prompts/qk_neurons.md`` with the model's worked examples.
 
 **K and Q neurons** (``--side k`` and ``--side q``, natural on Sprout 1.1 or fitted ICA bases on softmax attention
-layers; findings §35): each card shows, for both poles, the key or query row's S and R reads (including L0 R reads on
+layers; ``docs/design.md``): each card shows, for both poles, the key or query row's S and R reads (including L0 R reads on
 BAR models), exact token drivers, and the first 5 top contexts with the matched partner token marked in ``⟪ ⟫``
 (``match_contexts``, falling back to ``contexts``; no held-out firing summaries or ``peak_ngrams``). Labels: ``fires``
 and ``matched`` into ``k_neurons/labels``, ``fires`` and ``attends`` into ``q_neurons/labels``. Prompts:

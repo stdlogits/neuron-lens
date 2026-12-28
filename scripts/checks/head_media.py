@@ -44,6 +44,7 @@ import torch
 from transformers import AutoProcessor
 
 from neuron_lens import device as dev_util
+from neuron_lens.data import metadata
 from neuron_lens.estimator import lenses
 from neuron_lens.models import geometry, plans, projections, registry
 from neuron_lens.data.stats import bh, spearman
@@ -233,7 +234,7 @@ def main() -> None:
             for l in range(L):
                 O = outs[l].reshape(n * H, d).to(dev, torch.float32)
                 t = rms_norm_columns(transport(O.T, J_mid[l] if lens_name == "mid" else None), gamma)
-                lg = (unembed @ t.half()).float()  # [V, n·H]
+                lg = registry.cap(MODEL, (unembed @ t.half()).float())  # [V, n·H]
                 z = (lg - lg.mean(0)) / lg.std(0).clamp_min(1e-6)
                 sc[l] = torch.stack([z[c.to(dev)].mean(0) for c in cls_ids], -1).view(n, H, -1).transpose(0, 1).cpu()
             sc = sc - sc.mean(2, keepdim=True)  # each class centred over the documents: no label is written everywhere
@@ -338,6 +339,7 @@ def main() -> None:
     print(text)
     (SUMMARY / f"head_media_{registry.stem(MODEL)}.log").write_text(text + "\n")
     (SUMMARY / f"head_media_{registry.stem(MODEL)}.json").write_text(json.dumps(table))
+    metadata.write_manifest(MODEL)
 
 
 if __name__ == "__main__":

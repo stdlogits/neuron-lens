@@ -9,6 +9,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
+import torch.nn.functional as F
 
 from relp import layers
 from relp.adapters import attention_to_spec
@@ -33,7 +34,7 @@ from neuron_lens.data.catalog import (
     vocab,
 )
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
-from neuron_lens.sources.heads import HeadSources, keep_top
+from neuron_lens.sources.heads import HeadSources, append_with_compact, keep_top
 from neuron_lens.sources.stream import (
     PIECE,
     RANK,
@@ -42,10 +43,194 @@ from neuron_lens.sources.stream import (
     _input_norm,
     _normed,
     attention_map,
+    by_id,
     make_cap,
     mean_top,
     mixer_parts,
 )
+
+
+_GROUPED_MM_2D2D_FP32_CACHE: dict[tuple[str, int | None], bool] = {}
+_GROUPED_MM_2D2D_BF16_FP32_CACHE: dict[tuple[str, int | None], bool] = {}
+
+
+def _grouped_mm_2d2d_bf16_fp32(dev) -> bool:
+    """Whether 2D×2D contracting-dim ``F.grouped_mm([n, M], [M, I], offs, out_dtype=fp32)`` works in bf16
+    on ``dev`` (including empty groups and unaligned ``n``), cached per device."""
+    if not experts._grouped_mm_bf16_fp32_out(dev):
+        return False
+    d = torch.device(dev)
+    key = (d.type, d.index if d.index is not None else (torch.cuda.current_device() if d.type == "cuda" else None))
+    cached = _GROUPED_MM_2D2D_BF16_FP32_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        a = torch.ones(3, 8, dtype=torch.bfloat16, device=d)
+        b = torch.ones(8, 16, dtype=torch.bfloat16, device=d)
+        offs = torch.tensor([2, 2, 6], dtype=torch.int32, device=d)
+        out = F.grouped_mm(a, b, offs=offs, out_dtype=torch.float32)
+        ok = (
+            out.shape == (3, 3, 16)
+            and out.dtype == torch.float32
+            and bool((out[1] == 0).all())
+            and bool(torch.allclose(out[0], torch.full((3, 16), 2.0, device=d)))
+            and bool(torch.allclose(out[2], torch.full((3, 16), 4.0, device=d)))
+        )
+    except RuntimeError:
+        ok = False
+    _GROUPED_MM_2D2D_BF16_FP32_CACHE[key] = ok
+    return ok
+
+
+def _grouped_mm_2d2d_fp32(dev) -> bool:
+    """Whether 2D×2D contracting-dim ``F.grouped_mm([n, M], [M, I], offs) -> [E, n, I]`` works in fp32 on ``dev``
+    (including empty groups and unaligned ``n``), cached per device."""
+    d = torch.device(dev)
+    if d.type != "cuda" or not torch.cuda.is_available() or torch.cuda.get_device_capability(d)[0] < 8:
+        return False
+    key = (d.type, d.index if d.index is not None else torch.cuda.current_device())
+    cached = _GROUPED_MM_2D2D_FP32_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        a = torch.ones(3, 8, dtype=torch.float32, device=d)
+        b = torch.ones(8, 16, dtype=torch.float32, device=d)
+        offs = torch.tensor([2, 2, 6], dtype=torch.int32, device=d)
+        out = F.grouped_mm(a, b, offs=offs)
+        ok = (
+            out.shape == (3, 3, 16)
+            and out.dtype == torch.float32
+            and bool((out[1] == 0).all())
+            and bool(torch.allclose(out[0], torch.full((3, 16), 2.0, device=d)))
+            and bool(torch.allclose(out[2], torch.full((3, 16), 4.0, device=d)))
+        )
+    except RuntimeError:
+        ok = False
+    _GROUPED_MM_2D2D_FP32_CACHE[key] = ok
+    return ok
+
+
+def _sparse_doc_proj(
+    wb: torch.Tensor,
+    exp_b: torch.Tensor,
+    act_b: torch.Tensor,
+    sh_b: torch.Tensor | None,
+    E: int,
+    I: int,
+    ms_b: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(wb @ Ap_b, wb @ An_b)`` ``([n_b, f], [n_b, f])`` for one document of a sparse MoE layer without
+    materializing the dense ``[T, f]`` activation matrix (``Ap_b = A_b.clamp_min(0)``, ``An_b = A_b.clamp_max(0)``)."""
+    n_b, T = wb.shape
+    k_ex = exp_b.shape[1]
+    dev = wb.device
+    M = T * k_ex
+    if ms_b is not None:
+        act_b = act_b * ms_b[:, None, None]
+        if sh_b is not None:
+            sh_b = sh_b * ms_b[:, None]
+    if M == 0:
+        rp_pos = torch.zeros(n_b, E * I, device=dev, dtype=torch.float32)
+        rp_neg = torch.zeros(n_b, E * I, device=dev, dtype=torch.float32)
+    else:
+        exp_flat = exp_b.reshape(-1)
+        e_ord, order = exp_flat.sort(stable=True)
+        t_ord = order // k_ex
+        e_counts = torch.bincount(e_ord, minlength=E)
+        e_offs = e_counts.cumsum(0).to(torch.int32)
+        wb_ord = wb[:, t_ord]  # [n_b, M]
+        act_ord = act_b.reshape(M, I)[order]  # [M, I]
+        act_pos = act_ord.clamp_min(0)
+        act_neg = act_ord.clamp_max(0)
+        if I % 4 == 0 and _grouped_mm_2d2d_fp32(dev):
+            pad_m = (-M) % 4
+            if pad_m:
+                wb_g = F.pad(wb_ord, (0, pad_m)).contiguous()
+                ap_g = F.pad(act_pos, (0, 0, 0, pad_m)).contiguous()
+                an_g = F.pad(act_neg, (0, 0, 0, pad_m)).contiguous()
+            else:
+                wb_g, ap_g, an_g = wb_ord.contiguous(), act_pos.contiguous(), act_neg.contiguous()
+            rp_pos = F.grouped_mm(wb_g, ap_g, offs=e_offs).transpose(0, 1).reshape(n_b, E * I)
+            rp_neg = F.grouped_mm(wb_g, an_g, offs=e_offs).transpose(0, 1).reshape(n_b, E * I)
+        elif I % 8 == 0 and _grouped_mm_2d2d_bf16_fp32(dev):
+            pad_m = (-M) % 8
+            if pad_m:
+                wb_g = F.pad(wb_ord, (0, pad_m)).contiguous()
+                ap_g = F.pad(act_pos, (0, 0, 0, pad_m)).contiguous()
+                an_g = F.pad(act_neg, (0, 0, 0, pad_m)).contiguous()
+            else:
+                wb_g, ap_g, an_g = wb_ord.contiguous(), act_pos.contiguous(), act_neg.contiguous()
+            wb_hi = wb_g.bfloat16()
+            wb_lo = (wb_g - wb_hi.float()).bfloat16()
+            ap_hi = ap_g.bfloat16()
+            ap_lo = (ap_g - ap_hi.float()).bfloat16()
+            an_hi = an_g.bfloat16()
+            an_lo = (an_g - an_hi.float()).bfloat16()
+            rp_pos = (
+                F.grouped_mm(wb_hi, ap_hi, offs=e_offs, out_dtype=torch.float32)
+                + F.grouped_mm(wb_hi, ap_lo, offs=e_offs, out_dtype=torch.float32)
+                + F.grouped_mm(wb_lo, ap_hi, offs=e_offs, out_dtype=torch.float32)
+            ).transpose(0, 1).reshape(n_b, E * I)
+            rp_neg = (
+                F.grouped_mm(wb_hi, an_hi, offs=e_offs, out_dtype=torch.float32)
+                + F.grouped_mm(wb_hi, an_lo, offs=e_offs, out_dtype=torch.float32)
+                + F.grouped_mm(wb_lo, an_hi, offs=e_offs, out_dtype=torch.float32)
+            ).transpose(0, 1).reshape(n_b, E * I)
+        else:
+            rp_pos_3d = torch.zeros(n_b, E, I, device=dev, dtype=torch.float32)
+            rp_neg_3d = torch.zeros(n_b, E, I, device=dev, dtype=torch.float32)
+            counts_list = e_counts.tolist()
+            acc = 0
+            active = []
+            for e_i, c_i in enumerate(counts_list):
+                if c_i > 0:
+                    active.append((c_i, e_i, acc))
+                acc += c_i
+            active.sort()
+            i0 = 0
+            while i0 < len(active):
+                c_min = active[i0][0]
+                i1 = i0 + 1
+                while i1 < len(active):
+                    c_max = active[i1][0]
+                    blk = i1 - i0 + 1
+                    if c_max > max(c_min * 2, 8) or blk * c_max * (I + n_b) * 4 > 16 * 2**20:
+                        break
+                    i1 += 1
+                grp = active[i0:i1]
+                blk = len(grp)
+                if blk == 1:
+                    c_i, e_i, st_i = grp[0]
+                    w_sl = wb_ord[:, st_i:st_i + c_i]
+                    rp_pos_3d[:, e_i] = w_sl @ act_pos[st_i:st_i + c_i]
+                    rp_neg_3d[:, e_i] = w_sl @ act_neg[st_i:st_i + c_i]
+                else:
+                    c_max = grp[-1][0]
+                    e_ids = torch.tensor([g[1] for g in grp], dtype=torch.long, device=dev)
+                    st_t = torch.tensor([g[2] for g in grp], dtype=torch.long, device=dev)[:, None]
+                    c_t = torch.tensor([g[0] for g in grp], dtype=torch.long, device=dev)[:, None]
+                    ar = torch.arange(c_max, device=dev)[None, :]
+                    valid = ar < c_t
+                    idx = (st_t + ar).clamp_max(M - 1)
+                    w_pad = wb_ord[:, idx].permute(1, 0, 2) * valid[:, None, :]  # [blk, n_b, c_max]
+                    rp_pos_3d[:, e_ids] = torch.bmm(w_pad, act_pos[idx]).transpose(0, 1)
+                    rp_neg_3d[:, e_ids] = torch.bmm(w_pad, act_neg[idx]).transpose(0, 1)
+                i0 = i1
+            rp_pos = rp_pos_3d.reshape(n_b, E * I)
+            rp_neg = rp_neg_3d.reshape(n_b, E * I)
+    if sh_b is not None:
+        sp_pos = wb @ sh_b.clamp_min(0)
+        sp_neg = wb @ sh_b.clamp_max(0)
+        return torch.cat([rp_pos, sp_pos], 1), torch.cat([rp_neg, sp_neg], 1)
+    return rp_pos, rp_neg
+
+
+def _prune_top(ids: torch.Tensor, vals: torch.Tensor, k: int = RANK) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prune ``(ids, vals)`` ``[N, C]`` to top ``k`` by ``|vals|`` on-device before D2H (no-op when ``C <= k``)."""
+    if vals.shape[1] <= k:
+        return ids, vals
+    top = vals.abs().topk(k, dim=1).indices
+    return ids.gather(1, top), vals.gather(1, top)
 
 
 def acts_at(cap: dict, l: int, B: int, T: int) -> torch.Tensor:
@@ -279,8 +464,8 @@ class OVSources(HeadSources):
             units = torch.arange(dk, device=dev)
             iq = m * 2 * self.NQ + (h * dk)[:, None] + units + self.NQ * (prep.Q[bi, t, h] < 0)
             ik = m * 2 * self.KW + (h * dk)[:, None] + units
-            self.buf.append((self.by_q[m], rows, iq, qp / den))
-            self.buf.append((self.by_k[m], rows, torch.cat([ik, ik + self.KW], 1), kp.flatten(1) / den))
+            self.buf.append((self.by_q[m], rows, *_prune_top(iq, qp / den)))
+            self.buf.append((self.by_k[m], rows, *_prune_top(torch.cat([ik, ik + self.KW], 1), kp.flatten(1) / den)))
             return
         if not isinstance(prep, kq_neurons.State):
             if F_ <= chunk:
@@ -291,7 +476,7 @@ class OVSources(HeadSources):
             share = terms / terms.sum(1, keepdim=True)
             n = (a // prep.u.shape[-1] // prep.rep * prep.dk)[:, None] + torch.arange(prep.dk, device=dev)
             qs = prep.q[bi[:, None], t[:, None], n]
-            self.buf.append((self.by_qk[m], rows, m * 2 * self.QW + n + self.QW * (qs < 0), share))
+            self.buf.append((self.by_qk[m], rows, *_prune_top(m * 2 * self.QW + n + self.QW * (qs < 0), share)))
             return
         hd = prep.o.shape[-1]
         h, ch = a // hd, a % hd
@@ -310,14 +495,14 @@ class OVSources(HeadSources):
         units = torch.arange(hd, device=dev)
         iq = m * 2 * self.NQ + (h * hd)[:, None] + units + self.NQ * (prep.Q[bi, t, h] < 0)
         ik = m * 2 * self.KW + (h // prep.rep * hd)[:, None] + units
-        self.buf.append((self.by_q[m], rows, iq, qs / dq[:, None]))
-        self.buf.append((self.by_k[m], rows, torch.cat([ik, ik + self.KW], 1), ks / dk[:, None]))
+        self.buf.append((self.by_q[m], rows, *_prune_top(iq, qs / dq[:, None])))
+        self.buf.append((self.by_k[m], rows, *_prune_top(torch.cat([ik, ik + self.KW], 1), ks / dk[:, None])))
         self.q_mean.index_add_(0, rows, mean / dq)
 
     def flush(self) -> None:
         """Move a batch's lists to the host, one transfer each."""
         for lists, rows, ids, vals in self.buf:
-            lists.append((rows.cpu(), ids.int().cpu(), vals.float().cpu()))
+            lists.append((rows.to(torch.int32).cpu(), ids.int().cpu(), vals.float().cpu()))
         self.buf = []
 
     def neuron_reads(self, M: int, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor,
@@ -403,10 +588,25 @@ class OVSources(HeadSources):
                     m = _attention_map_batch(self.stack, M, xn)
                     bhk = bi * g.kv_heads + kv
                     p = m.p[bhk, (h % grp) * T + t, :T]
+                    if hasattr(m, "vn"):
+                        vn_b = m.vn
+                    else:
+                        if qkv_mod is not None:
+                            v_lin = torch.nn.functional.linear(
+                                xn.float(), qkv_mod.weight.float(),
+                                None if qkv_mod.bias is None else qkv_mod.bias.float(),
+                            ).view(B, T, g.kv_heads, 3, hd)[:, :, :, 2]
+                        else:
+                            v_lin = torch.nn.functional.linear(
+                                xn.float(), v_mod.weight.float(),
+                                None if v_mod.bias is None else v_mod.bias.float(),
+                            ).view(B, T, g.kv_heads, hd)
+                        vn_mod = getattr(at, "v_norm", None)
+                        vn_b = (_normed(vn_mod, v_lin)[0] if vn_mod is not None else v_lin).permute(0, 2, 1, 3).reshape(B * g.kv_heads, T, hd)
                     o_raw = torch.empty(F_, hd, device=self.dev, dtype=p.dtype)
                     for s in range(0, F_, 256):
                         e = min(s + 256, F_)
-                        o_raw[s:e] = torch.einsum("ft,ftd->fd", p[s:e], m.vn[bhk[s:e], :T])
+                        o_raw[s:e] = torch.einsum("ft,ftd->fd", p[s:e], vn_b[bhk[s:e], :T])
                     o = (w_row * (o_raw - bov["mu"][h])).sum(-1)
                     rv = 1.0 if m.rv is None else m.rv.view(B, T, g.kv_heads, 1)[bi, :T, kv, 0]
                 syn_cache = getattr(self, "_ov_syn_cache", None)
@@ -449,7 +649,18 @@ class OVSources(HeadSources):
                 m = _attention_map_batch(self.stack, M, xn)
                 bhk = bi * g.kv_heads + kv
                 p = m.p[bhk, (h % grp) * T + t, :T]  # [F, T]
-                o = (p * m.vn[bhk, :T, ch]).sum(1)
+                if hasattr(m, "vn"):
+                    o = (p * m.vn[bhk, :T, ch]).sum(1)
+                elif m.o is not None:
+                    o = m.o.view(B, T, g.q_heads, hd)[bi, t, h, ch].float()
+                else:
+                    v_lin = torch.nn.functional.linear(
+                        xn.float(), v_mod.weight.float(),
+                        None if v_mod.bias is None else v_mod.bias.float(),
+                    ).view(B, T, g.kv_heads, hd)
+                    vn_mod = getattr(at, "v_norm", None)
+                    vn_b = (_normed(vn_mod, v_lin)[0] if vn_mod is not None else v_lin).permute(0, 2, 1, 3).reshape(B * g.kv_heads, T, hd)
+                    o = (p * vn_b[bhk, :T, ch]).sum(1)
                 rv = 1.0 if m.rv is None else m.rv.view(B, T, g.kv_heads, 1)[bi, :T, kv, 0]
                 Wv = (m.wk if m.wv is None else m.wv)[kv * hd + ch]
                 Wg = m.wq[(2 * h + 1) * hd + ch] if m.gate_in_q else m.w_gate[h * hd + ch]
@@ -766,15 +977,16 @@ class OVSources(HeadSources):
                             ir_w = irp[col_w]
                             pid_w = l * P * f + col_w
                         wid[s:e], wl[s:e] = keep_top(wid[s:e], wl[s:e], pid_w, torch.where(fires_w, ir_w, 0.0), RANK_WITH)
-                w_down = experts.down_fp32(flow.layers[l], r.device) if (need_s_l or need_d_l or need_r_l) else None
-                # Sparse-row MLP decomposition using active experts only (never materializes [B, T, E·I])
+                w_down = experts.prepare_down(flow.layers[l], r.device) if (need_s_l or need_d_l or need_r_l) else None
+                # Sparse-row MLP decomposition using active experts only (never materializes [B, T, E·I] or [N, P·f])
                 if need_s_l:
                     ms_l = cap.get(("mlp", l))
+                    m_tap = k_ex * I + (0 if sh_u is None else sh_u.shape[1])
                     for (s_idx, pos_s, wt_s, Ms_s, r_s, db_s, Fs, Ks, p0, w0), os_all, w_s_l in zip(sparse_infos, os_all_list, w_s_l_list):
                         os_ = os_all[l]
                         if os_ >= Fs:
                             continue
-                        s_step = max(1, min(256, ROWS // (P * f))) if Ks > 1 else step
+                        s_step = max(1, min(1024, (16 * 2**20) // max(1, Ks * m_tap))) if Ks > 1 else step
                         for s in range(os_, Fs, s_step):
                             e = min(s + s_step, Fs)
                             N = e - s
@@ -799,7 +1011,7 @@ class OVSources(HeadSources):
                                 pid = l * P * f + col + (f * (act_f < 0).long() if P == 2 else 0)
                                 nid[si], nval[si] = keep_top(nid[si], nval[si], pid, contrib, RANK)
                             else:
-                                parts = torch.zeros(N, P * f, device=dev)
+                                tap_idx, tap_val = [], []
                                 wt_use = w_s_l[s - os_:e - os_] if is_bar else wt_s[s:e]
                                 for tap in range(Ks):
                                     pt = pos_s[s:e, tap]
@@ -817,11 +1029,14 @@ class OVSources(HeadSources):
                                         col = torch.cat([col, torch.arange(E * I, f, device=dev).expand(N, -1)], 1)
                                         c_tap = torch.cat([c_tap, sh_dots * sh_a], 1)
                                         a_tap = torch.cat([a_tap, sh_a], 1)
-                                    idx_p = col + (f * (a_tap < 0).long() if P == 2 else 0)
-                                    parts.scatter_add_(1, idx_p, c_tap)
-                                out["mlp"][si] += parts.sum(1)
-                                ids = l * P * f + torch.arange(P * f, device=dev)
-                                nid[si], nval[si] = keep_top(nid[si], nval[si], ids, parts, RANK)
+                                    tap_idx.append((col + (f * (a_tap < 0).long() if P == 2 else 0)).to(torch.int32))
+                                    tap_val.append(c_tap)
+                                all_idx = torch.cat(tap_idx, 1)
+                                all_val = torch.cat(tap_val, 1)
+                                out["mlp"][si] += all_val.sum(1)
+                                u_idx, u_val = by_id(all_idx, all_val)
+                                u_pid = torch.where(u_idx >= 0, l * P * f + u_idx.long(), -1)
+                                nid[si], nval[si] = keep_top(nid[si], nval[si], u_pid, u_val, RANK)
                 if need_d_l:
                     # Group active rows by doc on CPU (zero GPU sync) and call layer_write_reads ONCE per outer chunk,
                     # then materialize only [T, f] (~134 MB on 35B-A3B) per doc while slicing into rn_chunk.
@@ -850,22 +1065,17 @@ class OVSources(HeadSources):
                                 sub = all_loc[o0:o1]
                                 di = d_idx[sub]
                                 sl = slice(b_i * T, (b_i + 1) * T)
-                                A_b = torch.zeros(T, f, device=dev)
-                                col_b = (exp_u[sl, :, None] * I + i_range).view(T, k_ex * I)
-                                A_b.scatter_add_(1, col_b, act_u[sl].view(T, k_ex * I))
-                                if sh_u is not None:
-                                    A_b[:, E * I:] = sh_u[sl]
-                                if ms_l is not None:
-                                    A_b.mul_(ms_l[b_i, :, None])
-                                Ap_b, An_b = A_b.clamp_min(0), A_b.clamp_max(0)
-                                del A_b
                                 rn = rn_chunk[o0 - c0:o1 - c0]
                                 wb = w_d_l[sub - od] if is_bar else w_d[sub]
-                                pp, pn = rn * (wb @ Ap_b), rn * (wb @ An_b)
-                                parts = torch.cat([pp, pn], 1) if P == 2 else pp + pn
+                                p_pos, p_neg = _sparse_doc_proj(
+                                    wb, exp_u[sl], act_u[sl], None if sh_u is None else sh_u[sl], E, I,
+                                    None if ms_l is None else ms_l[b_i],
+                                )
+                                pp, pn = p_pos.mul_(rn), p_neg.mul_(rn)
+                                parts = torch.cat([pp, pn], 1) if P == 2 else pp.add_(pn)
                                 out["mlp"][di] += parts.sum(1)
                                 nid[di], nval[di] = keep_top(nid[di], nval[di], ids, parts, RANK)
-                                del Ap_b, An_b
+                                del p_pos, p_neg, parts
                             del rn_chunk
                 if need_r_l:
                     ms_l = cap.get(("mlp", l))
@@ -1144,14 +1354,7 @@ class OVSources(HeadSources):
                     self.ov[name][m].append((rows[at_m], ai_c[at_m], av_c[at_m]))
             self.count.index_add_(0, fr.cpu(), torch.ones(len(fr)))
             wid, wl = s["with"]
-            n, j = (wl > 0).nonzero(as_tuple=True)
-            if len(n):
-                m_w = fM[n].cpu()
-                r_w = fr[n].cpu()
-                i_w = wid[n, j].int().cpu()
-                for m in m_w.unique().tolist():
-                    at_m = m_w == m
-                    self.sparse["with"][m].append((r_w[at_m], i_w[at_m]))
+            append_with_compact(self.sparse["with"], fM, fr, wid, wl)
             if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
                 print(f"{time.strftime('%H:%M:%S')} {self.what} sources: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "
                       f"{hi} firings, {time.perf_counter() - t0:.0f}s", flush=True)

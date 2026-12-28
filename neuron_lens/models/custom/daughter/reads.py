@@ -29,7 +29,7 @@ from neuron_lens.estimator import lenses
 from neuron_lens.models import registry
 from neuron_lens.models.custom.daughter import modeling as daughter
 from neuron_lens.units import mlp as mlp_neurons
-from neuron_lens.data.catalog import TOP, catalog_dir, fixed, head_keys, kept, neuron_keys, put, round_tf32, tokenizer, write, write_heads
+from neuron_lens.data.catalog import TOP, catalog_dir, fixed, head_keys, kept, neuron_keys, put, round_tf32, site_signs, tokenizer, write, write_heads
 from neuron_lens.data.corpus import lens_docs
 from neuron_lens.paths import CORPUS_DIR, FITS
 
@@ -278,11 +278,15 @@ def fit_copy_lens(model_id: str = daughter.DAUGHTER_REPO, docs: int = 1000, max_
     return payload
 
 
-def _top_desc(scores: torch.Tensor, k: int = TOP_DESC) -> tuple[torch.Tensor, torch.Tensor, pa.Array]:
+def _top_desc(scores: torch.Tensor, k: int = TOP_DESC,
+              dead: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, pa.Array]:
     """Top-``k`` of the 128 descriptor features per row of ``scores`` ``[n, 128]``."""
     vals, idx = scores.topk(k, dim=1)
+    if dead is not None and dead.any():
+        idx = idx.masked_fill(dead[:, None], -1)
+        vals = vals.masked_fill(dead[:, None], float("nan"))
     preview = pa.array([
-        " | ".join(f"D{i}:{DESCRIPTOR_LABELS[i]}" for i in row[:5])
+        " | ".join(f"D{i}:{DESCRIPTOR_LABELS[i]}" for i in row[:5] if i >= 0)
         for row in idx.tolist()
     ])
     return idx, vals, preview
@@ -352,9 +356,9 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         lg_full = wn.T @ M_full.T  # [f, V]
         lg_full_z = (lg_full - lg_full.mean(0)) / lg_full.std(0).clamp_min(1e-8)
         top_v, top_i = lg_full.topk(TOP, dim=1)
-        put(cols, "write_full_R", keep[top_i], top_v)
+        put(cols, "write_full_R", keep[top_i], top_v, model=model_id)
         zt_v, zt_i = lg_full_z.topk(TOP, dim=1)
-        put(cols, "write_full_R_z", keep[zt_i], zt_v)
+        put(cols, "write_full_R_z", keep[zt_i], zt_v, model=model_id)
 
         # Option 3: pointer QK readout via standard R-lens + S-lens
         # Transport unit write to final residual, RMS-normalize like readout.py, project through pointer.q
@@ -364,10 +368,10 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         for name, sl in (("copy_after", slice(0, ks)), ("copy_target", slice(ks, d))):
             sc = q_w[:, sl] @ K_tok[:, sl].T / (ks ** 0.5)  # [f, V]
             tv, ti = sc.topk(TOP, dim=1)
-            put(cols, name, keep[ti], tv)
+            put(cols, name, keep[ti], tv, model=model_id)
             scz = (sc - sc.mean(0)) / sc.std(0).clamp_min(1e-8)
             zv, zi = scz.topk(TOP, dim=1)
-            put(cols, f"{name}_z", keep[zi], zv)
+            put(cols, f"{name}_z", keep[zi], zv, model=model_id)
 
         # Descriptor readouts (128 features):
         # Write side: how strongly w_fin activates each descriptor row of output_meaning
@@ -398,48 +402,62 @@ def build_daughter_tables(model_id: str = daughter.DAUGHTER_REPO, device: str = 
         ov_d = ov_neurons.directions(model_id, layer)
         W = ov_d["write"].float()  # [d, n]
         n_ov = W.shape[1]
+        P = len(site_signs(model_id, "ov"))
+        dead_u = (~ov_neurons.basis(model_id, layer)["live"].bool().cpu()
+                  if ov_neurons.fitted(model_id, layer)
+                  else torch.zeros(n_ov, dtype=torch.bool))
+        dead = torch.cat([dead_u] * P) if P > 1 else dead_u
+        live_rows = ~dead
         wn = W / W.norm(dim=0, keepdim=True).clamp_min(1e-12)
-        wn2 = torch.cat([wn, -wn], dim=1)  # [d, 2n]: + poles then − poles
+        wn2 = torch.cat([wn, -wn], dim=1) if P > 1 else wn  # [d, P*n]: + poles then − poles
         cg = cacc.mean("copy_gate", "mid")[layer, 0]
         cl = cacc.mean("copy_lag", "mid")[layer]
         lp = cacc.mean("logp", "mid")[layer]
         cols = neuron_keys(layer, n_ov, model=model_id, site="ov")
-        cols["copy_gate"] = pa.array((wn2.T @ cg).numpy(), pa.float32())
-        lag_sc = (cl @ wn2).T
-        cols["copy_lag"] = fixed(lag_sc.float())
+
+        def _put_live(name: str, ids: torch.Tensor, val: torch.Tensor) -> None:
+            put(cols, name, ids.masked_fill(dead[:, None], -1),
+                val.masked_fill(dead[:, None], float("nan")), model=model_id)
+
+        gate_sc = (wn2.T @ cg).float().masked_fill(dead, float("nan"))
+        cols["copy_gate"] = pa.array(gate_sc.numpy(), pa.float32())
+        lag_sc = (cl @ wn2).T.float()
         lv, lt = lag_sc.max(dim=1)
-        cols["copy_lag_top"] = pa.array(lt.numpy(), pa.int16())
-        cols["copy_lag_val"] = pa.array(lv.numpy(), pa.float32())
+        cols["copy_lag"] = fixed(lag_sc.masked_fill(dead[:, None], float("nan")))
+        cols["copy_lag_top"] = pa.array(lt.masked_fill(dead, -1).to(torch.int16).numpy(), pa.int16())
+        cols["copy_lag_val"] = pa.array(lv.masked_fill(dead, float("nan")).numpy(), pa.float32())
         logp_sc = (lp @ wn2).T[:, keep]
         vals, idx = logp_sc.topk(TOP, dim=1)
-        put(cols, "write_full_R", keep[idx], vals)
-        z = (logp_sc - logp_sc.mean(0)) / logp_sc.std(0).clamp_min(1e-8)
+        _put_live("write_full_R", keep[idx], vals)
+        ref_lp = logp_sc[live_rows] if live_rows.sum() > 1 else logp_sc
+        z = (logp_sc - ref_lp.mean(0)) / ref_lp.std(0).clamp_min(1e-8)
         zvals, zidx = z.topk(TOP, dim=1)
-        put(cols, "write_full_R_z", keep[zidx], zvals)
+        _put_live("write_full_R_z", keep[zidx], zvals)
         w_fin = J_mid[layer].float() @ wn2
         w_fin = w_fin * torch.rsqrt(w_fin.pow(2).mean(0, keepdim=True) + 1e-6)
         q_w = (Pq @ w_fin).T
         for name, sl in (("copy_after", slice(0, ks)), ("copy_target", slice(ks, d))):
             sc = q_w[:, sl] @ K_tok[:, sl].T / (ks ** 0.5)
             tv, ti = sc.topk(TOP, dim=1)
-            put(cols, name, keep[ti], tv)
-            scz = (sc - sc.mean(0)) / sc.std(0).clamp_min(1e-8)
+            _put_live(name, keep[ti], tv)
+            ref_sc = sc[live_rows] if live_rows.sum() > 1 else sc
+            scz = (sc - ref_sc.mean(0)) / ref_sc.std(0).clamp_min(1e-8)
             zv, zi = scz.topk(TOP, dim=1)
-            put(cols, f"{name}_z", keep[zi], zv)
-        di, dv, ds = _top_desc(w_fin.T @ out_m)
+            _put_live(f"{name}_z", keep[zi], zv)
+        di, dv, ds = _top_desc(w_fin.T @ out_m, dead=dead)
         cols["write_desc_ids"] = fixed(di.to(torch.int16))
         cols["write_desc_val"] = fixed(round_tf32(dv.float()))
         cols["write_desc_str"] = ds
         c_val = ov_d["value"].float()
-        c_val2 = torch.cat([c_val, -c_val], dim=0)
+        c_val2 = torch.cat([c_val, -c_val], dim=0) if P > 1 else c_val
         c_emb = c_val2 @ K_out[layer - 1].float() if layer > 0 else c_val2
         c_emb = c_emb / c_emb.norm(dim=1, keepdim=True).clamp_min(1e-12)
-        di, dv, ds = _top_desc(c_emb @ in_m)
+        di, dv, ds = _top_desc(c_emb @ in_m, dead=dead)
         cols["read_desc_ids"] = fixed(di.to(torch.int16))
         cols["read_desc_val"] = fixed(round_tf32(dv.float()))
         cols["read_desc_str"] = ds
         write(cols, catalog_dir(model_id) / "ov_neurons" / "copy_reads" / f"L{layer:02d}.parquet")
-        print(f"ov_neurons/copy_reads/L{layer:02d}.parquet written ({2 * n_ov} poles)", flush=True)
+        print(f"ov_neurons/copy_reads/L{layer:02d}.parquet written ({P * n_ov} poles)", flush=True)
 
     # Head copy_reads table (each head's mean output direction across its top firings)
     h_acts = torch.load(catalog_dir(model_id).parent.parent / "acts" / f"{registry.stem(model_id)}.pt",

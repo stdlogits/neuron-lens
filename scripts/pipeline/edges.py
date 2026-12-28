@@ -367,14 +367,18 @@ def _bar_stats(dev) -> dict | None:
 def _path_gain(src_l: int, src_kind: str, dst_m: int, dst_kind: str,
                mlp_scale: torch.Tensor, scalars: torch.Tensor, attn_scale: torch.Tensor,
                bar: dict | None) -> float:
-    """Inter-layer path gain from source ``(src_l, 'mlp'|'attn')`` to destination ``(dst_m, 'mid'|'in')``."""
+    """Inter-layer path gain from source ``(src_l, 'mlp'|'attn')`` to destination ``(dst_m, 'mid'|'in')``.
+
+    On BAR models, branch gains (``mlp_gain`` / ``attn_gain``) are already folded into the source write vectors
+    (``mlp.writes``, ``projections.ov``) and head write lengths (``h_out``), so only the BAR router weight ``w``
+    and post-norm scale apply here."""
     if bar is not None:
         rw = bar["rw_m"][dst_m] if dst_kind == "mid" else bar["rw_a"][dst_m]
         slot = 1 + (src_l // bar["rbs"])
         w = 1.0 if rw is None else float(rw[slot])
         if src_kind == "mlp":
-            return float(mlp_scale[src_l].item()) * float(bar["mlp_gains"][src_l]) * w
-        return float(attn_scale[src_l].item()) * float(bar["attn_gains"][src_l]) * w
+            return float(mlp_scale[src_l].item()) * w
+        return float(attn_scale[src_l].item()) * w
     if src_kind == "mlp":
         return float((mlp_scale[src_l] * scalars[src_l + 1:dst_m].prod()).item())
     return float((attn_scale[src_l] * scalars[src_l:dst_m].prod()).item())
@@ -518,23 +522,205 @@ def _expert_o_gram(o: torch.Tensor) -> torch.Tensor:
     return torch.bmm(o.transpose(1, 2), o).flatten(1)
 
 
-def _expert_frobenius_gram(G_O: torch.Tensor, src: torch.Tensor, *, chunk_size: int | None = None) -> torch.Tensor:
+def _expert_frobenius_gram(
+    G_O: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    chunk_size: int | None = None,
+    o_chunk_size: int | None = None,
+) -> torch.Tensor:
     """Exact Frobenius norms ``||O_{e1} S_{e2}||_F`` via the Gram identity
     ``||O_{e1} S_{e2}||_F^2 = tr((O_{e1}^T O_{e1})(S_{e2} S_{e2}^T)) = <vec(G^O_{e1}), vec(G^S_{e2})>``.
 
-    ``G_O`` is ``[E_dst, d*d]`` from ``_expert_o_gram`` and ``src`` is ``[E_src, d, I_l]``. Chunks ``G_S`` to keep
-    scratch ``<= 512 MiB`` (e.g. ``ec = 32`` at ``d = 2048``)."""
-    E_dst = G_O.shape[0]
+    Accepts either precomputed ``G_O`` ``[E_dst, d*d]`` (from ``_expert_o_gram``) or raw ``O`` ``[E_dst, I, d]``
+    (chunked over ``E_dst`` in ``<= 512 MiB`` blocks so low-VRAM GPUs never allocate a full ``[E, d*d]`` Gram).
+    ``src`` is ``[E_src, d, I_l]``, chunked over ``E_src`` in ``<= 512 MiB`` blocks."""
+    dev = src.device
     E_src, d, _ = src.shape
-    ec = chunk_size if chunk_size is not None else max(1, min(E_src, (512 << 20) // max(1, d * d * 4)))
-    num = torch.empty((E_dst, E_src), device=G_O.device, dtype=torch.float32)
-    for e0 in range(0, E_src, ec):
-        e1 = min(e0 + ec, E_src)
-        s_chunk = src[e0:e1]
-        G_S = torch.bmm(s_chunk, s_chunk.transpose(1, 2)).flatten(1)
-        num[:, e0:e1] = (G_O @ G_S.T).clamp_min(0.0).sqrt()
-        del G_S
+    ec_s = chunk_size if chunk_size is not None else max(1, min(E_src, (512 << 20) // max(1, d * d * 4)))
+    if G_O.ndim == 2:
+        E_dst = G_O.shape[0]
+        num = torch.empty((E_dst, E_src), device=G_O.device, dtype=torch.float32)
+        for e0 in range(0, E_src, ec_s):
+            e1 = min(e0 + ec_s, E_src)
+            s_chunk = src[e0:e1]
+            G_S = torch.bmm(s_chunk, s_chunk.transpose(1, 2)).flatten(1)
+            num[:, e0:e1] = (G_O @ G_S.T).clamp_min(0.0).sqrt()
+            del G_S
+        return num
+    E_dst = G_O.shape[0]
+    ec_o = o_chunk_size if o_chunk_size is not None else max(1, min(E_dst, (512 << 20) // max(1, d * d * 4)))
+    num = torch.empty((E_dst, E_src), device=dev, dtype=torch.float32)
+    for o0 in range(0, E_dst, ec_o):
+        o1 = min(o0 + ec_o, E_dst)
+        G_O_blk = _expert_o_gram(G_O[o0:o1].to(dev, non_blocking=True))
+        for e0 in range(0, E_src, ec_s):
+            e1 = min(e0 + ec_s, E_src)
+            s_chunk = src[e0:e1]
+            G_S = torch.bmm(s_chunk, s_chunk.transpose(1, 2)).flatten(1)
+            num[o0:o1, e0:e1] = (G_O_blk @ G_S.T).clamp_min(0.0).sqrt()
+            del G_S
+        del G_O_blk
     return num
+
+
+def _cache_expert_o_gram(dev, E: int, d: int, budget: _Budget) -> bool:
+    """Keep full ``G_O`` ``[E, d*d]`` resident only when small (``<= 512 MiB``) or budgeted on ``> 32 GiB`` GPUs."""
+    g_bytes = E * d * d * 4
+    if g_bytes <= (512 << 20):
+        return True
+    mem = dev_util.total_memory(dev)
+    if mem and mem <= (32 << 30):
+        return False
+    return budget.is_cpu or g_bytes <= budget.remaining
+
+
+_SPARSE_EDGE_FRAC = 0.05
+
+
+def _merge_sparse_rows(best: tuple, rows: torch.Tensor, sc: torch.Tensor, eid: torch.Tensor,
+                       push: torch.Tensor, cos: torch.Tensor, k: int) -> None:
+    """Merge sparse candidate entries ``(rows, sc, eid, push, cos)`` into ``best`` in place, touching only rows
+    that have at least one surviving entry."""
+    if rows.numel() == 0:
+        return
+    dev = rows.device
+    ord1 = sc.argsort(descending=True, stable=True)
+    order = ord1[rows[ord1].argsort(stable=True)]
+    r_s = rows[order]
+    u_rows, counts = torch.unique_consecutive(r_s, return_counts=True)
+    U = int(u_rows.numel())
+    ends = counts.cumsum(0)
+    starts = ends - counts
+    grp = torch.repeat_interleave(torch.arange(U, device=dev), counts)
+    rnk = torch.arange(len(r_s), device=dev) - torch.repeat_interleave(starts, counts)
+    keep = rnk < k
+    g_k, rnk_k, ord_k = grp[keep], rnk[keep], order[keep]
+    m_max = min(k, int(counts.max().item()))
+    new_sc = torch.full((U, m_max), -1.0, device=dev, dtype=best[0].dtype)
+    new_id = torch.full((U, m_max), -1, device=dev, dtype=best[1].dtype)
+    new_push = torch.full((U, m_max), float("nan"), device=dev, dtype=best[2].dtype)
+    new_cos = torch.full((U, m_max), float("nan"), device=dev, dtype=best[3].dtype)
+    new_sc[g_k, rnk_k] = sc[ord_k]
+    new_id[g_k, rnk_k] = eid[ord_k].to(best[1].dtype)
+    new_push[g_k, rnk_k] = push[ord_k]
+    new_cos[g_k, rnk_k] = cos[ord_k]
+    merged = merge(tuple(t[u_rows] for t in best), (new_sc, new_id, new_push, new_cos), k)
+    for t, v in zip(best, merged):
+        t[u_rows] = v
+
+
+def _update_block_sparse(c: torch.Tensor, ok: torch.Tensor, cols: torch.Tensor, size: torch.Tensor,
+                         g_sgn: float, g_abs: float, l: int, m: int, f: int, k: int,
+                         in_m: tuple, out_l: tuple, signs: tuple[int, ...] | None = None,
+                         *, src0: int | None = None, tgt0: int | None = None, stride: int | None = None) -> tuple:
+    """Update ``in_m`` and ``out_l`` in place from only the ``ok`` entries of cosine block ``c``."""
+    if signs is None:
+        signs = SIGNS
+    p_cnt = len(signs)
+    src_base = l * p_cnt * f if src0 is None else src0
+    tgt_base = m * p_cnt * f if tgt0 is None else tgt0
+    src_stride = f if stride is None else stride
+    r_idx, c_idx = ok.nonzero(as_tuple=True)
+    if r_idx.numel() == 0:
+        return in_m
+    dev = c.device
+    out_dev = out_l[0].device
+    c_nz = c[r_idx, c_idx]
+    ac_nz = c_nz.abs()
+
+    # Out-edges: for each source neuron n, |push| is monotone in |c|, so both poles share one ranking per column.
+    ord_c1 = ac_nz.argsort(descending=True, stable=True)
+    ord_c = ord_c1[c_idx[ord_c1].argsort(stable=True)]
+    cs = c_idx[ord_c]
+    u_c, cnt_c = torch.unique_consecutive(cs, return_counts=True)
+    U_c = int(u_c.numel())
+    ends_c = cnt_c.cumsum(0)
+    starts_c = ends_c - cnt_c
+    grp_c = torch.repeat_interleave(torch.arange(U_c, device=dev), cnt_c)
+    rnk_c = torch.arange(len(cs), device=dev) - torch.repeat_interleave(starts_c, cnt_c)
+    keep_c = rnk_c < k
+    g_ck, rnk_ck, ord_ck = grp_c[keep_c], rnk_c[keep_c], ord_c[keep_c]
+    m_c = min(k, int(cnt_c.max().item()))
+    c_out_sp = torch.zeros((U_c, m_c), device=dev, dtype=c.dtype)
+    r_out_sp = torch.full((U_c, m_c), -1, device=dev, dtype=out_l[1].dtype)
+    ok_out_sp = torch.zeros((U_c, m_c), device=dev, dtype=torch.bool)
+    c_out_sp[g_ck, rnk_ck] = c_nz[ord_ck]
+    r_out_sp[g_ck, rnk_ck] = (tgt_base + r_idx[ord_ck]).to(out_l[1].dtype)
+    ok_out_sp[g_ck, rnk_ck] = True
+
+    in_rows, in_sc, in_id, in_push, in_cos = [], [], [], [], []
+    for p_idx, sgn in enumerate(signs):
+        cols_p = cols + p_idx * f
+        sz_p = size[cols_p]
+        sz_nz = sz_p[c_idx]
+        v = sz_nz > 0
+        if v.any():
+            r_v, c_v, sz_v = r_idx[v], c_idx[v], sz_nz[v]
+            cos_v = (sgn * g_sgn) * c_nz[v]
+            push_v = cos_v * (sz_v * g_abs)
+            in_rows.append(r_v)
+            in_sc.append(push_v.abs())
+            in_id.append((src_base + p_idx * src_stride + cols[c_v]).to(in_m[1].dtype))
+            in_push.append(push_v)
+            in_cos.append(cos_v)
+        u_cols_p = cols_p[u_c]
+        sz_u = size[u_cols_p]
+        live_u = sz_u > 0
+        if live_u.any():
+            u_live = u_cols_p[live_u]
+            cos_p = (sgn * g_sgn) * c_out_sp[live_u]
+            push_p = cos_p * (sz_u[live_u, None] * g_abs)
+            sc_out = torch.where(ok_out_sp[live_u], push_p.abs(), -1.0)
+            u_live_out = u_live.to(out_dev)
+            new = merge(tuple(t[u_live_out].to(dev) for t in out_l), (sc_out, r_out_sp[live_u], push_p, cos_p), k)
+            for t, val in zip(out_l, new):
+                t[u_live_out] = val.to(out_dev)
+    if in_rows:
+        if len(in_rows) == 1:
+            _merge_sparse_rows(in_m, in_rows[0], in_sc[0], in_id[0], in_push[0], in_cos[0], k)
+        else:
+            _merge_sparse_rows(in_m, torch.cat(in_rows), torch.cat(in_sc), torch.cat(in_id),
+                               torch.cat(in_push), torch.cat(in_cos), k)
+    return in_m
+
+
+def _update_block_dense(c: torch.Tensor, ac: torch.Tensor, ok: torch.Tensor, cols: torch.Tensor,
+                        size: torch.Tensor, floor: float, g_sgn: float, g_abs: float,
+                        l: int, m: int, f: int, k: int, in_m: tuple, out_l: tuple,
+                        signs: tuple[int, ...] | None = None,
+                        *, src0: int | None = None, tgt0: int | None = None, stride: int | None = None) -> tuple:
+    """Dense fallback for updating ``in_m`` and ``out_l`` when ``ok`` exceeds ``_SPARSE_EDGE_FRAC``."""
+    if signs is None:
+        signs = SIGNS
+    p_cnt = len(signs)
+    src_base = l * p_cnt * f if src0 is None else src0
+    tgt_base = m * p_cnt * f if tgt0 is None else tgt0
+    src_stride = f if stride is None else stride
+    dev = c.device
+    out_dev = out_l[0].device
+    # Out-edges: ac >= 0 and floor > 0, so topk on ac directly selects the same top-k >= floor (ok_out filters below floor).
+    top_out = ac.T.contiguous().topk(min(k, c.shape[0]), dim=1).indices  # [len(cols), k]
+    c_out = c.T.gather(1, top_out)  # [len(cols), k]
+    ok_out = c_out.abs() >= floor
+    for p_idx, sgn in enumerate(signs):
+        cols_p = cols + p_idx * f
+        sz_p = size[cols_p]  # [len(cols)]
+        # In-edges for this pole sign: fold sign(g_scale) into cos so cos and push always match in sign
+        sc_in = torch.where(ok & (sz_p > 0), ac * (sz_p * g_abs), -1.0)
+        top_in = sc_in.topk(min(k, sc_in.shape[1]), dim=1).indices
+        c_in = (sgn * g_sgn) * c.gather(1, top_in)
+        p_in = c_in * (sz_p[top_in] * g_abs)
+        in_m = merge(in_m, (sc_in.gather(1, top_in), src_base + p_idx * src_stride + cols[top_in], p_in, c_in), k)
+        # Out-edges for this pole sign
+        cos_p = (sgn * g_sgn) * c_out
+        push_p = cos_p * (sz_p[:, None] * g_abs)
+        sc_out = torch.where(ok_out & (sz_p[:, None] > 0), push_p.abs(), -1.0)
+        cols_p_out = cols_p.to(out_dev)
+        new = merge(tuple(t[cols_p_out].to(dev) for t in out_l), (sc_out, tgt_base + top_out, push_p, cos_p), k)
+        for t, v in zip(out_l, new):
+            t[cols_p_out] = v.to(out_dev)
+    return in_m
 
 
 def _empty(n: int, k: int, device) -> tuple:
@@ -586,46 +772,49 @@ def compute(k: int, dev, stats: tuple | None = None) -> tuple[list, list, torch.
         del read
         in_m = _empty(P * f, k, dev)
         for l in range(m):
-            w, norm = unit(units[l][0].to(dev, torch.float32), s2)
-            size = units[l][1].to(dev) * torch.cat([norm] * P)
+            w, norm = unit(units[l][0].to(dev, non_blocking=True).float(), s2)
+            act_l = units[l][1].to(dev, non_blocking=True)
+            size = act_l * torch.cat([norm] * P)
             gain = _path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar), rms[m].item()
+            g_scale = gain[0] / gain[1]
+            g_sgn = -1.0 if g_scale < 0 else 1.0
+            g_abs = abs(g_scale)
             out_l = to(outs[l], dev)
             near = torch.full((2, P * f), -torch.inf, device=dev)
-            for c0 in range(0, f, cb):
-                c1 = min(c0 + cb, f)
-                g_scale = gain[0] / gain[1]
-                c = _gemm(read_gemm, w[:, c0:c1], bf16=use_bf16)  # [P·f, c1-c0]
+            # Pre-filter dead source columns before GEMM; on l == m - 1 keep live-norm columns with act == 0 for exact near.
+            has_act = (act_l.view(P, f) > 0).any(dim=0)
+            if l == m - 1:
+                col_mask = norm > 0
+            else:
+                col_mask = ((norm > 0) & has_act) if g_abs > 0 else torch.zeros(f, dtype=torch.bool, device=dev)
+            live_cols = col_mask.nonzero(as_tuple=True)[0]
+            n_live = int(live_cols.numel())
+            all_live = (n_live == f)
+            if l == m - 1 and n_live == 0 and f > 0:
+                near.fill_(0.0)
+            for c0 in range(0, n_live, cb):
+                c1 = min(c0 + cb, n_live)
+                if all_live:
+                    cols = torch.arange(c0, c1, device=dev)
+                    w_blk = w[:, c0:c1]
+                else:
+                    cols = live_cols[c0:c1]
+                    w_blk = w[:, cols]
+                c = _gemm(read_gemm, w_blk, bf16=use_bf16)  # [P·f, len(cols)]
                 ac = c.abs()
                 if l == m - 1:
                     near[0] = torch.maximum(near[0], ac.amax(1))
-                    near[1] = torch.maximum(near[1], (read_w @ (rot @ metric.whiten_vec(w[:, c0:c1], s2, dim=0))).abs().amax(1))
-                ok = ac >= floor
-                # Out-edges: for each source neuron n, |push[i, p·f+n]| = |c[i, n]| · size[p·f+n] · g_scale is
-                # monotone in |c[i, n]| across all target rows i, so both poles share one contiguous dim=1 topk.
-                c_ok = torch.where(ok, ac, -1.0)
-                top_out = c_ok.T.contiguous().topk(min(k, c.shape[0]), dim=1).indices  # [c1-c0, k]
-                del c_ok
-                c_out = c.T.gather(1, top_out)  # [c1-c0, k]
-                ok_out = c_out.abs() >= floor
-                g_sgn = -1.0 if g_scale < 0 else 1.0
-                g_abs = abs(g_scale)
-                for p_idx, sgn in enumerate(SIGNS):
-                    cols_p = torch.arange(c0, c1, device=dev) + p_idx * f
-                    sz_p = size[cols_p]  # [c1-c0]
-                    # In-edges for this pole sign: fold sign(g_scale) into cos so cos and push always match in sign
-                    sc_in = torch.where(ok & (sz_p > 0) & (g_abs > 0), ac * (sz_p * g_abs), -1.0)
-                    top_in = sc_in.topk(min(k, sc_in.shape[1]), dim=1).indices
-                    c_in = (sgn * g_sgn) * c.gather(1, top_in)
-                    p_in = c_in * (sz_p[top_in] * g_abs)
-                    in_m = merge(in_m, (sc_in.gather(1, top_in), l * P * f + cols_p[top_in], p_in, c_in), k)
-                    # Out-edges for this pole sign
-                    cos_p = (sgn * g_sgn) * c_out
-                    push_p = cos_p * (sz_p[:, None] * g_abs)
-                    sc_out = torch.where(ok_out & (sz_p[:, None] > 0) & (g_abs > 0), push_p.abs(), -1.0)
-                    new = merge(tuple(t[cols_p] for t in out_l), (sc_out, m * P * f + top_out, push_p, cos_p), k)
-                    for t, v in zip(out_l, new):
-                        t[cols_p] = v
-                del c, ac, ok, top_out, c_out, ok_out
+                    near[1] = torch.maximum(near[1], (read_w @ (rot @ metric.whiten_vec(w_blk, s2, dim=0))).abs().amax(1))
+                if g_abs > 0:
+                    ok = ac >= floor
+                    nnz = int(ok.sum().item())
+                    if nnz > 0:
+                        if nnz <= int(_SPARSE_EDGE_FRAC * c.numel()):
+                            in_m = _update_block_sparse(c, ok, cols, size, g_sgn, g_abs, l, m, f, k, in_m, out_l)
+                        else:
+                            in_m = _update_block_dense(c, ac, ok, cols, size, floor, g_sgn, g_abs, l, m, f, k, in_m, out_l)
+                    del ok
+                del c, ac, w_blk
             if l == m - 1:
                 prev[m] = near.cpu()
             outs[l] = to(out_l, outs_store)
@@ -763,10 +952,13 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
 
     # 2. MLP -> attn and attn -> attn: source layer l outer so write_poles(l) and srcs[l] are staged once,
     # and a single inner loop over m > l stages s2_ins[m] and recvs[m][c] at most once per (l, m) pair.
+    tile = _tile(dev)
+    use_bf16 = _use_bf16_gemm(dev)
     for l in range(L - 1):
         w_l, act_l = write_poles(l, dev)
         out_l = {c: _empty(P * f, k, dev) for c in CHANNELS}
         p_ids = l * P * f + torch.arange(P * f, device=dev)
+        has_act = (act_l.view(P, f) > 0).any(dim=0)
         Hl, hd1 = geo[l].q_heads, geo[l].head_dim
         src = srcs[l].to(dev)  # [Hl, d, hd1]
         budget.drop(srcs[l])
@@ -776,9 +968,20 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
         for m in range(l + 1, L):
             Hm, s2, rm = geo[m].q_heads, metric.to(s2_ins[m], dev), rms_in[m].item()
             h_rows_m = m * H + torch.arange(Hm, device=dev)
-            wnorm = metric.vec_norm(w_l.T, s2).squeeze(1).clamp_min(1e-30)
-            w_u = w_l / wnorm[None, :]
-            size = act_l * torch.cat([wnorm] * P)  # [P·f]
+            wnorm_raw = metric.vec_norm(w_l.T, s2).squeeze(1)
+            live_cols = (has_act & (wnorm_raw > 0)).nonzero(as_tuple=True)[0]
+            n_live = int(live_cols.numel())
+            all_live = (n_live == f)
+            wnorm = wnorm_raw.clamp_min(1e-30)
+            size = act_l * torch.cat([wnorm_raw] * P)  # [P·f]
+            if n_live > 0:
+                w_u_live = (w_l / wnorm[None, :]) if all_live else (w_l[:, live_cols] / wnorm[live_cols][None, :])
+                w_u_gemm = w_u_live.to(torch.bfloat16) if use_bf16 else w_u_live
+                del w_u_live
+                live_rows = (torch.arange(P * f, device=dev) if all_live
+                             else torch.cat([live_cols + p_idx * f for p_idx in range(P)]))
+            else:
+                w_u_gemm = live_rows = None
             gain_n = abs(_path_gain(l, "mlp", m, "in", mlp_scale, scalars, attn_scale, bar))
             unorm, p2 = _factor_stats(src, s2)
             a_t = _head_write_lengths(src, s2, h_out, act_top, geo, l)
@@ -787,19 +990,31 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
                 R_raw, r, rnorm, q2, fl = recvs[m][c]
                 R_flat = R_raw.to(dev)
                 # 2a. MLP[l] -> attn[m > l]
-                cos_n = (R_flat @ w_u).view(Hm, r, f).norm(dim=1) / rnorm[:, None]  # [Hm, f]
-                cos = cos_n.repeat(1, P)  # [Hm, P·f]
-                push = cos * size[None, :] * gain_n / rm
-                score = torch.where((cos >= fl) & (push > 0), push, -1.0)
-                top = score.topk(min(k, P * f), dim=1).indices
-                new = merge(tuple(t[h_rows_m] for t in h_in_pole[c]),
-                            (score.gather(1, top), p_ids[top], push.gather(1, top), cos.gather(1, top)), k)
-                for t, v in zip(h_in_pole[c], new):
-                    t[h_rows_m] = v
-                top = score.T.contiguous().topk(min(k, Hm), dim=1).indices  # [P·f, min(k, Hm)]
-                pick = lambda t, top=top: t.T.gather(1, top)
-                out_l[c] = merge(out_l[c], (pick(score), h_rows_m[top], pick(push), pick(cos)), k)
-                del cos_n, cos, push, score
+                if n_live > 0 and gain_n > 0:
+                    R_gemm = R_flat.to(torch.bfloat16) if use_bf16 else R_flat
+                    fc = max(1, tile // max(1, Hm * r))
+                    cos_n = torch.empty((Hm, n_live), device=dev, dtype=torch.float32)
+                    for c0 in range(0, n_live, fc):
+                        c1 = min(c0 + fc, n_live)
+                        cos_n[:, c0:c1] = (_gemm(R_gemm, w_u_gemm[:, c0:c1], bf16=use_bf16)
+                                           .view(Hm, r, c1 - c0).norm(dim=1) / rnorm[:, None])
+                    del R_gemm
+                    cos = cos_n.repeat(1, P)  # [Hm, P·n_live]
+                    push = cos * size[live_rows][None, :] * gain_n / rm
+                    score = torch.where((cos >= fl) & (push > 0), push, -1.0)
+                    top = score.topk(min(k, P * n_live), dim=1).indices
+                    top_p_ids = p_ids[top] if all_live else p_ids[live_rows[top]]
+                    new = merge(tuple(t[h_rows_m] for t in h_in_pole[c]),
+                                (score.gather(1, top), top_p_ids, push.gather(1, top), cos.gather(1, top)), k)
+                    for t, v in zip(h_in_pole[c], new):
+                        t[h_rows_m] = v
+                    top = score.T.contiguous().topk(min(k, Hm), dim=1).indices  # [P·n_live, min(k, Hm)]
+                    pick = lambda t, top=top: t.T.gather(1, top)
+                    if all_live:
+                        out_l[c] = merge(out_l[c], (pick(score), h_rows_m[top], pick(push), pick(cos)), k)
+                    else:
+                        _into(out_l[c], live_rows, (pick(score), h_rows_m[top], pick(push), pick(cos)), k)
+                    del cos_n, cos, push, score
                 # 2b. attn[l] -> attn[m > l]
                 num = (R_flat @ src_flat).view(Hm, r, Hl, hd1).pow(2).sum((1, 3)).sqrt()  # [Hm, Hl]
                 cos = num / (rnorm[:, None] * unorm[None, :])
@@ -818,7 +1033,7 @@ def compute_head_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None 
                 for t, v in zip(h_out_head[c], new):
                     t[h_rows_l] = v
                 del R_flat, num, cos, fl_h, push, score
-            del s2, w_u
+            del s2, w_u_gemm, live_rows
         if stream is not None:
             for c in CHANNELS:
                 s_, ids, push, cos = cpu(out_l[c])
@@ -857,52 +1072,63 @@ def ov_units(layer: int, dev) -> tuple:
 
 def pair(read: torch.Tensor, write: torch.Tensor, act: torch.Tensor, signs: tuple, s2: torch.Tensor | None, gain: float,
          lists_in: tuple, lists_out: tuple, src0: int, tgt0: int, k: int,
-         stride: int | None = None, pre: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[tuple, tuple]:
+         stride: int | None = None, pre: tuple[torch.Tensor, torch.Tensor] | None = None,
+         *, bf16: bool | None = None) -> tuple[tuple, tuple]:
     """One source layer's poles into one target layer's rows: ``read`` ``[T, d]`` the targets' unit covectors,
     ``write`` ``[d, n]`` the sources' writes, ``act`` ``[len(signs)·n]`` their poles' ``act_top``, ``s2`` the receiving
     metric, ``gain`` the scale between the write and the target's input over its RMS. Merges the edges above the floor
     into the targets' in-lists (ids ``src0 + pole · stride + unit``, ``stride`` ``n`` unless the ids sit on a wider
     grid, as OV neurons' do) and the sources' out-lists (ids ``tgt0 + row``)."""
+    g_abs = abs(gain)
+    if g_abs == 0:
+        return lists_in, lists_out
+    g_sgn = -1.0 if gain < 0 else 1.0
     floor = SIGMAS / write.shape[0] ** 0.5
     if pre is None:
         norm = metric.vec_norm(write.T, s2).squeeze(1)
         w = write / norm.clamp_min(1e-30)
     else:
         w, norm = pre
+    dev = read.device
     n, T = write.shape[1], len(read)
+    p_cnt = len(signs)
     stride = n if stride is None else stride
-    cb = max(1, min(n, _tile(read.device) // max(1, 4 * T)))
-    outs = list(lists_out)
-    for c0 in range(0, n, cb):
-        c1 = min(c0 + cb, n)
-        c = read @ w[:, c0:c1]  # [T, c1 - c0]
+    col_mask = (act.view(p_cnt, n) > 0).any(dim=0) & (norm > 0)
+    live_cols = col_mask.nonzero(as_tuple=True)[0]
+    n_live = int(live_cols.numel())
+    if n_live == 0:
+        return lists_in, lists_out
+    all_live = (n_live == n)
+    size = act * torch.cat([norm] * p_cnt)
+    use_bf16 = _use_bf16_gemm(dev) if bf16 is None else bf16
+    read_gemm = read.to(torch.bfloat16) if (use_bf16 and read.dtype != torch.bfloat16) else read
+    cb = max(1, min(n_live, _tile(dev) // max(1, 4 * T)))
+    outs = tuple(lists_out)
+    for c0 in range(0, n_live, cb):
+        c1 = min(c0 + cb, n_live)
+        if all_live:
+            cols = torch.arange(c0, c1, device=dev)
+            w_blk = w[:, c0:c1]
+        else:
+            cols = live_cols[c0:c1]
+            w_blk = w[:, cols]
+        c = _gemm(read_gemm, w_blk, bf16=use_bf16)  # [T, c1 - c0]
         ac = c.abs()
         ok = ac >= floor
-        # Out-edges: |push[i, j]| is monotone in |c[i, j]| across target rows i, so both poles share one transpose+topk.
-        c_ok = torch.where(ok, ac, -1.0)
-        topo = c_ok.T.contiguous().topk(min(k, T), dim=1).indices  # [c1 - c0, min(k, T)]
-        del c_ok
-        c_out = c.T.gather(1, topo)
-        ok_out = c_out.abs() >= floor
-        g_sgn = -1.0 if gain < 0 else 1.0
-        g_abs = abs(gain)
-        for p_idx, sgn in enumerate(signs):
-            rows = torch.arange(c0, c1, device=c.device) + p_idx * n
-            sz_abs = act[rows] * norm[c0:c1] * g_abs
-            sc_in = torch.where(ok & (sz_abs > 0), ac * sz_abs, -1.0)
-            top = sc_in.topk(min(k, c1 - c0), dim=1).indices
-            c_in = (sgn * g_sgn) * c.gather(1, top)
-            p_in = c_in * sz_abs[top]
-            ids = src0 + p_idx * stride + c0 + top
-            lists_in = merge(lists_in, (sc_in.gather(1, top), ids, p_in, c_in), k)
-            cos_p = (sgn * g_sgn) * c_out
-            push_p = cos_p * sz_abs[:, None]
-            sc_out = torch.where(ok_out & (sz_abs[:, None] > 0), push_p.abs(), -1.0)
-            new = merge(tuple(t[rows.to(t.device)].to(c.device) for t in outs),
-                        (sc_out, tgt0 + topo, push_p, cos_p), k)
-            for t, v in zip(outs, new):
-                t[rows.to(t.device)] = v.to(t.device)
-    return lists_in, tuple(outs)
+        nnz = int(ok.sum().item())
+        if nnz > 0:
+            if nnz <= int(_SPARSE_EDGE_FRAC * c.numel()):
+                lists_in = _update_block_sparse(
+                    c, ok, cols, size, g_sgn, g_abs, 0, 0, n, k, lists_in, outs,
+                    signs=signs, src0=src0, tgt0=tgt0, stride=stride,
+                )
+            else:
+                lists_in = _update_block_dense(
+                    c, ac, ok, cols, size, floor, g_sgn, g_abs, 0, 0, n, k, lists_in, outs,
+                    signs=signs, src0=src0, tgt0=tgt0, stride=stride,
+                )
+        del c, ac, ok, w_blk
+    return lists_in, outs
 
 
 def _ov_sign_grid(A: list[int], L: int, n: int, w: dict[int, int], chs: tuple[str, ...]) -> tuple[dict, dict]:
@@ -985,16 +1211,19 @@ def compute_ov_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = 
                 li_s = budget.try_promote(li_s)
                 u2_s = {c: budget.try_promote(r) for c, r in u2_s.items()}
                 units[t] = (u0_s, u1_s, u2_s, li_s)
+    use_bf16 = _use_bf16_gemm(dev)
     t0 = time.perf_counter()
     for m in range(L):
         w_m, act_m, read_m, s2_mid = poles(m, dev)
+        read_m_gemm = read_m.to(torch.bfloat16) if use_bf16 else read_m
+        del read_m
         # OV neurons of layer l <= m - par into layer m's MLP poles (a serial mixer writes before the MLP reads)
         lists = _empty(P * f, k, dev)
         for l in (l for l in A if l <= m - par):
             gain = _path_gain(l, "attn", m, "mid", mlp_scale, scalars, attn_scale, bar) / rms_mid[m].item()
             w_ov, act_ov = units[l][0].to(dev), units[l][1].to(dev)
-            lists, a_out[l] = pair(read_m, w_ov, act_ov, (1, -1), s2_mid, gain, lists, a_out[l],
-                                   l * na, m * P * f, k, n)
+            lists, a_out[l] = pair(read_m_gemm, w_ov, act_ov, (1, -1), s2_mid, gain, lists, a_out[l],
+                                   l * na, m * P * f, k, n, bf16=use_bf16)
             del w_ov, act_ov
         if stream is not None:
             s_, ids, push, cos = cpu(lists)
@@ -1003,7 +1232,7 @@ def compute_ov_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = 
             del s_, ids, push, cos
         else:
             n_in_ov[m] = cpu(lists)
-        del lists, read_m, s2_mid
+        del lists, read_m_gemm, s2_mid
         # layer m's MLP poles (and OV neurons when m in A) into later OV neurons' channels, sharing each target's L_inv & reads
         targets = [t for t in A if t > m]
         if targets:
@@ -1024,16 +1253,19 @@ def compute_ov_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | None = 
                 for c in chs:
                     if c in units[t][2]:
                         read_tc = units[t][2][c].to(dev)
+                        read_tc_gemm = read_tc.to(torch.bfloat16) if use_bf16 else read_tc
+                        del read_tc
                         in_t = to(a_in[c][t], dev)
-                        in_t, outs[c] = pair(read_tc, w_m, act_m, SIGNS, None, gain, in_t, outs[c],
-                                             m * P * f, t * n, k, pre=pre)
+                        in_t, outs[c] = pair(read_tc_gemm, w_m, act_m, SIGNS, None, gain, in_t, outs[c],
+                                             m * P * f, t * n, k, pre=pre, bf16=use_bf16)
                         a_in[c][t] = to(in_t, a_in_store)
                         if has_m:
                             in_ov_t = to(a_in_ov[c][t], dev)
-                            in_ov_t, out_ov_m[c] = pair(read_tc, w_ov_m, act_ov_m, (1, -1), None, gain_ov,
-                                                        in_ov_t, out_ov_m[c], m * na, t * n, k, n, pre=pre_ov)
+                            in_ov_t, out_ov_m[c] = pair(read_tc_gemm, w_ov_m, act_ov_m, (1, -1), None, gain_ov,
+                                                        in_ov_t, out_ov_m[c], m * na, t * n, k, n, pre=pre_ov,
+                                                        bf16=use_bf16)
                             a_in_ov[c][t] = to(in_ov_t, a_in_ov_store)
-                        del read_tc
+                        del read_tc_gemm
                 del L_inv, pre
                 if has_m:
                     del pre_ov
@@ -1226,6 +1458,7 @@ def compute_read_edges(kind: str, k: int, dev, stats: tuple, *, stream: _EdgeStr
         _, li_t = metric._unpack(s2_t)
         units[t] = ({s: budget.store(rows_t[s]) for s in "kq"}, budget.store(li_t))
         del rows_t, s2_t, li_t
+    use_bf16 = _use_bf16_gemm(dev)
     t0 = time.perf_counter()
     for m in range(L):
         targets = [t for t in Q if t > m]
@@ -1247,16 +1480,18 @@ def compute_read_edges(kind: str, k: int, dev, stats: tuple, *, stream: _EdgeStr
                     gain_ov = _path_gain(m, "attn", t, "in", mlp_scale, scalars, attn_scale, bar) / rms_in[t].item()
                 for s in "kq":
                     row_ts = units[t][0][s].to(dev)
+                    row_ts_gemm = row_ts.to(torch.bfloat16) if use_bf16 else row_ts
+                    del row_ts
                     in_t = to(q_in[s][t], dev)
-                    in_t, outs[s] = pair(row_ts, w_m, act_m, SIGNS, None, gain, in_t, outs[s],
-                                         m * P * f, t * grid[s], k, pre=pre)
+                    in_t, outs[s] = pair(row_ts_gemm, w_m, act_m, SIGNS, None, gain, in_t, outs[s],
+                                         m * P * f, t * grid[s], k, pre=pre, bf16=use_bf16)
                     q_in[s][t] = to(in_t, q_in_store)
                     if has_ov:
                         in_ov_t = to(q_in_ov[s][t], dev)
-                        in_ov_t, ov_outs[s] = pair(row_ts, ov_w, ov_act, (1, -1), None, gain_ov, in_ov_t, ov_outs[s],
-                                                   m * 2 * na, t * grid[s], k, na, pre=ov_pre)
+                        in_ov_t, ov_outs[s] = pair(row_ts_gemm, ov_w, ov_act, (1, -1), None, gain_ov, in_ov_t, ov_outs[s],
+                                                   m * 2 * na, t * grid[s], k, na, pre=ov_pre, bf16=use_bf16)
                         q_in_ov[s][t] = to(in_ov_t, q_in_ov_store)
-                    del row_ts
+                    del row_ts_gemm
                 del L_inv, pre
                 if has_ov:
                     del ov_pre
@@ -1477,6 +1712,40 @@ def _into(lists: tuple, rows: torch.Tensor, new: tuple, k: int) -> None:
         t[rows.to(t.device)] = v.to(t.device)
 
 
+def _tile_2d(rows: int, n_groups: int, group_size: int, scratch_elems: int) -> tuple[int, int]:
+    """Balanced 2D tile ``(r_blk, g_blk)`` for a ``[rows, d] @ [d, n_groups * group_size]`` (or transposed)
+    GEMM keeping ``r_blk * g_blk * group_size <= scratch_elems`` to minimize HBM operand traffic."""
+    side = max(1, int(scratch_elems ** 0.5))
+    g_blk = max(1, min(n_groups, side // max(1, group_size)))
+    r_blk = max(1, min(rows, scratch_elems // max(1, g_blk * group_size)))
+    if r_blk == rows:
+        g_blk = max(1, min(n_groups, scratch_elems // max(1, rows * group_size)))
+    elif g_blk == n_groups:
+        r_blk = max(1, min(rows, scratch_elems // max(1, n_groups * group_size)))
+    return r_blk, g_blk
+
+
+def _build_expert_src(
+    w_slice: torch.Tensor,
+    L_in_cached: torch.Tensor,
+    alive_l: torch.Tensor,
+    d: int,
+    E: int,
+    I_l: int,
+) -> torch.Tensor:
+    """Form ``src`` ``[E, d, I_l]`` in fp32 from cached (bf16/CPU) ``L_in`` in ``<= 32 MiB`` expert chunks."""
+    dev = w_slice.device
+    w_e = w_slice.view(d, E, I_l).permute(1, 0, 2)
+    src = torch.empty((E, d, I_l), device=dev, dtype=torch.float32)
+    e_chunk = max(1, (32 << 20) // max(1, 4 * I_l * I_l))
+    for e0 in range(0, E, e_chunk):
+        e1 = min(e0 + e_chunk, E)
+        L_blk = L_in_cached[e0:e1].to(dev, dtype=torch.float32, non_blocking=True)
+        src[e0:e1] = torch.bmm(w_e[e0:e1], L_blk) * alive_l[e0:e1, None, None]
+        del L_blk
+    return src
+
+
 def _both(score: torch.Tensor, push: torch.Tensor, cos: torch.Tensor, row_ids: torch.Tensor, col_ids: torch.Tensor,
           rows_in: tuple, rows: torch.Tensor, cols_out: tuple, cols: torch.Tensor, k: int) -> None:
     """One block of edges ``[targets, sources]``: the targets' in-lists (ids ``col_ids``) and the sources' out-lists (ids
@@ -1583,9 +1852,16 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                     for c in XO:
                         n_out_expert[c][m] = _empty(P * f, k, st_o)
                 n_writes[m], n_acts[m] = _store_write(w_m, act_m, budget)
-                L_in_cache[m] = budget.store(x["L_in"])
+                L_in_cache[m] = budget.store(x["L_in"].to(torch.bfloat16))
             o_flat = x["o"].reshape(E * I, d)
-            G_O = _expert_o_gram(x["o"]) if has_src else None
+            if has_src:
+                if _cache_expert_o_gram(dev, E, d, budget):
+                    G_O = _expert_o_gram(x["o"])
+                    budget.reserve(_nbytes(G_O))
+                else:
+                    G_O = budget.store(x["o"])
+            else:
+                G_O = None
             rnorm, q2 = _recv_stats(x["o"], s2_mid)
             r_unit = x["r"] / metric.cov_norm(x["r"], s2_mid).clamp_min(1e-30)
             fl_o1 = cos_floor(1.0, q2, d, SIGMAS)[:, None]  # [E, 1]: o from a rank-one write
@@ -1611,6 +1887,7 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                           h_out_expert[c], h_ids, k)
                 del src, src_flat
             o_gemm = o_flat.to(torch.bfloat16) if use_bf16 else o_flat
+            r_unit_gemm = r_unit.to(torch.bfloat16) if use_bf16 else r_unit
             del o_flat
         elif m < max_x:
             st_o = budget.place(len(XO) * P * f * k * 16)
@@ -1628,41 +1905,57 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                 if not do_s1 and not do_s3:
                     continue
                 if do_s1:
-                    w_l = n_writes[l].to(dev, torch.float32)
-                    act_l = n_acts[l].to(dev)
+                    w_l = n_writes[l].to(dev, non_blocking=True).float()
+                    act_l = n_acts[l].to(dev, non_blocking=True)
                     gain = _path_gain(l, "mlp", m, "mid", mlp_scale, scalars, attn_scale, bar) / rms_mid[m].item()
                     gain_o = abs(gain)
                     wnorm = metric.vec_norm(w_l.T, s2_mid).squeeze(1)
                     w_u = w_l / wnorm.clamp_min(1e-30)[None, :]
                     size = act_l * torch.cat([wnorm] * P)
-                    st_o_l = n_out_expert["o"][l][0].device
-                    outs = to(n_out_expert["o"][l], dev)
-                    fc = max(1, tile // (E * I))
-                    for c0 in range(0, f, fc):
-                        c1 = min(c0 + fc, f)
-                        cos_n = _gemm(o_gemm, w_u[:, c0:c1], bf16=use_bf16).view(E, I, c1 - c0).norm(dim=1) / rnorm[:, None]  # [E, c]
+                    live_cols = ((act_l.view(P, f) > 0).any(dim=0) & (wnorm > 0)).nonzero(as_tuple=True)[0]
+                    n_live = int(live_cols.numel())
+                    if n_live > 0 and gain_o > 0:
+                        all_live = (n_live == f)
+                        st_o_l = n_out_expert["o"][l][0].device
+                        outs = to(n_out_expert["o"][l], dev)
+                        x_in_o = to(x_in["o"][m], dev)
+                        scratch_s1 = min(tile, (1 << 30) // (6 if use_bf16 else 4))
+                        fc, e_blk = _tile_2d(n_live, E, I, scratch_s1)
+                        cos_n = torch.empty((E, n_live), device=dev, dtype=torch.float32)
+                        for c0 in range(0, n_live, fc):
+                            c1 = min(c0 + fc, n_live)
+                            w_blk = w_u[:, c0:c1] if all_live else w_u[:, live_cols[c0:c1]]
+                            if use_bf16:
+                                w_blk = w_blk.to(torch.bfloat16)
+                            for e0 in range(0, E, e_blk):
+                                e1 = min(e0 + e_blk, E)
+                                cos_n[e0:e1, c0:c1] = (_gemm(o_gemm[e0 * I:e1 * I], w_blk, bf16=use_bf16)
+                                                       .view(e1 - e0, I, c1 - c0).norm(dim=1) / rnorm[e0:e1, None])
+                            del w_blk
+                        e_rows = torch.arange(E, device=dev)
                         for p_idx in range(P):
-                            cols = torch.arange(c0, c1, device=dev) + p_idx * f
+                            cols = live_cols + p_idx * f
                             push = cos_n * size[cols][None, :] * gain_o
                             score = torch.where((cos_n >= fl_o1) & (push > 0), push, -1.0)
-                            _both(score, push, cos_n, x_rows, l * P * f + cols, x_in["o"][m],
-                                  torch.arange(E, device=dev), outs, cols, k)
+                            _both(score, push, cos_n, x_rows, l * P * f + cols, x_in_o, e_rows, outs, cols, k)
+                            del push, score
                         del cos_n
-                    n_out_expert["o"][l] = to(outs, st_o_l)
-                    del outs
+                        x_in["o"][m] = to(x_in_o, small_store)
+                        n_out_expert["o"][l] = to(outs, st_o_l)
+                        del outs, x_in_o
                     st_r_l = n_out_expert["r"][l][0].device
                     outs_r = to(n_out_expert["r"][l], dev)
                     x_in_r = to(x_in["r"][m], dev)
-                    x_in_r, outs_r = pair(r_unit, w_l, act_l, SIGNS, s2_mid, gain,
-                                          x_in_r, outs_r, l * P * f, m * E, k, pre=(w_u, wnorm))
+                    x_in_r, outs_r = pair(r_unit_gemm, w_l, act_l, SIGNS, s2_mid, gain,
+                                          x_in_r, outs_r, l * P * f, m * E, k, pre=(w_u, wnorm), bf16=use_bf16)
                     x_in["r"][m] = to(x_in_r, small_store)
                     n_out_expert["r"][l] = to(outs_r, st_r_l)
-                    del outs_r, x_in_r, act_l, w_u, wnorm, size
+                    del outs_r, x_in_r, act_l, w_u, wnorm, size, live_cols
                 if do_s3:
-                    L_in_l = L_in_cache[l].to(dev)
+                    L_in_l = L_in_cache[l]
                     I_l = L_in_l.shape[-1]
-                    w_slice = w_l[:, :E * I_l] if do_s1 else n_writes[l][:, :E * I_l].to(dev, torch.float32)
-                    src = torch.bmm(w_slice.view(d, E, I_l).permute(1, 0, 2), L_in_l) * alive[l][:, None, None]
+                    w_slice = w_l[:, :E * I_l] if do_s1 else n_writes[l][:, :E * I_l].to(dev, non_blocking=True).float()
+                    src = _build_expert_src(w_slice, L_in_l, alive[l], d, E, I_l)
                     del L_in_l, w_slice
                     if do_s1:
                         del w_l
@@ -1685,16 +1978,42 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                             _both(score, push, cos[c], x_rows, src_ids, x_in_expert[c][m], torch.arange(E, device=dev),
                                   x_out_expert[c][l], torch.arange(E, device=dev), k)
                     # 3b. into the poles of m
-                    fl = cos_floor(p2, 1.0, d, SIGMAS)
-                    ec = max(1, tile // (P * f * I_l))
-                    p_rows = torch.arange(P * f, device=dev)
-                    for e0 in range(0, E, ec):
-                        e1 = min(e0 + ec, E)
-                        cos = _gemm(read_m_gemm, src_flat[:, e0 * I_l:e1 * I_l], bf16=use_bf16).view(P * f, e1 - e0, I_l).norm(dim=-1) / unorm[None, e0:e1]
-                        push = cos * a_t[None, e0:e1] * gain_mid / rms_mid[m].item()
-                        score = torch.where((cos >= fl[None, e0:e1]) & (push > 0), push, -1.0)
-                        _both(score, push, cos, m * P * f + p_rows, src_ids[e0:e1], n_in, p_rows, x_out[l],
-                              torch.arange(e0, e1, device=dev), k)
+                    live_e = alive[l].nonzero(as_tuple=True)[0]
+                    n_live_e = int(live_e.numel())
+                    if n_live_e > 0 and gain_mid > 0:
+                        fl = cos_floor(p2, 1.0, d, SIGMAS)
+                        all_live_e = (n_live_e == E)
+                        scratch_elems = min(tile, (1 << 30) // (6 if use_bf16 else 4))  # <= 1 GB GEMM scratch
+                        r_blk, ec = _tile_2d(P * f, n_live_e, I_l, scratch_elems)
+                        cos = torch.zeros((P * f, E), device=dev, dtype=torch.float32)
+                        for e0 in range(0, n_live_e, ec):
+                            e1 = min(e0 + ec, n_live_e)
+                            if all_live_e:
+                                ne = e1 - e0
+                                src_blk = src_flat[:, e0 * I_l:e1 * I_l]
+                                u_blk = unorm[None, e0:e1]
+                            else:
+                                ce = live_e[e0:e1]
+                                ne = len(ce)
+                                src_blk = src[ce].permute(1, 0, 2).reshape(d, ne * I_l)
+                                u_blk = unorm[None, ce]
+                            if use_bf16:
+                                src_blk = src_blk.to(torch.bfloat16)
+                            for r0 in range(0, P * f, r_blk):
+                                r1 = min(r0 + r_blk, P * f)
+                                c_tile = (_gemm(read_m_gemm[r0:r1], src_blk, bf16=use_bf16)
+                                          .view(r1 - r0, ne, I_l).norm(dim=-1) / u_blk)
+                                if all_live_e:
+                                    cos[r0:r1, e0:e1] = c_tile
+                                else:
+                                    cos[r0:r1, ce] = c_tile
+                                del c_tile
+                            del src_blk
+                        p_rows = torch.arange(P * f, device=dev)
+                        push = cos * a_t[None, :] * gain_mid / rms_mid[m].item()
+                        score = torch.where((cos >= fl[None, :]) & (push > 0), push, -1.0)
+                        _both(score, push, cos, m * P * f + p_rows, src_ids, n_in, p_rows, x_out[l],
+                              torch.arange(E, device=dev), k)
                         del cos, push, score
                     # 3c. into the heads of m
                     unorm, p2 = _factor_stats(src, s2_in)
@@ -1727,7 +2046,8 @@ def compute_expert_edges(k: int, dev, stats: tuple, *, stream: _EdgeStream | Non
                 n_in_expert[m] = cpu(n_in)
             del read_m_gemm, n_in, heads_m, s2_in
         if in_X:
-            del o_gemm, G_O, rnorm, q2, r_unit, fl_o1
+            budget.drop(G_O)
+            del o_gemm, r_unit_gemm, G_O, rnorm, q2, r_unit, fl_o1
         del s2_mid
         if m == max_x:
             for l_drop in list(ops_src):

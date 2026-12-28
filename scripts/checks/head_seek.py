@@ -85,7 +85,9 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
         Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
                              tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]), qk["k_width"])
         off = tot["offset"][layer].float().to(dev)
-        Rbar = rope_mean(off / off.sum(-1, keepdim=True), geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer).to(dev))
+        inv = geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer) if extra.get("inv_freq") is not None else None
+        Rbar = (rope_mean(off, inv.to(dev), hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
+                if inv is not None else None)
         s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector through read_metric
         Jl = J_out_raw[layer - 1].to(dev)
         G = metric.read_metric(MODEL, Jl, s2, R_out_si[layer - 1].to(dev))
@@ -94,7 +96,7 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
 
         def keys(U):
             Kv = torch.einsum("gij,vgj->vgi", Ak, (U @ qk["Wk"].T).view(V, kvh, hd)).repeat_interleave(H // kvh, dim=1)
-            return torch.einsum("hij,vhj->vhi", Rbar, Kv)  # R̄ K
+            return torch.einsum("hij,vhj->vhi", Rbar, Kv) if Rbar is not None else Kv  # R̄ K
 
         for k_side in ("S", "R"):
             K = keys(side[k_side])

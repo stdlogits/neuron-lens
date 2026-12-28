@@ -23,12 +23,15 @@ same size. Both are numbers per unit of what the pole reads, unchanged by rescal
 and the projection's biases), and ``c = φ(g) k r``. A sparse MLP's neuron (``neuron_lens.experts``) carries its routing
 weight ``ρ`` at the firing (its shared expert's gate, for a shared neuron), held as the norm's scale is: ``c`` times ``ρ``.
 """
+import queue
+import threading
+
 import torch
 
 from neuron_lens import device as _dev
 from neuron_lens.models import anatomy, experts, projections
 from relp.adapters import final_norm, probe_norm_offset
-from relp.rules import act_factor, is_centred, mlp_act
+from relp.rules import act_factor, is_centred, mlp_act, norm_eps
 
 SITES = ("before", "mlp", "pred")
 HEAD_SITES = ("before", "src", "attn", "pred")
@@ -67,7 +70,7 @@ def weights(lay, dev=None) -> dict:
     gate_p = anatomy.module(lay, p.gate).weight
     dev = gate_p.device if dev is None else torch.device(dev)
     gate = gate_p.to(dev, torch.float32, non_blocking=True)
-    norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]).to(dev), is_centred(norm_m)
+    norm, centred = anatomy.norm_scale(lay, p.n2, gate.shape[1]).to(dev), (norm_m is not None and is_centred(norm_m))
     w = projections.mlp_write(lay).to(dev).T
     if hasattr(lay, "mlp_gain"):
         w = w * lay.mlp_gain().detach().to(dev, torch.float32).reshape(())
@@ -76,7 +79,7 @@ def weights(lay, dev=None) -> dict:
     gm = rg.mean(1) if centred else torch.zeros(len(rg), device=dev)
     rg = rg - gm[:, None]
     out = {"gate": gate_p, "norm": norm, "gm": gm, "act": mlp_act(mlp), "gw": dot(rg, w), "gg": dot(rg, rg), "ww": dot(w, w),
-           "centred": centred}
+           "centred": centred, "has_norm": norm_m is not None, "eps": float(norm_eps(norm_m)) if norm_m is not None else 0.0}
     if gated:
         up_p = anatomy.module(lay, p.up).weight
         ru = up_p.to(dev, torch.float32, non_blocking=True) * norm
@@ -95,6 +98,7 @@ def _sparse_weights(lay, p, dev=None) -> dict:
     """``weights`` for a sparse MLP: the rows as ``experts.Rows`` (gathered by neuron, no ``[f, d]`` copies), the inner
     products a block of neurons at a time, and ``rho``, the weight a neuron's activation carries at a normed residual
     (its expert's routing weight there, the shared expert's gate for a shared neuron), which multiplies its map."""
+    norm_m = projections.mid_norm(lay)
     mlp = lay.mlp
     E, I = mlp.experts.num_experts, mlp.experts.intermediate_dim
     rows = experts.layer_rows(lay)
@@ -123,16 +127,142 @@ def _sparse_weights(lay, p, dev=None) -> dict:
             out[~routed] = torch.sigmoid(xn[~routed] @ w_sg.T)[:, 0]
         return out
     return {"gate": rows["gate"], "up": rows["up"], "norm": norm, "gm": zeros, "um": zeros, "act": mlp.experts.act_fn,
-            "centred": False, "rho": rho, **{k: torch.cat(v) for k, v in acc.items()}}
+            "centred": False, "has_norm": norm_m is not None, "eps": float(norm_eps(norm_m)) if norm_m is not None else 0.0,
+            "rho": rho, **{k: torch.cat(v) for k, v in acc.items()}}
+
+
+class _PinSlot:
+    __slots__ = ("r", "v", "pinned", "done")
+
+    def __init__(self) -> None:
+        self.r: torch.Tensor | None = None
+        self.v: torch.Tensor | None = None
+        self.pinned: bool = False
+        self.done = threading.Event()
+        self.done.set()
+
+
+class _AsyncCpuFlusher:
+    """2-slot pinned host ring + 1 background worker thread overlapping CPU ``index_add_`` with the next GPU forward."""
+
+    def __init__(self) -> None:
+        self._slots = (_PinSlot(), _PinSlot())
+        self._next = 0
+        self._q: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._exc: BaseException | None = None
+
+    def _ensure_worker(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run, name="firings-cpu-flush", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                break
+            slot_idx, staged, sums = item
+            try:
+                for site, l, r_cpu, v_cpu in staged:
+                    sums[site][l].index_add_(0, r_cpu, v_cpu)
+            except BaseException as exc:  # pragma: no cover - propagated on wait/submit/close
+                with self._lock:
+                    if self._exc is None:
+                        self._exc = exc
+            finally:
+                self._slots[slot_idx].done.set()
+                self._q.task_done()
+
+    def _check_exc(self) -> None:
+        with self._lock:
+            exc = self._exc
+            self._exc = None
+        if exc is not None:
+            raise exc
+
+    def submit(self, buf: list[tuple[str, int, torch.Tensor, torch.Tensor]],
+               sums: dict[str, dict[int, torch.Tensor]],
+               dev: torch.device) -> None:
+        if not buf:
+            return
+        self._check_exc()
+        pin = dev.type == "cuda"
+        slot_idx = self._next
+        slot = self._slots[slot_idx]
+        slot.done.wait()
+        self._check_exc()
+        total_r = sum(r.numel() for _, _, r, _ in buf)
+        total_v = sum(v.numel() for _, _, _, v in buf)
+        if slot.pinned != pin:
+            slot.r = slot.v = None
+            slot.pinned = pin
+        if slot.r is None or slot.r.numel() < total_r:
+            slot.r = torch.empty(max(total_r, 1), dtype=torch.long, pin_memory=pin)
+        if slot.v is None or slot.v.numel() < total_v:
+            slot.v = torch.empty(max(total_v, 1), dtype=torch.float32, pin_memory=pin)
+        staged = []
+        off_r = off_v = 0
+        for site, l, r, v in buf:
+            nr, nv = r.numel(), v.numel()
+            r_cpu = slot.r[off_r:off_r + nr].view(r.shape)
+            v_cpu = slot.v[off_v:off_v + nv].view(v.shape)
+            r_src = r if r.dtype == torch.long else r.long()
+            v_src = v if v.dtype == torch.float32 else v.float()
+            if pin:
+                r_cpu.copy_(r_src, non_blocking=True)
+                v_cpu.copy_(v_src, non_blocking=True)
+            else:
+                r_cpu.copy_(r_src if r_src.device.type == "cpu" else r_src.cpu())
+                v_cpu.copy_(v_src if v_src.device.type == "cpu" else v_src.cpu())
+            staged.append((site, l, r_cpu, v_cpu))
+            off_r += nr
+            off_v += nv
+        if pin:
+            torch.cuda.synchronize(dev)
+        self._ensure_worker()
+        slot.done.clear()
+        self._q.put((slot_idx, staged, sums))
+        self._next ^= 1
+
+    def wait(self) -> None:
+        if self._thread is not None:
+            for slot in self._slots:
+                slot.done.wait()
+            self._q.join()
+        self._check_exc()
+
+    def close(self) -> None:
+        t = self._thread
+        if t is not None:
+            try:
+                for slot in self._slots:
+                    slot.done.wait()
+                self._q.join()
+            finally:
+                self._q.put(None)
+                t.join()
+                self._thread = None
+                for slot in self._slots:
+                    slot.r = None
+                    slot.v = None
+        self._check_exc()
 
 
 def _flush_cpu_buf(buf: list[tuple[str, int, torch.Tensor, torch.Tensor]],
                    sums: dict[str, dict[int, torch.Tensor]],
                    dev: torch.device,
-                   pin_cache: dict[str, torch.Tensor]) -> None:
+                   pin_cache: dict[str, torch.Tensor],
+                   flusher: _AsyncCpuFlusher | None = None) -> None:
     """Copy buffered ``(r, v)`` pairs from ``dev`` to CPU and accumulate into ``sums``.
-    On CUDA, stages every copy into reusable pinned host slabs with ``non_blocking=True`` and executes a single
-    ``torch.cuda.synchronize(dev)`` before scattering on CPU."""
+    With ``flusher``, stages into a 2-slot pinned ring and overlaps CPU ``index_add_`` on a background thread.
+    Without ``flusher``, executes synchronously into ``pin_cache`` with a single ``torch.cuda.synchronize(dev)``."""
+    if flusher is not None:
+        flusher.submit(buf, sums, dev)
+        return
     if dev.type == "cuda":
         total_r = sum(r.numel() for _, _, r, _ in buf)
         total_v = sum(v.numel() for _, _, _, v in buf)
@@ -188,7 +318,30 @@ class Accumulator:
         self.scale, self.weights, self.map, self.batch = {}, {}, {}, {}
         self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
         self._pin_cache: dict[str, torch.Tensor] = {}
+        self._flusher = _AsyncCpuFlusher()
         self.a = self.b = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        fl = getattr(self, "_flusher", None)
+        if fl is not None:
+            try:
+                fl.close()
+            except Exception:
+                pass
+
+    def wait(self) -> None:
+        """Wait for any in-flight asynchronous CPU accumulation to finish."""
+        self._flusher.wait()
+
+    def close(self) -> None:
+        """Drain and shut down the asynchronous CPU flush worker."""
+        self._flusher.close()
 
     def begin(self, a: int, b: int) -> None:
         self.a, self.b = a, b
@@ -201,18 +354,19 @@ class Accumulator:
 
     def flush(self) -> None:
         """Accumulate a batch's buffered site contributions into ``self.sum`` (on-device when resident, else one
-        batched pinned-CPU transfer with a single CUDA sync)."""
+        batched pinned-CPU transfer overlapped with the next GPU forward batch)."""
         if not self._buf:
             return
         if self.sum_dev == self.dev:
             for site, l, r, v in self._buf:
                 self.sum[site][l].index_add_(0, r, v)
         else:
-            _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache)
+            _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache, flusher=self._flusher)
         self._buf.clear()
 
     def to_cpu(self) -> None:
         """Move any GPU-resident ``sum`` buffers to CPU."""
+        self.wait()
         if self.sum_dev.type == "cpu":
             return
         self.sum = {site: {l: v.cpu() for l, v in d.items()} for site, d in self.sum.items()}
@@ -224,10 +378,13 @@ class Accumulator:
             self.scale[l] = self.map[l] = None
             return
         v = x[bi, p].float()
-        if self.weights[l]["centred"]:
+        w = self.weights[l]
+        if w["centred"]:
             v = v - v.mean(-1, keepdim=True)
         self.scale[l] = torch.rsqrt(v.pow(2).mean(-1, keepdim=True).clamp_min(1e-12))
-        self.map[l] = self.self_map(l, v, r, self.scale[l][:, 0])
+        k_in = (torch.rsqrt(v.pow(2).mean(-1) + w["eps"]) if w["has_norm"]
+                else torch.ones(len(r), device=v.device, dtype=torch.float32))
+        self.map[l] = self.self_map(l, v, r, k_in)
         self._buf.append(("before", l, r, v * self.scale[l]))
         self.count[l].index_add_(0, r, torch.ones(len(r), device=r.device))
 
@@ -290,6 +447,7 @@ class Accumulator:
 
     def means(self, l: int) -> dict[str, torch.Tensor]:
         """The layer's means ``[P·f, d]`` on CPU (zero rows for poles without a firing)."""
+        self.wait()
         n = self.count[l].cpu().clamp_min(1)[:, None]
         return {site: self.sum[site][l].cpu() / n for site in SITES}
 
@@ -299,11 +457,13 @@ class Accumulator:
         return torch.where(cnt > 0, g.T / cnt.clamp_min(1), torch.tensor(float("nan"))).T
 
     def state(self) -> dict:
+        self.wait()
         return {"sum": {site: {l: v.cpu() for l, v in d.items()} for site, d in self.sum.items()},
                 "count": {l: v.cpu() for l, v in self.count.items()},
                 "gain": {l: v.cpu() for l, v in self.gain.items()}}
 
     def load(self, state: dict) -> None:
+        self.wait()
         self.sum = {site: {l: v.to(self.sum_dev) for l, v in d.items()} for site, d in state["sum"].items()}
         self.count = {l: v.to(self.dev) for l, v in state["count"].items()}
         self.gain = {l: v.to(self.dev) for l, v in state["gain"].items()}
@@ -337,6 +497,27 @@ class HeadAccumulator:
         self.scale, self.batch = {}, {}
         self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
         self._pin_cache: dict[str, torch.Tensor] = {}
+        self._flusher = _AsyncCpuFlusher()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        fl = getattr(self, "_flusher", None)
+        if fl is not None:
+            try:
+                fl.close()
+            except Exception:
+                pass
+
+    def wait(self) -> None:
+        self._flusher.wait()
+
+    def close(self) -> None:
+        self._flusher.close()
 
     def begin(self, a: int, b: int) -> None:
         self.batch = {}
@@ -368,7 +549,7 @@ class HeadAccumulator:
             for site, l, r, v in self._buf:
                 self.sum[site][l].index_add_(0, r, v)
         else:
-            _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache)
+            _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache, flusher=self._flusher)
         self._buf.clear()
 
     def _norm_vec(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -436,6 +617,7 @@ class HeadAccumulator:
         return out
 
     def means(self, l: int) -> dict[str, torch.Tensor]:
+        self.wait()
         n = self.count[l].cpu().clamp_min(1)[:, None]
         ns = self.src_count[l].cpu().clamp_min(1)[:, None]
         return {site: self.sum[site][l].cpu() / (ns if site == "src" else n) for site in self.sites}
@@ -458,6 +640,27 @@ class ExpertAccumulator:
         self.scale, self.batch, self.T = {}, {}, 0
         self._buf: list[tuple[str, int, torch.Tensor, torch.Tensor]] = []
         self._pin_cache: dict[str, torch.Tensor] = {}
+        self._flusher = _AsyncCpuFlusher()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        fl = getattr(self, "_flusher", None)
+        if fl is not None:
+            try:
+                fl.close()
+            except Exception:
+                pass
+
+    def wait(self) -> None:
+        self._flusher.wait()
+
+    def close(self) -> None:
+        self._flusher.close()
 
     def begin(self, a: int, b: int, T: int) -> None:
         self.batch, self._buf, self.T = {}, [], T
@@ -469,7 +672,7 @@ class ExpertAccumulator:
     def flush(self) -> None:
         if not self._buf:
             return
-        _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache)
+        _flush_cpu_buf(self._buf, self.sum, self.dev, self._pin_cache, flusher=self._flusher)
         self._buf.clear()
 
     def _norm(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -536,5 +739,6 @@ class ExpertAccumulator:
 
     def means(self, l: int) -> dict[str, torch.Tensor]:
         """The layer's means ``[E, d]`` (zero rows for experts without a firing)."""
+        self.wait()
         n = self.count[l].cpu().clamp_min(1)[:, None]
         return {site: self.sum[site][l] / n for site in EXPERT_SITES}

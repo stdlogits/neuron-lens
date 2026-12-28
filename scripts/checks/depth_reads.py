@@ -42,7 +42,7 @@ import random
 import statistics
 from pathlib import Path
 
-from neuron_lens.models import registry
+from neuron_lens.models import geometry, registry
 from neuron_lens.data.catalog import MODEL, N_CONTEXTS, SITES, load_layer, silent_floor, tokenizer
 from neuron_lens.paths import DATA, SUMMARY
 
@@ -121,7 +121,8 @@ def deck(args) -> None:
     poles = []
     for layer in layers:
         t = load_layer(layer, site=args.site)
-        f = t.num_rows // 2
+        P = geometry.n_poles(MODEL) if args.site == "mlp" else 2
+        f = t.num_rows // P
         hub = {}
         for b in INS + OUTS:
             c = collections.Counter()
@@ -132,16 +133,18 @@ def deck(args) -> None:
         quiet = silent_floor(t.column("act_top").to_pylist(), layer, site=args.site)
         ok = []
         for i, r in enumerate(rows):
-            other = rows[i + f if i < f else i - f]
-            nl = r["neg_lobe"]
-            nl = 0.0 if (nl is None or math.isnan(nl)) else nl
-            shadow = nl > 0.5 and other["act_top"] >= quiet and r["act_top"] < lb.SHADOW * other["act_top"]
+            shadow = False
+            if P > 1:
+                other = rows[i + f if i < f else i - f]
+                nl = r["neg_lobe"]
+                nl = 0.0 if (nl is None or math.isnan(nl)) else nl
+                shadow = nl > 0.5 and other["act_top"] >= quiet and r["act_top"] < lb.SHADOW * other["act_top"]
             if r["act_top"] >= quiet and not shadow and r["contexts"]:
                 ok.append(i)
         for i in rng.sample(ok, min(PER_LAYER, len(ok))):
             r = rows[i]
             lists = {b: lb.grouped([dec(x) for x in r[b + "_ids"] if x >= 0 and x not in hub[b]][:SHOW])[0] for b in INS + OUTS}
-            poles.append({"layer": layer, "unit": i % f, "pole": 1 if i < f else -1,
+            poles.append({"layer": layer, "unit": i % f, "pole": 1 if (P == 1 or i < f) else -1,
                           "contexts": [c for c in (r["contexts"] or ())[:N_CONTEXTS] if c], "lists": lists})
     rng.shuffle(poles)
     out, deck_dir = answers(args.site) / args.round, decks(args.site) / args.round

@@ -132,21 +132,26 @@ def token_order() -> torch.Tensor:
     return keep[torch.randperm(len(keep), generator=torch.Generator().manual_seed(0))]
 
 
-def repeat(cache, n: int) -> None:
+def repeat(cache, n: int, *, skip_linear: bool = False) -> None:
     """The prefix's cache for each of ``n`` tokens, document-major: HF's ``batch_repeat_interleave``, which a linear
-    attention layer's states (a DeltaNet's: its convolution's and its memory's) and ``SproutCache`` lack."""
+    attention layer's states (a DeltaNet's: its convolution's and its memory's) and ``SproutCache`` lack.
+    With ``skip_linear=True``, linear/DeltaNet states are cleared (populated on demand via ``SharedLinearScratch``)."""
     if not hasattr(cache, "layers") and hasattr(cache, "key_cache"):
-        for states in (cache.key_cache, cache.value_cache, cache.conv_states, cache.recurrent_states):
+        for states in (cache.key_cache, cache.value_cache):
             for i, s in enumerate(states):
                 if s is not None:
                     states[i] = s.repeat_interleave(n, 0)
+        for states in (cache.conv_states, cache.recurrent_states):
+            for i, s in enumerate(states):
+                if s is not None:
+                    states[i] = None if skip_linear else s.repeat_interleave(n, 0)
         return
     for layer in cache.layers:
         if hasattr(layer, "recurrent_states"):
             for i in range(layer.number_of_states):
                 for states in (layer.conv_states, layer.recurrent_states):
                     if states[i] is not None:
-                        states[i] = states[i].repeat_interleave(n, 0)
+                        states[i] = None if skip_linear else states[i].repeat_interleave(n, 0)
         else:
             layer.batch_repeat_interleave(n)
 
@@ -172,8 +177,9 @@ def snapshot_cache(cache, prefix) -> list:
     return snap
 
 
-def restore_cache(cache, snap: list, batch: int) -> None:
-    """Reset ``cache`` back to its pre-expanded prefix state, restoring DeltaNet states in place."""
+def restore_cache(cache, snap: list, batch: int, *, skip_linear: bool = False) -> None:
+    """Reset ``cache`` back to its pre-expanded prefix state, restoring DeltaNet states in place
+    (or leaving them cleared when ``skip_linear=True`` for ``SharedLinearScratch``)."""
     if snap and snap[0][0] == "sprout":
         _, kc, vc, cs, rs, seen = snap[0]
         cache._seen = seen
@@ -181,6 +187,11 @@ def restore_cache(cache, snap: list, batch: int) -> None:
             return
         cache.key_cache[:] = kc
         cache.value_cache[:] = vc
+        if skip_linear:
+            for states in (cache.conv_states, cache.recurrent_states):
+                for i in range(len(states)):
+                    states[i] = None
+            return
         for states, pre_list in ((cache.conv_states, cs), (cache.recurrent_states, rs)):
             for i, src in enumerate(pre_list):
                 if src is None:
@@ -192,14 +203,15 @@ def restore_cache(cache, snap: list, batch: int) -> None:
         return
     for layer, entry in zip(cache.layers, snap):
         if entry[0] == "rec":
-            for i, (c, r) in enumerate(zip(entry[1], entry[2])):
-                for states, src in ((layer.conv_states, c), (layer.recurrent_states, r)):
-                    if src is None:
-                        states[i] = None
-                    elif states[i] is not None and states[i].is_contiguous() and states[i].shape[0] == src.shape[0] * batch:
-                        states[i].view(src.shape[0], batch, *src.shape[1:]).copy_(src.unsqueeze(1))
-                    else:
-                        states[i] = src.repeat_interleave(batch, 0)
+            if not skip_linear:
+                for i, (c, r) in enumerate(zip(entry[1], entry[2])):
+                    for states, src in ((layer.conv_states, c), (layer.recurrent_states, r)):
+                        if src is None:
+                            states[i] = None
+                        elif states[i] is not None and states[i].is_contiguous() and states[i].shape[0] == src.shape[0] * batch:
+                            states[i].view(src.shape[0], batch, *src.shape[1:]).copy_(src.unsqueeze(1))
+                        else:
+                            states[i] = src.repeat_interleave(batch, 0)
             if entry[3] is not None:
                 if torch.is_tensor(layer.cumulative_length_linear):
                     layer.cumulative_length_linear.copy_(entry[3])
@@ -209,6 +221,92 @@ def restore_cache(cache, snap: list, batch: int) -> None:
             layer.keys, layer.values = entry[1], entry[2]
             if entry[3] is not None:
                 layer.cumulative_length = entry[3]
+
+
+class SharedLinearScratch:
+    """Shares one reusable ``[D·B, ...]`` conv-state and recurrent-state scratch tensor per distinct state shape
+    across all DeltaNet layers during ``drivers.py`` sweeps. A per-layer pre-hook populates ``cache`` from
+    ``prefix`` right before layer ``l`` runs and a post-hook clears the layer's reference right after so only
+    one layer's expanded DeltaNet state is ever resident in VRAM."""
+
+    def __init__(self, cache, prefix, batch: int):
+        self.cache = cache
+        self.prefix = prefix
+        self.batch = batch
+        self._is_sprout = (not hasattr(cache, "layers")) and hasattr(cache, "key_cache")
+        self._conv: dict[tuple, torch.Tensor] = {}
+        self._rec: dict[tuple, torch.Tensor] = {}
+        self.hooks: list = []
+
+    def _fill(self, pool: dict[tuple, torch.Tensor], state_idx: int, src: torch.Tensor | None) -> torch.Tensor | None:
+        if src is None:
+            return None
+        key = (state_idx, tuple(src.shape), src.dtype, src.device)
+        D = src.shape[0]
+        target = (D * self.batch, *src.shape[1:])
+        buf = pool.get(key)
+        if buf is None or buf.shape != target:
+            buf = torch.empty(target, dtype=src.dtype, device=src.device)
+            pool[key] = buf
+        buf.view(D, self.batch, *src.shape[1:]).copy_(src.unsqueeze(1))
+        return buf
+
+    def _enter(self, l: int) -> None:
+        if self._is_sprout:
+            self.cache.conv_states[l] = self._fill(self._conv, 0, self.prefix.conv_states[l])
+            self.cache.recurrent_states[l] = self._fill(self._rec, 0, self.prefix.recurrent_states[l])
+            return
+        layer, pre = self.cache.layers[l], self.prefix.layers[l]
+        for i in range(layer.number_of_states):
+            layer.conv_states[i] = self._fill(self._conv, i, pre.conv_states[i])
+            layer.recurrent_states[i] = self._fill(self._rec, i, pre.recurrent_states[i])
+
+    def _exit(self, l: int) -> None:
+        if self._is_sprout:
+            self.cache.conv_states[l] = None
+            self.cache.recurrent_states[l] = None
+            return
+        layer = self.cache.layers[l]
+        for i in range(layer.number_of_states):
+            layer.conv_states[i] = None
+            layer.recurrent_states[i] = None
+
+    def clear_cache_refs(self) -> None:
+        """Drop all linear-state references from ``self.cache`` (also safe after early ``_Stop``)."""
+        if self._is_sprout:
+            for l in range(len(self.cache.conv_states)):
+                self.cache.conv_states[l] = None
+                self.cache.recurrent_states[l] = None
+            return
+        for layer in self.cache.layers:
+            if hasattr(layer, "recurrent_states"):
+                for i in range(layer.number_of_states):
+                    layer.conv_states[i] = None
+                    layer.recurrent_states[i] = None
+
+    def attach(self, model) -> "SharedLinearScratch":
+        self.clear_cache_refs()
+        for l, lay in enumerate(model.layers):
+            is_lin = (
+                (self._is_sprout and (self.prefix.conv_states[l] is not None or self.prefix.recurrent_states[l] is not None))
+                or (not self._is_sprout and l < len(self.cache.layers) and hasattr(self.cache.layers[l], "recurrent_states"))
+            )
+            if not is_lin:
+                continue
+            mixer = anatomy.module(lay, anatomy.parts(lay).mixer)
+            self.hooks.append(mixer.register_forward_pre_hook(
+                lambda m, a, kw, l=l: self._enter(l), with_kwargs=True, prepend=True,
+            ))
+            self.hooks.append(mixer.register_forward_hook(lambda m, a, o, l=l: self._exit(l)))
+        return self
+
+    def remove(self) -> None:
+        self.clear_cache_refs()
+        for h in self.hooks:
+            h.remove()
+        self.hooks.clear()
+        self._conv.clear()
+        self._rec.clear()
 
 
 def _delta_suffix_key_with_qk(pre: dict, x_suf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -237,26 +335,24 @@ def _delta_suffix_key_with_qk(pre: dict, x_suf: torch.Tensor) -> tuple[torch.Ten
         -spec.A_log.to(work).exp()
         * F.softplus(F.linear(x_suf, spec.w_a.to(x_suf.dtype)).to(work) + spec.dt_bias.to(work))
     ).transpose(1, 2)
-    gc_p = pre["gc_p"][:, None].expand(D, B, hv, P).reshape(DB, hv, P)
-    gc_s = gc_p[..., -1:] + g_s.cumsum(dim=-1)
-    gam_ss, strict_ss = _decay_mask(gc_s, gc_s, 0)
+    g_s_cum = g_s.cumsum(dim=-1)
+    gam_ss, strict_ss = _decay_mask(g_s_cum, g_s_cum, 0)
     kk_ss = (kh_s @ kh_s.mT).repeat_interleave(rep, dim=1)
     L_ss = torch.eye(S, device=x_suf.device, dtype=work) + beta_s[..., None] * (kk_ss * gam_ss * strict_ss)
     Linv_ss = _unit_tril_inv(L_ss)
     W_as = (qh_s[:, :, 1:] @ kh_s.mT).repeat_interleave(rep, dim=1) * gam_ss[:, :, 1:]  # [DB, Hv, S-1, S]
     M_as = W_as @ Linv_ss
     A_as = M_as * beta_s[:, :, None, :]
-    kh_p_t = pre["kh_p"].mT  # [D, Hk, dk, P]
-    qh_d = qh_s[:, :, 1:].view(D, B, hk, S - 1, dk).transpose(1, 2).reshape(D, hk, B * (S - 1), dk)
-    kh_d = kh_s.view(D, B, hk, S, dk).transpose(1, 2).reshape(D, hk, B * S, dk)
-    qk_ap = (qh_d @ kh_p_t).view(D, hk, B, S - 1, P).transpose(1, 2).reshape(DB, hk, S - 1, P)
-    kk_sp = (kh_d @ kh_p_t).view(D, hk, B, S, P).transpose(1, 2).reshape(DB, hk, S, P)
-    gam_sp = (gc_s[..., :, None] - gc_p[..., None, :]).exp()  # [DB, Hv, S, P]
-    L_sp = beta_s[..., None] * (kk_sp.repeat_interleave(rep, dim=1) * gam_sp)
-    W_ap = qk_ap.repeat_interleave(rep, dim=1) * gam_sp[:, :, 1:]
-    rhs = (W_ap - M_as @ L_sp).view(D, B, hv, S - 1, P).transpose(1, 2).reshape(D, hv, B * (S - 1), P)
-    A_ap = (rhs @ pre["Linv_beta_p"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
-    key = (A_as[..., 0].abs() / (A_ap.abs().sum(dim=-1) + A_as.abs().sum(dim=-1)).clamp_min(1e-30)).mean(dim=-1)
+    if P == 0:
+        key = (A_as[..., 0].abs() / A_as.abs().sum(dim=-1).clamp_min(1e-30)).mean(dim=-1)
+    else:
+        g_s_exp = g_s_cum.exp()[..., None]
+        qh_rep = qh_s[:, :, 1:].repeat_interleave(rep, dim=1) if rep > 1 else qh_s[:, :, 1:]
+        kh_rep = kh_s.repeat_interleave(rep, dim=1) if rep > 1 else kh_s
+        q_eff = qh_rep * g_s_exp[:, :, 1:] - M_as @ (kh_rep * (beta_s[..., None] * g_s_exp))
+        q_eff_d = q_eff.view(D, B, hv, S - 1, dk).transpose(1, 2).reshape(D, hv, B * (S - 1), dk)
+        A_ap = (q_eff_d @ pre["K_pre_M"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
+        key = (A_as[..., 0].abs() / (A_ap.abs().sum(dim=-1) + A_as.abs().sum(dim=-1)).clamp_min(1e-30)).mean(dim=-1)
     return key, qn_raw.reshape(DB, S, kd), kn_raw.reshape(DB, S, kd)
 
 
@@ -276,25 +372,22 @@ def _delta_suffix_key_from_proj(
     B = DB // D
     hv = spec.num_v_heads
     rep = hv // hk
-    gc_p = pre["gc_p"][:, None].expand(D, B, hv, P).reshape(DB, hv, P)
-    gc_s = gc_p[..., -1:] + g_s.cumsum(dim=-1)
-    gam_ss, strict_ss = _decay_mask(gc_s, gc_s, 0)
+    g_s_cum = g_s.cumsum(dim=-1)
+    gam_ss, strict_ss = _decay_mask(g_s_cum, g_s_cum, 0)
     kk_ss = (kh_s @ kh_s.mT).repeat_interleave(rep, dim=1)
     L_ss = torch.eye(S, device=qh_s.device, dtype=work) + beta_s[..., None] * (kk_ss * gam_ss * strict_ss)
     Linv_ss = _unit_tril_inv(L_ss)
     W_as = (qh_s[:, :, 1:] @ kh_s.mT).repeat_interleave(rep, dim=1) * gam_ss[:, :, 1:]  # [DB, Hv, S-1, S]
     M_as = W_as @ Linv_ss
     A_as = M_as * beta_s[:, :, None, :]
-    kh_p_t = pre["kh_p"].mT  # [D, Hk, dk, P]
-    qh_d = qh_s[:, :, 1:].view(D, B, hk, S - 1, dk).transpose(1, 2).reshape(D, hk, B * (S - 1), dk)
-    kh_d = kh_s.view(D, B, hk, S, dk).transpose(1, 2).reshape(D, hk, B * S, dk)
-    qk_ap = (qh_d @ kh_p_t).view(D, hk, B, S - 1, P).transpose(1, 2).reshape(DB, hk, S - 1, P)
-    kk_sp = (kh_d @ kh_p_t).view(D, hk, B, S, P).transpose(1, 2).reshape(DB, hk, S, P)
-    gam_sp = (gc_s[..., :, None] - gc_p[..., None, :]).exp()  # [DB, Hv, S, P]
-    L_sp = beta_s[..., None] * (kk_sp.repeat_interleave(rep, dim=1) * gam_sp)
-    W_ap = qk_ap.repeat_interleave(rep, dim=1) * gam_sp[:, :, 1:]
-    rhs = (W_ap - M_as @ L_sp).view(D, B, hv, S - 1, P).transpose(1, 2).reshape(D, hv, B * (S - 1), P)
-    A_ap = (rhs @ pre["Linv_beta_p"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
+    if P == 0:
+        return (A_as[..., 0].abs() / A_as.abs().sum(dim=-1).clamp_min(1e-30)).mean(dim=-1)
+    g_s_exp = g_s_cum.exp()[..., None]
+    qh_rep = qh_s[:, :, 1:].repeat_interleave(rep, dim=1) if rep > 1 else qh_s[:, :, 1:]
+    kh_rep = kh_s.repeat_interleave(rep, dim=1) if rep > 1 else kh_s
+    q_eff = qh_rep * g_s_exp[:, :, 1:] - M_as @ (kh_rep * (beta_s[..., None] * g_s_exp))
+    q_eff_d = q_eff.view(D, B, hv, S - 1, dk).transpose(1, 2).reshape(D, hv, B * (S - 1), dk)
+    A_ap = (q_eff_d @ pre["K_pre_M"]).view(D, hv, B, S - 1, P).transpose(1, 2).reshape(DB, hv, S - 1, P)
     return (A_as[..., 0].abs() / (A_ap.abs().sum(dim=-1) + A_as.abs().sum(dim=-1)).clamp_min(1e-30)).mean(dim=-1)
 
 
@@ -306,7 +399,8 @@ def _qk_sides_with_proj(la, x: torch.Tensor, state: tuple) -> tuple[dict, tuple[
     C, rep = hk * dk, hv // hk
     B, T = x.shape[:2]
     xf = x.float()
-    mixed = F.linear(xf, w.qkv.float())  # [B, T, 2C + Hv·dv]
+    xq = x if x.dtype == w.qkv.dtype else x.to(w.qkv.dtype)
+    mixed = F.linear(xq, w.qkv).float()  # [B, T, 2C + Hv·dv]
     cw = la.conv1d.weight.float()
     if xf.is_cuda and cuda_kernels.available():
         tail = state[1].float().transpose(1, 2)
@@ -325,7 +419,8 @@ def _qk_sides_with_proj(la, x: torch.Tensor, state: tuple) -> tuple[dict, tuple[
     v = a[..., 2 * C:].reshape(B, T, hv, dv)
     beta = w.beta * F.linear(xf, w.b.float()).sigmoid()  # [B, T, Hv]
     g = -la.A_log.float().exp() * F.softplus(F.linear(xf, w.a.float()) + la.dt_bias.float())
-    z_pre = F.linear(xf, w.z.float()).reshape(B, T, hv, dv)
+    xz = x if x.dtype == w.z.dtype else x.to(w.z.dtype)
+    z_pre = F.linear(xz, w.z).float().reshape(B, T, hv, dv)
     gate = w.norm.weight.float() * (torch.sigmoid(z_pre) if w.gate_act == "sigmoid" else F.silu(z_pre))
     eps = getattr(w.norm, "variance_epsilon", getattr(w.norm, "eps", 1e-6))
     if xf.is_cuda and cuda_kernels.available():
@@ -359,12 +454,12 @@ def sparse_drivers(r: experts.Routed, D: int, B: int) -> dict[str, torch.Tensor]
     row_key = (db % B) * E + r.expert  # [M]: row-wise scatter into [B·E, I], avoiding [M, I] cols allocation
     dev = r.act.device
     out = {}
-    for name, mask in (("at", t == 0), ("sum", None)):
+    for name, m_idx in (("at", t == 0), ("sum", None)):
         buf = torch.zeros(B * E, I, device=dev)
-        if mask is None:
+        if m_idx is None:
             buf.index_add_(0, row_key, r.act)
         else:
-            buf.index_add_(0, row_key, r.act * mask[:, None])
+            buf.index_add_(0, row_key[m_idx], r.act[m_idx])
         mat = torch.zeros(B, f, device=dev)
         mat[:, :E * I] = buf.view(B, E * I) / D
         out[name] = mat
@@ -375,16 +470,20 @@ def sparse_drivers(r: experts.Routed, D: int, B: int) -> dict[str, torch.Tensor]
     return out
 
 
-def expert_drivers(mlp, r: experts.Routed, D: int, B: int) -> tuple[torch.Tensor, torch.Tensor]:
+def expert_drivers(mlp, r: experts.Routed, D: int, B: int, *, only_at0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """``[E, B]`` each: every expert's output norm and routing weight at the token's position, averaged over the
     documents (0 where the token doesn't route to it), from a sparse MLP's pass (rows document-major)."""
     Tp = r.n // (D * B)
-    row_at = ((r.rows // Tp) % B).masked_fill(r.rows % Tp != 0, B)
-    key = row_at * r.E + r.expert
-    norm = experts.outputs(mlp, r.expert, r.act, norms=True)
+    if only_at0 or Tp <= 1:
+        rows, exp, act, weight = r.rows, r.expert, r.act, r.weight
+    else:
+        at0 = (r.rows % Tp) == 0
+        rows, exp, act, weight = r.rows[at0], r.expert[at0], r.act[at0], r.weight[at0]
+    key = ((rows // Tp) % B) * r.E + exp
+    norm = experts.outputs(mlp, exp, act, norms=True)
     out = [
-        torch.zeros((B + 1) * r.E, device=norm.device, dtype=v.dtype).index_add_(0, key, v).view(B + 1, r.E)[:B].T / D
-        for v in (norm, r.weight)
+        torch.zeros(B * r.E, device=norm.device, dtype=v.dtype).index_add_(0, key, v).view(B, r.E).T / D
+        for v in (norm, weight)
     ]
     return out[0], out[1]
 
@@ -417,9 +516,13 @@ def main() -> None:
     nl = {l: i for i, l in enumerate(layers)}
     geo = geometry.layout(MODEL)  # heads: a grid of H a layer, each layer's first
     if heads:
-        wo = [projections.head_write(m).view(d, g.q_heads, g.head_dim) for m, g in zip(model.layers, geo)]  # as the residual sees it
-        gram = [torch.einsum("dhi,dhj->hij", w, w) for w in wo]  # |W_O^h z|² = zᵀ G_h z
-        del wo
+        gram = []
+        for m, g in zip(model.layers, geo):
+            w = projections.head_write(m).view(d, g.q_heads, g.head_dim)
+            if hasattr(m, "attn_gain"):
+                w = w * float(m.attn_gain())
+            gram.append(torch.einsum("dhi,dhj->hij", w, w))  # |W_O^h z|² = zᵀ G_h z
+            del w
     else:
         gram = []
     al = {l: i for i, l in enumerate(ov_neurons.layers(MODEL))} if heads or only in ("ov", "synthetic") else {}  # OV neurons
@@ -506,7 +609,7 @@ def main() -> None:
         if l in nl:
             drivers(l, sparse_drivers(r, D, len(cur["ids"])))
         if l in xl:
-            for key, v in zip(("x_out", "x_route"), expert_drivers(mlp, r, D, len(cur["ids"]))):
+            for key, v in zip(("x_out", "x_route"), expert_drivers(mlp, r, D, len(cur["ids"]), only_at0=(l not in nl))):
                 merge(key, xl[l], v, cur["ids_i32"])
 
     def neuron(l: int):
@@ -630,7 +733,11 @@ def main() -> None:
             if p.sparse and (l in nl or l in xl):
                 if l in xl:
                     experts.check_outputs(m)
-                experts.Tap(m.mlp, lambda r, l=l, mlp=m.mlp: sparse(l, mlp, r))
+                rows_fn = (
+                    (lambda shape: (torch.arange(shape[1], device=dev) == 0).expand(shape).reshape(-1))
+                    if (l in xl and l not in nl) else None
+                )
+                experts.Tap(m.mlp, lambda r, l=l, mlp=m.mlp: sparse(l, mlp, r), rows=rows_fn, compact=True)
             elif l in nl:
                 anatomy.module(m, p.down).register_forward_pre_hook(neuron(l))
             if heads or l in al:
@@ -654,6 +761,8 @@ def main() -> None:
         if not heads and max_layer < L - 1:
             model.layers[max_layer].register_forward_hook(_halt)
 
+        cur_lin: list[SharedLinearScratch | None] = [None]
+
         def run_model(**kw):
             shared_gdn_proj.clear()
             try:
@@ -662,10 +771,15 @@ def main() -> None:
                 pass
             finally:
                 shared_gdn_proj.clear()
+                if cur_lin[0] is not None:
+                    cur_lin[0].clear_cache_refs()
 
         full_cache = copy.deepcopy(prefix)
-        repeat(full_cache, args.batch)
+        repeat(full_cache, args.batch, skip_linear=True)
         snap = snapshot_cache(full_cache, prefix)
+        lin_scratch = SharedLinearScratch(full_cache, prefix, args.batch).attach(model)
+        cur_lin[0] = lin_scratch
+        merge_every = _merge_every(dev, args.batch, bpb)
         batch_full = docs[:, None, AT:].repeat(1, args.batch, 1)  # [D, B, 1 + AFTER]
         for i in range(0, len(order), args.batch):
             ids = order[i:i + args.batch].to(dev)
@@ -673,20 +787,31 @@ def main() -> None:
             cur["ids_i32"] = ids.to(torch.int32)
             if len(ids) == args.batch:
                 batch_full[:, :, 0] = ids
-                restore_cache(full_cache, snap, args.batch)
+                restore_cache(full_cache, snap, args.batch, skip_linear=True)
                 run_model(input_ids=batch_full.flatten(0, 1), past_key_values=full_cache, use_cache=True)
             else:
                 flush_pending()
-                del full_cache, snap
+                lin_scratch.remove()
+                cur_lin[0] = None
+                del full_cache, snap, lin_scratch
                 dev_util.empty_cache(dev)
                 batch = docs[:, None, AT:].repeat(1, len(ids), 1)
                 batch[:, :, 0] = ids
                 cache = copy.deepcopy(prefix)
-                repeat(cache, len(ids))  # document-major, as the batch is flattened
-                run_model(input_ids=batch.flatten(0, 1), past_key_values=cache, use_cache=True)
-                del cache
+                repeat(cache, len(ids), skip_linear=True)  # document-major, as the batch is flattened
+                tail_scratch = SharedLinearScratch(cache, prefix, len(ids)).attach(model)
+                cur_lin[0] = tail_scratch
+                try:
+                    run_model(input_ids=batch.flatten(0, 1), past_key_values=cache, use_cache=True)
+                finally:
+                    tail_scratch.remove()
+                    cur_lin[0] = None
+                    del cache, tail_scratch
             if (i // args.batch) % 100 == 0:
                 print(f"{time.strftime('%H:%M:%S')} {i + len(ids)}/{len(order)} tokens, {time.time() - t0:.0f}s", flush=True)
+        if cur_lin[0] is not None:
+            cur_lin[0].remove()
+            cur_lin[0] = None
         flush_pending()
 
     for l in layers:

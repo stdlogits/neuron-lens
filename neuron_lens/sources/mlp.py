@@ -347,7 +347,7 @@ class Sources:
             U, k = exp_u.shape
             E, I = picked.r.E, picked.r.I
             i_range = torch.arange(I, device=dev)
-            w_down = experts.down_fp32(self.stack.layers[l], all_r.device)
+            w_down = experts.prepare_down(self.stack.layers[l], all_r.device)
             # Chunk firings so transient [chunk, k·I] tensors stay under ~1.5 GB even on dense MoE batches.
             sp_chunk = max(1, (16 * 2**20) // max(1, k * I))
             for s in range(offset, N_tot, sp_chunk):

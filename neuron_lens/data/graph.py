@@ -61,6 +61,10 @@ GRAPH_SCHEMA = pa.schema([
 
 SITES = ("mlp", "ov", "qk", "k", "q", "head", "expert")
 MECHANISMS = ("weight", "bilinear_M", "context_driven", "context_through", "context_feed", "context_match", "context_with")
+CHANNELS = ("read", "v", "g", "k", "q", "o", "r", "pair", "through", "k_match", "q_match", "self")
+_SORT_SITE_CODE = {s: i for i, s in enumerate(sorted(SITES))}
+_SORT_MECH_CODE = {m: i for i, m in enumerate(sorted(MECHANISMS))}
+_SORT_CHAN_CODE = {c: i for i, c in enumerate(sorted(CHANNELS))}
 GRAPH_SORT_ORDER = ("dst_site", "mechanism", "dst_layer", "dst_unit", "dst_pole", "channel", "rank_in", "rank_out")
 _DEDUP_SORT_KEYS = (
     "dst_site", "dst_layer", "dst_unit", "dst_pole",
@@ -334,12 +338,109 @@ def dedup_bidirectional(tables: list[pa.Table]) -> pa.Table:
     )
 
 
+def _codebook_codes(col: pa.ChunkedArray, codebook: dict[str, int]) -> np.ndarray | int | None:
+    """Map a string column to lexicographic ``uint64`` codebook IDs via C++ dictionary encoding.
+    Returns a scalar ``int`` when all rows share one known value, a ``uint64`` numpy array when multiple known
+    values appear, or ``None`` if any null or unknown string is present."""
+    d = pc.dictionary_encode(col).combine_chunks()
+    if d.null_count:
+        return None
+    dict_vals = d.dictionary.to_pylist()
+    codes = []
+    for v in dict_vals:
+        c = codebook.get(v)
+        if c is None:
+            return None
+        codes.append(c)
+    if len(codes) == 1:
+        return codes[0]
+    lut = np.array(codes, dtype=np.uint64)
+    return lut[d.indices.to_numpy(zero_copy_only=False)]
+
+
+def _rank_sort_codes(col: pa.ChunkedArray) -> tuple[np.ndarray, bool]:
+    """Encode nullable ``int16`` rank column into ascending ``uint64`` sort keys with nulls last.
+    Returns ``(codes, fits_7bit)``: when ``fits_7bit`` is True, ``0..126`` map to ``0..126`` and ``null`` maps to
+    ``127``; otherwise ``-32768..32767`` map to ``0..65535`` and ``null`` maps to ``65536``."""
+    arr = col.combine_chunks()
+    n = len(arr)
+    if arr.null_count == n:
+        return np.full(n, 127, dtype=np.uint64), True
+    if arr.null_count == 0:
+        vals = arr.to_numpy(zero_copy_only=False)
+        if int(vals.min()) >= 0 and int(vals.max()) <= 126:
+            return vals.astype(np.uint64), True
+        return (vals.astype(np.int32) + 32768).astype(np.uint64), False
+    is_null = arr.is_null().to_numpy(zero_copy_only=False)
+    vals = arr.fill_null(0).to_numpy(zero_copy_only=False)
+    valid = vals[~is_null]
+    if int(valid.min()) >= 0 and int(valid.max()) <= 126:
+        return np.where(is_null, np.uint64(127), vals.astype(np.uint64)), True
+    return np.where(is_null, np.uint64(65536), (vals.astype(np.int32) + 32768).astype(np.uint64)), False
+
+
 def sort_table(tab: pa.Table) -> pa.Table:
     """Canonical lexicographic sort by ``(dst_site, mechanism, dst_layer, dst_unit, dst_pole, channel, rank_in, rank_out)``
     with nulls placed at the end so valid ``rank_in = 0..63`` always precede out-only rows."""
     if tab.num_rows <= 1:
         return tab
-    return tab.sort_by([(col, "ascending") for col in GRAPH_SORT_ORDER])
+
+    ds_c = _codebook_codes(tab.column("dst_site"), _SORT_SITE_CODE)
+    m_c = _codebook_codes(tab.column("mechanism"), _SORT_MECH_CODE)
+    ch_c = _codebook_codes(tab.column("channel"), _SORT_CHAN_CODE)
+    dl_col = tab.column("dst_layer")
+    du_col = tab.column("dst_unit")
+    dp_col = tab.column("dst_pole")
+    if (
+        ds_c is None or m_c is None or ch_c is None
+        or dl_col.null_count or du_col.null_count or dp_col.null_count
+    ):
+        return tab.sort_by([(col, "ascending") for col in GRAPH_SORT_ORDER])
+
+    dl = dl_col.combine_chunks().to_numpy(zero_copy_only=False)
+    du = du_col.combine_chunks().to_numpy(zero_copy_only=False)
+    dp = dp_col.combine_chunks().to_numpy(zero_copy_only=False)
+    ri, ri_7 = _rank_sort_codes(tab.column("rank_in"))
+    ro, ro_7 = _rank_sort_codes(tab.column("rank_out"))
+
+    dl_min, dl_max = int(dl.min()), int(dl.max())
+    du_min, du_max = int(du.min()), int(du.max())
+    dp_min, dp_max = int(dp.min()), int(dp.max())
+
+    if (
+        ri_7 and ro_7
+        and dl_min >= 0 and dl_max < 1024
+        and du_min >= 0 and du_max < (1 << 24)
+        and dp_min >= -1 and dp_max <= 1
+    ):
+        # Single 60-bit uint64 key:
+        # [dst_site:3 | mechanism:3 | dst_layer:10 | dst_unit:24 | (dst_pole+1):2 | channel:4 | rank_in:7 | rank_out:7]
+        key = ro | (ri << np.uint64(7))
+        key |= (np.uint64(ch_c) if isinstance(ch_c, int) else ch_c) << np.uint64(14)
+        key |= (dp.astype(np.int16) + 1).astype(np.uint64) << np.uint64(18)
+        key |= du.astype(np.uint64) << np.uint64(20)
+        key |= dl.astype(np.uint64) << np.uint64(44)
+        key |= (np.uint64(m_c) if isinstance(m_c, int) else m_c) << np.uint64(54)
+        key |= (np.uint64(ds_c) if isinstance(ds_c, int) else ds_c) << np.uint64(57)
+        if (key[1:] >= key[:-1]).all():
+            return tab
+        return tab.take(np.argsort(key, kind="stable"))
+
+    # Full-range 106-bit (hi, lo) uint64 pair covering arbitrary int16/int32/int8/nullable-int16 values:
+    # hi (56 bits): [dst_site:4 | mechanism:4 | (dst_layer+32768):16 | (dst_unit^0x80000000):32]
+    # lo (50 bits): [(dst_pole+128):8 | channel:8 | rank_in_17:17 | rank_out_17:17]
+    if ri_7:
+        ri = np.where(ri == 127, np.uint64(65536), ri + np.uint64(32768))
+    if ro_7:
+        ro = np.where(ro == 127, np.uint64(65536), ro + np.uint64(32768))
+    hi = (du.astype(np.uint32) ^ np.uint32(0x80000000)).astype(np.uint64)
+    hi |= (dl.astype(np.int32) + 32768).astype(np.uint64) << np.uint64(32)
+    hi |= (np.uint64(m_c) if isinstance(m_c, int) else m_c) << np.uint64(48)
+    hi |= (np.uint64(ds_c) if isinstance(ds_c, int) else ds_c) << np.uint64(52)
+    lo = ro | (ri << np.uint64(17))
+    lo |= (np.uint64(ch_c) if isinstance(ch_c, int) else ch_c) << np.uint64(34)
+    lo |= (dp.astype(np.int16) + 128).astype(np.uint64) << np.uint64(42)
+    return tab.take(np.lexsort((lo, hi)))
 
 
 def write_graph(tab: pa.Table, path: Path, *, dedup: bool = False) -> None:
@@ -1043,9 +1144,104 @@ def _layer_files(layer: int, model: str = MODEL, name: str | None = None) -> lis
     return paths
 
 
+def _parse_graph_file(p: Path) -> tuple[str | None, int | None]:
+    """Return ``(stage_or_None, dst_layer_or_None)`` for a Parquet file in ``graph/``."""
+    stem = p.stem
+    if stem.startswith("L") and stem[1:].isdigit():
+        return None, int(stem[1:])
+    if "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
+        stage, l_str = stem.rsplit("_L", 1)
+        return stage, int(l_str)
+    return None, None
+
+
+def _filter_coalesced(tab: pa.Table, stages: list[str]) -> pa.Table:
+    """Filter out rows in coalesced ``L<m>.parquet`` owned by any coexisting ``<stage>_L<m>.parquet`` shard
+    (matching ``coalesce()``'s ownership semantics so incremental queries never return duplicate edges)."""
+    if tab.num_rows == 0 or not stages:
+        return tab
+    drop_mask = None
+    for stage in stages:
+        m = stage_owned_mask(tab, stage)
+        if m is not None:
+            drop_mask = m if drop_mask is None else pc.or_(drop_mask, m)
+    return tab if drop_mask is None else tab.filter(pc.invert(drop_mask))
+
+
+def _read_layer_filtered(layer: int, model: str = MODEL, *, filters=None) -> list[pa.Table]:
+    """Read all graph rows for destination ``layer``, excluding rows from ``L<layer>.parquet`` shadowed by
+    coexisting ``<stage>_L<layer>.parquet`` shards."""
+    paths = _layer_files(layer, model)
+    if not paths:
+        return []
+    coalesced: Path | None = None
+    shards: list[tuple[str, Path]] = []
+    for p in paths:
+        stage, _ = _parse_graph_file(p)
+        if stage is None:
+            coalesced = p
+        else:
+            shards.append((stage, p))
+    tabs: list[pa.Table] = []
+    if coalesced is not None:
+        t = pq.read_table(coalesced, filters=filters)
+        if shards:
+            t = _filter_coalesced(t, [s for s, _ in shards])
+        if t.num_rows:
+            tabs.append(t)
+    for _, p in shards:
+        t = pq.read_table(p, filters=filters)
+        if t.num_rows:
+            tabs.append(t)
+    return tabs
+
+
+def _read_layers_ge_filtered(min_layer: int, model: str = MODEL, *, filters=None) -> list[pa.Table]:
+    """Read all graph rows across destination layers ``>= min_layer``, excluding rows from each ``L<dl>.parquet``
+    shadowed by coexisting ``<stage>_L<dl>.parquet`` shards."""
+    gdir = graph_dir(model)
+    if not gdir.is_dir():
+        return []
+    by_layer: dict[int, tuple[Path | None, list[tuple[str, Path]]]] = {}
+    extra: list[Path] = []
+    for p in sorted(gdir.glob("*.parquet")):
+        stage, dl = _parse_graph_file(p)
+        if dl is None:
+            extra.append(p)
+            continue
+        if dl < min_layer:
+            continue
+        coal, sh = by_layer.setdefault(dl, (None, []))
+        if stage is None:
+            by_layer[dl] = (p, sh)
+        else:
+            sh.append((stage, p))
+    tabs: list[pa.Table] = []
+    for dl in sorted(by_layer):
+        coal, sh = by_layer[dl]
+        if coal is not None:
+            t = pq.read_table(coal, filters=filters)
+            if sh:
+                t = _filter_coalesced(t, [s for s, _ in sh])
+            if t.num_rows:
+                tabs.append(t)
+        for _, p in sh:
+            t = pq.read_table(p, filters=filters)
+            if t.num_rows:
+                tabs.append(t)
+    for p in extra:
+        t = pq.read_table(p, filters=filters)
+        if t.num_rows:
+            tabs.append(t)
+    return tabs
+
+
 def read_part(name: str | None, layer: int, model: str = MODEL, *, filters=None) -> pa.Table:
     """Read destination layer ``layer`` from ``graph/<name>_L<layer>.parquet`` (falling back to coalesced
     ``graph/L<layer>.parquet``), optionally with PyArrow filters."""
+    if name is None:
+        tabs = _read_layer_filtered(layer, model, filters=filters)
+        return pa.concat_tables(tabs) if tabs else empty_table()
     paths = _layer_files(layer, model, name=name)
     tabs = [t for p in paths if (t := pq.read_table(p, filters=filters)).num_rows]
     return pa.concat_tables(tabs) if tabs else empty_table()
@@ -1055,9 +1251,6 @@ def read_incoming(layer: int, dst_site: str, model: str = MODEL, *,
                   src_site: str | None = None, mechanism: str | None = None,
                   channel: str | None = None) -> pa.Table:
     """Read all incoming edges targeting ``(dst_site, layer)``."""
-    paths = _layer_files(layer, model)
-    if not paths:
-        return empty_table()
     flts = [("dst_site", "=", dst_site), ("dst_layer", "=", layer)]
     if src_site is not None:
         flts.append(("src_site", "=", src_site))
@@ -1065,7 +1258,7 @@ def read_incoming(layer: int, dst_site: str, model: str = MODEL, *,
         flts.append(("mechanism", "=", mechanism))
     if channel is not None:
         flts.append(("channel", "=", channel))
-    tabs = [t for p in paths if (t := pq.read_table(p, filters=flts)).num_rows]
+    tabs = _read_layer_filtered(layer, model, filters=flts)
     return pa.concat_tables(tabs) if tabs else empty_table()
 
 
@@ -1073,9 +1266,6 @@ def read_outgoing(layer: int, src_site: str, model: str = MODEL, *,
                   dst_site: str | None = None, mechanism: str | None = None,
                   channel: str | None = None) -> pa.Table:
     """Read all outgoing edges originating from ``(src_site, layer)`` across destination layers ``>= layer``."""
-    gdir = graph_dir(model)
-    if not gdir.is_dir():
-        return empty_table()
     flts = [("src_site", "=", src_site), ("src_layer", "=", layer)]
     if dst_site is not None:
         flts.append(("dst_site", "=", dst_site))
@@ -1083,43 +1273,16 @@ def read_outgoing(layer: int, src_site: str, model: str = MODEL, *,
         flts.append(("mechanism", "=", mechanism))
     if channel is not None:
         flts.append(("channel", "=", channel))
-    tabs = []
-    for p in sorted(gdir.glob("*.parquet")):
-        stem = p.stem
-        dl = None
-        if stem.startswith("L") and stem[1:].isdigit():
-            dl = int(stem[1:])
-        elif "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
-            dl = int(stem.rsplit("_L", 1)[1])
-        if dl is not None and dl < layer:
-            continue
-        t = pq.read_table(p, filters=flts)
-        if t.num_rows:
-            tabs.append(t)
+    tabs = _read_layers_ge_filtered(layer, model, filters=flts)
     return pa.concat_tables(tabs) if tabs else empty_table()
 
 
 def for_unit(site: str, layer: int, unit: int, pole: int = 0, model: str = MODEL) -> dict[str, pa.Table]:
     """Return ``{"in": Table, "out": Table}`` of all graph edges entering or leaving one unit."""
-    gdir = graph_dir(model)
-    if not gdir.is_dir():
-        return {"in": empty_table(), "out": empty_table()}
     in_flt = [("dst_site", "=", site), ("dst_layer", "=", layer), ("dst_unit", "=", unit), ("dst_pole", "=", pole)]
     out_flt = [("src_site", "=", site), ("src_layer", "=", layer), ("src_unit", "=", unit), ("src_pole", "=", pole)]
-    in_tabs = [t for p in _layer_files(layer, model) if (t := pq.read_table(p, filters=in_flt)).num_rows]
-    out_tabs = []
-    for p in sorted(gdir.glob("*.parquet")):
-        stem = p.stem
-        dl = None
-        if stem.startswith("L") and stem[1:].isdigit():
-            dl = int(stem[1:])
-        elif "_L" in stem and stem.rsplit("_L", 1)[1].isdigit():
-            dl = int(stem.rsplit("_L", 1)[1])
-        if dl is not None and dl < layer:
-            continue
-        t = pq.read_table(p, filters=out_flt)
-        if t.num_rows:
-            out_tabs.append(t)
+    in_tabs = _read_layer_filtered(layer, model, filters=in_flt)
+    out_tabs = _read_layers_ge_filtered(layer, model, filters=out_flt)
     return {
         "in": pa.concat_tables(in_tabs) if in_tabs else empty_table(),
         "out": pa.concat_tables(out_tabs) if out_tabs else empty_table(),

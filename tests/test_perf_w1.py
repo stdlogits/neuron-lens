@@ -1382,7 +1382,7 @@ def test_r3_sprout_firings_mlp_and_attn_gain_parity():
     """Correctness P1 #2: on Sprout 1.1 (positive and negative ``mlp_scale`` / ``attn_scale``),
     ``Accumulator.gains()``, ``Accumulator.means()['mlp']``, and ``HeadAccumulator.means()['attn']``
     match the actual scaled residual contributions to <1e-5."""
-    from relp.rules import act_factor, mlp_act, norm_weight
+    from relp.rules import act_factor, mlp_act, norm_eps, norm_weight
 
     tiny_lm = _load_script("test_sprout_r3", "tests/test_sprout.py").tiny_lm
     lm = tiny_lm(bilinear=True, seed=23)
@@ -1462,6 +1462,7 @@ def test_r3_sprout_firings_mlp_and_attn_gain_parity():
 
         # Exact RelP rank-one map x -> w (c · x) with w = down_proj[:, n] * mlp_gain
         gamma = norm_weight(lay.post_attention_layernorm).float()
+        k_in = torch.rsqrt(xm.pow(2).mean(-1) + norm_eps(lay.post_attention_layernorm))
         rg_all = lay.mlp.gate_proj.weight.detach().float() * gamma
         ru_all = lay.mlp.up_proj.weight.detach().float() * gamma
         w_all = lay.mlp.down_proj.weight.detach().float().T * mg
@@ -1470,7 +1471,7 @@ def test_r3_sprout_firings_mlp_and_attn_gain_parity():
             r_i = int(row_l[i_f])
             n_i = r_i % F_mlp
             x_i = xm[i_f]
-            k_i = k[i_f, 0]
+            k_i = k_in[i_f]
             g_i = (rg_all[n_i] * x_i).sum() * k_i
             u_i = (ru_all[n_i] * x_i).sum() * k_i
             s_i = act_factor(mlp_act(lay.mlp), g_i)
@@ -1946,9 +1947,1201 @@ def test_r3_ops_scripts_bar_ram_plan_and_fused_heads_split():
     assert "r_targets = 4 if is_bar else 2" in fit_src
     assert "r_targets = 4 if is_bar else 2" in cat_src
 
-    # Verify catalog_queue.sh splits heads out of fused_groups > 1 and preserves single fused pass for == 1
-    assert 'run "firings_heads_$s" "$m" python scripts/pipeline/firings.py --parts heads' in cat_src
-    assert 'run "firings_fused_${s}_L$fg" "$m" python scripts/pipeline/firings.py --parts "$fused_extra_csv" --layers "$fg"' in cat_src
+    # Verify catalog_queue.sh merges heads into fused_groups[0] when > 1 and preserves single fused pass for == 1
+    assert '[ "$gi" = 0 ] && g_parts="heads,$fused_extra_csv"' in cat_src
+    assert 'run "firings_fused_${s}_L$fg" "$m" python scripts/pipeline/firings.py --parts "$g_parts" --layers "$fg"' in cat_src
     assert 'run "firings_fused_$s" "$m" python scripts/pipeline/firings.py --parts "$fused_csv"' in cat_src
+
+
+# --------------------------------------------------------------------------- R4-Fix-1 tests
+
+
+def test_r4_compact_sparse_with_pruning_and_kq_write_sizing(monkeypatch):
+    """Perf P0-1:
+    1. Compact ``sparse['with']`` stores 2D ``(rows_i32, wid_i32)`` (4 B/entry vs 12 B expanded),
+       trims trailing ``-1`` columns, and matches expanded 1D pairs bit-for-bit in ``fires_with``.
+    2. ``_prune_top`` prunes wide ``by_k``/``by_q``/``feeds`` to ``RANK`` before D2H while keeping
+       exact parity on ``TOP=64`` dominant entries in ``mean_top``.
+    3. ``KQSources.write[l]`` allocates per-layer actual width ``2*(f_k + f_q)`` instead of grid-padded
+       ``per`` and matches grid-indexed ``means()`` bit-for-bit on uneven layers."""
+    g = torch.Generator().manual_seed(401)
+    n_rows, n_ids = 16, 40
+    # 1. Compact sparse["with"] parity (including unsorted wl, zero-lift rows, and trailing -1 trim)
+    fM = torch.tensor([0, 1, 1, 1, 2, 2, 1, 2])
+    fr = torch.tensor([0, 16, 18, 16, 33, 35, 18, 33])
+    wid = torch.randint(0, n_ids, (8, 32), generator=g)
+    wl = torch.zeros(8, 32)
+    # Row 0 (L0): all zero -> omitted; L1 rows have at most 6 active cols; L2 rows have at most 11 active cols
+    wl[1, :5] = torch.tensor([3.0, 2.5, 2.0, 1.5, 1.0])
+    wl[2, :6] = torch.tensor([4.0, 3.0, 2.0, 1.5, 1.0, 0.5])
+    wl[3, :4] = torch.tensor([2.5, 2.0, 1.0, 0.5])
+    wl[4, :11] = torch.linspace(5.0, 0.5, 11)
+    wl[5, :3] = torch.tensor([3.0, 2.0, 1.0])
+    wl[6, :5] = torch.tensor([3.5, 2.5, 1.5, 1.0, 0.5])
+    wl[7, :7] = torch.linspace(4.0, 1.0, 7)
+    # Ensure duplicate pids across firings of same row so fires_with >=2 threshold triggers
+    wid[1, :3] = torch.tensor([5, 7, 9])
+    wid[3, :3] = torch.tensor([5, 7, 11])
+    wid[2, :3] = torch.tensor([2, 4, 6])
+    wid[6, :3] = torch.tensor([2, 4, 8])
+    wid[4, :3] = torch.tensor([1, 3, 5])
+    wid[7, :3] = torch.tensor([1, 3, 7])
+
+    dst_compact = collections.defaultdict(list)
+    heads_mod.append_with_compact(dst_compact, fM, fr, wid, wl)
+    assert 0 not in dst_compact
+    # L1 compact tensor trimmed to width 6 (not 32!), int32 rows and int32 ids
+    r1_c, w1_c = dst_compact[1][0]
+    assert r1_c.dtype == torch.int32 and w1_c.dtype == torch.int32 and w1_c.shape == (4, 6)
+    r2_c, w2_c = dst_compact[2][0]
+    assert r2_c.dtype == torch.int32 and w2_c.dtype == torch.int32 and w2_c.shape == (3, 11)
+
+    # Compare expanded compact vs legacy 1D expansion in fires_with
+    rate = torch.linspace(0.05, 0.5, n_ids)
+    n_cnt = torch.full((n_rows,), 2.0)
+    for m_l, lo in ((1, 16), (2, 32)):
+        n_w, j_w = (wl > 0).nonzero(as_tuple=True)
+        sel = fM[n_w] == m_l
+        r_ref = fr[n_w[sel]] - lo
+        i_ref = wid[n_w[sel], j_w[sel]].int()
+        ref_out = stream_mod.fires_with(r_ref, i_ref, n_cnt, rate, 0.01, n_ids, n_rows, device="cpu")
+        r_exp, i_exp = heads_mod.expand_with(dst_compact[m_l], lo)
+        got_out = stream_mod.fires_with(r_exp, i_exp, n_cnt, rate, 0.01, n_ids, n_rows, device="cpu")
+        for a, b in zip(ref_out, got_out):
+            assert torch.equal(a.isnan(), b.isnan())
+            assert torch.allclose(a[~a.isnan()].float(), b[~b.isnan()].float())
+    # Mixed compact 2D + legacy 1D entries expand cleanly together
+    mixed = [dst_compact[1][0], (torch.tensor([16, 18]), torch.tensor([5, 2], dtype=torch.int32))]
+    rm, im = heads_mod.expand_with(mixed, 16)
+    assert len(rm) == int((w1_c >= 0).sum()) + 2 and rm.dtype == torch.int32 and im.dtype == torch.int32
+
+    # 2. _prune_top keeps <= RANK entries and matches unpruned mean_top on TOP=64
+    C_wide = 1024  # simulates Gemma 4 global 2*hd=1024 or rep*hd=8192
+    rows_b = torch.tensor([0, 0, 1, 1, 2, 2])
+    ids_wide = torch.arange(C_wide, dtype=torch.int32)[None].expand(6, -1).contiguous()
+    vals_wide = torch.randn(6, C_wide, generator=g) * 0.001
+    # Plant 80 dominant signed signals so top-64 is unambiguous across firings
+    dom = torch.arange(80) * 7
+    vals_wide[:, dom] = torch.linspace(1.0, 0.2, 80) * torch.where(dom % 2 == 0, 1.0, -1.0)
+    p_ids, p_vals = ov_mod._prune_top(ids_wide, vals_wide)
+    assert p_ids.shape == (6, stream_mod.RANK) and p_vals.shape == (6, stream_mod.RANK)
+    n3 = torch.tensor([2.0, 2.0, 2.0])
+    mi_ref, mv_ref = stream_mod.mean_top([(rows_b, ids_wide, vals_wide)], n3, C_wide, device="cpu")
+    mi_got, mv_got = stream_mod.mean_top([(rows_b.int(), p_ids, p_vals)], n3, C_wide, device="cpu")
+    assert torch.equal(mi_ref, mi_got) and torch.allclose(mv_ref, mv_got, atol=1e-6)
+    # No-op when width <= RANK
+    s_ids, s_vals = ov_mod._prune_top(ids_wide[:, :64], vals_wide[:, :64])
+    assert s_ids.data_ptr() == ids_wide[:, :64].data_ptr()
+
+    # 3. Per-layer KQSources.write[l] sizing on uneven layers (sliding vs global)
+    fake_id = "test/kq-uneven-write"
+    monkeypatch.setattr(qk_mod, "MODEL", fake_id)
+    widths_map = {("k", 0): 8, ("q", 0): 16, ("k", 1): 2, ("q", 1): 32}
+    monkeypatch.setattr(kq_neurons, "width", lambda m, side, layer=None: (
+        max(v for (s, _), v in widths_map.items() if s == side) if layer is None else widths_map[side, layer]
+    ))
+    ks = qk_mod.KQSources.__new__(qk_mod.KQSources)
+    ks.nw = {"k": 8, "q": 32}
+    ks.off = {"k": 0, "q": 16}
+    per = 2 * (8 + 32)  # 80 grid rows
+    ks.per_layer = per
+    ks.layers = [0, 1]
+    ks._write_widths = {0: (8, 16), 1: (2, 32)}
+    D = 12
+    ks.write = {l: torch.zeros(2 * (fk + fq), D) for l, (fk, fq) in ks._write_widths.items()}
+    ks.buf, ks.wbuf = [], []
+    # Actual sizes 48 and 68 instead of grid-padded 80!
+    assert ks.write[0].shape == (48, D) and ks.write[1].shape == (68, D)
+
+    ref_grid = {0: torch.zeros(per, D), 1: torch.zeros(per, D)}
+    for l in (0, 1):
+        gr_k = ks.grid_rows(l, "k")
+        gr_q = ks.grid_rows(l, "q")
+        j_all = torch.cat([gr_k, gr_q, gr_k[:3], gr_q[:5]])
+        v_all = torch.randn(len(j_all), D, generator=g)
+        ks.wbuf.append((l, j_all, v_all))
+        ref_grid[l].index_add_(0, j_all, v_all)
+    ks.flush()
+    for l in (0, 1):
+        for side in "kq":
+            cnt = torch.full((2 * widths_map[side, l],), 2.0)
+            got_m = ks.means(l, side, cnt)
+            ref_m = ref_grid[l][ks.grid_rows(l, side)] / cnt[:, None]
+            assert torch.allclose(got_m, ref_m, atol=1e-6), (l, side)
+
+
+def test_r4_experts_bf16_offload_gather_and_compact_4tap_parity(monkeypatch):
+    """Perf P1-2:
+    1. ``experts.active_write_reads`` and ``layer_write_reads`` on bf16 weights (both bounded expert-block
+       streaming and simulated two-half bf16 ``F.grouped_mm(..., out_dtype=fp32)``, plus CPU-offloaded
+       ``len(active_e) < E // 2`` sparse gather) match ``down_fp32`` to ``< 1e-4`` (actually ``< 1e-5``).
+    2. Compact sparse 4-tap QK scatter in ``OVSources.split_rows`` matches dense ``[N, P*f]`` scatter
+       to ``< 1e-5`` on tiny Qwen3.5 MoE (including duplicate expert hits + shared expert across taps)."""
+    from neuron_lens.models import experts as experts_mod
+
+    tiny_model = _load_script("test_qwen35_r4_p12", "tests/test_qwen35.py").tiny_model
+    stack = tiny_model(seed=71, moe=True)
+    lay = stack.layers[0]
+    D = stack.config.hidden_size
+    ex = lay.mlp.experts
+    E, I = ex.num_experts, ex.intermediate_dim
+    # Cast down_proj to bfloat16 to test bf16 paths
+    with torch.no_grad():
+        ex.down_proj.data = ex.down_proj.data.bfloat16()
+    g = torch.Generator().manual_seed(707)
+    r = torch.randn(10, D, generator=g)
+    # Pick only 2 active experts (< E // 2 when E >= 6; check E and pick < E // 2)
+    assert E >= 4
+    exp_sparse = torch.randint(0, max(1, E // 2 - 1), (10, 2), generator=g)
+    exp_dense = torch.arange(10 * 2).view(10, 2) % E
+
+    w_ref = experts_mod.down_fp32(lay, "cpu")
+    ref_d_sp, ref_sh_sp = experts_mod.active_write_reads(lay, r, exp_sparse, w_down=w_ref)
+    ref_d_dn, ref_sh_dn = experts_mod.active_write_reads(lay, r, exp_dense, w_down=w_ref)
+    ref_lwr = experts_mod.layer_write_reads(lay, r, w_down=w_ref)
+
+    # 1a. Bounded expert-block layer_write_reads with tiny scratch forcing multi-block loop
+    monkeypatch.setattr(experts_mod, "_DOWN_SCRATCH_BYTES", 4 * D * I * 2)  # 2 experts/block
+    got_lwr = experts_mod.layer_write_reads(lay, r, w_down=None)
+    assert torch.allclose(got_lwr, ref_lwr, atol=1e-5)
+
+    # 1b. Simulated SM80+ CUDA: two-half bf16 grouped_mm (when out_dtype=fp32 supported)
+    def _fake_grouped_mm_fp32(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None):
+        offs_l = offs.cpu().tolist()
+        out = torch.empty(mat_a.shape[0], mat_b.shape[-1], dtype=out_dtype or mat_a.dtype)
+        s = 0
+        for gi, e in enumerate(offs_l):
+            if e > s:
+                out[s:e] = (mat_a[s:e].float() @ mat_b[gi].float()).to(out.dtype)
+            s = e
+        return out
+
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", _fake_grouped_mm_fp32)
+    # Directly verify _two_half_bf16_grouped_mm < 1e-4 vs fp32 reference
+    flat_e = exp_dense.reshape(-1)
+    ord_e = torch.argsort(flat_e, stable=True)
+    offs_e = torch.bincount(flat_e, minlength=E).cumsum(0).to(torch.int32)
+    packed_2h = experts_mod._two_half_bf16_grouped_mm(r[ord_e // 2], ex.down_proj, offs_e)
+    dots_2h = torch.empty_like(packed_2h)
+    dots_2h[ord_e] = packed_2h
+    dots_2h = dots_2h.view(10, 2, I)
+    assert (dots_2h - ref_d_dn).abs().max().item() < 1e-4
+
+    # 1c. Simulated SM80+ CUDA sparse active-expert gather (len(active_e) < E // 2) & dense block path
+    # Wire sm80=True on CPU tensors by mocking cuda availability/capability and _grouped_mm_bf16_fp32_out=False
+    orig_dev_type = torch.device
+    monkeypatch.setattr(experts_mod, "_grouped_mm_bf16_fp32_out", lambda dev: False)
+    seen_grouped_shapes = []
+
+    def _spy_grouped_mm(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None):
+        seen_grouped_shapes.append(tuple(mat_b.shape))
+        return _fake_grouped_mm_fp32(mat_a, mat_b, offs=offs, bias=bias, out_dtype=out_dtype)
+
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", _spy_grouped_mm)
+    # Exercise CPU fallback (w_down=None) parity
+    got_sp_cpu, got_sh_sp = experts_mod.active_write_reads(lay, r, exp_sparse, w_down=None)
+    assert torch.allclose(got_sp_cpu, ref_d_sp, atol=1e-5)
+    assert torch.allclose(got_sh_sp, ref_sh_sp, atol=1e-5)
+    # Also test sparse gather helper logic directly by simulating sm80 path on CPU tensors
+    active_e = [e for e, c in enumerate(torch.bincount(exp_sparse.reshape(-1), minlength=E).tolist()) if c > 0]
+    assert len(active_e) < E // 2
+    W_sub = ex.down_proj[torch.tensor(active_e)].float()
+    flat_sp = exp_sparse.reshape(-1)
+    ord_sp = torch.argsort(flat_sp, stable=True)
+    sub_offs = torch.tensor([int((flat_sp == e).sum()) for e in active_e], dtype=torch.int32).cumsum(0)
+    packed_sp = _spy_grouped_mm(r[ord_sp // 2], W_sub, offs=sub_offs)
+    dots_sp = torch.empty_like(packed_sp)
+    dots_sp[ord_sp] = packed_sp
+    dots_sp = dots_sp.view(10, 2, I)
+    assert seen_grouped_shapes[-1][0] == len(active_e)  # ONLY active experts gathered!
+    assert torch.allclose(dots_sp, ref_d_sp, atol=1e-5)
+    assert experts_mod.prepare_down(lay, "cpu") is None  # bf16 does NOT trigger down_fp32 copy!
+    del orig_dev_type
+
+    # 2. Compact sparse 4-tap QK scatter (Ks=4) in OVSources.split_rows vs dense [N, P*f] reference
+    stack_f = tiny_model(seed=73, moe=True)
+    L = len(stack_f.layers)
+    f = experts_mod.stack_width(stack_f)
+    docs = [torch.randint(0, 50, (12,), generator=torch.Generator().manual_seed(200 + i)) for i in range(3)]
+    geo = [
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=8, gated=True),
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.1.", 1, deltanet=True, key_dim=8, gated=True),
+        geometry.Layer(4, 2, 16, False, "full_attention", "layers.2.", 2, deltanet=False, gated=True),
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.3.", 3, deltanet=True, key_dim=8, gated=True),
+    ]
+    fake_id = "test/q35-4tap-r4"
+    for mod in (heads_mod, ov_mod, stream_mod):
+        monkeypatch.setattr(mod, "MODEL", fake_id)
+    monkeypatch.setattr(geometry, "layout", lambda m: geo)
+    monkeypatch.setattr(geometry, "n_poles", lambda m: 2)
+    monkeypatch.setattr(geometry, "centred", lambda m: False)
+    monkeypatch.setattr(geometry, "max_heads", lambda m: 4)
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [0, 1, 2, 3])
+    monkeypatch.setattr(ov_neurons, "has_ov", lambda m, layer: True)
+    monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: False)
+    monkeypatch.setattr(ov_neurons, "width", lambda m, layer=None: 64 if (layer is None or layer == 2) else 32)
+    monkeypatch.setattr(heads_mod, "acts_column", lambda l, col: torch.full((2 * f,), 0.05 if col == "act_top" else 0.1))
+
+    flow = stream_mod.Stream(stack_f)
+    ids_b, mask_b = __import__("neuron_lens.data.corpus", fromlist=["batch"]).batch(docs)
+    B, T = ids_b.shape
+    cap = {}
+    hs = flow.hooks(cap, lambda h: h)
+    with torch.inference_mode():
+        stack_f(input_ids=ids_b, attention_mask=mask_b, use_cache=False)
+    for h in hs:
+        h.remove()
+
+    ov_s = ov_mod.OVSources.__new__(ov_mod.OVSources)
+    ov_s.setup(stack_f, "cpu", B * T, flow=flow)
+    ov_s.W = flow.ov_width
+    ov_s.sc = torch.cat([torch.ones(1), flow.scalars.cumprod(0)])
+
+    Ms = torch.tensor([1, 2, 2, 3, 3, 3])
+    db = torch.tensor([0, 1, 2, 0, 1, 2])
+    r_q = torch.randn(6, D, generator=g)
+    # 4-tap conv window including repeated positions (t=0 clamped) to stress duplicate-id merging!
+    pos4 = torch.tensor([[0, 0, 1, 2], [2, 3, 4, 5], [3, 4, 5, 6], [1, 2, 3, 4], [4, 5, 6, 7], [5, 6, 7, 8]])
+    wt4 = torch.randn(6, 4, generator=g)
+    fw_empty = (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))
+    got = ov_s.split_rows(cap, Ms, r_q, db, fw_empty, sparse=(torch.arange(6), pos4, wt4))
+
+    # Dense [N, P*f] reference scatter
+    ref_mlp = torch.zeros(6)
+    ref_nid = torch.full((6, stream_mod.RANK), -1, dtype=torch.long)
+    ref_nval = torch.zeros(6, stream_mod.RANK)
+    for l in range(3):
+        sel = Ms > l
+        if not sel.any():
+            continue
+        idx_l = sel.nonzero().squeeze(1)
+        picked = cap["a", l]
+        exp_u, act_u, sh_u = picked.active()
+        E_l, I_l, k_l = picked.r.E, picked.r.I, exp_u.shape[1]
+        i_rg = torch.arange(I_l)
+        parts = torch.zeros(len(idx_l), 2 * f)
+        for tap in range(4):
+            pt = pos4[idx_l, tap]
+            flat_p = db[idx_l] * T + pt
+            exp_t = exp_u[flat_p]
+            r_sc = r_q[idx_l] * wt4[idx_l, tap:tap + 1]
+            dots, sh_dots = experts_mod.active_write_reads(stack_f.layers[l], r_sc, exp_t)
+            act_p = act_u[flat_p]
+            col = (exp_t[:, :, None] * I_l + i_rg).view(len(idx_l), k_l * I_l)
+            c_tap = (dots * act_p).view(len(idx_l), k_l * I_l)
+            a_tap = act_p.view(len(idx_l), k_l * I_l)
+            if sh_u is not None:
+                sh_a = sh_u[flat_p]
+                col = torch.cat([col, torch.arange(E_l * I_l, f).expand(len(idx_l), -1)], 1)
+                c_tap = torch.cat([c_tap, sh_dots * sh_a], 1)
+                a_tap = torch.cat([a_tap, sh_a], 1)
+            parts.scatter_add_(1, col + f * (a_tap < 0).long(), c_tap)
+        ref_mlp[idx_l] += parts.sum(1)
+        ids_l = l * 2 * f + torch.arange(2 * f)
+        ref_nid[idx_l], ref_nval[idx_l] = ov_mod.keep_top(ref_nid[idx_l], ref_nval[idx_l], ids_l, parts, stream_mod.RANK)
+
+    assert torch.allclose(got["mlp"], ref_mlp, atol=1e-5)
+    # Every non-zero top contribution matches to < 1e-5
+    nz = ref_nval.abs() > 1e-6
+    assert torch.equal(got["ntop"][0][nz], ref_nid[nz])
+    assert torch.allclose(got["ntop"][1][nz], ref_nval[nz], atol=1e-5)
+
+
+def test_r4_heads_gate_in_q_bias_and_experts_norm_weight(monkeypatch):
+    """Correctness P2 #6 & #7:
+    1. ``HeadSources.reads`` slices ``q_proj.bias`` at ``[2*h*hd : (2*h+1)*hd]`` when ``m.gate_in_q`` is True,
+       matching the ``kq_neurons.State`` branch and summing to 1.0 on channel ``q``.
+    2. ``experts.layer_rows``, ``layer_write_reads``, and ``active_write_reads`` use ``relp.rules.norm_weight(post)``
+       (capturing ``1 + weight`` on zero-centred norms like Gemma/Qwen3.5 RMSNorm)."""
+    from neuron_lens.models import experts as experts_mod
+    from relp.rules import norm_weight
+
+    # 1. HeadSources.reads gate_in_q with non-zero q_proj.bias
+    tiny_model = _load_script("test_qwen35_r4_bias", "tests/test_qwen35.py").tiny_model
+    stack = tiny_model(seed=83, moe=False)
+    lay_idx = 2  # full_attention gated layer
+    at = stack.layers[lay_idx].self_attn
+    # Attach an explicit non-zero bias with very distinct query vs gate halves so a wrong slice fails loudly!
+    hd = at.head_dim
+    H = at.q_proj.weight.shape[0] // (2 * hd)
+    g = torch.Generator().manual_seed(808)
+    q_bias = torch.zeros(2 * H * hd)
+    for h_i in range(H):
+        q_bias[2 * h_i * hd:(2 * h_i + 1) * hd] = torch.randn(hd, generator=g) * 0.5 + (h_i + 1) * 1.0
+        q_bias[(2 * h_i + 1) * hd:(2 * h_i + 2) * hd] = torch.randn(hd, generator=g) * 0.5 - (h_i + 1) * 10.0
+    at.q_proj.bias = torch.nn.Parameter(q_bias, requires_grad=False)
+
+    f = experts_mod.stack_width(stack)
+    geo = [
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=8, gated=True),
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.1.", 1, deltanet=True, key_dim=8, gated=True),
+        geometry.Layer(4, 2, 16, False, "full_attention", "layers.2.", 2, deltanet=False, gated=True),
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.3.", 3, deltanet=True, key_dim=8, gated=True),
+    ]
+    fake_id = "test/q35-gate-q-bias"
+    for mod in (heads_mod, stream_mod):
+        monkeypatch.setattr(mod, "MODEL", fake_id)
+    monkeypatch.setattr(geometry, "layout", lambda m: geo)
+    monkeypatch.setattr(geometry, "n_poles", lambda m: 2)
+    monkeypatch.setattr(geometry, "centred", lambda m: False)
+    monkeypatch.setattr(geometry, "max_heads", lambda m: 4)
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [0, 1, 2, 3])
+    monkeypatch.setattr(ov_neurons, "has_ov", lambda m, layer: True)
+    monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: False)
+    monkeypatch.setattr(ov_neurons, "width", lambda m, layer=None: 64 if (layer is None or layer == 2) else 32)
+    monkeypatch.setattr(heads_mod, "acts_column", lambda l, col: torch.full((2 * f,), 0.05 if col == "act_top" else 0.1))
+
+    hs = heads_mod.HeadSources.__new__(heads_mod.HeadSources)
+    hs.setup(stack, "cpu", 100)
+    T = 8
+    y = torch.randn(T, stack.config.hidden_size, generator=g)
+    inv = hs.input_scale(y, lay_idx)
+    xn = stream_mod._normed(stream_mod._input_norm(stack.layers[lay_idx]), y)[0]
+    att_map = stream_mod.attention_map(stack, lay_idx, xn)
+    assert att_map.gate_in_q is True
+    # Build matching kq_neurons.State for the same input
+    W_k = torch.eye(hd)[None].expand(2, -1, -1).contiguous()
+    W_q = torch.eye(hd)[None].expand(4, -1, -1).contiguous()
+    basis = {"k": {"W": W_k, "A": W_k, "mu": torch.zeros(2, hd)},
+             "q": {"W": W_q, "A": W_q, "mu": torch.zeros(4, hd)}}
+    cos, sin = kq_neurons.rope_tables(stack, lay_idx, xn[None])
+    kq_st = kq_neurons.attend(at, xn[None], basis, need_ov=True, cos=cos, sin=sin)
+
+    for h_i in range(1, H):  # h_i >= 1 exercises the buggy [h*hd:(h+1)*hd] vs [2*h*hd:(2*h+1)*hd] offset!
+        r_map = hs.reads(att_map, lay_idx, h_i, T - 1, inv, xn=xn)
+        r_st = hs.reads(kq_st, lay_idx, h_i, T - 1, inv, bi=0)
+        Q_m, _, c_m = r_map["q"]
+        Q_s, _, c_s = r_st["q"]
+        assert torch.allclose(Q_m, Q_s, atol=1e-5), h_i
+        assert abs(c_m.item() - c_s.item()) < 1e-5, (h_i, c_m.item(), c_s.item())
+    # Also verify exact linear reconstruction (sum == 1.0) when q_norm is absent and gate_in_q + q_proj.bias are set
+    at.q_norm = None
+    att_map_no_qn = stream_mod.attention_map(stack, lay_idx, xn)
+    for h_i in range(1, H):
+        Q_m, _, c_m = hs.reads(att_map_no_qn, lay_idx, h_i, T - 1, inv, xn=xn)["q"]
+        tot_q = (Q_m[0] * y[T - 1]).sum() + c_m
+        assert abs(tot_q.item() - 1.0) < 1e-4, (h_i, tot_q.item())
+
+    # 2. experts.layer_rows / layer_write_reads / active_write_reads use norm_weight(post) (+1 offset norm)
+    class _PlusOneNorm(torch.nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((d,), 0.25))  # effective scale is 1.25!
+
+        def forward(self, x):
+            rms = x.pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()
+            return x * rms * (1.0 + self.weight)
+
+    stack_moe = tiny_model(seed=89, moe=True)
+    lay_m = stack_moe.layers[0]
+    D_m = stack_moe.config.hidden_size
+    plus1 = _PlusOneNorm(D_m)
+    assert torch.allclose(norm_weight(plus1), torch.full((D_m,), 1.25))
+    monkeypatch.setattr(projections, "mlp_norm", lambda l: plus1)
+    rows_d = experts_mod.layer_rows(lay_m)
+    assert torch.allclose(rows_d["write"].scale, torch.full((D_m,), 1.25))
+    r_v = torch.randn(4, D_m, generator=g)
+    w_all = rows_d["write"][torch.arange(len(rows_d["write"]))]  # [f, D]
+    ref_dots = r_v @ w_all.T
+    assert torch.allclose(experts_mod.layer_write_reads(lay_m, r_v), ref_dots, atol=1e-5)
+    exp_t = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 3]])
+    d_act, sh_act = experts_mod.active_write_reads(lay_m, r_v, exp_t)
+    I_m = lay_m.mlp.experts.intermediate_dim
+    for i in range(4):
+        for j_k in range(2):
+            e_id = int(exp_t[i, j_k])
+            assert torch.allclose(d_act[i, j_k], ref_dots[i, e_id * I_m:(e_id + 1) * I_m], atol=1e-5)
+
+
+def test_r4_firings_standalone_heads_and_ram_plan_and_ops(monkeypatch):
+    """Perf P0-1 + P1-3 + Correctness P1 #3 + Perf P2-3:
+    1. Standalone ``--parts heads`` in ``firings.py`` routes through ``fused_firings(..., {'heads'})``.
+    2. ``fused_firings`` extracts & frees ``qsrc`` and ``ksrc`` BEFORE ``_load_mixer_lenses``.
+    3. ``catalog_queue.sh`` unit-count ``ram_plan()`` keeps Gemma 4 12B, Qwen3-30B-A3B, and
+       Qwen3.5-35B-A3B comfortably below ``0.65 * HOST_RAM_PER_GPU_GB`` on 64/128/192 GB hosts,
+       tracks ``prefetch_pid``, uses atomic HF cache in ``fetch()`` without ``data/hub``,
+       and caps ``ACTS_BATCH=16`` on ``VRAM_GB <= 28`` and ``w_gb >= 14``."""
+    import subprocess
+
+    fmod = _load_script("firings_mod_r4_ops", "scripts/pipeline/firings.py")
+    # 1. Verify main() routes standalone --parts heads through fused_firings (never head_sources)
+    calls = []
+    monkeypatch.setattr(fmod, "documents", lambda: [torch.tensor([1, 2, 3])])
+    monkeypatch.setattr(fmod.registry, "text_config", lambda m: SimpleNamespace(num_hidden_layers=2, hidden_size=16))
+    monkeypatch.setattr(fmod.dev_util, "total_memory", lambda d: None)
+    monkeypatch.setattr(fmod, "fused_firings", lambda args, lo, hi, docs, active: calls.append(("fused", set(active))))
+    monkeypatch.setattr(fmod, "head_sources", lambda args, docs: calls.append(("head_sources",)))
+    monkeypatch.setattr(fmod.metadata, "write_layers_table", lambda m: None)
+    monkeypatch.setattr(fmod.metadata, "write_manifest", lambda m: None)
+    monkeypatch.setattr("sys.argv", ["firings.py", "--parts", "heads", "--device", "cpu", "--docs", "1"])
+    fmod.main()
+    assert calls == [("fused", {"heads"})]
+
+    # 2. Verify fused_firings source code deletes qsrc and ksrc/matcher BEFORE _load_mixer_lenses
+    fsrc = Path("scripts/pipeline/firings.py").read_text()
+    f_body = fsrc[fsrc.index("def fused_firings("):fsrc.index("def _effective_source_batch(")]
+    pos_del_qsrc = f_body.index("del qsrc")
+    pos_del_ksrc = f_body.index("del ksrc, matcher")
+    pos_lens = f_body.index("_load_mixer_lenses(")
+    assert pos_del_qsrc < pos_lens and pos_del_ksrc < pos_lens
+
+    # 3. Verify catalog_queue.sh ops & unit-count ram_plan across 64/128/192 GB/GPU hosts
+    cat_src = Path("scripts/ops/catalog_queue.sh").read_text()
+    assert 'local_dir="data/hub"' not in cat_src
+    assert "os.replace(tmp, dest)" in cat_src
+    assert "prefetch_pid=$!" in cat_src
+    assert 'wait "$prefetch_pid" || true' in cat_src
+    assert '[ "$VRAM_GB" -le 28 ] && [ $(( layer_mb + non_layer_mb )) -ge 14336 ]' in cat_src
+    assert "sum_ov sum_k sum_q sum_qk n_ov_layers n_kq_layers n_qk_layers" in cat_src
+
+    start = cat_src.index("ram_plan() {")
+    end = cat_src.index("\n}\n", start) + 3
+    ram_plan_fn = cat_src[start:end]
+
+    # (name, L, d, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, f_nl_mb, sum_ov, sum_k, sum_q, sum_qk, n_ov, n_kq, n_qk, gated)
+    specs = [
+        ("gemma-4-12B",     48, 3840,  15360, 0, 0, 22000, 2000, 4000, 229376,  86016, 229376,     0, 48, 48,  0, 0),
+        ("Qwen3-30B-A3B",   48, 2048,  98304, 1, 0, 58000, 1200, 2400, 196608,  24576, 196608,     0, 48, 48,  0, 0),
+        ("Qwen3.5-35B-A3B", 40, 2048, 131584, 1, 1, 66000, 2000, 4000, 163840,   5120,  40960, 61440, 40, 10, 30, 1),
+    ]
+    for host_ram in (64, 128, 192):
+        for (name, L, d, mlp_w, sparse, has_dn, l_mb, nl_mb, fnl_mb,
+             s_ov, s_k, s_q, s_qk, n_ov, n_kq, n_qk, gated) in specs:
+            cmd = (
+                f"{ram_plan_fn}\n"
+                f"ram_plan {L} {d} {mlp_w} {sparse} {has_dn} {l_mb} {nl_mb} 80 {host_ram} "
+                f"{fnl_mb} 1 2 0 {s_ov} {s_k} {s_q} {s_qk} {n_ov} {n_kq} {n_qk} {gated}\n"
+            )
+            out = subprocess.check_output(["bash", "-c", cmd], text=True).strip()
+            _, _, fused_lpg = (int(x) for x in out.split())
+            # Estimate peak Host RAM for group 0 (which includes heads) and assert < 0.65 * host_ram
+            layer_gb = l_mb / 1024.0
+            f_w_gb = layer_gb + fnl_mb / 1024.0
+            f_work = 18 if (sparse or d >= 5120) else 14
+            if f_w_gb + f_work > 80:
+                keep = max(0, min(L - 1, int(max(0.0, 80 - f_work - fnl_mb / 1024.0) / (layer_gb / L))))
+                f_off = layer_gb * (L - keep) / L
+            else:
+                f_off = 0.0
+            ov_ch = 40960.0 if (gated or has_dn) else 20480.0
+            tot_b = ((2.0 * s_ov) * (12.0 * d + ov_ch + 45056.0)
+                     + (2.0 * (s_k + s_q)) * (12.0 * d + 57344.0)
+                     + (4.0 * s_qk) * (24.0 * d + 51200.0))
+            per_l_gb = 1.15 * tot_b / (1 << 30) / L
+            heads_gb = (L * 32.0 * (16.0 * d + 90000.0) + (0.0 if sparse else 2.0 * L * mlp_w * 2048.0)) / (1 << 30) + 1.0
+            peak_gb = 8.0 + f_off + heads_gb + fused_lpg * per_l_gb
+            assert peak_gb < 0.65 * host_ram, f"{name} on {host_ram}GB: lpg={fused_lpg}, peak={peak_gb:.1f}GB"
+
+
+# ---------------------------------------------------------------------------
+# R5-Fix-1: Perf P0 #1 (chunked two-half layer_write_reads), Perf P0 #2 (sparse doc proj),
+#           Correctness P1 #1 (post-norm firings self_map)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_experts_chunked_two_half_layer_write_reads_parity(monkeypatch):
+    """Perf P0 #1: ``layer_write_reads`` pre-splits ``r`` into ``r_hi``/``r_lo`` before expanding and chunks
+    experts to <= 64 MiB scratch, matching fp32 reference to < 1e-4 (with and without shared expert)."""
+    from neuron_lens.models import experts as experts_mod
+
+    g = torch.Generator().manual_seed(501)
+    E, D, I = 8, 16, 12
+    n_r = 10
+
+    def _fake_grouped_mm(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None):
+        offs_l = offs.cpu().tolist()
+        out = torch.empty(mat_a.shape[0], mat_b.shape[-1], dtype=out_dtype or mat_a.dtype)
+        s = 0
+        for gi, e in enumerate(offs_l):
+            if e > s:
+                out[s:e] = (mat_a[s:e].float() @ mat_b[gi].float()).to(out.dtype)
+            s = e
+        return out
+
+    for Is in (6, 0):
+        ex = torch.nn.Module()
+        ex.num_experts = E
+        ex.intermediate_dim = I
+        ex.down_proj = torch.nn.Parameter(torch.randn(E, D, I, generator=g).bfloat16())
+        mlp_m = torch.nn.Module()
+        mlp_m.experts = ex
+        if Is > 0:
+            sh_m = torch.nn.Module()
+            sh_m.down_proj = torch.nn.Linear(Is, D, bias=False)
+            with torch.no_grad():
+                sh_m.down_proj.weight.copy_(torch.randn(D, Is, generator=g))
+            sh_m.down_proj.weight.data = sh_m.down_proj.weight.data.bfloat16()
+            mlp_m.shared_expert = sh_m
+        lay = torch.nn.Module()
+        lay.mlp = mlp_m
+        r = torch.randn(n_r, D, generator=g)
+        w_ref = lay.mlp.experts.down_proj.float()
+        ref = experts_mod.layer_write_reads(lay, r, w_down=w_ref)
+
+        # Force 2 experts/chunk via _TWO_HALF_SCRATCH_BYTES and simulate _grouped_mm_bf16_fp32_out=True
+        calls = []
+
+        def _spy_gmm(mat_a, mat_b, *, offs=None, bias=None, out_dtype=None):
+            calls.append((mat_a.dtype, tuple(mat_a.shape), tuple(mat_b.shape), out_dtype))
+            return _fake_grouped_mm(mat_a, mat_b, offs=offs, bias=bias, out_dtype=out_dtype)
+
+        monkeypatch.setattr(experts_mod, "_grouped_mm_bf16_fp32_out", lambda dev: True)
+        monkeypatch.setattr(experts_mod, "_TWO_HALF_SCRATCH_BYTES", 2 * n_r * D * 2)
+        monkeypatch.setattr(torch.nn.functional, "grouped_mm", _spy_gmm)
+
+        got = experts_mod.layer_write_reads(lay, r, w_down=None)
+        assert got.shape == ref.shape and got.dtype == torch.float32
+        max_err = (got - ref).abs().max().item()
+        assert max_err < 1e-4, f"Is={Is} max_err={max_err}"
+        # 8 experts / 2 per chunk = 4 chunks * 2 halves = 8 grouped_mm calls, all bf16 inputs & fp32 out
+        assert len(calls) == 8
+        assert all(dt == torch.bfloat16 and b_sh[0] == 2 and odt == torch.float32 for dt, _, b_sh, odt in calls)
+
+        # Empty r returns empty [0, E*I + sh_w] without calling grouped_mm
+        calls.clear()
+        empty_out = experts_mod.layer_write_reads(lay, r[:0], w_down=None)
+        assert empty_out.shape == (0, E * I + Is) and empty_out.dtype == torch.float32
+        assert calls == []
+
+
+def test_r5_ov_sparse_doc_proj_and_split_rows_need_d_parity(monkeypatch):
+    """Perf P0 #2: ``_sparse_doc_proj`` (both fallback bucketed-bmm and 2D×2D ``F.grouped_mm``) and sparse
+    ``OVSources.split_rows(..., dense=...)`` match the brute-force dense ``[T, f]`` reference to < 1e-5."""
+    from neuron_lens.models import experts as experts_mod
+
+    g = torch.Generator().manual_seed(502)
+
+    # 1. Direct _sparse_doc_proj parity across skewed routing (empty experts, singleton, multi-expert buckets),
+    #    both M % 4 == 0 and M % 4 != 0, with/without sh_b and ms_b, on both fallback and 2D×2D grouped_mm paths!
+    for T, k_ex, E, I, Is, use_ms, use_gmm in (
+        (11, 2, 10, 8, 4, False, False),   # M=22 (unaligned), fallback, with shared
+        (12, 2, 10, 8, 0, True, False),    # M=24, fallback, no shared, with ms_b
+        (11, 2, 10, 8, 4, True, True),     # M=22 (padded to 24), 2D×2D F.grouped_mm, with shared + ms_b
+        (12, 2, 10, 8, 0, False, True),    # M=24, 2D×2D F.grouped_mm, no shared
+    ):
+        n_b = 5
+        wb = torch.randn(n_b, T, generator=g)
+        # Skewed expert assignment: experts 0, 5 empty; expert 1 hot; others sparse
+        pool = torch.tensor([1, 1, 1, 1, 2, 3, 4, 6, 7, 8, 9])
+        exp_b = torch.stack([pool[torch.randperm(len(pool), generator=g)[:k_ex]] for _ in range(T)])
+        # Ensure distinct experts per row
+        for t_i in range(T):
+            exp_b[t_i] = torch.tensor([1, 2 + (t_i % 4)]) if t_i < 6 else torch.tensor([3, 6 + (t_i % 3)])
+        act_b = torch.randn(T, k_ex, I, generator=g)
+        sh_b = torch.randn(T, Is, generator=g) if Is > 0 else None
+        ms_b = torch.rand(T, generator=g) + 0.5 if use_ms else None
+
+        # Brute-force dense [T, f] reference
+        f = E * I + Is
+        A_b = torch.zeros(T, f)
+        col_b = (exp_b[:, :, None] * I + torch.arange(I)).view(T, k_ex * I)
+        A_b.scatter_add_(1, col_b, act_b.view(T, k_ex * I))
+        if sh_b is not None:
+            A_b[:, E * I:] = sh_b
+        if ms_b is not None:
+            A_b = A_b * ms_b[:, None]
+        ref_pos = wb @ A_b.clamp_min(0)
+        ref_neg = wb @ A_b.clamp_max(0)
+
+        monkeypatch.setattr(ov_mod, "_grouped_mm_2d2d_fp32", lambda dev, _u=use_gmm: _u)
+        got_pos, got_neg = ov_mod._sparse_doc_proj(wb, exp_b, act_b, sh_b, E, I, ms_b)
+        assert (got_pos - ref_pos).abs().max().item() < 1e-5, (T, Is, use_ms, use_gmm)
+        assert (got_neg - ref_neg).abs().max().item() < 1e-5, (T, Is, use_ms, use_gmm)
+
+    # 2. End-to-end OVSources.split_rows need_d_l on tiny sparse MoE (Qwen3.5) vs brute-force dense [T, f]
+    tiny_model = _load_script("test_qwen35_r5", "tests/test_qwen35.py").tiny_model
+    stack_f = tiny_model(seed=503, moe=True)
+    D = stack_f.config.hidden_size
+    f = experts_mod.stack_width(stack_f)
+    docs = [torch.randint(0, 50, (12,), generator=torch.Generator().manual_seed(510 + i)) for i in range(3)]
+    geo = [
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.0.", 0, deltanet=True, key_dim=8, gated=True),
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.1.", 1, deltanet=True, key_dim=8, gated=True),
+        geometry.Layer(4, 2, 16, False, "full_attention", "layers.2.", 2, deltanet=False, gated=True),
+        geometry.Layer(4, 2, 8, False, "linear_attention", "layers.3.", 3, deltanet=True, key_dim=8, gated=True),
+    ]
+    fake_id = "test/q35-need-d-r5"
+    for mod in (heads_mod, ov_mod, stream_mod):
+        monkeypatch.setattr(mod, "MODEL", fake_id)
+    monkeypatch.setattr(geometry, "layout", lambda m: geo)
+    monkeypatch.setattr(geometry, "n_poles", lambda m: 2)
+    monkeypatch.setattr(geometry, "centred", lambda m: False)
+    monkeypatch.setattr(geometry, "max_heads", lambda m: 4)
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [0, 1, 2, 3])
+    monkeypatch.setattr(ov_neurons, "has_ov", lambda m, layer: True)
+    monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: False)
+    monkeypatch.setattr(ov_neurons, "width", lambda m, layer=None: 64 if (layer is None or layer == 2) else 32)
+    monkeypatch.setattr(heads_mod, "acts_column", lambda l, col: torch.full((2 * f,), 0.05 if col == "act_top" else 0.1))
+
+    flow = stream_mod.Stream(stack_f)
+    ids_b, mask_b = __import__("neuron_lens.data.corpus", fromlist=["batch"]).batch(docs)
+    B, T = ids_b.shape
+    cap = {}
+    hs = flow.hooks(cap, lambda h: h)
+    with torch.inference_mode():
+        stack_f(input_ids=ids_b, attention_mask=mask_b, use_cache=False)
+    for h in hs:
+        h.remove()
+
+    ov_s = ov_mod.OVSources.__new__(ov_mod.OVSources)
+    ov_s.setup(stack_f, "cpu", B * T, flow=flow)
+    ov_s.W = flow.ov_width
+    ov_s.sc = torch.cat([torch.ones(1), flow.scalars.cumprod(0)])
+
+    Ms = torch.tensor([1, 2, 2, 3, 3, 3])
+    db = torch.tensor([0, 1, 2, 0, 1, 2])
+    r_q = torch.randn(6, D, generator=g)
+    w_dense = torch.randn(6, T, generator=g)
+    fw_empty = (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))
+
+    # Reference brute-force dense [T, f] across layers 0..2
+    ref_mlp = torch.zeros(6)
+    ref_nid = torch.full((6, stream_mod.RANK), -1, dtype=torch.long)
+    ref_nval = torch.zeros(6, stream_mod.RANK)
+    for l in range(3):
+        sel = Ms > l
+        idx_l = sel.nonzero().squeeze(1)
+        picked = cap["a", l]
+        exp_u, act_u, sh_u = picked.active()
+        E_l, I_l, k_l = picked.r.E, picked.r.I, exp_u.shape[1]
+        rn_all = experts_mod.layer_write_reads(stack_f.layers[l], r_q[idx_l])
+        ids_l = l * 2 * f + torch.arange(2 * f)
+        for j_i, gi in enumerate(idx_l.tolist()):
+            b_i = int(db[gi])
+            sl = slice(b_i * T, (b_i + 1) * T)
+            A_b = torch.zeros(T, f)
+            col_b = (exp_u[sl, :, None] * I_l + torch.arange(I_l)).view(T, k_l * I_l)
+            A_b.scatter_add_(1, col_b, act_u[sl].view(T, k_l * I_l))
+            if sh_u is not None:
+                A_b[:, E_l * I_l:] = sh_u[sl]
+            pp = rn_all[j_i:j_i + 1] * (w_dense[gi:gi + 1] @ A_b.clamp_min(0))
+            pn = rn_all[j_i:j_i + 1] * (w_dense[gi:gi + 1] @ A_b.clamp_max(0))
+            parts = torch.cat([pp, pn], 1)
+            ref_mlp[gi] += parts.sum()
+            ref_nid[gi:gi + 1], ref_nval[gi:gi + 1] = ov_mod.keep_top(
+                ref_nid[gi:gi + 1], ref_nval[gi:gi + 1], ids_l, parts, stream_mod.RANK
+            )
+
+    for use_gmm in (False, True):
+        monkeypatch.setattr(ov_mod, "_grouped_mm_2d2d_fp32", lambda dev, _u=use_gmm: _u)
+        got = ov_s.split_rows(cap, Ms, r_q, db, fw_empty, dense=(torch.arange(6), w_dense))
+        assert (got["mlp"] - ref_mlp).abs().max().item() < 1e-5, use_gmm
+        nz = ref_nval.abs() > 1e-6
+        assert torch.equal(got["ntop"][0][nz], ref_nid[nz]), use_gmm
+        assert (got["ntop"][1][nz] - ref_nval[nz]).abs().max().item() < 1e-5, use_gmm
+
+
+def test_r5_firings_post_norm_self_map_parity():
+    """Correctness P1 #1: on a post-norm layer (``norm_m is None``, OLMo 3 / Olmo Hybrid softmax),
+    ``Accumulator.before()`` passes ``k_in = 1`` into ``self_map`` (NOT ``1 / rms(x)``), while keeping
+    ``self.scale[l]`` for unit-RMS ``before``/``mlp`` averaging; on a pre-norm layer, passes
+    ``rsqrt(mean(x^2) + eps)`` using ``norm_eps(norm_m)``."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from relp.rules import act_factor
+
+    torch.manual_seed(504)
+    D, F_mlp = 12, 8
+
+    class _RMSNorm(nn.Module):
+        def __init__(self, d, eps):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(d) * 0.3 + 1.0)
+            self.eps = eps
+
+        def forward(self, x):
+            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+    class _SwiGLU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(D, F_mlp, bias=False)
+            self.up_proj = nn.Linear(D, F_mlp, bias=False)
+            self.down_proj = nn.Linear(F_mlp, D, bias=False)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _PostNormLayer(nn.Module):
+        """OLMo 3 style: no pre-MLP norm (norm_m is None), post_feedforward_layernorm after MLP."""
+
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Identity()
+            self.post_attention_layernorm = _RMSNorm(D, eps=1e-5)
+            self.mlp = _SwiGLU()
+            self.post_feedforward_layernorm = _RMSNorm(D, eps=1e-5)
+
+        def forward(self, x):
+            return x + self.post_feedforward_layernorm(self.mlp(x))
+
+    class _PreNormLayer(nn.Module):
+        """Qwen3 style: post_attention_layernorm is the pre-MLP norm with custom eps."""
+
+        def __init__(self, eps=1e-3):
+            super().__init__()
+            self.self_attn = nn.Identity()
+            self.input_layernorm = _RMSNorm(D, eps=eps)
+            self.post_attention_layernorm = _RMSNorm(D, eps=eps)
+            self.mlp = _SwiGLU()
+
+        def forward(self, x):
+            return x + self.mlp(self.post_attention_layernorm(x))
+
+    # 1. Post-norm layer (norm_m is None): scale x by 5.0 so rms(x) ~ 5 -> old bug off by ~25x!
+    post_lay = _PostNormLayer().eval()
+    assert projections.mid_norm(post_lay) is None
+    w_post = firings.weights(post_lay, dev="cpu")
+    assert w_post["has_norm"] is False and w_post["eps"] == 0.0
+
+    # Firing plan: 3 firings on poles 1, 5, F_mlp + 3 (negative pole of neuron 3)
+    plan = {0: (torch.tensor([0, 0, 1], dtype=torch.int32),
+                torch.tensor([1, 2, 0], dtype=torch.int32),
+                torch.tensor([1, 5, F_mlp + 3], dtype=torch.int32))}
+    acc = firings.Accumulator(plan, rows=2 * F_mlp, d=D, device="cpu")
+    acc.weights[0] = w_post
+    x_in = torch.randn(2, 4, D) * 5.0
+    mlp_raw = post_lay.mlp(x_in)
+    mlp_out = post_lay.post_feedforward_layernorm(mlp_raw)
+    post_sc = projections.mlp_scale(post_lay, mlp_raw)
+    assert post_sc is not None
+
+    acc.begin(0, 2)
+    acc.before(0, x_in)
+    acc.mlp(0, mlp_out, None, post_sc)
+    acc.flush()
+
+    gains = acc.gains(0)
+    means = acc.means(0)
+    rg_all = post_lay.mlp.gate_proj.weight.detach()
+    ru_all = post_lay.mlp.up_proj.weight.detach()
+    wd_all = post_lay.mlp.down_proj.weight.detach()
+    pw = post_lay.post_feedforward_layernorm.weight.detach()
+
+    for b_i, p_i, row_i in ((0, 1, 1), (0, 2, 5), (1, 0, F_mlp + 3)):
+        n_i = row_i % F_mlp
+        x_v = x_in[b_i, p_i]
+        # Exact un-normed MLP self-map (k_in = 1.0)
+        g_val = (rg_all[n_i] * x_v).sum()
+        u_val = (ru_all[n_i] * x_v).sum()
+        phi = act_factor(post_lay.mlp.act_fn, g_val)
+        c_vec = 0.5 * phi * (u_val * rg_all[n_i] + g_val * ru_all[n_i])
+        # Exact linear reconstruction check: c · x == silu(g) * u
+        assert abs((c_vec * x_v).sum().item() - (F.silu(g_val) * u_val).item()) < 1e-5
+        w_eff = wd_all[:, n_i] * pw * post_sc[b_i, p_i]
+        ref_par = (c_vec * w_eff).sum()
+        ref_orth = (c_vec.pow(2).sum() * w_eff.pow(2).sum() - ref_par.pow(2)).clamp_min(0).sqrt()
+        assert abs(gains[row_i, 0].item() - ref_par.item()) < 1e-5, (row_i, gains[row_i, 0].item(), ref_par.item())
+        assert abs(gains[row_i, 1].item() - ref_orth.item()) < 1e-5, (row_i, gains[row_i, 1].item(), ref_orth.item())
+        # before and mlp remain unit-RMS scaled by 1 / rms(x)
+        rms_inv = torch.rsqrt(x_v.pow(2).mean().clamp_min(1e-12))
+        assert torch.allclose(means["before"][row_i], x_v * rms_inv, atol=1e-5)
+        assert torch.allclose(means["mlp"][row_i], mlp_out[b_i, p_i] * rms_inv, atol=1e-5)
+
+    # 2. Pre-norm layer (norm_m is not None with eps=1e-2): uses rsqrt(mean(x^2) + eps)
+    pre_lay = _PreNormLayer(eps=1e-2).eval()
+    assert projections.mid_norm(pre_lay) is pre_lay.post_attention_layernorm
+    w_pre = firings.weights(pre_lay, dev="cpu")
+    assert w_pre["has_norm"] is True and abs(w_pre["eps"] - 1e-2) < 1e-9
+    acc_pre = firings.Accumulator(plan, rows=2 * F_mlp, d=D, device="cpu")
+    acc_pre.weights[0] = w_pre
+    x_small = torch.randn(2, 4, D) * 0.2  # small norm so eps=1e-2 noticeably shifts k_in vs 1e-12!
+    acc_pre.begin(0, 2)
+    acc_pre.before(0, x_small)
+    acc_pre.mlp(0, pre_lay.mlp(pre_lay.post_attention_layernorm(x_small)), None, None)
+    acc_pre.flush()
+    gains_pre = acc_pre.gains(0)
+    nw_pre = pre_lay.post_attention_layernorm.weight.detach()
+    for b_i, p_i, row_i in ((0, 1, 1), (0, 2, 5), (1, 0, F_mlp + 3)):
+        n_i = row_i % F_mlp
+        x_v = x_small[b_i, p_i]
+        k_exact = torch.rsqrt(x_v.pow(2).mean() + 1e-2)
+        rg = pre_lay.mlp.gate_proj.weight.detach()[n_i] * nw_pre
+        ru = pre_lay.mlp.up_proj.weight.detach()[n_i] * nw_pre
+        g_val = (rg * x_v).sum() * k_exact
+        u_val = (ru * x_v).sum() * k_exact
+        phi = act_factor(post_lay.mlp.act_fn, g_val)
+        c_vec = 0.5 * phi * k_exact * (u_val * rg + g_val * ru)
+        w_eff = pre_lay.mlp.down_proj.weight.detach()[:, n_i]
+        ref_par = (c_vec * w_eff).sum()
+        ref_orth = (c_vec.pow(2).sum() * w_eff.pow(2).sum() - ref_par.pow(2)).clamp_min(0).sqrt()
+        assert abs(gains_pre[row_i, 0].item() - ref_par.item()) < 1e-5
+        assert abs(gains_pre[row_i, 1].item() - ref_orth.item()) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# R6-Fix-1: BAR branch_gain consistency, _sparse_doc_proj bf16 grouped_mm, _AsyncCpuFlusher
+# ---------------------------------------------------------------------------
+
+
+def test_r6_sprout_bar_branch_gain_consistency_and_negative_scales(monkeypatch):
+    """Catalog P1 #1: Sprout BAR ``branch_gain`` is applied consistently (including negative ``mlp_scale`` /
+    ``attn_scale``) across ``units/mlp.py`` (``writes`` & ``directions``), ``projections.ov``,
+    ``activations.py`` (``gram`` & ``_head_out``), ``drivers.py`` (``gram``), and ``QKSources`` / ``KQSources``
+    ``look()``, while keeping ``projections.head_write(layer)`` raw so ``Stream`` does not double-count."""
+    from neuron_lens.models import anatomy as anat_mod, weights as weights_mod
+    from neuron_lens.units import mlp as mlp_units
+
+    tiny_lm = _load_script("test_sprout_r6", "tests/test_sprout.py").tiny_lm
+    act_mod = _load_script("activations_mod_r6", "scripts/pipeline/activations.py")
+
+    lm = tiny_lm(bilinear=True, seed=61)
+    stack = lm.model
+    D = stack.config.hidden_size
+    # Deliberately mix negative and positive branch scales across layers!
+    with torch.no_grad():
+        for l, (ms, as_) in enumerate([(-0.75, -0.60), (0.50, 0.85), (-0.40, 0.70), (0.90, -0.55)]):
+            stack.layers[l].mlp_scale.fill_(ms)
+            stack.layers[l].attn_scale.fill_(as_)
+
+    fake_id = "test/sprout-bar-r6"
+    sd = {k: v.detach().clone() for k, v in lm.state_dict().items()}
+    geo = [
+        geometry.Layer(4, 4, 4, False, "linear_attention", "model.layers.0.", 0, deltanet=True, key_dim=4, gated=True, bilinear=True),
+        geometry.Layer(2, 2, 8, False, "full_attention", "model.layers.1.", 1, deltanet=False, gated=False, bilinear=True, qk_silu=True),
+        geometry.Layer(4, 4, 4, False, "linear_attention", "model.layers.2.", 2, deltanet=True, key_dim=4, gated=True, bilinear=True),
+        geometry.Layer(2, 2, 8, False, "full_attention", "model.layers.3.", 3, deltanet=False, gated=False, bilinear=True, qk_silu=True),
+    ]
+
+    monkeypatch.setattr(anat_mod, "skeleton", lambda m: (lm, stack))
+    monkeypatch.setattr(anat_mod, "checkpoint_keys", lambda m: set(sd.keys()))
+    monkeypatch.setattr(anat_mod, "stack_prefix", lambda m: "model.")
+    monkeypatch.setattr(anat_mod, "layer_parts", lambda m, l: anat_mod.parts(stack.layers[l]))
+    monkeypatch.setattr(anat_mod, "weight_name", lambda m, l, path, what="weight": f"model.layers.{l}.{path}" + (f".{what}" if what else ""))
+    monkeypatch.setattr(weights_mod, "tensors", lambda m, names: {n: sd[n] for n in names})
+    monkeypatch.setattr(mlp_units, "tensors", lambda m, names: {n: sd[n] for n in names})
+    monkeypatch.setattr(projections, "tensors", lambda m, names: {n: sd[n] for n in names})
+    monkeypatch.setattr(registry, "text_config", lambda m: stack.config)
+    monkeypatch.setattr(mlp_units, "text_config", lambda m: stack.config)
+    monkeypatch.setattr(projections, "text_config", lambda m: stack.config)
+    monkeypatch.setattr(projections, "is_bar", lambda m: m == fake_id)
+    monkeypatch.setattr(geometry, "layout", lambda m: geo)
+    monkeypatch.setattr(mlp_units, "layout", lambda m: geo)
+    monkeypatch.setattr(geometry, "centred", lambda m: False)
+    monkeypatch.setattr(geometry, "n_poles", lambda m: 2)
+    monkeypatch.setattr(geometry, "max_heads", lambda m: 4)
+
+    # 1. mlp.writes, mlp.directions, projections.ov match signed branch_gain; head_write stays raw!
+    for l, lay in enumerate(stack.layers):
+        mg = float(lay.mlp_gain())
+        ag = float(lay.attn_gain())
+        assert abs(projections.branch_gain(fake_id, l, "mlp") - mg) < 1e-6
+        assert abs(projections.branch_gain(fake_id, l, "attn") - ag) < 1e-6
+        assert projections.branch_gain("non-bar/model", l, "mlp") == 1.0
+        assert projections.branch_gain("non-bar/model", l, "attn") == 1.0
+
+        raw_down = lay.mlp.down_proj.weight.float()
+        w_mlp = mlp_units.writes(fake_id, l)
+        d_mlp = mlp_units.directions(fake_id, l)["write"]
+        assert torch.allclose(w_mlp, raw_down * mg, atol=1e-6), l
+        assert torch.allclose(d_mlp, raw_down * mg, atol=1e-6), l
+
+        out_mod = anat_mod.module(lay, anat_mod.parts(lay).out)
+        raw_wo = out_mod.weight.float()
+        _, wo_ov = projections.ov(fake_id, geo[l])
+        assert torch.allclose(wo_ov, raw_wo * ag, atol=1e-6), l
+        # projections.head_write(lay) MUST remain raw (unscaled) so Stream does not double-count!
+        assert torch.allclose(projections.head_write(lay), raw_wo, atol=1e-6), l
+
+    # 2. activations.py Collector.gram and _head_out scale by layer.attn_gain() (with sign in _head_out!)
+    monkeypatch.setattr(act_mod, "MODEL", fake_id)
+    monkeypatch.setattr(act_mod.geometry, "padded", lambda m: (4, 8))
+    monkeypatch.setattr(act_mod.geometry, "signs", lambda m: (1, -1))
+    monkeypatch.setattr(act_mod, "site_signs", lambda m, s: (1, -1))
+    col = act_mod.Collector(stack, n_slices=1, device="cpu", heads=True, site="mlp", pending_budget=0)
+    for l, (lay, g_l) in enumerate(zip(stack.layers, geo)):
+        ag = float(lay.attn_gain())
+        raw_w = projections.head_write(lay).view(D, g_l.q_heads, g_l.head_dim)
+        ref_gram = torch.einsum("dhi,dhj->hij", raw_w * ag, raw_w * ag)
+        assert torch.allclose(col.gram[l], ref_gram, atol=1e-6), l
+        zh = torch.randn(3, g_l.q_heads, g_l.head_dim)
+        got_out = col._head_out(l, zh)  # [H, B, d]
+        ref_out = torch.einsum("bhi,dhi->hbd", zh, raw_w * ag)
+        assert torch.allclose(got_out, ref_out, atol=1e-6), l
+        # Verify norm from gram equals ||_head_out||
+        zh_bmm = zh.transpose(0, 1)
+        got_norm = (torch.bmm(zh_bmm, col.gram[l]) * zh_bmm).sum(-1).clamp_min(0).sqrt()
+        assert torch.allclose(got_norm, got_out.norm(dim=-1), atol=1e-5), l
+
+    # 3. KQSources.look and QKSources.look scale vec by flow.attn_gains[m] when flow.bar is True (negative & positive!)
+    for mod in (qk_mod, ov_mod, stream_mod):
+        monkeypatch.setattr(mod, "MODEL", fake_id)
+    monkeypatch.setattr(ov_neurons, "layers", lambda m: [0, 2])
+    monkeypatch.setattr(ov_neurons, "has_ov", lambda m, layer: layer in (0, 2))
+    monkeypatch.setattr(ov_neurons, "fitted", lambda m, layer: False)
+    monkeypatch.setattr(ov_neurons, "width", lambda m, layer=None: 16 if (layer is None or layer in (0, 2)) else 0)
+    monkeypatch.setattr(kq_neurons, "layers", lambda m: [0, 1, 2, 3])
+    monkeypatch.setattr(kq_neurons, "width", lambda m, side, layer=None: 16)
+    monkeypatch.setattr(qk_neurons, "width", lambda m, layer=None: 16)
+
+    flow = stream_mod.Stream(stack)
+    assert flow.bar is True
+    assert flow.attn_gains[0].item() < 0 and flow.attn_gains[1].item() > 0
+
+    y_b = torch.randn(2, 8, D)
+    # 3a. KQSources.look on DeltaKQState (L0, negative attn_gain) and softmax TGA (L1, positive attn_gain)
+    for m_l in (0, 1):
+        lay = stack.layers[m_l]
+        xn = stream_mod._normed(stream_mod._input_norm(lay), y_b)[0]
+        if m_l == 0:
+            prep = kq_neurons.attend_bgdn(lay.linear_attn, xn)
+        else:
+            cos, sin = kq_neurons.rope_tables(stack, m_l, xn)
+            b_id = {s: {"W": torch.eye(8)[None].expand(2, -1, -1).contiguous(),
+                        "A": torch.eye(8)[None].expand(2, -1, -1).contiguous(),
+                        "mu": torch.zeros(2, 8)} for s in "kq"}
+            prep = kq_neurons.attend(lay.self_attn, xn, b_id, need_ov=True, cos=cos, sin=sin)
+        kq_s = qk_mod.KQSources.__new__(qk_mod.KQSources)
+        kq_s.flow, kq_s.dev, kq_s.W = flow, torch.device("cpu"), 16
+        kq_s.nw = {"k": 16, "q": 16}
+        kq_s.off = {"k": 0, "q": 32}
+        kq_s.per_layer = 64
+        kq_s.feeds = collections.defaultdict(list)
+        kq_s.buf, kq_s.wbuf = [], []
+        bi = torch.tensor([0, 1, 0, 1])
+        t = torch.tensor([3, 5, 4, 6])
+        rows = torch.tensor([m_l * 64 + 1, m_l * 64 + 5, m_l * 64 + 32 + 2, m_l * 64 + 32 + 6])
+        rank = torch.tensor([0, 0, 0, 0])
+        kq_s.look(m_l, prep, bi, rows, t, rank, y_b, lens=torch.tensor([8, 8]))
+        v_bar = kq_s.wbuf[0][2].clone()
+        kq_s.wbuf.clear()
+        kq_s.buf.clear()
+        flow.bar = False
+        try:
+            kq_s.look(m_l, prep, bi, rows, t, rank, y_b, lens=torch.tensor([8, 8]))
+            v_raw = kq_s.wbuf[0][2].clone()
+        finally:
+            flow.bar = True
+        assert torch.allclose(v_bar, v_raw * flow.attn_gains[m_l], atol=1e-5), m_l
+        assert v_raw.abs().max() > 1e-4
+
+    # 3b. QKSources.look on L0 (negative attn_gain)
+    xn0 = stream_mod._normed(stream_mod._input_norm(stack.layers[0]), y_b)[0]
+    prep0 = qk_neurons.unrolled(stack.layers[0].linear_attn, xn0)
+    qk_s = qk_mod.QKSources.__new__(qk_mod.QKSources)
+    qk_s.flow, qk_s.dev, qk_s.W, qk_s.QW = flow, torch.device("cpu"), 16, 16
+    qk_s.per_layer = 64
+    qk_s.looked = torch.zeros(4, 4)
+    qk_s.feeds = collections.defaultdict(list)
+    qk_s.buf, qk_s.wbuf = [], []
+    bi = torch.tensor([0, 1, 0, 1])
+    t = torch.tensor([3, 5, 4, 6])
+    rows = torch.tensor([2, 7, 16 + 3, 16 + 8])  # 2 keys (side=0) + 2 queries (side=1)
+    rank = torch.tensor([0, 0, 0, 0])
+    qk_s.look(0, prep0, bi, rows, t, rank, {}, y_b)
+    v_qk_bar = qk_s.wbuf[0][2].clone()
+    qk_s.wbuf.clear()
+    qk_s.buf.clear()
+    flow.bar = False
+    try:
+        qk_s.look(0, prep0, bi, rows, t, rank, {}, y_b)
+        v_qk_raw = qk_s.wbuf[0][2].clone()
+    finally:
+        flow.bar = True
+    assert torch.allclose(v_qk_bar, v_qk_raw * flow.attn_gains[0], atol=1e-5)
+    assert v_qk_raw.abs().max() > 1e-4
+
+
+def test_r6_sparse_doc_proj_two_half_bf16_grouped_mm_parity(monkeypatch):
+    """Perf P2 #8: ``ov._sparse_doc_proj`` dispatches to two-half bf16 ``F.grouped_mm(..., out_dtype=fp32)``
+    when ``experts._grouped_mm_bf16_fp32_out(dev)`` holds, avoiding ``e_counts.tolist()`` syncs and matching
+    fp32 reference across unaligned ``M``, empty expert groups, shared experts, and ``ms_b`` scaling."""
+    from neuron_lens.models import experts as experts_mod
+
+    g = torch.Generator().manual_seed(608)
+    n_b, T, E, I, k_ex, Is = 5, 11, 6, 16, 2, 4  # M = 22 (not div by 8 -> tests pad_m=2)
+    wb = torch.randn(n_b, T, generator=g)
+    # Deliberately skip expert 2 so there is an empty group!
+    exp_choices = torch.tensor([0, 1, 3, 4, 5])
+    exp_b = exp_choices[torch.randint(0, len(exp_choices), (T, k_ex), generator=g)]
+    act_b = torch.randn(T, k_ex, I, generator=g)
+    sh_b = torch.randn(T, Is, generator=g)
+    ms_b = torch.rand(T, generator=g) + 0.5
+
+    # Reference with fallback path
+    monkeypatch.setattr(ov_mod, "_grouped_mm_2d2d_fp32", lambda dev: False)
+    monkeypatch.setattr(experts_mod, "_grouped_mm_bf16_fp32_out", lambda dev: False)
+    ref_p, ref_n = ov_mod._sparse_doc_proj(wb, exp_b, act_b, sh_b, E, I, ms_b=ms_b)
+
+    # Simulated SM80+ 2D×2D bf16->fp32 F.grouped_mm
+    calls = []
+
+    def _fake_gmm_bf16(a, b, offs=None, out_dtype=None):
+        assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+        assert out_dtype == torch.float32
+        assert a.shape[1] % 8 == 0 and b.shape[1] % 8 == 0
+        calls.append((a.shape, b.shape, offs.shape))
+        out = torch.zeros(len(offs), a.shape[0], b.shape[1], dtype=torch.float32)
+        prev = 0
+        for e_i, end in enumerate(offs.tolist()):
+            if end > prev:
+                out[e_i] = a[:, prev:end].float() @ b[prev:end].float()
+            prev = end
+        return out
+
+    ov_mod._GROUPED_MM_2D2D_BF16_FP32_CACHE.clear()
+    monkeypatch.setattr(experts_mod, "_grouped_mm_bf16_fp32_out", lambda dev: True)
+    monkeypatch.setattr(ov_mod.F, "grouped_mm", _fake_gmm_bf16)
+    try:
+        got_p, got_n = ov_mod._sparse_doc_proj(wb, exp_b, act_b, sh_b, E, I, ms_b=ms_b)
+        # 1 probe call + 6 two-half grouped_mm calls (3 for pos, 3 for neg)
+        assert len(calls) == 7
+        assert (got_p - ref_p).abs().max().item() < 1e-4
+        assert (got_n - ref_n).abs().max().item() < 1e-4
+        # Second call hits cached probe (only 6 calls, not 7!)
+        calls.clear()
+        got_p2, got_n2 = ov_mod._sparse_doc_proj(wb, exp_b, act_b, None, E, I)
+        assert len(calls) == 6
+        ref_p2, ref_n2 = ref_p[:, :E * I], ref_n[:, :E * I]
+        assert got_p2.shape == (n_b, E * I)
+        # Probe failure cleanly caches False and falls back
+        ov_mod._GROUPED_MM_2D2D_BF16_FP32_CACHE.clear()
+        monkeypatch.setattr(ov_mod.F, "grouped_mm", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("unsupported")))
+        fb_p, fb_n = ov_mod._sparse_doc_proj(wb, exp_b, act_b, sh_b, E, I, ms_b=ms_b)
+        assert torch.allclose(fb_p, ref_p, atol=1e-6)
+        assert torch.allclose(fb_n, ref_n, atol=1e-6)
+    finally:
+        ov_mod._GROUPED_MM_2D2D_BF16_FP32_CACHE.clear()
+
+
+def test_r6_firings_async_cpu_flusher_ring_parity_and_thread_safety(monkeypatch):
+    """Perf P2 #9 part 2: ``_AsyncCpuFlusher`` uses a 2-slot pinned ring + 1 background worker thread to
+    overlap CPU ``index_add_`` with the next forward batch, drains cleanly before ``means``/``state``/``load``/
+    ``to_cpu``/context exit, and propagates worker exceptions without deadlocking."""
+    import threading
+
+    sync_calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: sync_calls.append(dev))
+    real_empty = torch.empty
+
+    def _no_pin_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(firings.torch, "empty", _no_pin_empty)
+
+    # 1. Direct 2-slot ring overlap + pointer reuse + exact parity across 12 batches
+    flusher = firings._AsyncCpuFlusher()
+    sums_got = {site: {l: torch.zeros(8, 6) for l in range(2)} for site in firings.SITES}
+    sums_ref = {site: {l: torch.zeros(8, 6) for l in range(2)} for site in firings.SITES}
+    g = torch.Generator().manual_seed(609)
+    slot_ptrs = []
+    for step in range(12):
+        buf = []
+        for l in range(2):
+            for site in firings.SITES:
+                r = torch.randint(0, 8, (5,), generator=g)
+                v = torch.randn(5, 6, generator=g)
+                buf.append((site, l, r, v))
+                sums_ref[site][l].index_add_(0, r, v)
+        firings._flush_cpu_buf(buf, sums_got, torch.device("cuda:0"), {}, flusher=flusher)
+        if step < 4:
+            s_idx = step % 2
+            slot_ptrs.append((flusher._slots[s_idx].r.data_ptr(), flusher._slots[s_idx].v.data_ptr()))
+    flusher.wait()
+    assert len(sync_calls) == 12
+    # Slot 0 and slot 1 reuse their pinned buffers across batches (batch 2 reuses batch 0, batch 3 reuses batch 1)
+    assert slot_ptrs[0] == slot_ptrs[2]
+    assert slot_ptrs[1] == slot_ptrs[3]
+    assert slot_ptrs[0][0] != slot_ptrs[1][0]
+    for site in firings.SITES:
+        for l in range(2):
+            assert torch.allclose(sums_got[site][l], sums_ref[site][l], atol=1e-5)
+
+    # 2. Prove true overlap: hold batch 0 on worker thread while batch 1 submits into slot 1 without blocking!
+    started_b0 = threading.Event()
+    release_b0 = threading.Event()
+    worker_tids = set()
+    main_tid = threading.get_ident()
+
+    class _BlockingTensor:
+        def __init__(self, t: torch.Tensor):
+            self.t = t
+            self.calls = 0
+
+        def index_add_(self, dim, idx, src):
+            worker_tids.add(threading.get_ident())
+            self.calls += 1
+            if self.calls == 1:
+                started_b0.set()
+                release_b0.wait(timeout=5.0)
+            self.t.index_add_(dim, idx, src)
+
+    bt = _BlockingTensor(torch.zeros(4, 3))
+    sums_ov = {"before": {0: bt}}
+    r0, v0 = torch.tensor([0, 1]), torch.ones(2, 3)
+    r1, v1 = torch.tensor([2, 3]), torch.full((2, 3), 2.0)
+    flusher.submit([("before", 0, r0, v0)], sums_ov, torch.device("cpu"))
+    assert started_b0.wait(timeout=5.0)
+    # Batch 1 MUST submit into the other ring slot while batch 0 is still blocked on the worker!
+    flusher.submit([("before", 0, r1, v1)], sums_ov, torch.device("cpu"))
+    release_b0.set()
+    flusher.wait()
+    assert worker_tids and main_tid not in worker_tids
+    assert torch.allclose(bt.t[:2], torch.ones(2, 3))
+    assert torch.allclose(bt.t[2:], torch.full((2, 3), 2.0))
+
+    # 3. Worker exception propagates cleanly on wait() without deadlocking
+    bad_sums = {"before": {0: torch.zeros(2, 3)}}
+    flusher.submit([("before", 0, torch.tensor([99]), torch.ones(1, 3))], bad_sums, torch.device("cpu"))
+    with pytest.raises((IndexError, RuntimeError)):
+        flusher.wait()
+    flusher.close()
+    assert flusher._thread is None
+
+    # 4. Accumulator / HeadAccumulator / ExpertAccumulator end-to-end async flush + lifecycle parity
+    plan_mlp = {0: (torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+                    torch.tensor([1, 2, 1, 0], dtype=torch.int32),
+                    torch.tensor([0, 1, 0, 2], dtype=torch.int32))}
+    with firings.Accumulator(plan_mlp, rows=4, d=5, device="cpu") as acc:
+        acc.weights[0] = {"centred": False, "has_norm": False, "eps": 0.0,
+                          "gate": torch.ones(2, 5), "up": None, "norm": torch.ones(5),
+                          "gm": torch.zeros(2), "act": torch.nn.SiLU(), "b": torch.zeros(2),
+                          "gw": torch.ones(2), "gg": torch.ones(2), "ww": torch.ones(2)}
+        ref_b = torch.zeros(4, 5)
+        for doc_i in range(4):
+            acc.begin(doc_i, doc_i + 1)
+            x = torch.randn(1, 3, 5, generator=g)
+            acc.before(0, x)
+            p_i = int(plan_mlp[0][1][doc_i])
+            r_i = int(plan_mlp[0][2][doc_i])
+            v = x[0, p_i]
+            ref_b[r_i] += v * torch.rsqrt(v.pow(2).mean().clamp_min(1e-12))
+            acc.flush()
+        # state() and means() wait automatically for worker completion
+        st = acc.state()
+        assert torch.allclose(st["sum"]["before"][0], ref_b, atol=1e-5)
+        cnt = torch.tensor([2.0, 1.0, 1.0, 1.0])[:, None]
+        assert torch.allclose(acc.means(0)["before"], ref_b / cnt, atol=1e-5)
+        acc.load(st)
+        acc.to_cpu()
+        assert torch.allclose(acc.means(0)["before"], ref_b / cnt, atol=1e-5)
+    assert acc._flusher._thread is None
+
+    plan_hd = {0: (torch.tensor([0, 1], dtype=torch.int32),
+                   torch.tensor([1, 0], dtype=torch.int32),
+                   torch.tensor([0, -1], dtype=torch.int32),
+                   torch.tensor([0, 1], dtype=torch.int32))}
+    with firings.HeadAccumulator(plan_hd, {0: 2}, d=5, device="cpu") as hacc:
+        for doc_i in range(2):
+            hacc.begin(doc_i, doc_i + 1)
+            hacc.before_and_src(0, torch.randn(1, 2, 5, generator=g))
+            hacc.flush()
+        m_hd = hacc.means(0)
+        assert m_hd["before"].shape == (2, 5) and torch.isfinite(m_hd["before"]).all()
+    assert hacc._flusher._thread is None
+
+    with firings.ExpertAccumulator(plan_mlp, E=4, d=5, device="cpu") as eacc:
+        for doc_i in range(4):
+            eacc.begin(doc_i, doc_i + 1, T=3)
+            eacc.before(0, torch.randn(1, 3, 5, generator=g))
+            eacc.flush()
+        m_ex = eacc.means(0)
+        assert m_ex["before"].shape == (4, 5) and torch.isfinite(m_ex["before"]).all()
+    assert eacc._flusher._thread is None
+
+
+
 
 

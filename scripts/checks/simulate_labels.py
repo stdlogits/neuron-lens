@@ -36,6 +36,7 @@ from neuron_lens.data.catalog import (
     N_CONTEXTS,
     documents,
     neuron_table,
+    silent_floor,
     tokenizer,
 )
 from neuron_lens.paths import DATA, SUMMARY
@@ -166,7 +167,8 @@ def controls(poles: list[str], rng) -> dict:
     for l in sorted({pole_key(p)[0] for p in poles}):
         lab = {(r["unit"], r["pole"]): r for r in pq.read_table(neuron_table("labels", l)).to_pylist()}
         a = pq.read_table(neuron_table("acts", l), columns=["unit", "pole", "act_top"]).to_pylist()
-        firing = [(r["unit"], r["pole"]) for r in a if r["act_top"] >= labels.SILENT and lab[r["unit"], r["pole"]]["fires"]]
+        quiet = silent_floor([r["act_top"] for r in a], l, site="mlp")
+        firing = [(r["unit"], r["pole"]) for r in a if r["act_top"] >= quiet and lab[r["unit"], r["pole"]]["fires"]]
         for p in poles:
             L, n, s = pole_key(p)
             if L == l:

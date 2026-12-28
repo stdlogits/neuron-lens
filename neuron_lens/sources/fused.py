@@ -17,6 +17,7 @@ from neuron_lens.models import anatomy, geometry
 from neuron_lens.units import kq as kq_neurons, qk as qk_neurons
 from neuron_lens.data.catalog import MODEL, N_CONTEXTS
 from neuron_lens.sources.fp32 import fp32_layer, restore_fp32
+from neuron_lens.sources.heads import append_with_compact
 from neuron_lens.sources.stream import _input_norm, _normed, attention_map, make_cap, mixer_parts
 
 
@@ -181,14 +182,7 @@ def _ov_like_scatter(job: dict, s: dict) -> None:
             src.ov[name][m].append((rows[at_m], ai_c[at_m], av_c[at_m]))
     src.count.index_add_(0, fr_s.cpu(), torch.ones(len(fr_s)))
     wid, wl = s["with"]
-    n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-    if len(n_w):
-        m_w = fM_s[n_w].cpu()
-        r_w = fr_s[n_w].cpu()
-        i_w = wid[n_w, j_w].int().cpu()
-        for m in m_w.unique().tolist():
-            at_m = m_w == m
-            src.sparse["with"][m].append((r_w[at_m], i_w[at_m]))
+    append_with_compact(src.sparse["with"], fM_s, fr_s, wid, wl)
 
 
 def _kq_scatter(job: dict, s: dict) -> None:
@@ -213,14 +207,7 @@ def _kq_scatter(job: dict, s: dict) -> None:
         ksrc.ov["x"][m].append((rows_c[at_m], ai_c[at_m], av_c[at_m]))
     ksrc.count.index_add_(0, rows_c, torch.ones(len(Ms_t)))
     wid, wl = s["with"]
-    n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-    if len(n_w):
-        m_w = Ms_t[n_w].cpu()
-        r_w = Fr_t[n_w].cpu()
-        i_w = wid[n_w, j_w].int().cpu()
-        for m in m_w.unique().tolist():
-            at_m = m_w == m
-            ksrc.sparse["with"][m].append((r_w[at_m], i_w[at_m]))
+    append_with_compact(ksrc.sparse["with"], Ms_t, Fr_t, wid, wl)
 
 
 def _build_split_cpu_meta(Ms_cpu: torch.Tensor, db_cpu: torch.Tensor, Mw_cpu: torch.Tensor,
@@ -757,7 +744,7 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                             xn = _normed(_input_norm(lay), y)[0]
                             mix = attention_map(stack, m, xn)
                             for t_i, r_i in b_items:
-                                hsrc.collect_firing(hd_state, mix, m, b_i, r_i, t_i, inv)
+                                hsrc.collect_firing(hd_state, mix, m, b_i, r_i, t_i, inv, xn=xn)
             cap.pop(("y", m), None)
 
         # Finish batch source splits on the shared cap (merge heads/ov/qk/kq into one split_rows pass)

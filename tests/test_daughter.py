@@ -131,7 +131,7 @@ def test_head_sources_shift_exact():
         t, h_idx, hd, ks = 20, 0, D, D // 2
         q = m.qr[h_idx, t].float()
         p = m.p[h_idx, t, :t + 1].float()
-        k = m.kr[h_idx, :t + 1].float()
+        k = getattr(m, "kr", m.kc)[h_idx, :t + 1].float()
         s = int(p[1:].argmax()) + 1
         margin = (k[s] - k[1:].mean(0)) * m.scale
         size = (q * margin).sum()

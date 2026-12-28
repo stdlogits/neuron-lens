@@ -59,7 +59,7 @@ from scripts.checks.causal_lens import CAUSAL, random_neurons
 from neuron_lens import device as dev_util
 from neuron_lens.data import graph
 from neuron_lens.estimator import metric
-from neuron_lens.models import anatomy, experts, geometry, plans, registry
+from neuron_lens.models import anatomy, experts, geometry, plans, projections, registry
 from neuron_lens.data.catalog import (
     MODEL,
     N_CONTEXTS,
@@ -200,19 +200,60 @@ class Model:
             if need_norms:
                 self._norms_M, self._norms = M, norms
             cos = torch.cat(coss, 1) * sign
+        elif self.flow.sparse:
+            # sparse MoE stack: piggyback cos (and norms on the first batch) onto Stream.sources' single
+            # layer_reads sweep so each layer's expert down_proj (and shared_expert) is transferred/upcast once per batch.
+            coss: list[torch.Tensor | None] = [None] * M
+            need_norms = norms is None
+            if need_norms:
+                norms = [None] * M
+            orig_layer_reads = self.flow.layer_reads
+
+            def _layer_reads_with_cos(r: torch.Tensor, l: int, write: torch.Tensor | None = None) -> torch.Tensor:
+                lay = self.stack.layers[l]
+                w_down = experts.prepare_down(lay, r.device)
+                if need_norms:
+                    post = projections.mlp_norm(lay)
+                    post_w = None if post is None else post.weight.to(r.device, torch.float32)
+                    w_src = lay.mlp.experts.down_proj if w_down is None else w_down
+                    E_l, d_l, I_l = w_src.shape
+                    ec = max(1, min((16 * 1024) // max(1, I_l), (64 << 20) // max(1, 4 * d_l * I_l)))
+                    n_parts = []
+                    for e0 in range(0, E_l, ec):
+                        w_blk = w_src[e0:e0 + ec]
+                        if w_down is None:
+                            w_blk = w_blk.to(r.device, torch.float32, non_blocking=True)
+                        we = w_blk.transpose(1, 2).reshape(-1, d_l)
+                        if post_w is not None:
+                            we = we * post_w
+                        n_parts.append(metric.vec_norm(we, s2).squeeze(1))
+                        del w_blk, we
+                    sh = getattr(lay.mlp, "shared_expert", None)
+                    if sh is not None:
+                        w_sh = sh.down_proj.weight.to(r.device, torch.float32, non_blocking=True).T
+                        if post_w is not None:
+                            w_sh = w_sh * post_w
+                        n_parts.append(metric.vec_norm(w_sh, s2).squeeze(1))
+                    norms[l] = n_parts[0] if len(n_parts) == 1 else torch.cat(n_parts)
+                both = experts.layer_write_reads(lay, torch.cat([r, c_b], 0), w_down=w_down)
+                nr = r.shape[0]
+                coss[l] = both[nr:] / norms[l]
+                return both[:nr]
+
+            self.flow.layer_reads = _layer_reads_with_cos
+            try:
+                got = self.flow.sources(cap, M, neuron, u, acts_raw=acts)
+            finally:
+                self.flow.layer_reads = orig_layer_reads
+            if need_norms:
+                self._norms_M, self._norms = M, norms
+            cos = torch.cat(coss, 1) * sign if M else acts[:, :0]
         else:
             got = self.flow.sources(cap, M, neuron, u, acts_raw=acts)
-            if self.flow.sparse:  # each write's length at M from the experts' own weights, a block of neurons at a time
-                if norms is None:
-                    norms = [torch.cat([metric.vec_norm(w.to(dev), s2).squeeze(1) for _, w in experts.layer_rows(self.stack.layers[l])["write"].blocks()])
-                             for l in range(M)]
-                    self._norms_M, self._norms = M, norms
-                cos = torch.cat([self.flow.layer_reads(c_b, l) / norms[l] for l in range(M)], 1) * sign
-            else:
-                if norms is None:
-                    norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
-                    self._norms_M, self._norms = M, norms
-                cos = torch.cat([times(c_b, w) / n for w, n in zip(self.flow.neurons[:M], norms)], 1) * sign
+            if norms is None:
+                norms = [metric.vec_norm(w.T, s2).squeeze(1) for w in self.flow.neurons[:M]]  # each write's length at M, [f]
+                self._norms_M, self._norms = M, norms
+            cos = torch.cat([times(c_b, w) / n for w, n in zip(self.flow.neurons[:M], norms)], 1) * sign
         emb, heads, mlp, g, a = got["emb"], got["heads"], got["mlp"], got["g"], got["a"]
         size = self.act_top[:M] * torch.stack(norms).repeat(1, P)  # [M, P·f]
         if self.flow.bar:
@@ -327,12 +368,27 @@ def measure(args) -> None:
             big_pid = src["pid"].gather(1, big)  # [B, K]
             _, fire_big, _ = model.fires_batch(src, big_pid)
 
-            c_r = c if c.is_cuda else c.cpu()
-            push_r = src["push"] if c.is_cuda else src["push"].cpu()
-            cos_r = src["cos"] if c.is_cuda else src["cos"].cpu()
-            rc = average_ranks(c_r)
-            rho = _batched_pearson(average_ranks(push_r), rc)
-            rho_cos = _batched_pearson(average_ranks(cos_r), rc)
+            push_all = src.pop("push")
+            cos_all = src.pop("cos")
+            rank_dev = c.device if c.is_cuda else torch.device("cpu")
+            rho = torch.empty(B, dtype=torch.float32, device=rank_dev)
+            rho_cos = torch.empty(B, dtype=torch.float32, device=rank_dev)
+            for s in range(0, B, 2):
+                e = min(s + 2, B)
+                c_blk = c[s:e] if c.is_cuda else c[s:e].cpu()
+                rc = average_ranks(c_blk)
+                del c_blk
+                p_blk = push_all[s:e] if c.is_cuda else push_all[s:e].cpu()
+                rp = average_ranks(p_blk)
+                del p_blk
+                rho[s:e] = _batched_pearson(rp, rc)
+                del rp
+                cos_blk = cos_all[s:e] if c.is_cuda else cos_all[s:e].cpu()
+                r_cos = average_ranks(cos_blk)
+                del cos_blk
+                rho_cos[s:e] = _batched_pearson(r_cos, rc)
+                del r_cos, rc
+            del push_all, cos_all
 
             v = {
                 "emb": src["emb"],

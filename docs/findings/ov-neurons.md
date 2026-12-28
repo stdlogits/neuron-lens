@@ -107,7 +107,7 @@ on its `+` pole.
   one to six channels in each of the 2B, 2B-Base, 4B, 4B-Base and 9B) has a zero value row: it reads nothing from a
   held token, and its value reads are empty. A gated attention fires with its gate near σ(0) at 1.5-4% of its top
   firings, since σ(0) = 0.5 leaves it half open and a large value fires the channel anyway, so the gate's shares in
-  `ov_neurons/sources` weigh each firing by its pre-activation's size.
+  `ov_neurons/firings` (and per-unit `context_driven` links in `graph/L*.parquet`) weigh each firing by its pre-activation's size.
 
 **Which read a card shows** (`checks/depth_reads.py --site ov`; Qwen3.5-0.8B, 2B and 4B, 12 layers each, 8 random firing
 poles a layer). As for MLP neurons (§8, the reading plans), each pole's six weight reads were shuffled under neutral
@@ -162,7 +162,8 @@ position and the value the positions the head attends to, so their joint maximum
 every top firing of every pole). A channel's mixed value at a firing is a sum over earlier positions: each position's
 weight (a gated attention's attention weight; in a DeltaNet, the position's weight through the convolution and the delta
 rule's state) times the value row's read of the residual there. The catalog keeps, at each top firing, the position with
-the largest share of that sum, past the first (`src_pos`, `src_share` in `ov_neurons/sources`), with its most common
+the largest share of that sum, past the first (`src_pos`, `src_share` in `ov_neurons/firings`, with per-unit
+`context_through` / `context_feed` links in `graph/L*.parquet`), with its most common
 tokens and the contexts with it marked `⟪ ⟫` beside the firing's `⟦ ⟧`, as a head's looked-at tokens are. The cards show
 these contexts. Shares of top firings by how far back they looked, with the looked-at position's mean share of the
 value, 0.8B / 2B / 4B (the motor band from L14 in the 0.8B and 2B, from L20 in the 4B):

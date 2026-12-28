@@ -241,19 +241,24 @@ def mean_z(vecs: torch.Tensor, table: torch.Tensor, tok: torch.Tensor, ok: torch
         mean = mean64.to(dev, torch.float32)
         std = (s2 / n - mean64.pow(2)).clamp_min(1e-12).sqrt().to(dev, torch.float32)
     t = tok.clamp_min(0)
+    n_ok = ok.sum(1)
+    denom = n_ok.clamp_min(1)
+    enough = n_ok >= MIN_FIRINGS
+    live_cpu = live.cpu()
     chunk = _mean_z_chunk(tok.shape[1], table.shape[1])
     out = []
-    for v in (vecs, vecs[perm]):
-        z = torch.empty(tok.shape)
+    for v, live_v in ((vecs, live_cpu), (vecs[perm], live_cpu[perm])):
+        stat_gpu = torch.empty(len(v), device=dev, dtype=torch.float32)
         for s in range(0, len(v), chunk):
-            tt = t[s:s + chunk].to(dev)
-            g = torch.einsum("ckd,cd->ck", table[tt], v[s:s + chunk]).float()
+            e = min(s + chunk, len(v))
+            tt = t[s:e].to(dev, non_blocking=True)
+            ok_c = ok[s:e].to(dev, non_blocking=True)
+            g = torch.einsum("ckd,cd->ck", table[tt], v[s:e]).float()
             if cap is not None:
                 g = torch.tanh(g / cap) * cap
-            z[s:s + chunk] = ((g - mean[tt]) / std[tt]).cpu()
-        stat = (z * ok).sum(1) / ok.sum(1).clamp_min(1)
-        live_v = v.float().norm(dim=1).cpu() > 0
-        out.append(torch.where((ok.sum(1) >= MIN_FIRINGS) & live_v, stat, torch.nan))
+            stat_gpu[s:e] = (((g - mean[tt]) / std[tt]) * ok_c).sum(1)
+        stat = stat_gpu.cpu() / denom
+        out.append(torch.where(enough & live_v, stat, torch.nan))
     return out[0], out[1]
 
 
@@ -684,6 +689,53 @@ def _head_null_pool(
     return torch.cat(layer_nulls)
 
 
+_HEAD_OV_CHUNK = 32_768
+
+
+def _head_ov_r_scores(
+    Wu: torch.Tensor,
+    M_wo: torch.Tensor,
+    Bh: torch.Tensor,
+    kn_flat: torch.Tensor,
+    Hl: int,
+    hd: int,
+    *,
+    chunk_size: int = _HEAD_OV_CHUNK,
+) -> torch.Tensor:
+    """Compute ``ov_R`` per-firing z-scores ``[Hl, Hl, K]`` without materializing the full ``[V, Hl, hd]`` tensor:
+    chunks ``V`` in ``<= 32_768``-row slices (capped at ``<= 512 MiB`` per slice) and centers each slice in-place."""
+    V = Wu.shape[0]
+    dev = Wu.device
+    abar = (Wu.mean(0) @ M_wo).view(Hl, hd)
+    cov = torch.zeros((Hl, hd, hd), device=dev, dtype=torch.float32)
+    v_step = min(chunk_size, max(1, (512 << 20) // max(1, Hl * hd * 4)))
+    for v0 in range(0, V, v_step):
+        v1 = min(v0 + v_step, V)
+        A_blk = (Wu[v0:v1] @ M_wo).view(v1 - v0, Hl, hd)
+        A_blk.sub_(abar)
+        cov.add_(torch.einsum("vhi,vhj->hij", A_blk, A_blk))
+        del A_blk
+    cov.div_(V)
+    K = Bh.shape[1]
+    if len(kn_flat) <= v_step:
+        An = (Wu[kn_flat] @ M_wo).view(Hl, K, Hl, hd)
+        An.sub_(abar)
+        num = (An * Bh).sum(-1)
+        del An
+    else:
+        num = torch.empty((Hl * K, Hl), device=dev, dtype=torch.float32)
+        Bh_flat = Bh.reshape(Hl * K, Hl, hd)
+        for s0 in range(0, Hl * K, v_step):
+            s1 = min(s0 + v_step, Hl * K)
+            An_blk = (Wu[kn_flat[s0:s1]] @ M_wo).view(s1 - s0, Hl, hd)
+            An_blk.sub_(abar)
+            num[s0:s1] = (An_blk * Bh_flat[s0:s1]).sum(-1)
+            del An_blk
+        num = num.view(Hl, K, Hl)
+    var = torch.einsum("hkgi,gij,hkgj->hkg", Bh, cov, Bh)
+    return (num / var.clamp_min(1e-30).sqrt()).permute(0, 2, 1)
+
+
 def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict]:
     geo = geometry.layout(MODEL)
     L, H = len(geo), geometry.max_heads(MODEL)  # heads on the grid, each layer's first (Qwen3.5's DeltaNet layers have more)
@@ -727,9 +779,7 @@ def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict
             grp = Hl // nv
             w = head_weights(MODEL, geo[l], tot, dev)  # W_V (W_K where keys are values) × γ_in; W_O, × γ_post, as 08_reads.py
             Wv, Wo = w["Wv"], w["Wo"]
-            A = (Wu @ (J_w[l].to(dev) @ Wo)).view(V, Hl, hd)
-            abar = A.mean(0)
-            cov = torch.einsum("vhi,vhj->hij", A - abar, A - abar) / V
+            M_wo = J_w[l].to(dev) @ Wo
             X = geometry.centre(
                 (E[ka.flatten().to(dev)] @ K_out[l - 1].to(dev).T) if l else E[ka.flatten().to(dev)],
                 MODEL,
@@ -740,11 +790,10 @@ def heads(saved: dict, dev, shared: dict | None = None) -> tuple[list[str], dict
                                      tot["v_m"][l, :nv, :hd, :hd].float().to(dev), float(tot["n_k"]))
                 B = torch.einsum("gij,hkgj->hkgi", Av, B)
             Bh = B[:, :, torch.arange(Hl) // grp]  # [H, K, H', hd]
-            An = A[k_nxt[l, :Hl].clamp_min(0).flatten().to(dev)].view(Hl, -1, Hl, hd)  # [H, K, H', hd]
-            num = ((An - abar) * Bh).sum(-1)
-            var = torch.einsum("hkgi,gij,hkgj->hkg", Bh, cov, Bh)
-            scores["ov_R"] = ((num / var.clamp_min(1e-30).sqrt()).permute(0, 2, 1).cpu(), ok_att & (k_nxt[l, :Hl] >= 0))
-            del A, cov, X, B, Bh, An
+            kn_flat = k_nxt[l, :Hl].clamp_min(0).flatten().to(dev)
+            ov_r_sc = _head_ov_r_scores(Wu, M_wo, Bh, kn_flat, Hl, hd)
+            scores["ov_R"] = (ov_r_sc.cpu(), ok_att & (k_nxt[l, :Hl] >= 0))
+            del M_wo, X, B, Bh, kn_flat, ov_r_sc
             for test, (sc, ok) in scores.items():  # sc [H, H', K]
                 st = (sc * ok[:, None, :]).sum(-1) / ok.sum(-1, keepdim=True).clamp_min(1)
                 m = st.diagonal().clone()

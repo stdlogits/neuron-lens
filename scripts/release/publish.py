@@ -107,6 +107,7 @@ from scripts.release.cards import (  # noqa: E402
     SHARDED,
     TABLES,
     TOP_TABLES,
+    b5_configs_yaml,
     catalog_card,
     family_facts,
     homes,
@@ -200,6 +201,18 @@ def _stream_mean_and_split(
     return out, splits
 
 
+def _prov_fit_dtype(prov: dict) -> str | None:
+    """Extract ``fit_dtype`` from a lens provenance dict's ``config_json``, if recorded."""
+    raw = prov.get("config_json")
+    if not raw:
+        return None
+    try:
+        dt = json.loads(raw).get("fit_dtype")
+    except (TypeError, ValueError):
+        return None
+    return str(dt) if dt else None
+
+
 def side_facts(fs, root: str, side: str) -> dict:
     """What ``write_lenses`` records of one side's lens files, from the provenance in a folder of them (local or on the
     Hub); empty where the files or their provenance are missing (the media lenses have none)."""
@@ -207,12 +220,14 @@ def side_facts(fs, root: str, side: str) -> dict:
     if not (a and b and a.get("provenance") and b.get("provenance")):
         return {}
     p, q = a["provenance"], b["provenance"]
+    dt = _prov_fit_dtype(p) or _prov_fit_dtype(q)
+    dt_field = {"fit_dtype": dt} if dt else {}
     if side == "s":
         extra = {}
         hh = header(fs, f"{root}/s-lens/hess.pt")
         if hh and hh.get("split_half"):
             extra |= _hess_split_facts(hh["split_half"], "s")
-        return {"S_docs": p["n_prompts"], "S_mid": spread(p["split_half"]), "S_out": spread(q["split_half"])} | extra
+        return {"S_docs": p["n_prompts"], "S_mid": spread(p["split_half"]), "S_out": spread(q["split_half"])} | extra | dt_field
     repo, rev = p["dataset_id"].split("@")
     extra = {}
     for k, f in (("R_in", "r-lens/in.pt"), ("R_attn", "r-lens/attn.pt")):
@@ -226,7 +241,8 @@ def side_facts(fs, root: str, side: str) -> dict:
              "revision": rev, "rows_sha": p["rows_sha256"][:16], "t_max": p["t_max"]}
             | extra
             | ({"seq_lens": p["seq_lens"]} if p.get("seq_lens") else {})
-            | ({"R_target": p["target_layer"]} if "target_layer" in p else {}))
+            | ({"R_target": p["target_layer"]} if "target_layer" in p else {})
+            | dt_field)
 
 
 def cov_facts(fs, path: str) -> dict:
@@ -322,7 +338,10 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
                     raise FileNotFoundError(
                         f"missing canonical Hessian {side}-lens/hess.pt on Hub while carrying {model} {side}-lens"
                     )
-                info |= side_facts(LocalFileSystem(), str(out / sub), side) or {f"{side.upper()}_carried": True}
+                sf = side_facts(LocalFileSystem(), str(out / sub), side) or {f"{side.upper()}_carried": True}
+                if side == "s" and "fit_dtype" in info:
+                    sf = {k: v for k, v in sf.items() if k != "fit_dtype"}
+                info |= sf
         if "r" in sides and fit["r"].exists():
             r = torch.load(fit["r"], weights_only=False, map_location="cpu", mmap=True)
             r_meta, r_state = r["meta"], r["state"]
@@ -355,6 +374,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
             split_out = _write_r_target("out", "lens.pt", include_last=True)
             split_mid = _write_r_target("mid", "mid.pt")
             info |= {"R_docs": r_prompts, "R": spread(split_out), "R_mid": spread(split_mid), "R_target": target}
+            if r_dt := r_meta.get("dtype"):
+                info["fit_dtype"] = str(r_dt)
             for extra_t in ("in", "attn"):
                 if (extra_t, 0) in r_sums:
                     info[f"R_{extra_t}"] = spread(_write_r_target(extra_t, f"{extra_t}.pt"))
@@ -416,6 +437,8 @@ def write_lenses(model: str, out: Path, sides: tuple[str, ...] = ("r", "s"), *, 
                 splits_s[target_s] = split_s
                 del k_dict
             info |= {"S_docs": s_prompts, "S_mid": spread(splits_s["mid"]), "S_out": spread(splits_s["out"])}
+            if (s_dt := s_meta.get("dtype")) and "fit_dtype" not in info:
+                info["fit_dtype"] = str(s_dt)
             if basis is not None:
                 info["basis"] = int(basis.shape[0])
             del s, s_meta, s_state, s_sums
@@ -579,9 +602,10 @@ def geometry(model: str) -> dict:
          "mlp_neurons": experts.stack_width(stack), "heads": max_h}
     if total_h != cfg.num_hidden_layers * max_h:
         g["total_heads"] = total_h
-    if experts.sparse(stack.layers[0]):
-        g["experts"] = int(stack.layers[0].mlp.experts.num_experts)
-        g["expert_width"] = int(stack.layers[0].mlp.experts.intermediate_dim)
+    sparse_layer = next((l for l in stack.layers if experts.sparse(l)), None)
+    if sparse_layer is not None:
+        g["experts"] = int(sparse_layer.mlp.experts.num_experts)
+        g["expert_width"] = int(sparse_layer.mlp.experts.intermediate_dim)
     return g
 
 
@@ -598,14 +622,18 @@ def record(model: str, lenses: dict | None = None, scale: dict | None = None, ca
     if lenses:
         prev = {k: dict(v) for k, v in facts.get("lenses", {}).items()}
         for k, v in lenses.items():
-            prev[k] = {
-                x: y for x, y in prev.get(k, {}).items()
+            old = prev.get(k, {})
+            merged = {
+                x: y for x, y in old.items()
                 if not (
                     (x.split("_")[0] in ("R", "S") and f"{x[0]}_docs" in v)
                     or (x.split("_")[0] in ("H", "HR") and "R_docs" in v)
                     or (x.split("_")[0] == "HS" and "S_docs" in v)
                 )
             } | v
+            if "R_docs" not in v and "S_docs" in v and "R_docs" in old and "fit_dtype" in old:
+                merged["fit_dtype"] = old["fit_dtype"]
+            prev[k] = merged
         facts["lenses"] = prev
     if scale:
         facts["scale"] = facts.get("scale", {}) | scale if scale.get("carried") else scale
@@ -695,7 +723,7 @@ def hub_facts(model: str, *, write: bool = True) -> dict:
         held = fs.exists(f"{root}/docs.parquet")
     except Exception:  # a family repo not made yet
         held = False
-    return record(model, lenses={"text": r | s} if r or s else None, scale=scale or None,
+    return record(model, lenses={"text": s | r} if r or s else None, scale=scale or None,
                   catalog=catalog_facts(model, root, fs) if held else None, held={"lenses": bool(r or s), "catalog": held},
                   write=write)
 
@@ -820,7 +848,7 @@ def upload_tables(model: str, tables: list[str], branch: str | None = None) -> N
     print(f"{time.strftime('%H:%M:%S')} {stem}: {', '.join(tables)} on {dataset}@{branch or 'main'}", flush=True)
 
 
-def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
+def upload_lenses(model: str, sides: tuple[str, ...], branch: str | None = None) -> None:
     """The model's 4.0 lens files to its lens repo (``homes``): the R-lens of record from its penultimate fit here,
     the S-lens and the covariance from their fits here or as released (``write_lenses``, ``write_cov``); what the card says
     about them goes into the model's release record."""
@@ -829,7 +857,8 @@ def upload_lenses(model: str, sides: tuple[str, ...]) -> None:
     if unknown:
         raise ValueError(f"unknown --lenses entries: {sorted(unknown)} (expected subset of {sorted(valid)})")
     stem, api = registry.stem(model), HfApi()
-    repo, _, branch = homes(model)
+    repo, _, home = homes(model)
+    branch = branch or home
     out = DATA / "release" / "upload" / stem
     shutil.rmtree(out, ignore_errors=True)
     lens_sides = tuple(s for s in sides if s in ("r", "s"))
@@ -911,7 +940,8 @@ def main() -> None:
     ap.add_argument("--branch", default=None, help="the branch of the family's repos to upload to (default: the home's)")
     ap.add_argument("--tables", default=None, help="only these catalog tables (or all), to the model's home "
                                                    "(homes; --branch overrides), without the cards")
-    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, cov, kq, ov), to the model's home, without the cards")
+    ap.add_argument("--lenses", default=None, help="only these lens files (r, s, cov, kq, ov), to the model's home "
+                                                   "(homes; --branch overrides), without the cards")
     ap.add_argument("--dry-run", action="store_true", help="build the files and cards, list what the upload would delete or change, upload nothing")
     ap.add_argument("--from-branch", default=None, help="release the model's folders as this branch of the family's repos holds "
                                                         "them, not this machine's: copied on the Hub")
@@ -926,7 +956,7 @@ def main() -> None:
         upload_tables(MODEL, args.tables.split(","), args.branch)
         return
     if args.lenses is not None:
-        upload_lenses(MODEL, tuple(s.strip() for s in args.lenses.split(",") if s.strip()))
+        upload_lenses(MODEL, tuple(s.strip() for s in args.lenses.split(",") if s.strip()), args.branch)
         return
     if args.stubs:
         release_stubs(args.dry_run)
@@ -976,7 +1006,7 @@ def main() -> None:
         r = side_facts(fs, lroot, "r")
         s = side_facts(fs, lroot, "s")
         sc = cov_facts(fs, f"{lroot}/cov.pt")
-        overrides[MODEL] = record(MODEL, lenses={"text": r | s} if r or s else None, scale=sc or None,
+        overrides[MODEL] = record(MODEL, lenses={"text": s | r} if r or s else None, scale=sc or None,
                                   write=write_rec, base=overrides.get(MODEL))
     built = []
     if "catalog" in parts:
@@ -1050,6 +1080,8 @@ def main() -> None:
             if built:
                 remote_changes(dataset, "dataset", built, stale, data_root, stem, branch)
         return
+    if with_catalog:
+        b5_configs_yaml(fam, {m: x for m, x in f_cat.items() if "configs" in x})
     for repo, kind in ((lens_repo, "model"), (dataset, "dataset"))[:2 if with_catalog else 1]:
         api.create_repo(repo, repo_type=kind, private=True, exist_ok=True)
         if branch:

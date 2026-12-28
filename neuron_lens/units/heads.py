@@ -13,22 +13,62 @@ import torch
 from relp.layers import _rotate_half
 
 
+_HEAD_SCRATCH_BYTES = 64 * 2**20  # 64 MiB scratch ceiling per V-chunk in own_token_z / copy_score
+
+
 def own_token_z(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     """``[V, H]``: each token's z in its own column of each head's map ``M[u, v] = A_u · B_v``
     (``A``, ``B``: ``[V, H, k]``), ``(M[v, v] − mean_u M[u, v]) / std_u M[u, v]``, from the mean and
-    covariance of ``A``'s rows."""
-    abar = A.mean(0)
-    Ac = A - abar
-    cov = torch.einsum("vhi,vhj->hij", Ac, Ac) / len(A)
-    del Ac
-    var = torch.einsum("vhi,hij,vhj->vh", B, cov, B)
-    return ((A * B).sum(-1) - (B * abar).sum(-1)) / var.clamp_min(1e-30).sqrt()
+    covariance of ``A``'s rows. Processes one head and bounded ``V``-chunks at a time so peak scratch
+    stays ``<= 64 MiB`` without materializing a full ``[H, k, V]`` contiguous copy."""
+    V, H, k = A.shape
+    out = torch.empty((V, H), device=A.device, dtype=A.dtype)
+    if V == 0 or H == 0:
+        return out
+    vc = max(1, _HEAD_SCRATCH_BYTES // max(1, k * A.element_size()))
+    for h in range(H):
+        ah_all = A[:, h, :]
+        bh_all = B[:, h, :]
+        abar = ah_all.mean(0)
+        cov = torch.zeros((k, k), device=A.device, dtype=A.dtype)
+        for v0 in range(0, V, vc):
+            v1 = min(v0 + vc, V)
+            ac = ah_all[v0:v1].clone(memory_format=torch.contiguous_format)
+            ac.sub_(abar)
+            cov.addmm_(ac.T, ac)
+            del ac
+        cov.div_(V)
+        for v0 in range(0, V, vc):
+            v1 = min(v0 + vc, V)
+            ah = ah_all[v0:v1]
+            bh = bh_all[v0:v1]
+            bc = bh @ cov
+            bc.mul_(bh)
+            var = bc.sum(-1)
+            del bc
+            ab = ah * bh
+            num = ab.sum(-1) - bh @ abar
+            del ab
+            out[v0:v1, h] = num / var.clamp_min(1e-30).sqrt()
+        del cov
+    return out
 
 
 def copy_score(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     """``[H]``: Elhage et al.'s copying score ``Σλ / Σ|λ|`` of each head's map ``A Bᵀ``, from the
     eigenvalues of ``Bᵀ A`` (``k × k``), which are its nonzero ones: +1 copies, −1 suppresses."""
-    lam = torch.linalg.eigvals(torch.einsum("vhi,vhj->hij", B.float(), A.float()).cpu().double())
+    V, H, k = A.shape
+    if H == 0:
+        return torch.empty(0, dtype=torch.float32)
+    vc = max(1, _HEAD_SCRATCH_BYTES // max(1, k * 4))
+    ba = torch.zeros((H, k, k), device=A.device, dtype=torch.float32)
+    for h in range(H):
+        ah_all = A[:, h, :]
+        bh_all = B[:, h, :]
+        for v0 in range(0, V, vc):
+            v1 = min(v0 + vc, V)
+            ba[h].addmm_(bh_all[v0:v1].float().T, ah_all[v0:v1].float())
+    lam = torch.linalg.eigvals(ba.cpu().double())
     return (lam.real.sum(-1) / lam.abs().sum(-1)).float()
 
 

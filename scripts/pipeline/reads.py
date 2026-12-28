@@ -904,7 +904,7 @@ def lists(cols: dict, name: str, z: torch.Tensor, keep: torch.Tensor, neg: bool 
     step = max(1, chunk_layers)
     for l0 in range(0, L, step):
         l1 = min(l0 + step, L)
-        zl = z[l0:l1].to(dev, torch.float32) if dev is not None else z[l0:l1].float()
+        zl = z[l0:l1].to(dev, non_blocking=True).float() if dev is not None else z[l0:l1].float()
         has = ~zl.isnan().all(-1)  # [cl, H]
         if not has.any():
             del zl, has
@@ -938,6 +938,25 @@ def empty_head_lists(cols: dict, name: str, n: int, neg: bool = True) -> None:
         for tag in (("", "_neg") if neg else ("",)):
             put(cols, f"{name}{tag}{suffix}", torch.full((n, TOP), -1, dtype=torch.int64),
                 torch.full((n, TOP), float("nan")))
+
+
+_HEAD_CHUNK_BYTES = 256 << 20  # 256 MiB ceiling per [V, h_chunk, hd/kd] fp32 block in heads()
+
+
+def _head_chunk(Hl: int, V: int, dim: int, budget_bytes: int = _HEAD_CHUNK_BYTES) -> int:
+    """Number of query heads per chunk so ``V * h_chunk * dim * 4 <= budget_bytes``."""
+    return max(1, min(Hl, budget_bytes // max(1, V * dim * 4)))
+
+
+def _gather_kv_chunk(X_kv: torch.Tensor, h0: int, h1: int, rep: int) -> torch.Tensor:
+    """Select the GQA-repeated ``[V, h1 - h0, dim]`` view/slice from unexpanded ``[V, kvh, dim]`` without full expansion."""
+    if h1 - h0 == 1:
+        g = h0 // rep
+        return X_kv[:, g:g + 1, :]
+    if rep == 1:
+        return X_kv[:, h0:h1, :]
+    idx = torch.arange(h0, h1, device=X_kv.device) // rep
+    return X_kv[:, idx, :]
 
 
 def heads(dev) -> None:
@@ -983,26 +1002,34 @@ def heads(dev) -> None:
             Wv, Wo = qk["Wv"], qk["Wo"]  # W_V (W_K where keys are values) × γ_in; [d, H·hd], × γ_post for Gemma
             X = geometry.centre(E @ K_out_cond[layer - 1].to(dev).T if layer else E, MODEL)  # [V, d]: each token's footprint where the head reads
             # OV: M[u, v] = A_u · B_v, A the output lens's token rows through W_O^h, B each input through W_V
-            # (and Gemma's v_norm's true derivative, averaged over positions).
+            # (and Gemma's v_norm's true derivative, averaged over positions). Keep Bv unexpanded at v_heads and
+            # stream bounded head chunks so global GQA layers (e.g. Gemma 4 12B: Hl=16, kv=1, hd=512) stay <4.5 GB.
             Bv = (X @ Wv.T).view(V, g.v_heads, hd)
             if "v_r" in st and float(st["v_r"][layer, :kvh].abs().sum()) > 0:  # Gemma's v_norm (Qwen3's files have none)
                 Av = norm_derivative(torch.ones(hd, device=dev), st["v_r"][layer, :kvh].float().to(dev),
                                      st["v_m"][layer, :kvh, :hd, :hd].float().to(dev), n_k)
                 Bv = torch.einsum("gij,vgj->vgi", Av, Bv)
-            B = Bv.repeat_interleave(Hl // g.v_heads, dim=1)
-            del Bv
-            # Evaluate ov_R and ov_S lazily one at a time to avoid holding both [V, Hl, hd] tensors in VRAM simultaneously.
+            v_rep = Hl // g.v_heads
+            h_chunk_ov = _head_chunk(Hl, V, hd)
             for name in ("ov_R", "ov_S"):
                 if name == "ov_R":
-                    A = (Wu @ (J_w_cond[layer].to(dev) @ Wo)).view(V, Hl, hd)
+                    M_ov = (J_w_cond[layer].to(dev) @ Wo).view(-1, Hl, hd)
+                    base = Wu
                 else:
                     Km = K_w_raw[layer].to(dev)
-                    A = (E @ (Km.T @ (_polar("head_write", layer, Km, HS_w_o.get(layer)) @ Wo))).view(V, Hl, hd)
+                    M_ov = (Km.T @ (_polar("head_write", layer, Km, HS_w_o.get(layer)) @ Wo)).view(-1, Hl, hd)
                     del Km
-                z[name][layer, :Hl] = own_token_z(A, B).T.half().cpu()
-                score[f"{name}_copy"][layer, :Hl] = copy_score(A, B)
-                del A
-            del B
+                    base = E
+                d_src = M_ov.shape[0]
+                for h0 in range(0, Hl, h_chunk_ov):
+                    h1 = min(h0 + h_chunk_ov, Hl)
+                    A_blk = (base @ M_ov[:, h0:h1, :].reshape(d_src, -1)).view(V, h1 - h0, hd)
+                    B_blk = _gather_kv_chunk(Bv, h0, h1, v_rep)
+                    z[name][layer, h0:h1] = own_token_z(A_blk, B_blk).T.half().cpu()
+                    score[f"{name}_copy"][layer, h0:h1] = copy_score(A_blk, B_blk)
+                    del A_blk, B_blk
+                del M_ov
+            del Bv
             # QK: logit q̃ᵀ R̄ k̃, footprints at unit length (a footprint's size would rank keys across tokens), Euclidean
             # as the input norm's rms takes it.
             Xu = X / X.norm(dim=1, keepdim=True)
@@ -1023,42 +1050,42 @@ def heads(dev) -> None:
                                      st["q_m"][layer, :Hl, :kd, :kd].float().to(dev), n_q, qk["q_width"])
                 Ak = norm_derivative(qk["k_norm"], st["k_r"][layer, :kvh].float().to(dev),
                                      st["k_m"][layer, :kvh, :kd, :kd].float().to(dev), n_k, qk["k_width"])
-            def query(x, Wq=Wq, bq=bq):
-                return x @ Wq.T if bq is None else x.shape[-1] ** 0.5 * x @ Wq.T + bq
+
+            def query_chunk(x, h0: int, h1: int, Wq=Wq, bq=bq, kd=kd):
+                w = Wq[h0 * kd:h1 * kd]
+                return x @ w.T if bq is None else x.shape[-1] ** 0.5 * (x @ w.T) + bq[h0 * kd:h1 * kd]
+
             inv = geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer)
             if inv is None:  # no RoPE (a DeltaNet; Olmo Hybrid's attention)
                 Rbar = torch.eye(kd, device=dev).expand(Hl, kd, kd)
             else:
                 off = st["offset"][layer, :Hl].float().to(dev)
                 Rbar = rope_mean(off, inv.to(dev), kd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
-            Kv = torch.einsum("gij,vgj->vgi", Ak, (Xu @ Wk.T).view(V, kvh, kd)).repeat_interleave(Hl // kvh, dim=1)
-            Kr = torch.einsum("hij,vhj->vhi", Rbar, Kv)  # [V, H, hd]: R̄ K
+            R_eff = Rbar
             if qk.get("B") is not None:
                 B_h = qk["B"].to(dev)
                 if B_h.shape[0] != Hl:
                     B_h = B_h.repeat_interleave(Hl // B_h.shape[0], dim=0)
-                Kr = torch.einsum("hij,vhj->vhi", B_h, Kr)
-            del Kv
-            Qv = torch.einsum("hij,vhj->vhi", Aq, query(Xu).view(V, Hl, kd))
+                R_eff = torch.einsum("hij,hjk->hik", B_h, Rbar)
+                del B_h
+            # Keep Kv unexpanded at [V, kvh, kd] and stream QK statistics in bounded head chunks.
+            Kv = torch.einsum("gij,vgj->vgi", Ak, (Xu @ Wk.T).view(V, kvh, kd))
             q_mean = (st["q"][layer, :Hl, :kd] / n_q).float().to(dev)
             if g.deltanet:
                 q_mean = q_mean * torch.where(st["qk_sign"][layer, :Hl].to(dev) < 0, -1.0, 1.0)[:, None]
-            a = torch.einsum("vhi,hi->vh", Kr, q_mean)
-            z["qk_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
-            z["qk_self_S"][layer, :Hl] = own_token_z(Kr, Qv).T.half().cpu()
-            del Qv
-            has_r_in = bool(layer or is_bar)
-            Jl = J_in_raw[layer].to(dev) if has_r_in else None
-            G_in = _read_metric("in", layer, Jl, None, HR_in_i.get(layer)) if has_r_in else None
-            if has_r_in:  # the query the position's R-lens direction (what it says: a read row through the R-lens, as a vector
-                # through the lens's polar factor in the metric, as read_R), the key its footprint
-                Ru = geometry.centre(Wu @ (Jl @ G_in.to(Jl.device, Jl.dtype)), MODEL)
-                Ru = Ru / Ru.norm(dim=1, keepdim=True).clamp_min(1e-30)
-                if An is not None:
-                    Ru = Ru @ An
-                Qr = torch.einsum("hij,vhj->vhi", Aq, query(Ru).view(V, Hl, kd))
-                z["qk_self_R"][layer, :Hl] = own_token_z(Kr, Qr).T.half().cpu()
-                del Ru, Qr
+            kv_rep = Hl // kvh
+            h_chunk_qk = _head_chunk(Hl, V, kd)
+            for h0 in range(0, Hl, h_chunk_qk):
+                h1 = min(h0 + h_chunk_qk, Hl)
+                Kv_blk = _gather_kv_chunk(Kv, h0, h1, kv_rep)
+                Kr_blk = torch.einsum("hij,vhj->vhi", R_eff[h0:h1], Kv_blk)
+                del Kv_blk
+                a_blk = torch.einsum("vhi,hi->vh", Kr_blk, q_mean[h0:h1])
+                z["qk_S"][layer, h0:h1] = ((a_blk - a_blk.mean(0)) / a_blk.std(0).clamp_min(1e-6)).T.half().cpu()
+                del a_blk
+                Qv_blk = torch.einsum("hij,vhj->vhi", Aq[h0:h1], query_chunk(Xu, h0, h1).view(V, h1 - h0, kd))
+                z["qk_self_S"][layer, h0:h1] = own_token_z(Kr_blk, Qv_blk).T.half().cpu()
+                del Kr_blk, Qv_blk
             # a DeltaNet's write strength's and decay's rows, a gated head's shared gate direction (the mean of its
             # channels' unit gate rows, ov_neurons.units): footprint z through S, and (from L1, or L0 on BAR) logit z through R
             gates = projections.delta_gates(MODEL, g, dev) if g.deltanet else {}
@@ -1069,12 +1096,31 @@ def heads(dev) -> None:
                 for name, w in gates.items():
                     a = Xu @ w.T  # [V, H]
                     z[f"{name}_S"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
-                if has_r_in:
+            del Xu
+            has_r_in = bool(layer or is_bar)
+            Jl = J_in_raw[layer].to(dev) if has_r_in else None
+            G_in = _read_metric("in", layer, Jl, None, HR_in_i.get(layer)) if has_r_in else None
+            if has_r_in:  # the query the position's R-lens direction (what it says: a read row through the R-lens, as a vector
+                # through the lens's polar factor in the metric, as read_R), the key its footprint
+                Ru = geometry.centre(Wu @ (Jl @ G_in.to(Jl.device, Jl.dtype)), MODEL)
+                Ru = Ru / Ru.norm(dim=1, keepdim=True).clamp_min(1e-30)
+                if An is not None:
+                    Ru = Ru @ An
+                for h0 in range(0, Hl, h_chunk_qk):
+                    h1 = min(h0 + h_chunk_qk, Hl)
+                    Kv_blk = _gather_kv_chunk(Kv, h0, h1, kv_rep)
+                    Kr_blk = torch.einsum("hij,vhj->vhi", R_eff[h0:h1], Kv_blk)
+                    del Kv_blk
+                    Qr_blk = torch.einsum("hij,vhj->vhi", Aq[h0:h1], query_chunk(Ru, h0, h1).view(V, h1 - h0, kd))
+                    z["qk_self_R"][layer, h0:h1] = own_token_z(Kr_blk, Qr_blk).T.half().cpu()
+                    del Kr_blk, Qr_blk
+                del Ru
+                if gates:
                     for name, w in gates.items():
                         v = metric.to_vector(w, G_in)
                         a = Wu @ (Jl @ v.T)  # [V, H]: R-lens logits (per-head norm factor cancels in z)
                         z[f"{name}_R"][layer, :Hl] = ((a - a.mean(0)) / a.std(0).clamp_min(1e-6)).T.half().cpu()
-            del Kr, Xu, Jl, G_in
+            del Kv, R_eff, Aq, Ak, Jl, G_in
             print(f"{time.strftime('%H:%M:%S')} heads L{layer}", flush=True)
         del J_w_cond, K_out_cond, J_in_raw, HR_in_i, K_w_raw, HS_w_o
         if chunked:
@@ -1159,8 +1205,30 @@ def heads(dev) -> None:
 EXPERT_BLOCK = 2**27  # max fp32 entries per expert block (~512 MB), further bounded by device memory
 
 
+def _eigvals_workers() -> int:
+    """Thread count for CPU fp32 expert ``eigvals``: respects ``OMP_NUM_THREADS`` when set, else ``min(16, cores)``."""
+    cap = os.cpu_count() or 1
+    omp = os.environ.get("OMP_NUM_THREADS")
+    if omp:
+        try:
+            n = int(omp)
+            if n > 0:
+                return min(n, cap)
+        except ValueError:
+            pass
+    return min(16, cap)
+
+
+def _expert_copy_score_1(m: torch.Tensor) -> float:
+    """Copying score ``Σ Re(λ) / Σ |λ|`` for one ``[I, I]`` CPU fp32 ``Bᵀ A`` matrix."""
+    lam = torch.linalg.eigvals(m)
+    return float((lam.real.sum() / lam.abs().sum()).item())
+
+
 def experts_reads(layers: list[int], dev) -> None:
     """``experts/reads.parquet`` (module docstring), the rows of ``layers`` in place of the file's rows for them."""
+    if not layers:
+        return
     dev_util.enable_tf32(dev)
     keep, unembed, gamma, _, emb = readout(dev, with_null=False)
     V = len(keep)
@@ -1172,163 +1240,181 @@ def experts_reads(layers: list[int], dev) -> None:
     n_r_out = _r_out_count(R_FIT)
     chunked = _use_lens_chunks()
     chunk_sz = _lens_chunk_size(len(layers))
-    out, shared_out = [], []
-    for c0 in range(0, len(layers), chunk_sz):
-        chunk = layers[c0:c0 + chunk_sz]
-        r_out_layers = [l for l in chunk if l < n_r_out]
-        J_out_cond = _fetch_cond_lens("R_out", R_FIT, r_out_layers, dev)
-        K_mid_cond = _fetch_cond_lens("S_mid", S_FIT, chunk, dev)
-        J_mid_raw = _fetch_raw_lens("R_mid", R_FIT, chunk)
-        HR_mid_i = _fetch_hess("R_mid", R_FIT, [l for l in chunk if ("mid", l) not in _READ_METRIC_CACHE], hess_side="in")
-        K_out_raw = _fetch_raw_lens("S_out", S_FIT, chunk)
-        HS_out_o = _fetch_hess("S_out", S_FIT, [l for l in chunk if ("out", l) not in _POLAR_CACHE], hess_side="out")
-        for layer in chunk:
-            t0 = time.perf_counter()
-            rows = (acts.column("layer").to_numpy() == layer).nonzero()[0]
-            sub = acts.take(rows)
-            n_exp = len(rows)
-            cg, cu = column(sub, "mean_cg").to(dev), column(sub, "mean_cu").to(dev)  # [E, I]
-            I = cg.shape[1]
-            p = anatomy.layer_parts(MODEL, layer)
-            router = projections._weights(MODEL, geo[layer], {"r": ("mlp.gate", "weight")}, dev)["r"]  # [E, d]
-            g = projections.norm_scale(MODEL, geo[layer], p.n2, dev)
-            router = router if g is None else router * g
-            router = router - router.mean(0)  # the margin over the experts' mean, which alone sets the routing
-            cols = expert_keys([layer], n_exp)
-            J_mid = J_mid_raw[layer].to(dev)
-            G = _read_metric("mid", layer, J_mid, None, HR_mid_i.get(layer))
-            vn = metric.to_vector(router, G)
-            r = layer_reads(vn.T, unembed, gamma, J_mid, signs=(1,), k=TOP, kz=TOP,
-                            softcap=CAP, centre=CENTRE)
-            put(cols, "router_R", keep[r["ids"][1]], r["probs"][1])
-            put(cols, "router_R_z", keep[r["zids"][1]], r["z"][1])
-            Km = K_mid_cond[layer].to(dev)
-            cs_r = router @ Km
-            csn = cs_r / cs_r.norm(dim=1, keepdim=True).clamp_min(1e-30)
-            s = s_tops(csn, emb, (1,), TOP)
-            for kind, name in (("raw", "router_S"), ("z", "router_S_z")):
-                put(cols, name, keep[s[kind, 1][0]], s[kind, 1][1])
-            if anatomy.module(skel[layer], "mlp.shared_expert_gate") is not None:
-                sg = projections._weights(MODEL, geo[layer], {"s": ("mlp.shared_expert_gate", "weight")}, dev)["s"]  # [1, d]
-                sg = sg if g is None else sg * g
-                scols = {
-                    "site": pa.array(["shared_expert"], pa.string()),
-                    "layer": pa.array([layer], pa.int16()),
-                    "unit": pa.array([0], pa.int32()),
-                    "pole": pa.array([0], pa.int8()),
-                    "shared_start": pa.array([n_exp * I], pa.int32()),
-                }
-                vsn = metric.to_vector(sg, G)
-                if CAP:
-                    tr = rms_norm_columns(transport(vn.T, J_mid), gamma.to(dev, torch.float32), centre=CENTRE)
-                    live_r = torch.isfinite(tr).all(0) & (tr.norm(dim=0) > 0)
-                    if live_r.any():
-                        tr_l = tr[:, live_r] if not live_r.all() else tr
-                        f64 = dev_util.f64_device(unembed.device)
-                        tot_r = torch.zeros(unembed.shape[0], device=f64, dtype=torch.float64)
-                        sq_r = torch.zeros_like(tot_r)
-                        for s_i in range(0, tr_l.shape[1], CHUNK):
-                            lg_r = (tr_l[:, s_i:s_i + CHUNK].T.to(unembed.dtype) @ unembed.T).float()
-                            lg_r = (torch.tanh(lg_r / CAP) * CAP).to(f64).double()
-                            tot_r += lg_r.sum(0)
-                            sq_r += lg_r.pow(2).sum(0)
-                        mean64 = tot_r / tr_l.shape[1]
-                        mean_r = mean64.float().to(unembed.device)
-                        std_r = (sq_r / tr_l.shape[1] - mean64.pow(2)).clamp_min(1e-8).sqrt().float().to(unembed.device)
-                    else:
-                        mean_r = torch.zeros(unembed.shape[0], device=unembed.device)
-                        std_r = torch.ones_like(mean_r)
-                    del tr
-                else:
-                    mean_r, std_r = layer_logit_stats(vn.T, unembed, gamma, J_mid, centre=CENTRE)
-                ts = rms_norm_columns(transport(vsn.T, J_mid), gamma.to(dev, torch.float32), centre=CENTRE)
-                lgs = (ts.T.to(unembed.dtype) @ unembed.T).float()
-                if CAP:
-                    lgs = torch.tanh(lgs / CAP) * CAP
-                zs_r = (lgs - mean_r) / std_r
-                for sign, tag in ((1, ""), (-1, "_neg")):
-                    slg = lgs if sign == 1 else -lgs
-                    top, idx = slg.topk(TOP, dim=1)
-                    put(scols, f"shared_R{tag}", keep[idx.cpu()], (top - slg.logsumexp(1, keepdim=True)).exp().cpu())
-                    zt = (zs_r if sign == 1 else -zs_r).topk(TOP, dim=1)
-                    put(scols, f"shared_R{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
-                mean_s, std_s = _linear_stats(csn.T, emb, floor=1e-12)
-                cs_sh = sg @ Km
-                cs_sh = cs_sh / cs_sh.norm(dim=1, keepdim=True).clamp_min(1e-30)
-                sc_sh = (cs_sh.half() @ emb.T).float()
-                zs_s = (sc_sh - mean_s) / std_s
-                for sign, tag in ((1, ""), (-1, "_neg")):
-                    top = (sc_sh if sign == 1 else -sc_sh).topk(TOP, dim=1)
-                    put(scols, f"shared_S{tag}", keep[top.indices.cpu()], top.values.cpu())
-                    zt = (zs_s if sign == 1 else -zs_s).topk(TOP, dim=1)
-                    put(scols, f"shared_S{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
-                shared_out.append(pa.table(scols))
-            del J_mid, G
-            # the mean map: M_e = R (W_down_e (diag(cg_e) W_gate_e + diag(cu_e) W_up_e)) X^T = (R W_down_e)(X W_eff_e^T)^T,
-            # rank at most I (not 2I). Precompute R's mean, covariance and X^T R once per read per layer.
-            w = directions(MODEL, layer, dev)
-            X = E0 @ Km.T
-            X = X / X.norm(dim=1, keepdim=True)
-            d = X.shape[1]
-            Jl = J_out_cond[layer].to(dev) if layer in J_out_cond else torch.eye(d, device=dev)
-            Ko = K_out_raw[layer].to(dev)
-            reads = {"ov_R": Wu @ Jl, "ov_S": E0 @ (Ko.T @ _polar("out", layer, Ko, HS_out_o.get(layer)))}  # [V, d]: each token's row on a write
-            del Jl, Ko
-            W_eff = (cg[:, :, None] * w["gate"][:n_exp * I].view(n_exp, I, d)
-                     + cu[:, :, None] * w["up"][:n_exp * I].view(n_exp, I, d))  # [E, I, d]
-            W_down = w["write"][:, :n_exp * I].view(d, n_exp, I).permute(1, 0, 2).contiguous()  # [E, d, I]
-            del w
-            read_stats = {}
-            score = {}
-            for k, R in reads.items():
-                R_bar = R.mean(0)
-                Rc = R - R_bar
-                G_R = (Rc.T @ Rc) / V
-                del Rc
-                C_XR = X.T @ R
-                BA = torch.bmm(W_eff, torch.einsum("ab,ebi->eai", C_XR, W_down)).cpu().double()  # [E, I, I]
-                prev_threads = torch.get_num_threads()
-                torch.set_num_threads(1)
-                try:
-                    with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 1)) as pool:
-                        lam = torch.stack(list(pool.map(torch.linalg.eigvals, BA.unbind(0))))
-                finally:
-                    torch.set_num_threads(prev_threads)
-                score[k] = (lam.real.sum(-1) / lam.abs().sum(-1)).float()
-                del BA, C_XR
-                read_stats[k] = (R, R_bar, G_R)
-            z = {k: torch.zeros(n_exp, V, dtype=torch.float16) for k in reads}
-            mem = dev_util.total_memory(dev)
-            eb_cap = min(EXPERT_BLOCK, mem // 64) if mem else EXPERT_BLOCK
-            step = max(1, eb_cap // (V * I))
-            for e0 in range(0, n_exp, step):
-                e1 = min(e0 + step, n_exp)
-                eb = e1 - e0
-                We, Wd = W_eff[e0:e1], W_down[e0:e1]
-                dead_e = (cg[e0:e1].abs().sum(1) + cu[e0:e1].abs().sum(1)) == 0
-                B = (X @ We.reshape(-1, d).T).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
-                Wd_flat = Wd.transpose(0, 1).reshape(d, eb * I)
-                for k, (R, R_bar, G_R) in read_stats.items():
-                    abar = torch.einsum("d,edi->ei", R_bar, Wd)  # [eb, I]
-                    cov = torch.bmm(Wd.transpose(1, 2), torch.einsum("ab,ebi->eai", G_R, Wd))  # [eb, I, I]
-                    var = (torch.bmm(B, cov) * B).sum(-1)  # [eb, V]
-                    A = (R @ Wd_flat).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
-                    num = (A * B).sum(-1) - torch.bmm(B, abar[:, :, None]).squeeze(-1)
-                    ze = num / var.clamp_min(1e-30).sqrt()
-                    if dead_e.any():
-                        ze = ze.masked_fill(dead_e[:, None], float("nan"))
-                    z[k][e0:e1] = ze.half().cpu()
-                    del A, var, num, ze
-                del B, Wd_flat
-            del W_eff, W_down, read_stats, reads
-            for k in ("ov_R", "ov_S"):
-                lists(cols, k, z[k][None], keep, dev=dev)
-                cols[f"{k}_copy"] = pa.array(score[k].numpy())
-            out.append(pa.table(cols))
-            print(f"{time.strftime('%H:%M:%S')} experts L{layer}: {n_exp} in {time.perf_counter() - t0:.0f}s", flush=True)
-        del J_out_cond, K_mid_cond, J_mid_raw, HR_mid_i, K_out_raw, HS_out_o
-        if chunked:
-            gc.collect()
+    out, shared_out, pending = [], [], []
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=_eigvals_workers()) as eig_pool:
+            for c0 in range(0, len(layers), chunk_sz):
+                chunk = layers[c0:c0 + chunk_sz]
+                r_out_layers = [l for l in chunk if l < n_r_out]
+                J_out_cond = _fetch_cond_lens("R_out", R_FIT, r_out_layers, dev)
+                K_mid_cond = _fetch_cond_lens("S_mid", S_FIT, chunk, dev)
+                J_mid_raw = _fetch_raw_lens("R_mid", R_FIT, chunk)
+                HR_mid_i = _fetch_hess("R_mid", R_FIT, [l for l in chunk if ("mid", l) not in _READ_METRIC_CACHE], hess_side="in")
+                K_out_raw = _fetch_raw_lens("S_out", S_FIT, chunk)
+                HS_out_o = _fetch_hess("S_out", S_FIT, [l for l in chunk if ("out", l) not in _POLAR_CACHE], hess_side="out")
+                for layer in chunk:
+                    t0 = time.perf_counter()
+                    rows = (acts.column("layer").to_numpy() == layer).nonzero()[0]
+                    sub = acts.take(rows)
+                    n_exp = len(rows)
+                    cg, cu = column(sub, "mean_cg").to(dev), column(sub, "mean_cu").to(dev)  # [E, I]
+                    I = cg.shape[1]
+                    p = anatomy.layer_parts(MODEL, layer)
+                    router = projections._weights(MODEL, geo[layer], {"r": ("mlp.gate", "weight")}, dev)["r"]  # [E, d]
+                    g = projections.norm_scale(MODEL, geo[layer], p.n2, dev)
+                    router = router if g is None else router * g
+                    router = router - router.mean(0)  # the margin over the experts' mean, which alone sets the routing
+                    cols = expert_keys([layer], n_exp)
+                    J_mid = J_mid_raw[layer].to(dev)
+                    G = _read_metric("mid", layer, J_mid, None, HR_mid_i.get(layer))
+                    vn = metric.to_vector(router, G)
+                    r = layer_reads(vn.T, unembed, gamma, J_mid, signs=(1,), k=TOP, kz=TOP,
+                                    softcap=CAP, centre=CENTRE)
+                    put(cols, "router_R", keep[r["ids"][1]], r["probs"][1])
+                    put(cols, "router_R_z", keep[r["zids"][1]], r["z"][1])
+                    Km = K_mid_cond[layer].to(dev)
+                    cs_r = router @ Km
+                    csn = cs_r / cs_r.norm(dim=1, keepdim=True).clamp_min(1e-30)
+                    s = s_tops(csn, emb, (1,), TOP)
+                    for kind, name in (("raw", "router_S"), ("z", "router_S_z")):
+                        put(cols, name, keep[s[kind, 1][0]], s[kind, 1][1])
+                    if anatomy.module(skel[layer], "mlp.shared_expert_gate") is not None:
+                        sg = projections._weights(MODEL, geo[layer], {"s": ("mlp.shared_expert_gate", "weight")}, dev)["s"]  # [1, d]
+                        sg = sg if g is None else sg * g
+                        scols = {
+                            "site": pa.array(["shared_expert"], pa.string()),
+                            "layer": pa.array([layer], pa.int16()),
+                            "unit": pa.array([0], pa.int32()),
+                            "pole": pa.array([0], pa.int8()),
+                            "shared_start": pa.array([n_exp * I], pa.int32()),
+                        }
+                        vsn = metric.to_vector(sg, G)
+                        if CAP:
+                            tr = rms_norm_columns(transport(vn.T, J_mid), gamma.to(dev, torch.float32), centre=CENTRE)
+                            live_r = torch.isfinite(tr).all(0) & (tr.norm(dim=0) > 0)
+                            if live_r.any():
+                                tr_l = tr[:, live_r] if not live_r.all() else tr
+                                f64 = dev_util.f64_device(unembed.device)
+                                tot_r = torch.zeros(unembed.shape[0], device=f64, dtype=torch.float64)
+                                sq_r = torch.zeros_like(tot_r)
+                                for s_i in range(0, tr_l.shape[1], CHUNK):
+                                    lg_r = (tr_l[:, s_i:s_i + CHUNK].T.to(unembed.dtype) @ unembed.T).float()
+                                    lg_r = (torch.tanh(lg_r / CAP) * CAP).to(f64).double()
+                                    tot_r += lg_r.sum(0)
+                                    sq_r += lg_r.pow(2).sum(0)
+                                mean64 = tot_r / tr_l.shape[1]
+                                mean_r = mean64.float().to(unembed.device)
+                                std_r = (sq_r / tr_l.shape[1] - mean64.pow(2)).clamp_min(1e-8).sqrt().float().to(unembed.device)
+                            else:
+                                mean_r = torch.zeros(unembed.shape[0], device=unembed.device)
+                                std_r = torch.ones_like(mean_r)
+                            del tr
+                        else:
+                            mean_r, std_r = layer_logit_stats(vn.T, unembed, gamma, J_mid, centre=CENTRE)
+                        ts = rms_norm_columns(transport(vsn.T, J_mid), gamma.to(dev, torch.float32), centre=CENTRE)
+                        lgs = (ts.T.to(unembed.dtype) @ unembed.T).float()
+                        if CAP:
+                            lgs = torch.tanh(lgs / CAP) * CAP
+                        zs_r = (lgs - mean_r) / std_r
+                        for sign, tag in ((1, ""), (-1, "_neg")):
+                            slg = lgs if sign == 1 else -lgs
+                            top, idx = slg.topk(TOP, dim=1)
+                            put(scols, f"shared_R{tag}", keep[idx.cpu()], (top - slg.logsumexp(1, keepdim=True)).exp().cpu())
+                            zt = (zs_r if sign == 1 else -zs_r).topk(TOP, dim=1)
+                            put(scols, f"shared_R{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
+                        mean_s, std_s = _linear_stats(csn.T, emb, floor=1e-12)
+                        cs_sh = sg @ Km
+                        cs_sh = cs_sh / cs_sh.norm(dim=1, keepdim=True).clamp_min(1e-30)
+                        sc_sh = (cs_sh.half() @ emb.T).float()
+                        zs_s = (sc_sh - mean_s) / std_s
+                        for sign, tag in ((1, ""), (-1, "_neg")):
+                            top = (sc_sh if sign == 1 else -sc_sh).topk(TOP, dim=1)
+                            put(scols, f"shared_S{tag}", keep[top.indices.cpu()], top.values.cpu())
+                            zt = (zs_s if sign == 1 else -zs_s).topk(TOP, dim=1)
+                            put(scols, f"shared_S{tag}_z", keep[zt.indices.cpu()], zt.values.cpu())
+                        shared_out.append(pa.table(scols))
+                    del J_mid, G
+                    # the mean map: M_e = R (W_down_e (diag(cg_e) W_gate_e + diag(cu_e) W_up_e)) X^T = (R W_down_e)(X W_eff_e^T)^T,
+                    # rank at most I (not 2I). Precompute R's mean, covariance and X^T R once per read per layer.
+                    w = directions(MODEL, layer, dev)
+                    X = E0 @ Km.T
+                    X = X / X.norm(dim=1, keepdim=True)
+                    d = X.shape[1]
+                    Jl = J_out_cond[layer].to(dev) if layer in J_out_cond else torch.eye(d, device=dev)
+                    Ko = K_out_raw[layer].to(dev)
+                    reads = {"ov_R": Wu @ Jl, "ov_S": E0 @ (Ko.T @ _polar("out", layer, Ko, HS_out_o.get(layer)))}  # [V, d]: each token's row on a write
+                    del Jl, Ko
+                    W_eff = (cg[:, :, None] * w["gate"][:n_exp * I].view(n_exp, I, d)
+                             + cu[:, :, None] * w["up"][:n_exp * I].view(n_exp, I, d))  # [E, I, d]
+                    W_down = w["write"][:, :n_exp * I].view(d, n_exp, I).permute(1, 0, 2).contiguous()  # [E, d, I]
+                    del w
+                    dead_all = (cg.abs().sum(1) + cu.abs().sum(1)) == 0
+                    live_idx = (~dead_all).nonzero(as_tuple=True)[0]
+                    has_dead = bool(dead_all.any())
+                    We_live = W_eff[live_idx] if has_dead else W_eff
+                    Wd_live = W_down[live_idx] if has_dead else W_down
+                    live_cpu = live_idx.cpu()
+                    read_stats = {}
+                    score_futs = {}
+                    for k, R in reads.items():
+                        R_bar = R.mean(0)
+                        Rc = R - R_bar
+                        G_R = (Rc.T @ Rc) / V
+                        del Rc
+                        if live_idx.numel() > 0:
+                            C_XR = X.T @ R
+                            # Async CPU fp32 eigvals submitted to the persistent pool so CPU solves overlap GPU GEMMs across layers.
+                            BA = torch.bmm(We_live, torch.einsum("ab,ebi->eai", C_XR, Wd_live)).float().cpu()  # [E_live, I, I]
+                            score_futs[k] = (live_cpu, [eig_pool.submit(_expert_copy_score_1, m) for m in BA.unbind(0)])
+                            del BA, C_XR
+                        else:
+                            score_futs[k] = None
+                        read_stats[k] = (R, R_bar, G_R)
+                    del We_live, Wd_live
+                    z = {k: torch.zeros(n_exp, V, dtype=torch.float16) for k in reads}
+                    mem = dev_util.total_memory(dev)
+                    eb_cap = min(EXPERT_BLOCK, mem // 64) if mem else EXPERT_BLOCK
+                    step = max(1, eb_cap // (V * I))
+                    for e0 in range(0, n_exp, step):
+                        e1 = min(e0 + step, n_exp)
+                        eb = e1 - e0
+                        We, Wd = W_eff[e0:e1], W_down[e0:e1]
+                        dead_e = dead_all[e0:e1]
+                        B = (X @ We.reshape(-1, d).T).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
+                        Wd_flat = Wd.transpose(0, 1).reshape(d, eb * I)
+                        for k, (R, R_bar, G_R) in read_stats.items():
+                            abar = torch.einsum("d,edi->ei", R_bar, Wd)  # [eb, I]
+                            cov = torch.bmm(Wd.transpose(1, 2), torch.einsum("ab,ebi->eai", G_R, Wd))  # [eb, I, I]
+                            var = (torch.bmm(B, cov) * B).sum(-1)  # [eb, V]
+                            A = (R @ Wd_flat).view(V, eb, I).transpose(0, 1).contiguous()  # [eb, V, I]
+                            num = (A * B).sum(-1) - torch.bmm(B, abar[:, :, None]).squeeze(-1)
+                            ze = num / var.clamp_min(1e-30).sqrt()
+                            if dead_e.any():
+                                ze = ze.masked_fill(dead_e[:, None], float("nan"))
+                            z[k][e0:e1] = ze.half().cpu()
+                            del A, var, num, ze
+                        del B, Wd_flat
+                    del W_eff, W_down, read_stats, reads
+                    for k in ("ov_R", "ov_S"):
+                        lists(cols, k, z[k][None], keep, dev=dev)
+                    pending.append((cols, n_exp, score_futs))
+                    print(f"{time.strftime('%H:%M:%S')} experts L{layer}: {n_exp} in {time.perf_counter() - t0:.0f}s", flush=True)
+                del J_out_cond, K_mid_cond, J_mid_raw, HR_mid_i, K_out_raw, HS_out_o
+                if chunked:
+                    gc.collect()
+            for cols, n_exp, score_futs in pending:
+                for k in ("ov_R", "ov_S"):
+                    sc = torch.full((n_exp,), float("nan"), dtype=torch.float32)
+                    item = score_futs[k]
+                    if item is not None:
+                        live_cpu, flist = item
+                        sc[live_cpu] = torch.tensor([f.result() for f in flist], dtype=torch.float32)
+                    cols[f"{k}_copy"] = pa.array(sc.numpy())
+                out.append(pa.table(cols))
+    finally:
+        torch.set_num_threads(prev_threads)
     if not out:
         del Wu, E0
         return

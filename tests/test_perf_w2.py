@@ -44,7 +44,8 @@ def _run_catalog_ram_plan(L, d, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, v
 
 
 def test_p02_ram_plan_does_not_split_small_to_9b_on_128gb_h100():
-    # On 8xH100 (80 GB VRAM, 128 GB/GPU host RAM), 70M..9B models should not split fit_lenses or firings_fused.
+    # On 8xH100 (80 GB VRAM, 128 GB/GPU host RAM), 70M..4B models should not split fit_lenses or firings_fused;
+    # 8B/9B keep split_fit=0 and fgroups=L while unit-count ram_plan safely caps fused_lpg <= L.
     for L, d, mlp_w, sp, dn, lmb, nlmb in [
         (6, 512, 2048, 0, 0, 100, 40),       # pythia-70m
         (12, 512, 1536, 0, 1, 100, 50),      # sprout-1.1-nano
@@ -56,7 +57,10 @@ def test_p02_ram_plan_does_not_split_small_to_9b_on_128gb_h100():
         split_fit, fg_lpg, fused_lpg = _run_catalog_ram_plan(L, d, mlp_w, sp, dn, lmb, nlmb, 80, 128)
         assert split_fit == 0, f"unexpected split_fit for L={L} d={d}"
         assert fg_lpg == L, f"unexpected fgroups split for L={L} d={d}"
-        assert fused_lpg == L, f"unexpected fused_groups split for L={L} d={d}"
+        if d <= 2560:
+            assert fused_lpg == L, f"unexpected fused_groups split for L={L} d={d}"
+        else:
+            assert 8 <= fused_lpg <= L, f"unexpected fused_groups split for L={L} d={d}: {fused_lpg}"
 
 
 def test_p02_ram_plan_32b_and_35b_moe_stay_within_ram():
@@ -64,9 +68,9 @@ def test_p02_ram_plan_32b_and_35b_moe_stay_within_ram():
     sf, fg, fu = _run_catalog_ram_plan(64, 5120, 25600, 0, 0, 60000, 3000, 80, 128)
     assert sf == 1 and fg == 8 and fu == 8
 
-    # Qwen3.5-35B-A3B on 128 GB/GPU: with 56k*mlp_w overhead, uses 4 layers/group (still > 2)
+    # Qwen3.5-35B-A3B on 128 GB/GPU: with 56k*mlp_w overhead and unit-count fused_per_layer_gb, fg=4 and fu=20
     sf_128, fg_128, fu_128 = _run_catalog_ram_plan(40, 2048, 131584, 1, 1, 66500, 2000, 80, 128)
-    assert sf_128 == 0 and fg_128 == 4 and fu_128 == 40
+    assert sf_128 == 0 and fg_128 == 4 and fu_128 == 20
 
     # Qwen3.5-35B-A3B on tight 64 GB/GPU: scales all the way down to 1 layer/group (no mandatory floor of 2)
     _, fg_64, _ = _run_catalog_ram_plan(40, 2048, 131584, 1, 1, 66500, 2000, 80, 64)
@@ -1362,4 +1366,481 @@ def test_r3_experts_int_rows_factor_values_and_fp32_grouped_mm_dispatch():
         got_sm75 = exp_mod.outputs(lay.mlp, r_bool.expert, r_bool.act, norms=True)
     assert calls == []
     assert torch.allclose(got_sm75, ref_n, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# R5-Fix-1: Perf P1 #6 (activations.py shared_dn heads+qk), Perf P2 #11 (sparse_drivers),
+#           Correctness P1 #4 (catalog_queue.sh upload gated on model_ok)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_activations_shared_dn_heads_qk_parity_and_no_leak():
+    """Perf P1 #6: when both ``heads`` and ``qk`` run on a standard DeltaNet layer of ``Qwen3_5TextModel``,
+    ``shared_dn`` shares one pre-computation with <1e-5 parity, zero ``qk_neurons.sides`` recomputation in
+    ``mode='main'``, clean fallback in ``first``/``skip``, and zero VRAM leak."""
+    from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
+    from relp.layers import delta_pattern
+    from neuron_lens.units import qk as qk_neurons
+
+    act_mod = _load_script("activations_mod_r5", "scripts/pipeline/activations.py")
+    torch.manual_seed(506)
+    cfg = Qwen3_5TextConfig(
+        vocab_size=48, hidden_size=32, intermediate_size=48, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=16,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
+        linear_conv_kernel_dim=4, layer_types=["linear_attention", "full_attention"],
+    )
+    model = Qwen3_5TextModel(cfg).float().eval()
+    la = model.layers[0].linear_attn
+    B, T = 2, 20
+    x = torch.randn(B, T, 32)
+
+    # 1. Direct helper parity vs delta_pattern + qk_neurons.sides
+    with torch.inference_mode():
+        ref_p = delta_pattern(la, x, need_gate=True)
+        ref_s = qk_neurons.sides(la, x)
+        got_p, prep = act_mod._delta_pattern_and_qk_prep(la, x)
+        got_s = act_mod._qk_sides_from_prep(prep)
+
+    assert (got_p.A - ref_p.A).abs().max().item() < 1e-5
+    assert (got_p.c - ref_p.c).abs().max().item() < 1e-5
+    assert (got_p.q0 - ref_p.q0).abs().max().item() < 1e-5
+    assert (got_p.k0 - ref_p.k0).abs().max().item() < 1e-5
+    assert (got_p.gate - ref_p.gate).abs().max().item() < 1e-5
+    for k in ("key", "read", "beta", "qc"):
+        assert (got_s[k] - ref_s[k]).abs().max().item() < 1e-5, k
+
+    # 2. _publish_dn_set includes (0, "qk") ONLY for DeltaNet layers in qk spec
+    geo = [SimpleNamespace(deltanet=True, q_heads=4, kv_heads=2, kd=8, head_dim=8),
+           SimpleNamespace(deltanet=False, q_heads=2, kv_heads=2, kd=16, head_dim=16)]
+    specs = {"mlp": ([0, 1], None, True), "qk": ([0], None, False)}
+    pub = act_mod._publish_dn_set(["mlp", "qk"], specs, geo)
+    assert pub == {(0, "qk")}
+
+    # 3. Full hooked forward pass: heads (delta) + qk sharing shared_dn vs standalone, zero leak!
+    W = 16  # 2 key heads * 8 dk
+    shared_dn = {}
+    qk_shared_acts, qk_shared_gates = [], []
+    qk_ref_acts, qk_ref_gates = [], []
+
+    def _make_delta_col(stashed_dict, pub_set):
+        return SimpleNamespace(
+            mode="main",
+            geo=geo,
+            ctx={"qv": torch.ones(B, T), "kv": torch.ones(B, T), "inv_rho": torch.ones(B, T)},
+            seg={
+                "q": torch.zeros(2, 4, 8), "q_r": torch.zeros(2, 4), "q_m": torch.zeros(2, 4, 8, 8),
+                "k_r": torch.zeros(2, 2), "k_m": torch.zeros(2, 2, 8, 8),
+                "sig": torch.zeros(2, la.conv_dim), "og": torch.zeros(2, 4, 8),
+                "a_sign": torch.zeros(2, 4), "qk_sign": torch.zeros(2, 4),
+            },
+            shared_dn=stashed_dict,
+            publish_dn=pub_set,
+            attention=lambda l, a, out, inplace_a=False: None,
+        )
+
+    def _make_qk_col(stashed_dict, acts_out, gates_out):
+        c = SimpleNamespace(
+            f=2 * W,
+            mode="main",
+            shared_dn=stashed_dict,
+            stash={},
+        )
+        c.neuron = lambda l, a: (acts_out.append(a.clone()), gates_out.append(c.stash.pop(("gate", l), None)))
+        return c
+
+    d_shared = _make_delta_col(shared_dn, pub)
+    d_ref = _make_delta_col(None, set())
+    q_shared = _make_qk_col(shared_dn, qk_shared_acts, qk_shared_gates)
+    q_ref = _make_qk_col(None, qk_ref_acts, qk_ref_gates)
+
+    with patch.object(act_mod.qk_neurons, "width", return_value=W):
+        # Standalone reference pass
+        h_d_ref = la.register_forward_hook(
+            lambda m, a, kw, o: act_mod.Collector.delta(d_ref, 0, m, a[0] if a else kw["hidden_states"], o),
+            with_kwargs=True,
+        )
+        h_q_ref = act_mod.Collector.qk_hooks(q_ref, 0, model.layers[0])
+        try:
+            with torch.inference_mode():
+                la(x)
+        finally:
+            h_d_ref.remove()
+            h_q_ref.remove()
+
+        # Shared pass: qk_neurons.sides MUST NOT be called in mode="main"!
+        h_d_sh = la.register_forward_hook(
+            lambda m, a, kw, o: act_mod.Collector.delta(d_shared, 0, m, a[0] if a else kw["hidden_states"], o),
+            with_kwargs=True,
+        )
+        h_q_sh = act_mod.Collector.qk_hooks(q_shared, 0, model.layers[0])
+        try:
+            with patch.object(act_mod.qk_neurons, "sides", side_effect=AssertionError("should reuse shared_dn")), \
+                 torch.inference_mode():
+                la(x)
+            assert shared_dn == {}  # popped immediately on layer 0 — ZERO VRAM leak!
+            for k in d_ref.seg:
+                assert (d_shared.seg[k] - d_ref.seg[k]).abs().max().item() < 1e-5, k
+            assert (qk_shared_acts[0] - qk_ref_acts[0]).abs().max().item() < 1e-5
+            assert (qk_shared_gates[0] - qk_ref_gates[0]).abs().max().item() < 1e-5
+
+            # When qk is in mode="skip", it still pops and frees shared_dn so nothing leaks across layers
+            q_shared.mode = "skip"
+            with torch.inference_mode():
+                la(x)
+            assert shared_dn == {}
+
+            # In mode="first" (or when delta is in mode="skip"), qk cleanly falls back to qk_neurons.sides
+            d_shared.mode = "skip"
+            q_shared.mode = "main"
+            fb_calls = []
+            orig_sides = act_mod.qk_neurons.sides
+            with patch.object(act_mod.qk_neurons, "sides", side_effect=lambda m, x_: (fb_calls.append(1), orig_sides(m, x_))[1]), \
+                 torch.inference_mode():
+                la(x)
+            assert fb_calls == [1]
+        finally:
+            h_d_sh.remove()
+            h_q_sh.remove()
+
+
+def test_r5_drivers_sparse_drivers_at_parity_and_catalog_queue_upload_gate():
+    """Perf P2 #11 (``sparse_drivers`` indexed ``at`` scatter) + Correctness P1 #4 (``upload_all`` gated on ``model_ok``)."""
+    from neuron_lens.models import experts as exp_mod
+
+    drv = _load_script("drivers_mod_r5", "scripts/pipeline/drivers.py")
+    torch.manual_seed(511)
+    D, B, Tp, E, I, d = 3, 4, 7, 6, 8, 12
+
+    for Is in (4, 0):
+        lay = _make_fake_sparse_layer(E, I, d, k=2, Is=Is, seed=511 + Is)
+        x = torch.randn(D * B, Tp, d)
+        got_r = {}
+        tap = exp_mod.Tap(lay.mlp, lambda r: got_r.__setitem__("r", r))
+        try:
+            with torch.inference_mode():
+                lay.mlp(x)
+        finally:
+            tap.remove()
+        r = got_r["r"]
+        got = drv.sparse_drivers(r, D, B)
+        ref = drv.pole_drivers(r.dense().view(D, B, Tp, r.width))
+        assert torch.allclose(got["at"], ref["at"], atol=1e-6), f"Is={Is} at"
+        assert torch.allclose(got["sum"], ref["sum"], atol=1e-6), f"Is={Is} sum"
+
+        # Empty t == 0 mask edge case (no routed pairs at position 0)
+        keep_nz = (r.rows % Tp) != 0
+        r_no_at0 = exp_mod.Routed(
+            r.rows[keep_nz], r.expert[keep_nz], r.weight[keep_nz],
+            None if r.gate is None else r.gate[keep_nz], r.act[keep_nz],
+            r.shared, r.shared_gate, r.shared_weight, r.n, r.E, r.I,
+        )
+        got_empty = drv.sparse_drivers(r_no_at0, D, B)
+        assert (got_empty["at"][:, :E * I] == 0).all()
+
+    # Correctness P1 #4: upload_all must be gated on model_ok=1
+    cat_sh = Path("scripts/ops/catalog_queue.sh").read_text()
+    assert 'if [ "$UPLOAD" = 1 ] && [ "$model_ok" = 1 ]; then' in cat_sh
+    subprocess.run(["bash", "-n", "scripts/ops/catalog_queue.sh"], check=True)
+
+
+# ---------------------------------------------------------------------------
+# R6-Fix-1: Perf P0 #2 (drivers SharedLinearScratch + catalog_queue),
+#           Perf P1 #4 & #5 (activations --mlp-layers, inplace int64 past, chunked _neuron_layer, worker cap)
+# ---------------------------------------------------------------------------
+
+
+def test_r6_drivers_shared_linear_scratch_parity_and_vram():
+    """Perf P0 #2: ``SharedLinearScratch`` shares ONE ``[D·B, ...]`` conv/recurrent scratch tensor across all
+    DeltaNet layers of the same shape, matches full replicated cache to <1e-6 on tiny ``Qwen3_5TextModel``
+    (across multiple full batches, tail batch, and early ``_Stop``) and on ``SproutCache``."""
+    import copy
+    from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
+
+    drv = _load_script("drivers_mod_r6", "scripts/pipeline/drivers.py")
+    torch.manual_seed(602)
+    cfg = Qwen3_5TextConfig(
+        vocab_size=64, hidden_size=24, intermediate_size=36, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=6,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=6, linear_value_head_dim=6,
+        linear_conv_kernel_dim=4,
+        layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention"],
+    )
+    model = Qwen3_5TextModel(cfg).float().eval()
+    D, AT_l, SUF_l, B = 2, 6, 5, 4
+    prefix_ids = torch.randint(0, 64, (D, AT_l))
+
+    with torch.inference_mode():
+        prefix = model(input_ids=prefix_ids, use_cache=True).past_key_values
+
+        # Full replicated reference cache (allocates 3x [D*B, ...] DeltaNet states)
+        ref_cache = copy.deepcopy(prefix)
+        drv.repeat(ref_cache, B, skip_linear=False)
+        ref_snap = drv.snapshot_cache(ref_cache, prefix)
+
+        # Shared single-scratch cache (allocates ONLY 1x [D*B, ...] conv + 1x [D*B, ...] rec across all 3 DeltaNet layers!)
+        opt_cache = copy.deepcopy(prefix)
+        drv.repeat(opt_cache, B, skip_linear=True)
+        opt_snap = drv.snapshot_cache(opt_cache, prefix)
+        scratch = drv.SharedLinearScratch(opt_cache, prefix, B).attach(model)
+        try:
+            for l in (0, 1, 3):
+                assert opt_cache.layers[l].conv_states[0] is None
+                assert opt_cache.layers[l].recurrent_states[0] is None
+            for step in range(3):
+                suf = torch.randint(0, 64, (D * B, SUF_l))
+                drv.restore_cache(ref_cache, ref_snap, B, skip_linear=False)
+                y_ref = model(input_ids=suf, past_key_values=ref_cache, use_cache=True).last_hidden_state.clone()
+
+                drv.restore_cache(opt_cache, opt_snap, B, skip_linear=True)
+                y_opt = model(input_ids=suf, past_key_values=opt_cache, use_cache=True).last_hidden_state.clone()
+
+                max_diff = (y_opt - y_ref).abs().max().item()
+                assert max_diff < 1e-6, f"step {step} diff {max_diff}"
+                # Only ONE shared scratch tensor per state kind across all 3 DeltaNet layers!
+                assert len(scratch._conv) == 1 and len(scratch._rec) == 1
+                # All layer cache refs cleared after forward!
+                for l in (0, 1, 3):
+                    assert opt_cache.layers[l].conv_states[0] is None
+                    assert opt_cache.layers[l].recurrent_states[0] is None
+
+            # Early _Stop halt leaves all cache refs cleared via clear_cache_refs()
+            class _Halt(Exception):
+                pass
+
+            h_stop = model.layers[1].register_forward_hook(lambda *_: (_ for _ in ()).throw(_Halt()))
+            try:
+                drv.restore_cache(opt_cache, opt_snap, B, skip_linear=True)
+                try:
+                    model(input_ids=suf, past_key_values=opt_cache, use_cache=True)
+                except _Halt:
+                    scratch.clear_cache_refs()
+                for l in (0, 1, 3):
+                    assert opt_cache.layers[l].conv_states[0] is None
+                    assert opt_cache.layers[l].recurrent_states[0] is None
+            finally:
+                h_stop.remove()
+        finally:
+            scratch.remove()
+
+        # Tail batch (B_tail = 2 < B) exact parity
+        B_tail = 2
+        suf_tail = torch.randint(0, 64, (D * B_tail, SUF_l))
+        ref_tail = copy.deepcopy(prefix)
+        drv.repeat(ref_tail, B_tail, skip_linear=False)
+        y_tail_ref = model(input_ids=suf_tail, past_key_values=ref_tail, use_cache=True).last_hidden_state.clone()
+
+        opt_tail = copy.deepcopy(prefix)
+        drv.repeat(opt_tail, B_tail, skip_linear=True)
+        tail_scratch = drv.SharedLinearScratch(opt_tail, prefix, B_tail).attach(model)
+        try:
+            y_tail_opt = model(input_ids=suf_tail, past_key_values=opt_tail, use_cache=True).last_hidden_state.clone()
+            assert (y_tail_opt - y_tail_ref).abs().max().item() < 1e-6
+            assert len(tail_scratch._conv) == 1 and len(tail_scratch._rec) == 1
+        finally:
+            tail_scratch.remove()
+
+    # SproutCache parity with SharedLinearScratch on tiny Sprout bGDN+bTGA
+    tiny_lm = _load_script("test_sprout_r6_w2", "tests/test_sprout.py").tiny_lm
+    sp = tiny_lm(bilinear=True, seed=62).model
+    sp_pre_ids = torch.randint(0, 48, (2, 6))
+    sp_suf_ids = torch.randint(0, 48, (2 * 3, 5))
+    with torch.inference_mode():
+        sp_prefix = sp(input_ids=sp_pre_ids, use_cache=True).past_key_values
+        sp_ref = copy.deepcopy(sp_prefix)
+        drv.repeat(sp_ref, 3, skip_linear=False)
+        sp_ref_snap = drv.snapshot_cache(sp_ref, sp_prefix)
+        drv.restore_cache(sp_ref, sp_ref_snap, 3, skip_linear=False)
+        y_sp_ref = sp(input_ids=sp_suf_ids, past_key_values=sp_ref, use_cache=True).last_hidden_state.clone()
+
+        sp_opt = copy.deepcopy(sp_prefix)
+        drv.repeat(sp_opt, 3, skip_linear=True)
+        sp_opt_snap = drv.snapshot_cache(sp_opt, sp_prefix)
+        sp_scratch = drv.SharedLinearScratch(sp_opt, sp_prefix, 3).attach(sp)
+        try:
+            drv.restore_cache(sp_opt, sp_opt_snap, 3, skip_linear=True)
+            y_sp_opt = sp(input_ids=sp_suf_ids, past_key_values=sp_opt, use_cache=True).last_hidden_state.clone()
+            assert (y_sp_opt - y_sp_ref).abs().max().item() < 1e-6
+            assert len(sp_scratch._conv) == 1 and len(sp_scratch._rec) == 1
+            assert all(s is None for s in sp_opt.recurrent_states)
+        finally:
+            sp_scratch.remove()
+
+
+def test_r6_catalog_queue_drivers_batch_groups_and_mlp_layers():
+    """Perf P0 #2 & P1 #4 in ``scripts/ops/catalog_queue.sh``:
+    - ``drivers_groups_plan`` gives 1 pass on 30B-A3B and 2 passes on 35B-A3B on 80 GB GPUs.
+    - ``DRIVERS_BATCH`` raises to 32 on >= 70 GB GPUs for sparse DeltaNet models (35B-A3B) and 30B-A3B.
+    - Sparse group 0 fuses ``mlp`` + ``extra_sites`` via ``--mlp-layers`` with no separate 5th pass."""
+    script = Path("scripts/ops/catalog_queue.sh").read_text()
+    start = script.index("drivers_groups_plan() {")
+    end = script.index("\ndl_model() {", start)
+    fn_src = script[start:end]
+
+    def _run_dgp(n, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, vram_gb):
+        cmd = f"{fn_src}\ndrivers_groups_plan {n} {mlp_w} {sparse} {has_dn} {layer_mb} {non_layer_mb} {vram_gb}\n"
+        return int(subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=True).stdout.strip())
+
+    # Qwen3-30B-A3B on 80 GB H100: 1 pass (48 layers)!
+    assert _run_dgp(48, 98304, 1, 0, 57000, 1200, 80) == 48
+    # Qwen3.5-35B-A3B on 80 GB H100: 2 passes (20 layers/group)!
+    assert _run_dgp(40, 131584, 1, 1, 66500, 2000, 80) == 20
+    # OLMoE-1B-7B on 80 GB H100: 1 pass (16 layers)
+    assert _run_dgp(16, 65536, 1, 0, 13000, 500, 80) == 16
+    # 35B-A3B on 141 GB H200: 1 pass (40 layers)
+    assert _run_dgp(40, 131584, 1, 1, 66500, 2000, 141) == 40
+    # Dense Qwen3-8B: 1 pass (36 layers)
+    assert _run_dgp(36, 12288, 0, 0, 14000, 2400, 80) == 36
+
+    # Verify DRIVERS_BATCH selection directly from catalog_queue.sh
+    b_start = script.index('    if [ -n "$DRIVERS_BATCH_USER" ]; then')
+    b_end = script.index('    if [ -n "$FIRINGS_BATCH_USER" ]; then', b_start)
+    batch_src = script[b_start:b_end]
+
+    def _run_db(vram_gb, has_dn, sparse, n, d, qk):
+        cmd = (f'DRIVERS_BATCH_USER="" VRAM_GB={vram_gb} has_dn={has_dn} sparse={sparse} '
+               f'n={n} d={d} qk={qk}\n{batch_src}\necho "$DRIVERS_BATCH"\n')
+        return int(subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=True).stdout.strip())
+
+    assert _run_db(80, 1, 1, 40, 2048, 1) == 32   # 35B-A3B on 80 GB: 8 -> 32!
+    assert _run_db(80, 0, 1, 48, 2048, 0) == 32   # 30B-A3B on 80 GB: 16 -> 32!
+    assert _run_db(48, 1, 1, 40, 2048, 1) == 8    # 35B-A3B on 48 GB stays 8
+    assert _run_db(80, 0, 0, 64, 5120, 0) == 16   # Qwen3-32B on 80 GB stays 16
+    assert _run_db(80, 0, 0, 36, 4096, 0) == 128  # Qwen3-8B on 80 GB stays 128
+
+    # Verify sparse group 0 uses --mlp-layers and drivers loop uses drivers_groups
+    assert '--site "$sites_csv" --mlp-layers "$g"' in script
+    assert 'for g in "${drivers_groups[@]}"; do' in script
+    subprocess.run(["bash", "-n", "scripts/ops/catalog_queue.sh"], check=True)
+
+
+def test_r6_activations_mlp_layers_inplace_past_chunked_tables_and_worker_cap(tmp_path, monkeypatch):
+    """Perf P1 #4 & #5 in ``scripts/pipeline/activations.py``:
+    1. ``_past_inplace_i64`` matches ``past(c.double())`` bit-for-bit.
+    2. Chunked ``_neuron_layer`` (forced to ``POLE_CHUNK=3``) matches unchunked reference bit-for-bit on all columns.
+    3. ``_cap_table_workers`` safely caps wide MoE (35B-A3B) workers on 64-128 GB/GPU hosts without throttling 8B.
+    4. ``--mlp-layers`` scopes only ``mlp`` while ``ov``/``qk``/``k``/``q`` cover all layers."""
+    import pyarrow.parquet as pq
+
+    act_mod = _load_script("activations_mod_r6_w2", "scripts/pipeline/activations.py")
+
+    # 1. _past_inplace_i64 exact parity vs past()
+    g = torch.Generator().manual_seed(605)
+    cnt = torch.randint(0, 500, (act_mod.NB, 37), dtype=torch.int32, generator=g)
+    ref_p = act_mod.past(cnt.double())
+    buf = cnt.to(torch.int64).clone()
+    got_p = act_mod._past_inplace_i64(buf)
+    assert got_p.dtype == torch.int64
+    assert torch.equal(got_p.double(), ref_p)
+
+    # 2. _cap_table_workers RAM bounds
+    assert act_mod._cap_table_workers(16, 10, 131584, 2, avail_bytes=64 * 2**30) == 4
+    assert act_mod._cap_table_workers(16, 10, 131584, 2, avail_bytes=128 * 2**30) == 9
+    assert act_mod._cap_table_workers(16, 10, 131584, 2, avail_bytes=16 * 2**30) == 1
+    assert act_mod._cap_table_workers(16, 36, 12288, 2, avail_bytes=64 * 2**30) == 16
+    assert act_mod._cap_table_workers(1, 10, 131584, 2, avail_bytes=128 * 2**30) == 1
+
+    # 3. _neuron_layer chunked (POLE_CHUNK=3) vs unchunked (POLE_CHUNK=1000) bit-for-bit parity
+    class _FakeTok:
+        def __init__(self, n=32):
+            self._t = [f"tok{i}" for i in range(n)]
+
+        def decode(self, ids):
+            return "".join(self._t[i] for i in ids)
+
+        def batch_decode(self, seqs):
+            return [self.decode(s) for s in seqs]
+
+    tok = _FakeTok()
+    S, f, K, n_docs, doc_len = 2, 10, act_mod.TOP, 12, 20
+    flat = torch.randint(0, 32, (n_docs * doc_len,), dtype=torch.int32, generator=g)
+    start = torch.arange(0, (n_docs + 1) * doc_len, doc_len, dtype=torch.int64)
+    count_t = torch.randint(0, 20, (S, 1, 2, act_mod.NB, f), dtype=torch.int32, generator=g)
+    n_t = count_t[:, 0, :, :, 0].sum((-1, -2)).to(torch.int64)
+    val_t = torch.rand(1, 2, K, f, generator=g).sort(dim=2, descending=True).values
+    val_t[0, 1, -4:, 3] = -torch.inf  # padded tail
+    doc_t = torch.randint(0, n_docs, (1, 2, K, f), dtype=torch.int32, generator=g)
+    pos_t = torch.randint(1, doc_len, (1, 2, K, f), dtype=torch.int16, generator=g)
+    gate_t = torch.randn(1, 2, K, f, generator=g)
+    saved = {
+        "meta": {"model": "test/r6-chunk", "layers": [0, 0]},
+        "tokens": flat,
+        "doc_start": start,
+        "state": {
+            "total": {
+                "n": n_t,
+                "count": count_t,
+                "sum": torch.randn(S, 1, f, dtype=torch.float64, generator=g),
+                "sumsq": torch.rand(S, 1, f, dtype=torch.float64, generator=g) * 10.0 + 5.0,
+            },
+            "top": {"val": val_t, "doc": doc_t, "pos": pos_t, "gate": gate_t},
+            "extra": {
+                "first_val": torch.rand(1, 2, act_mod.FIRST_K, f, generator=g),
+                "first_tok": torch.randint(0, 32, (1, 2, act_mod.FIRST_K, f), dtype=torch.int32, generator=g),
+                "first_chat": torch.randn(1, f, generator=g),
+            },
+        },
+    }
+    monkeypatch.setattr(act_mod, "SLICES", ("s0", "s1"))
+    monkeypatch.setattr(act_mod, "MODEL", "test/r6-chunk")
+    monkeypatch.setattr(act_mod, "tokenizer", lambda m=None: tok)
+    monkeypatch.setattr(act_mod, "vocab", lambda m=None: tok._t)
+    monkeypatch.setattr(act_mod.geometry, "layout", lambda m: [SimpleNamespace(gated=False, deltanet=False, gate_act="silu")])
+    monkeypatch.setattr(act_mod, "site_signs", lambda m, s: (1, -1))
+    monkeypatch.setattr(act_mod.ngrams, "format_layer", lambda *a: ([""] * (2 * f), np.zeros(2 * f, np.float32), np.zeros(2 * f, np.float32)))
+    monkeypatch.setattr(act_mod, "neuron_keys", lambda l, fw, site="mlp": {"unit": __import__("pyarrow").array(list(range(2 * fw)))})
+
+    out_paths = []
+    monkeypatch.setattr(act_mod, "neuron_table", lambda kind, l, site="mlp": out_paths[-1])
+
+    tables = []
+    for chunk_sz in (1000, 3):
+        p_out = tmp_path / f"acts_c{chunk_sz}.parquet"
+        out_paths.append(p_out)
+        monkeypatch.setattr(act_mod, "POLE_CHUNK", chunk_sz)
+        act_mod._SAVED.clear()
+        act_mod._SAVED["s"] = saved
+        act_mod._SAVED["ng"] = {"per_layer": [None], "corp": None, "total": 1, "v_stride": 32}
+        act_mod._SAVED["vocab"] = tok._t
+        act_mod._SAVED["vocab_repr"] = [repr(x) for x in tok._t]
+        try:
+            act_mod._neuron_layer(0)
+        finally:
+            act_mod._SAVED.clear()
+        tables.append(pq.read_table(p_out))
+    import pyarrow as pa
+    assert tables[0].column_names == tables[1].column_names
+    for cname in tables[0].column_names:
+        a_col, b_col = tables[0].column(cname).combine_chunks(), tables[1].column(cname).combine_chunks()
+        if pa.types.is_fixed_size_list(a_col.type) and pa.types.is_floating(a_col.type.value_type):
+            a_np = np.stack(a_col.to_numpy(zero_copy_only=False))
+            b_np = np.stack(b_col.to_numpy(zero_copy_only=False))
+            np.testing.assert_array_equal(a_np, b_np)
+        elif pa.types.is_floating(a_col.type):
+            np.testing.assert_array_equal(a_col.to_numpy(zero_copy_only=False), b_col.to_numpy(zero_copy_only=False))
+        else:
+            assert a_col.equals(b_col), cname
+
+    # 4. --mlp-layers scopes mlp while keeping ov/qk on all layers
+    monkeypatch.setattr(act_mod.registry, "text_config", lambda m: SimpleNamespace(num_hidden_layers=4, max_position_embeddings=128))
+    monkeypatch.setattr(act_mod.ov_neurons, "layers", lambda m: [0, 1, 2, 3])
+    monkeypatch.setattr(act_mod.qk_neurons, "layers", lambda m: [0, 2])
+    monkeypatch.setattr(act_mod, "ACTS", tmp_path / "acts.pt")
+    monkeypatch.setattr(act_mod, "SEQ", 128)
+    # Pre-seed done state files for mlp L0-1, ov (all 4), qk (0, 2) so collect() short-circuits and verifies exact specs!
+    docs_dummy = [(0, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])]
+    torch.save({"stage": "done", "meta": {"model": "test/r6-chunk", "docs": 1, "seq_len": 128, "layers": [0, 1]}},
+               tmp_path / "acts.pt")
+    torch.save({"stage": "done", "meta": {"model": "test/r6-chunk", "docs": 1, "seq_len": 128, "site": "ov", "unit_layers": [0, 1, 2, 3]}},
+               tmp_path / "acts-ov.pt")
+    torch.save({"stage": "done", "meta": {"model": "test/r6-chunk", "docs": 1, "seq_len": 128, "site": "qk", "unit_layers": [0, 2]}},
+               tmp_path / "acts-qk.pt")
+    args = SimpleNamespace(device="cpu", layers=None, mlp_layers="0-1", site="mlp,ov,qk", batch_docs=4, save_minutes=10, docs=None)
+    res = act_mod.collect(args, docs_dummy)
+    assert set(res.keys()) == {"mlp", "ov", "qk"}
+    assert res["mlp"]["meta"]["layers"] == [0, 1]
+    assert res["ov"]["meta"]["unit_layers"] == [0, 1, 2, 3]
+    assert res["qk"]["meta"]["unit_layers"] == [0, 2]
+
+
 

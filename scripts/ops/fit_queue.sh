@@ -4,7 +4,7 @@
 # on GPU 1 (with one GPU, NGPU=1 or one found, all three in turn on GPU 0). Each model downloads when its turn comes and, past DROP_GB of weights, is deleted from the cache after its
 # fits (the catalog stages download it again). Fits save every 10 minutes and resume when rerun; a finished one leaves
 # logs/fit_<lens>_<model>.done and is skipped. A failed fit is logged, keeps its model, and the queue moves on.
-# UPLOAD=1 sends each model's fitted lenses to its 3.0 home on the Hub as soon as its fits are done (publish.py --lenses,
+# UPLOAD=1 sends each model's fitted lenses to its 4.0 home on the Hub as soon as its fits are done (publish.py --lenses,
 # its homes), one upload at a time in the background. Under catalog_queue.sh, which uploads a model's lenses itself after
 # its fits, leave it off.
 # The next model downloads while the current one fits. Progress in logs/fit_queue.log, each fit's output in logs/fit_<lens>_<model>.log. After scripts/ops/gpu_box.sh:

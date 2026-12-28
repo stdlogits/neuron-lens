@@ -103,7 +103,7 @@ fetch() {  # fetch <model>; prints "released" when the Hub holds the model's cat
     local m="$1" s
     s="$(stem "$1")"
     python - "$m" "$s" <<'EOF'
-import os, shutil, sys
+import os, shutil, sys, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from huggingface_hub import HfApi, hf_hub_download
@@ -141,7 +141,17 @@ def get(f):  # one at a time is bound by each file's latency (1 MB/s); eight at 
         rel, Path(f"data/catalog/{s}") / rel)
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(hf_hub_download(repo, f, repo_type="dataset", revision=rev, local_dir="data/hub"), dest)
+        src = os.path.realpath(hf_hub_download(repo, f, repo_type="dataset", revision=rev))
+        tmp = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copyfile(src, tmp)
+            os.replace(tmp, dest)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 with ThreadPoolExecutor(8) as ex:
     list(ex.map(get, [f for f in files if want(f)]))
 print("released")
@@ -155,7 +165,7 @@ inputs() {  # inputs <model>: its chat slice (act_corpus.py; a provenance record
     [ -s "data/token_counts-$(stem "$1").pt" ] ||
         NEURON_LENS_MODEL="$1" python scripts/pipeline/token_counts.py >> "logs/inputs_$(stem "$1").log" 2>&1
 }
-props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb> <par_mult> <t_bytes> <is_bar>"
+props() {  # props <model>: "<sparse> <gated> <ungated_attn> <qk> <kq> <kq_fit> <layers> <hidden> <mlp_w> <family> <layer_mb> <non_layer_mb> <has_dn> <firings_non_layer_mb> <par_mult> <t_bytes> <is_bar> <sum_ov> <sum_k> <sum_q> <sum_qk> <n_ov_layers> <n_kq_layers> <n_qk_layers>"
     python - "$1" <<'EOF'
 import sys, torch
 from neuron_lens.models import anatomy, experts, geometry, registry
@@ -167,6 +177,13 @@ tc = registry.text_config(m)
 d = tc.hidden_size
 ungated_attn = int(any(not g.gated and not g.deltanet for g in geo))
 has_dn = int(any(g.deltanet for g in geo))
+ov_ls = [l for l, g in enumerate(geo) if g.gated or not g.deltanet]
+kq_ls = kq_neurons.layers(m)
+qk_ls = qk_neurons.layers(m)
+sum_ov = sum(geo[l].q_heads * geo[l].head_dim for l in ov_ls)
+sum_k = sum(kq_neurons.width(m, "k", l) for l in kq_ls)
+sum_q = sum(kq_neurons.width(m, "q", l) for l in kq_ls)
+sum_qk = sum(qk_neurons.width(m, l) for l in qk_ls)
 lm, stack = anatomy.skeleton(m)
 mlp_w = int(experts.stack_width(stack))
 hd_dt = registry.half_dtype(tc)
@@ -192,12 +209,13 @@ layer_mb = (layer_params * bpe) >> 20
 non_layer_mb = (non_layer_params * bpe) >> 20
 firings_non_layer_mb = (stack_non_layer_params * 4) >> 20
 print(int(any(anatomy.layer_parts(m, l).sparse for l in range(n))), int(bool(ov_neurons.layers(m))),
-      ungated_attn, int(bool(qk_neurons.layers(m))), int(bool(kq_neurons.layers(m))),
+      ungated_attn, int(bool(qk_ls)), int(bool(kq_ls)),
       int(bool(kq_neurons.fitted_layers(m))), n, d, mlp_w, registry.family(m), layer_mb, non_layer_mb, has_dn,
-      firings_non_layer_mb, par_mult, t_bytes, int(registry.is_bar(m)))
+      firings_non_layer_mb, par_mult, t_bytes, int(registry.is_bar(m)),
+      sum_ov, sum_k, sum_q, sum_qk, len(ov_ls), len(kq_ls), len(qk_ls))
 EOF
 }
-ram_plan() {  # ram_plan <L> <d> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb> <host_ram_gb> [firings_non_layer_mb] [par_mult] [t_bytes] [is_bar]: prints "<split_fit> <fgroups_lpg> <fused_lpg>"
+ram_plan() {  # ram_plan <L> <d> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb> <host_ram_gb> [firings_non_layer_mb] [par_mult] [t_bytes] [is_bar] [sum_ov] [sum_k] [sum_q] [sum_qk] [n_ov_layers] [n_kq_layers] [n_qk_layers] [gated]: prints "<split_fit> <fgroups_lpg> <fused_lpg>"
     python - "$@" <<'EOF'
 import sys
 L, d, mlp_w, sparse, has_dn, layer_mb, non_layer_mb, vram_gb, host_ram_gb = map(int, sys.argv[1:10])
@@ -205,6 +223,15 @@ firings_non_layer_mb = int(sys.argv[10]) if len(sys.argv) > 10 else non_layer_mb
 par_mult = int(sys.argv[11]) if len(sys.argv) > 11 else 1
 t_bytes = int(sys.argv[12]) if len(sys.argv) > 12 else 2
 is_bar = int(sys.argv[13]) if len(sys.argv) > 13 else 0
+has_unit_counts = len(sys.argv) > 17
+sum_ov = int(sys.argv[14]) if has_unit_counts else L * d
+sum_k = int(sys.argv[15]) if has_unit_counts else L * (d // 4)
+sum_q = int(sys.argv[16]) if has_unit_counts else L * d
+sum_qk = int(sys.argv[17]) if has_unit_counts else (L * d if has_dn else 0)
+n_ov_layers = int(sys.argv[18]) if len(sys.argv) > 18 else L
+n_kq_layers = int(sys.argv[19]) if len(sys.argv) > 19 else L
+n_qk_layers = int(sys.argv[20]) if len(sys.argv) > 20 else (L if has_dn else 0)
+gated = int(sys.argv[21]) if len(sys.argv) > 21 else has_dn
 layer_gb = layer_mb / 1024.0
 non_layer_gb = non_layer_mb / 1024.0
 firings_non_layer_gb = firings_non_layer_mb / 1024.0
@@ -276,15 +303,23 @@ else:
         fgroups_lpg = max(1, min(fgroups_lpg, int(max(0.0, lim - f_base_gb) / max(mlp_per_layer_gb, 1e-6))))
     fgroups_lpg = balance(L, fgroups_lpg)
 
-# 4. firings_fused (heads + ov + qk + kq) layer group size
-fused_mult = 96.0 if (has_dn or sparse) else 72.0
-fused_per_layer_gb = (fused_mult * d * d + 48000.0 * d) / (1 << 30)
-est_fused_all = f_base_gb + L * fused_per_layer_gb
+# 4. firings_fused (heads + ov + qk + kq) layer group size from actual unit counts + d
+# Accounts for compact sparse["with"] (4 B/entry), pruned by_k/by_q/feeds (<= RANK=256), per-layer KQSources.write,
+# raw list cleanup before mixer lens loading, and heads RAM on group 0 (covering all L layers of heads + dense cap["a"]).
+ov_ch_b = 40960.0 if (gated or has_dn) else 20480.0
+ov_total_b = (2.0 * sum_ov) * (12.0 * d + ov_ch_b + 45056.0) if n_ov_layers > 0 else 0.0
+kq_total_b = (2.0 * (sum_k + sum_q)) * (12.0 * d + 57344.0) if n_kq_layers > 0 else 0.0
+qk_total_b = (4.0 * sum_qk) * (24.0 * d + 51200.0) if n_qk_layers > 0 else 0.0
+fused_all_layers_gb = 1.15 * (ov_total_b + kq_total_b + qk_total_b) / (1 << 30)
+fused_per_layer_gb = fused_all_layers_gb / max(1, L)
+heads_gb = (L * 32.0 * (16.0 * d + 90000.0) + (0.0 if sparse else 2.0 * L * mlp_w * 2048.0)) / (1 << 30) + 1.0
+est_fused_all = f_base_gb + heads_gb + fused_all_layers_gb
 fused_lpg = L
 if L >= 60 and d >= 5120 and mlp_w >= 20000:
     fused_lpg = 8
 if host_ram_gb > 0 and est_fused_all > lim:
-    fused_lpg = min(fused_lpg, max(1, int(max(0.0, lim - f_base_gb) / max(fused_per_layer_gb, 1e-6))))
+    avail_fused = max(0.0, lim - f_base_gb - heads_gb)
+    fused_lpg = min(fused_lpg, max(1, int(avail_fused / max(fused_per_layer_gb, 1e-6))))
 elif host_ram_gb <= 0 and L >= 32 and d >= 3840:
     fused_lpg = min(fused_lpg, 16)
 fused_lpg = balance(L, fused_lpg)
@@ -308,6 +343,31 @@ compute_offload() {  # compute_offload <vram_gb> <layers> <layer_mb> <non_layer_
     [ "$keep" -lt 0 ] && keep=0
     echo "$keep"
 }
+drivers_groups_plan() {  # drivers_groups_plan <layers> <mlp_w> <sparse> <has_dn> <layer_mb> <non_layer_mb> <vram_gb>: prints balanced layer group size for drivers.py
+    local n="$1" mlp_w="$2" sparse="$3" has_dn="$4" layer_mb="$5" non_layer_mb="$6" vram_gb="$7"
+    if [ "$sparse" != 1 ] || [ "$vram_gb" -ge 100 ] || [ "$vram_gb" -le 0 ]; then
+        echo "$n"
+        return
+    fi
+    # best + best_ids per MLP layer: 2 (at,sum) * 2 (poles) * f * 64 (TOP) * 8 B = 2048 * f bytes
+    local per_l_mb=$(( (mlp_w * 2048 + 1048575) / 1048576 ))
+    [ "$per_l_mb" -lt 1 ] && per_l_mb=1
+    local headroom_mb=6144
+    [ "$has_dn" = 1 ] && headroom_mb=7168
+    local avail_mb=$(( vram_gb * 1024 - layer_mb - non_layer_mb - headroom_mb ))
+    if [ "$avail_mb" -le 0 ]; then
+        echo $(( (n + 3) / 4 ))
+        return
+    fi
+    local max_lpg=$(( avail_mb / per_l_mb ))
+    if [ "$max_lpg" -ge "$n" ]; then
+        echo "$n"
+        return
+    fi
+    [ "$max_lpg" -lt 1 ] && max_lpg=1
+    local ng=$(( (n + max_lpg - 1) / max_lpg ))
+    echo $(( (n + ng - 1) / ng ))
+}
 dl_model() {  # dl_model <model>: download weights (native .pt snapshot for Sprout 1.1, HF repo otherwise)
     local m="$1"
     if [[ "$m" == stdlogits/sprout-1.1-* ]]; then
@@ -324,6 +384,7 @@ groups_of() {  # groups_of <layers> <size>: layer groups of <size> layers, a-b e
 prefetch() {  # prefetch <spec>: weights and (when not FRESH) released tables, in the background
     local m="${1%%:*}"
     { dl_model "$m" > /dev/null 2>&1; [ "$FRESH" = 1 ] || fetch "$m" > /dev/null 2>&1; inputs "$m"; } &
+    prefetch_pid=$!
 }
 gpu_free() {  # once, before the queue's first GPU stage: another job's GPU isn't ours to share
     [ -n "${GPU_FREE-}" ] || [ "${SKIP_GPU_FREE:-0}" = 1 ] && return 0
@@ -372,12 +433,17 @@ drop_model_artifacts() {  # drop_model_artifacts <model> <stem> <had_fit> <had_b
 
 [ $# -gt 0 ] || set -- Qwen/Qwen3-8B google/gemma-4-12B
 failed=0
+prefetch_pid=""
 specs=("$@")
 for i in "${!specs[@]}"; do
     spec="${specs[$i]}"
     m="${spec%%:*}"
     s="$(stem "$m")"
     model_up_markers=()
+    if [ -n "$prefetch_pid" ]; then
+        wait "$prefetch_pid" || true
+        prefetch_pid=""
+    fi
     if [ "$UPLOAD" = 1 ] && [ -z "${APPEND-}" ] && [ -e "logs/upload_all_$s.done" ] && \
        { [ -z "$FIT" ] || [ -e "logs/upload_lenses_$s.done" ]; } && \
        { [ ! -e "logs/kq_basis_$s.done" ] || [ -e "logs/upload_kq_basis_$s.done" ]; }; then
@@ -392,8 +458,8 @@ for i in "${!specs[@]}"; do
     fi
     inputs "$m" || { echo "$(date '+%F %T') FAILED inputs $m: see logs/inputs_$s.log"; failed=1; continue; }
     [ $((i + 1)) -lt ${#specs[@]} ] && prefetch "${specs[$((i + 1))]}"
-    read -r sparse gated ungated_attn qk kq kq_fit n d mlp_w fam layer_mb non_layer_mb has_dn firings_non_layer_mb par_mult t_bytes is_bar <<< "$(props "$m")"
-    read -r plan_split_fit plan_fg_lpg plan_fused_lpg <<< "$(ram_plan "$n" "$d" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB" "$HOST_RAM_PER_GPU_GB" "$firings_non_layer_mb" "$par_mult" "$t_bytes" "$is_bar")"
+    read -r sparse gated ungated_attn qk kq kq_fit n d mlp_w fam layer_mb non_layer_mb has_dn firings_non_layer_mb par_mult t_bytes is_bar sum_ov sum_k sum_q sum_qk n_ov_layers n_kq_layers n_qk_layers <<< "$(props "$m")"
+    read -r plan_split_fit plan_fg_lpg plan_fused_lpg <<< "$(ram_plan "$n" "$d" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB" "$HOST_RAM_PER_GPU_GB" "$firings_non_layer_mb" "$par_mult" "$t_bytes" "$is_bar" "$sum_ov" "$sum_k" "$sum_q" "$sum_qk" "$n_ov_layers" "$n_kq_layers" "$n_qk_layers" "$gated")"
     CUR_FAM="$fam"
     gpu_free
     had_fit=0
@@ -408,6 +474,8 @@ for i in "${!specs[@]}"; do
     fi
     if [ -n "$ACTS_BATCH_USER" ]; then
         ACTS_BATCH="$ACTS_BATCH_USER"
+    elif [ "$VRAM_GB" -le 28 ] && [ $(( layer_mb + non_layer_mb )) -ge 14336 ]; then
+        ACTS_BATCH=16
     elif [ "$VRAM_GB" -lt 100 ] && [ "$n" -ge 60 ] && [ "$d" -ge 5120 ]; then
         ACTS_BATCH=16
     elif [ "$VRAM_GB" -lt 100 ] && [ "$sparse" = 1 ]; then
@@ -421,8 +489,10 @@ for i in "${!specs[@]}"; do
     fi
     if [ -n "$DRIVERS_BATCH_USER" ]; then
         DRIVERS_BATCH="$DRIVERS_BATCH_USER"
-    elif [ "$VRAM_GB" -lt 100 ] && [ "$has_dn" = 1 ] && { [ "$sparse" = 1 ] || { [ "$n" -ge 60 ] && [ "$d" -ge 5120 ]; }; }; then
+    elif [ "$VRAM_GB" -lt 70 ] && [ "$has_dn" = 1 ] && { [ "$sparse" = 1 ] || { [ "$n" -ge 60 ] && [ "$d" -ge 5120 ]; }; }; then
         DRIVERS_BATCH=8
+    elif [ "$VRAM_GB" -ge 70 ] && [ "$VRAM_GB" -lt 100 ] && [ "$sparse" = 1 ]; then
+        DRIVERS_BATCH=32
     elif [ "$VRAM_GB" -lt 100 ] && { [ "$sparse" = 1 ] || { [ "$d" -ge 5120 ] && { [ "$qk" = 1 ] || [ "$n" -ge 60 ]; }; }; }; then
         DRIVERS_BATCH=16
     elif [ "$VRAM_GB" -lt 70 ] && { [ "$d" -ge 3840 ] || [ "$n" -ge 40 ]; }; then
@@ -460,6 +530,9 @@ for i in "${!specs[@]}"; do
     }
     groups=("0-$((n - 1))")
     [ "$sparse" = 1 ] && [ "$VRAM_GB" -lt 100 ] && read -ra groups <<< "$(groups_of "$n" $(( (n + 3) / 4 )))"
+    drivers_lpg="$(drivers_groups_plan "$n" "$mlp_w" "$sparse" "$has_dn" "$layer_mb" "$non_layer_mb" "$VRAM_GB")"
+    drivers_groups=("0-$((n - 1))")
+    [ "$drivers_lpg" -lt "$n" ] && read -ra drivers_groups <<< "$(groups_of "$n" "$drivers_lpg")"
     fgroups=("${groups[@]}")
     if [ -n "${FIRINGS_LAYERS:-}" ]; then
         read -ra fgroups <<< "$(groups_of "$n" "$FIRINGS_LAYERS")"
@@ -511,7 +584,7 @@ for i in "${!specs[@]}"; do
     else
         src_batch=8
     fi
-    echo "$(date '+%F %T') model $m (fam=$fam acts=$ACTS_BATCH drivers=$DRIVERS_BATCH firings=$FIRINGS_BATCH src=$src_batch firings_offload=${firings_offload[1]:-none} causal_offload=${causal_offload[1]:-none} fgroups=${#fgroups[@]} fused_groups=${#fused_groups[@]})"
+    echo "$(date '+%F %T') model $m (fam=$fam acts=$ACTS_BATCH drivers=$DRIVERS_BATCH firings=$FIRINGS_BATCH src=$src_batch firings_offload=${firings_offload[1]:-none} causal_offload=${causal_offload[1]:-none} dgroups=${#drivers_groups[@]} fgroups=${#fgroups[@]} fused_groups=${#fused_groups[@]})"
     if [ "${APPEND-}" = qk ]; then  # QK neurons into a released catalog, and the tables that gain their columns
         { [ "$released" = released ] && [ "$qk" = 1 ]; } ||
             { echo "$(date '+%F %T') SKIPPED $m: APPEND=qk takes a released catalog with QK neurons"; continue; }
@@ -653,17 +726,18 @@ for i in "${!specs[@]}"; do
         fi
     elif [ "$sparse" = 1 ]; then
         ok=1
-        for g in "${groups[@]}"; do
-            run "acts_${s}_L$g" "$m" python scripts/pipeline/activations.py --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" --layers "$g" || { ok=0; break; }
+        for gi in "${!groups[@]}"; do
+            g="${groups[$gi]}"
+            if [ "$gi" = 0 ] && [ "${#extra_sites[@]}" -gt 0 ]; then
+                all_sites=(mlp "${extra_sites[@]}")
+                sites_csv="$(IFS=,; echo "${all_sites[*]}")"
+                run "acts_${s}_L$g" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --mlp-layers "$g" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { ok=0; break; }
+            else
+                run "acts_${s}_L$g" "$m" python scripts/pipeline/activations.py --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" --layers "$g" || { ok=0; break; }
+            fi
         done
         [ $ok = 1 ] || { failed=1; continue; }
         up_table "acts_$s" "$m" --tables acts,docs
-        if [ "${#extra_sites[@]}" -gt 0 ]; then
-            sites_csv="$(IFS=,; echo "${extra_sites[*]}")"
-            sites_tag="$(IFS=_; echo "${extra_sites[*]}")"
-            run "acts_${sites_tag}_$s" "$m" python scripts/pipeline/activations.py --site "$sites_csv" --batch-docs "$ACTS_BATCH" --table-workers "$TABLE_WORKERS" || { failed=1; continue; }
-            up_table "acts_${sites_tag}_$s" "$m" --tables acts
-        fi
     else
         all_sites=(mlp "${extra_sites[@]}")
         sites_csv="$(IFS=,; echo "${all_sites[*]}")"
@@ -693,15 +767,14 @@ for i in "${!specs[@]}"; do
     fused_csv="$(IFS=,; echo "${fused_parts[*]}")"
     if [ $ok = 1 ]; then
         if [ "${#fused_groups[@]}" -gt 1 ] && [ "${#fused_extra[@]}" -gt 0 ]; then
-            run "firings_heads_$s" "$m" python scripts/pipeline/firings.py --parts heads \
-                --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes 0 "${ov_offload[@]}" || ok=0
-            if [ $ok = 1 ]; then
-                fused_extra_csv="$(IFS=,; echo "${fused_extra[*]}")"
-                for fg in "${fused_groups[@]}"; do
-                    run "firings_fused_${s}_L$fg" "$m" python scripts/pipeline/firings.py --parts "$fused_extra_csv" --layers "$fg" \
-                        --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes 0 "${ov_offload[@]}" || { ok=0; break; }
-                done
-            fi
+            fused_extra_csv="$(IFS=,; echo "${fused_extra[*]}")"
+            for gi in "${!fused_groups[@]}"; do
+                fg="${fused_groups[$gi]}"
+                g_parts="$fused_extra_csv"
+                [ "$gi" = 0 ] && g_parts="heads,$fused_extra_csv"
+                run "firings_fused_${s}_L$fg" "$m" python scripts/pipeline/firings.py --parts "$g_parts" --layers "$fg" \
+                    --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes 0 "${ov_offload[@]}" || { ok=0; break; }
+            done
         else
             run "firings_fused_$s" "$m" python scripts/pipeline/firings.py --parts "$fused_csv" \
                 --batch-docs "$FIRINGS_BATCH" --source-batch "$src_batch" --save-minutes "${FIRINGS_SAVE_MINUTES:-30}" "${ov_offload[@]}" || ok=0
@@ -716,8 +789,8 @@ for i in "${!specs[@]}"; do
         { [ "$has_ov" = 1 ] || [ "$sparse" = 1 ] || [ "$kq" = 1 ]; } &&
             { run "drivers_heads_$s" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --layers 0-0 || ok=0; }
     else
-        for g in "${groups[@]}"; do
-            tag="drivers_$s"; [ "$sparse" = 1 ] && tag="drivers_${s}_L$g"
+        for g in "${drivers_groups[@]}"; do
+            tag="drivers_$s"; [ "${#drivers_groups[@]}" -gt 1 ] && tag="drivers_${s}_L$g"
             run "$tag" "$m" python scripts/pipeline/drivers.py --batch "$DRIVERS_BATCH" --layers "$g" || { ok=0; break; }
         done
     fi
@@ -789,7 +862,7 @@ for i in "${!specs[@]}"; do
             ) &
         fi
     fi
-    if [ "$UPLOAD" = 1 ]; then  # the whole catalog to its home, then (DROP=1) this machine's copy gone
+    if [ "$UPLOAD" = 1 ] && [ "$model_ok" = 1 ]; then  # the whole catalog to its home, then (DROP=1) this machine's copy gone
         prior_markers=("${model_up_markers[@]}")
         all_marker="logs/upload_active/$$_${RANDOM}_all_$s"
         echo "pending" > "$all_marker"

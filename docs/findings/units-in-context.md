@@ -261,7 +261,7 @@ over every upstream neuron, in the pole it is in, between its push and its contr
 - **A pole's direct input is concentrated.** The 64 upstream neuron poles that contribute most sum to 76-107% of its
   activation (signed: past 100%, the rest cancels), and 37-61% of them are firing there themselves. Heads carry a quarter to
   two fifths by band (half at L13-L20); the embedding 2% at most (at L1), under 0.5% from L7. Over every pole's first 5
-  firings (the `sources` table) heads carry a median 27-43% by band.
+  firings (`mlp_neurons/firings` and `graph/L*.parquet`) heads carry a median 27-43% by band.
 - **The edges get the direction right, not the traffic.** An edge's push ranks every upstream neuron's
   contribution at Spearman 0.87-0.90 from L4 (0.79 at L1-L3): the weights say what each would do. But the in-edges are 6-8%
   of the 64 largest contributors and carry 5-10% of the activation, because their sources fire at only 2-6% of the pole's
@@ -285,7 +285,7 @@ over every upstream neuron, in the pole it is in, between its push and its contr
   because a source's contribution is its activation times its wiring, and the top of the product is not the top of either
   factor. Contributions are diffuse: in a 160-pole probe the top 16 carried only 1-5% of the summed absolute contribution.
 
-**Into a head** (`pipeline/firings.py --parts heads`, the `heads/sources` table; H100). A head's firing reduces to a read of the
+**Into a head** (`pipeline/firings.py --parts heads`, `heads/firings.parquet` and `graph/L*.parquet`; H100). A head's firing reduces to a read of the
 residual entering its layer through each input (design.md): the value at the positions it attends to, and the query and
 keys through the score margin between its most attended key and the mean of them (equal to the log-probability margin to
 5·10⁻⁶). Every head's first 5 top firings (5,760 in Qwen3-8B, 3,840 in Gemma 4); the shares sum to 1 within 1.3·10⁻³.
@@ -329,4 +329,4 @@ scale. 32 random neurons a layer, 5 firings each.
 ## Open questions
 
 - What duplicate-token heads write (§10).
-- Weight edges for heads (OV writes into neurons, neurons into QK); heads are covered in context (`heads/sources`, §12).
+- Weight edges for heads (OV writes into neurons, neurons into QK); heads are covered in context (`heads/firings.parquet` and `graph/L*.parquet`, §12).

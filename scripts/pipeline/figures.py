@@ -1103,7 +1103,7 @@ def optimised_picks(modality: str):
     picks = []
     for lo in range(0, 24, 6):
         d = opt[(opt.layer >= lo) & (opt.layer < lo + 6) & (opt.gain > 0)]
-        picks += list(d.sort_values("label_z", ascending=False, kind="stable").drop_duplicates("label").head(3).itertuples())
+        picks += list(d.sort_values("label_z", key=lambda s: s.abs(), ascending=False, kind="stable").drop_duplicates("label").head(3).itertuples())
     return picks, opt
 
 

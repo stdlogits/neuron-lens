@@ -105,6 +105,9 @@ def ov(model_id: str, lay: Layer, dev="cpu") -> tuple[torch.Tensor, torch.Tensor
     gp = norm_scale(model_id, lay, p.post1, dev)
     if gp is not None:
         Wo = gp[:, None] * Wo
+    bg = branch_gain(model_id, lay.index, "attn")
+    if bg != 1.0:
+        Wo = bg * Wo
     return centre(_scaled_rows(Wv, g1), model_id), centre(Wo, model_id, 0)
 
 

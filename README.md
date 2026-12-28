@@ -787,8 +787,8 @@ Cite a unit by its address (`https://neuron-lens.com/qwen3-8b/L8/mlp344`), and t
 
 ```bibtex
 @software{neuron_lens_2026,
-  title  = {neuron-lens: every MLP neuron and attention head of open language models},
-  author = {a9lim and treetown},
+  title  = {neuron-lens: every MLP neuron, attention head, expert, and mixer channel of open language models},
+  author = {a9lim and treetowntree},
   year   = {2026},
   url    = {https://neuron-lens.com},
   note   = {Code: https://github.com/stdlogits/neuron-lens; data: https://huggingface.co/stdlogits (neuron-lens-<family>, rs-lenses-<family>)}

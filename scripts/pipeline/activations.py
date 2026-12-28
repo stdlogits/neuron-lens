@@ -106,9 +106,13 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
+import torch.nn.functional as F
 
+from relp._device import promote_work_dtype
+from relp.adapters import deltanet_to_spec
 from relp.kernels import cuda as kernels, mps as mps_kernels
 from relp.layers import delta_pattern
+from relp.layers.deltanet import DeltaPattern, _conv_eager, _decay_mask, _l2, _unit_tril_inv
 from relp.rules import attention, is_centred, norm_eps, norm_weight
 from rslens.transport import SKIP_FIRST
 
@@ -178,8 +182,78 @@ def _pending_budget(device, n_sites: int = 1) -> int:
 
 
 def _publish_dn_set(pending, specs: dict, geo: list) -> set[tuple[int, str]]:
-    """``(layer, side)`` pairs a heads collector should publish into ``shared_dn`` for pending DeltaNet K/Q collectors."""
-    return {(l, s) for s in pending if s in ("k", "q") for l in specs[s][0] if geo[l].deltanet}
+    """``(layer, side)`` pairs a heads collector should publish into ``shared_dn`` for pending DeltaNet K/Q/QK collectors."""
+    return {(l, s) for s in pending if s in ("k", "q", "qk") for l in specs[s][0] if geo[l].deltanet}
+
+
+def _delta_pattern_and_qk_prep(la, x: torch.Tensor) -> tuple[DeltaPattern, tuple]:
+    """Compute ``delta_pattern(la, x, need_gate=True)`` and the shared fp32 intermediates needed by ``qk_hooks``
+    (``(k, q, v, beta, g, gate_pre, o_eps)``) in one pass so ``heads`` and ``qk`` do not duplicate projections,
+    causal conv1d, SiLU, L2 norms, or gate activation on the same standard DeltaNet layer."""
+    spec = deltanet_to_spec(la)
+    B, T = x.shape[:2]
+    dt = spec.w_qkv.dtype
+    work = promote_work_dtype(dt)
+    hk, hv, dk, dv = spec.num_k_heads, spec.num_v_heads, spec.head_k_dim, spec.head_v_dim
+    rep = hv // hk
+    xdt = x.to(dt)
+    wc = spec.conv_w.to(work)
+    mixed = F.linear(xdt, spec.w_qkv)
+    c = _conv_eager(mixed, wc)
+    q0, k0, v_flat = F.silu(c).split([spec.key_dim, spec.key_dim, spec.value_dim], dim=-1)
+    q0, k0 = q0.view(B, T, hk, dk), k0.view(B, T, hk, dk)
+    v = v_flat.view(B, T, hv, dv)
+    beta = spec.beta_scale * torch.sigmoid(F.linear(xdt, spec.w_b).to(work))  # [B, T, Hv]
+    g = -spec.A_log.to(work).exp() * F.softplus(F.linear(xdt, spec.w_a).to(work) + spec.dt_bias.to(work))  # [B, T, Hv]
+    beta_t = beta.transpose(1, 2)
+    gc = g.transpose(1, 2).cumsum(dim=-1)
+    qn = _l2(q0, spec.eps)[0]
+    if spec.B is not None:
+        qn = torch.einsum("bthk,hke->bthe", qn, spec.B.to(work))
+    q = qn * (dk ** -0.5)
+    k = _l2(k0, spec.eps)[0]
+    qh, kh = q.transpose(1, 2), k.transpose(1, 2)
+    qk, kk = qh @ kh.mT, kh @ kh.mT
+    if work == torch.float32 and kernels.available() and x.is_cuda:
+        L_mat, W_mat = kernels.delta_lw(qk, kk, gc, beta_t, w_dtype=torch.float32)
+    elif work == torch.float32 and x.is_mps and mps_kernels.available():
+        L_mat, W_mat = mps_kernels.delta_lw(qk, kk, gc, beta_t)
+    else:
+        gam, strict = _decay_mask(gc, gc, 0)
+        L_mat = torch.eye(T, device=x.device, dtype=work) + beta_t[..., None] * (
+            kk.repeat_interleave(rep, 1) * gam * strict
+        )
+        W_mat = qk.repeat_interleave(rep, 1) * gam
+    M = _unit_tril_inv(L_mat) * beta_t[..., None, :]
+    A = W_mat @ M
+    vh = v.transpose(1, 2)
+    o = (A @ vh).transpose(1, 2)
+    o_eps = spec.eps if spec.out_norm is None else spec.out_norm.eps
+    o_w = None if spec.out_norm is None else spec.out_norm.effective_weight(work)
+    r = torch.rsqrt(o.pow(2).mean(dim=-1, keepdim=True) + o_eps)
+    z = F.linear(xdt, spec.w_z).to(work).view(B, T, hv, dv)
+    g_act = torch.sigmoid(z) if spec.gate_act == "sigmoid" else F.silu(z)
+    gate_pre = g_act if o_w is None else (o_w * g_act)
+    gate = gate_pre * r
+    return DeltaPattern(A, c, q0, k0, gate), (k, q, v, beta, g, gate_pre, o_eps)
+
+
+def _qk_sides_from_prep(prep: tuple) -> dict[str, torch.Tensor]:
+    """Run only the delta-rule recurrence on precomputed ``(k, q, v, beta, g, gate_pre, eps)`` from ``shared_dn``."""
+    k, q, v, beta, g, gate_pre, eps = prep
+    B, T, hk, dk = k.shape
+    hv, dv = v.shape[2:]
+    C, rep = hk * dk, hv // hk
+    if k.is_cuda and kernels.available():
+        rule = kernels.delta_sides
+    elif k.is_mps and mps_kernels.available() and mps_kernels.supports_delta_sides(dk, dv):
+        rule = mps_kernels.delta_sides
+    else:
+        rule = qk_neurons._rule
+    _, read, _, _, _ = rule(k, q, v, beta, g.exp(), gate_pre, eps, None, False, False)
+    read = read * q.reshape(B, T, C).sign()
+    bk = beta.view(B, T, hk, rep).mean(-1).repeat_interleave(dk, -1)
+    return {"key": bk * k.reshape(B, T, C), "read": read, "beta": bk, "qc": q.reshape(B, T, C)}
 
 
 def bf16_bins() -> torch.Tensor:
@@ -281,6 +355,8 @@ class Collector:
         if heads:
             for layer, g in zip(model.layers, self.geo):
                 w = projections.head_write(layer).view(d, g.q_heads, g.head_dim)
+                if hasattr(layer, "attn_gain"):
+                    w = w * float(layer.attn_gain())
                 self.gram.append(torch.einsum("dhi,dhj->hij", w, w).float())  # |W_O^h z|² = zᵀ G_h z
                 del w
                 p = anatomy.parts(layer)
@@ -288,7 +364,11 @@ class Collector:
                 self.wo_centred.append(any(is_centred(anatomy.module(layer, n)) for n in p.norms))
                 norm = projections.attn_norm(layer)
                 nw = None if norm is None else norm_weight(norm)
-                self.wo_scale.append(None if nw is None else nw.detach().float())
+                sc = None if nw is None else nw.detach().float()
+                if hasattr(layer, "attn_gain"):
+                    ag = float(layer.attn_gain())
+                    sc = ag if sc is None else sc * ag
+                self.wo_scale.append(sc)
         self.first_pos = 0  # the token's position in the first-position and repeated passes (1 after <bos>)
         self.edges, self.bins = EDGES.to(device), bf16_bins().to(device)
         self.batch_docs = batch_docs
@@ -725,7 +805,11 @@ class Collector:
         gate, the output norm's scale and rsqrt times ``silu(z)``, per channel."""
         if self.mode not in ("main", "rep"):
             return
-        p = delta_pattern(la, x, need_gate=(self.mode == "main"))
+        if self.mode == "main" and self.shared_dn is not None and (l, "qk") in self.publish_dn:
+            p, qk_prep = _delta_pattern_and_qk_prep(la, x)
+            self.shared_dn[(l, "qk")] = qk_prep
+        else:
+            p = delta_pattern(la, x, need_gate=(self.mode == "main"))
         if self.mode == "main":
             g, qv, kv, inv = self.geo[l], self.ctx["qv"], self.ctx["kv"], self.ctx["inv_rho"]
             hv, hk, dk = g.q_heads, g.kv_heads, g.kd
@@ -912,14 +996,18 @@ class Collector:
         pad = W - qk_neurons.width(MODEL, l)
         grid = (lambda x: x) if not pad else (lambda x: torch.nn.functional.pad(x, (0, pad)))
 
-        def run(m, args, kwargs):
+        def run(m, args, kwargs, out):
+            prep = self.shared_dn.pop((l, "qk"), None) if self.shared_dn is not None else None
             if self.mode not in ("main", "first"):
                 return
-            s = qk_neurons.sides(m, kwargs.get("hidden_states", args[0] if args else None))
+            if self.mode == "main" and prep is not None:
+                s = _qk_sides_from_prep(prep)
+            else:
+                s = qk_neurons.sides(m, kwargs.get("hidden_states", args[0] if args else None))
             if self.mode == "main":
                 self.stash["gate", l] = torch.cat([grid(s["beta"]), grid(s["qc"])], -1)
             self.neuron(l, torch.cat([grid(s["key"]), grid(s["read"])], -1))
-        return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_pre_hook(run, with_kwargs=True)
+        return anatomy.module(layer, anatomy.parts(layer).mixer).register_forward_hook(run, with_kwargs=True)
 
     def kq_hook(self, l: int, layer):
         """The K or Q neurons' activations: for softmax layers, from the key or query norm's output (pre-RoPE) in its
@@ -1102,6 +1190,8 @@ def collect(args, docs: list) -> dict[str, dict]:
     tok = tokenizer()
     L = registry.text_config(MODEL).num_hidden_layers
     lo, hi = (0, L - 1) if args.layers is None else map(int, args.layers.split("-"))
+    mlp_arg = getattr(args, "mlp_layers", None)
+    mlp_lo, mlp_hi = (lo, hi) if mlp_arg is None else map(int, mlp_arg.split("-"))
     sites = args.site.split(",")
     for s in sites:
         if s not in SITES:
@@ -1111,24 +1201,30 @@ def collect(args, docs: list) -> dict[str, dict]:
     rows = [r for _, _, r in docs]
     slice_of = [s for s, _, _ in docs]
     specs = {}
+    site_bounds = {}
     for site in sites:
-        layers = [l for l in unit_layers[site]() if lo <= l <= hi]
+        s_lo, s_hi = (mlp_lo, mlp_hi) if site == "mlp" else (lo, hi)
+        layers = [l for l in unit_layers[site]() if s_lo <= l <= s_hi]
         if not layers:
-            raise SystemExit(f"{MODEL} has no {'gated mixer' if site == 'ov' else 'Gated DeltaNet' if site == 'qk' else 'softmax attention without RoPE'}: "
-                             f"no {site.upper()} neurons")
-        path = group_path(lo, hi, L) if site == "mlp" else site_path(ACTS, site, lo, hi, L)
-        specs[site] = (layers, path, lo == 0 and site == "mlp")
+            raise SystemExit(
+                f"{MODEL} has no {'gated mixer or fitted OV basis' if site == 'ov' else 'Gated DeltaNet' if site == 'qk' else 'natural bilinear/TGA attention or fitted K/Q basis'}: "
+                f"no {site.upper()} neurons"
+            )
+        path = group_path(s_lo, s_hi, L) if site == "mlp" else site_path(ACTS, site, s_lo, s_hi, L)
+        specs[site] = (layers, path, s_lo == 0 and site == "mlp")
+        site_bounds[site] = (s_lo, s_hi)
     # Short-circuit sites already finished on disk (checking layers/unit_layers/seq_len too).
     done_saved: dict[str, dict] = {}
     pending = []
     need_eager = False
     for site in sites:
         layers, path, heads = specs[site]
+        s_lo, s_hi = site_bounds[site]
         if path.exists():
             saved = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
             sm = saved.get("meta", {})
             same_layers = (sm.get("unit_layers") == layers) if site != "mlp" else (
-                (sm.get("layers") == [lo, hi]) if (lo, hi) != (0, L - 1) else ("layers" not in sm))
+                (sm.get("layers") == [s_lo, s_hi]) if (s_lo, s_hi) != (0, L - 1) else ("layers" not in sm))
             if saved.get("stage") == "done" and sm.get("docs") == len(rows) and sm.get("model") == MODEL and sm.get("seq_len") == SEQ and same_layers:
                 done_saved[site] = saved
                 continue
@@ -1156,11 +1252,12 @@ def collect(args, docs: list) -> dict[str, dict]:
     cols, metas, paths, next_batches = {}, {}, {}, {}
     for site in pending:
         layers, path, heads = specs[site]
+        s_lo, s_hi = site_bounds[site]
         meta = dict(base_meta)
         if site != "mlp":
             meta |= {"site": site, "unit_layers": layers}
-        elif (lo, hi) != (0, L - 1):
-            meta["layers"] = [lo, hi]
+        elif (s_lo, s_hi) != (0, L - 1):
+            meta["layers"] = [s_lo, s_hi]
         col = Collector(model, len(SLICES), device, layers, heads, site,
                         batch_docs=args.batch_docs, pending_budget=0,
                         shared_dn=shared_dn, publish_dn=(publish_dn if heads else None))
@@ -1379,7 +1476,7 @@ def interp(E: torch.Tensor, n, t: torch.Tensor) -> torch.Tensor:
     edges = EDGES.to(t.dtype)
     i = (torch.searchsorted(edges, t.contiguous(), right=True) - 1).clamp(0, len(edges) - 2)
     w = ((t - edges[i]) / (edges[i + 1] - edges[i])).clamp(0, 1)
-    e = E.gather(0, i[None]).squeeze(0) * (1 - w) + E.gather(0, (i + 1)[None]).squeeze(0) * w
+    e = E.gather(0, i[None]).squeeze(0).to(t.dtype) * (1 - w) + E.gather(0, (i + 1)[None]).squeeze(0).to(t.dtype) * w
     return e / n
 
 
@@ -1397,6 +1494,60 @@ def quantiles(grid: torch.Tensor, S: torch.Tensor, qs=(0.5, 0.9, 0.99, 0.999)) -
 def past(counts: torch.Tensor) -> torch.Tensor:
     """Counts past each grid point from bin counts (bins on dim -2)."""
     return counts.flip(-2).cumsum(-2).flip(-2)[..., 1:, :]
+
+
+POLE_CHUNK = 16_384  # poles per Python string / quantile chunk in _neuron_layer (bounds peak RAM on wide MoEs)
+
+
+def _past_inplace_i64(buf: torch.Tensor) -> torch.Tensor:
+    """In-place reverse cumulative sum over dim 0 of ``buf`` ``[NB, f]`` (int64), returning ``buf[1:]``
+    (exact match to ``past(buf)`` with zero intermediate copies)."""
+    for b in range(buf.shape[0] - 2, -1, -1):
+        buf[b].add_(buf[b + 1])
+    return buf[1:]
+
+
+def _avail_host_ram_bytes() -> int | None:
+    """Available host RAM (bytes) for this process, bounded by ``HOST_RAM_PER_GPU_GB`` when set."""
+    limits = []
+    env_gb = os.environ.get("HOST_RAM_PER_GPU_GB")
+    if env_gb:
+        try:
+            gb = float(env_gb)
+            if gb > 0:
+                limits.append(int(gb * 2**30))
+        except ValueError:
+            pass
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    limits.append(int(line.split()[1]) * 1024)
+                    break
+    except OSError:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            psize = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and psize > 0:
+                limits.append(int(pages * psize))
+        except (AttributeError, OSError, ValueError):
+            pass
+    return min(limits) if limits else None
+
+
+def _cap_table_workers(workers: int, n_layers: int, f: int, P: int, avail_bytes: int | None = None) -> int:
+    """Cap forked ``neuron_tables`` pool workers from available host RAM and ``f * P`` so wide MoE layers
+    never OOM 64-128 GB/GPU hosts."""
+    cap = min(max(1, int(workers)), max(1, int(n_layers)))
+    if cap <= 1:
+        return 1
+    if avail_bytes is None:
+        avail_bytes = _avail_host_ram_bytes()
+    if avail_bytes is None or avail_bytes <= 0:
+        return cap
+    per_worker = 512 * 2**20 + 16_384 * max(1, int(f) * max(1, int(P)))
+    budget = int(0.35 * avail_bytes)
+    return max(1, min(cap, budget // per_worker))
 
 
 _SAVED = {}  # the collected state, shared with forked table workers
@@ -1461,13 +1612,16 @@ def neuron_tables(saved: dict, workers: int = 1, ng: dict | None = None) -> None
     _SAVED["vocab"] = v
     _SAVED["vocab_repr"] = [repr(s) for s in v]
     try:
-        if workers <= 1:
+        f_max = max((_layer_own(saved, i)[0] for i in range(L)), default=1)
+        P = int(saved["state"]["top"]["val"].shape[1])
+        eff_workers = _cap_table_workers(workers, L, f_max, P)
+        if eff_workers <= 1:
             for i in range(L):
                 _neuron_layer(i)
             return
         import multiprocessing as mp
         os.environ["TOKENIZERS_PARALLELISM"] = "false"
-        with mp.get_context("fork").Pool(min(workers, L)) as pool:
+        with mp.get_context("fork").Pool(eff_workers) as pool:
             for _ in pool.imap_unordered(_neuron_layer, range(L)):
                 pass
     finally:
@@ -1502,8 +1656,26 @@ def _neuron_layer(li: int) -> None:
     top_keys = ("val", "doc", "pos", "gate") if "gate" in saved["state"]["top"] else ("val", "doc", "pos")
     top = {k: saved["state"]["top"][k][li][..., own] for k in top_keys}
     t0 = time.perf_counter()
-    E_s = past(st["count"][:, li][..., own].double())  # [S, 2, len(EDGES), f]
-    E = E_s.sum(0)
+    P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
+    act_tops = [top["val"][p][:TYPICAL].median(0).values.clamp_min(0).double() for p in range(P)]
+    # Compute past() in-place per (slice, sign) on int64 to avoid the 4x fp64 [S, 2, NB, f] peak (~2.1 GB on 35B-A3B).
+    E = torch.zeros(2, len(EDGES), f, dtype=torch.int64)
+    buf = torch.empty(NB, f, dtype=torch.int64)
+    rate_slices: dict[str, list[torch.Tensor | None]] = {s: [None] * P for s in SLICES}
+    cnt_l = st["count"][:, li]
+    is_prefix_own = site != "qk"
+    for si, s in enumerate(SLICES):
+        n_si = n_s[si].clamp_min(1)
+        for sign_i in range(2):
+            if is_prefix_own:
+                buf.copy_(cnt_l[si, sign_i, :, :f])
+            else:
+                buf.copy_(cnt_l[si, sign_i].index_select(-1, own))
+            e_sp = _past_inplace_i64(buf)
+            E[sign_i].add_(e_sp)
+            if sign_i < P:
+                rate_slices[s][sign_i] = interp(e_sp, n_si, act_tops[sign_i] / 4)
+    del buf
     mean = st["sum"][:, li][..., own].sum(0) / n
     std = (st["sumsq"][:, li][..., own].sum(0) / n - mean.pow(2)).clamp_min(0).sqrt()
     cols = neuron_keys(layer, f, site=site) if site != "qk" else {}
@@ -1516,69 +1688,77 @@ def _neuron_layer(li: int) -> None:
                            "q50", "q90", "q99", "q999", "mean", "std", "neg_lobe", "peak_tokens", "next_tokens", "contexts",
                            "cur_mode", "next_mode")
            if not (k == "neg_lobe" and site in ("qk", "k", "q"))}
-    P = top["val"].shape[0]  # the poles (arch.n_poles); count's sign axis stays two-wide (a pole's quantiles need both)
+    n_flat = len(flat)
     for p in range(P):
         val = top["val"][p]  # [K, f]
-        act_top = val[:TYPICAL].median(0).values.clamp_min(0).double()
+        act_top = act_tops[p]
         acc["act_top"].append(act_top)
         acc["act_max"].append(val[0].double().nan_to_num(nan=float("nan"), neginf=float("nan")))
-        acc["pos_share"].append(E[p, 0] / n)
+        acc["pos_share"].append(E[p, 0].double() / n)
         acc["rate"].append(interp(E[p], n, act_top / 4))
-        for si, s in enumerate(SLICES):
-            acc[f"rate_{s}"].append(interp(E_s[si, p], n_s[si].clamp_min(1), act_top / 4))
-        S = torch.cat([1 - E[1 - p, 1:].flip(0) / n, E[p] / n])  # P(s·act > t) on the grid
-        for k, q in zip(("q50", "q90", "q99", "q999"), quantiles(grid, S)):
-            acc[k].append(q)
+        for s in SLICES:
+            acc[f"rate_{s}"].append(rate_slices[s][p])
+        q_chunks = [[], [], [], []]
+        for c0 in range(0, f, POLE_CHUNK):
+            c1 = min(c0 + POLE_CHUNK, f)
+            S_c = torch.cat([1.0 - E[1 - p, 1:, c0:c1].flip(0).double() / n, E[p, :, c0:c1].double() / n])
+            for qi, qv in enumerate(quantiles(grid, S_c)):
+                q_chunks[qi].append(qv)
+        for k, qv_list in zip(("q50", "q90", "q99", "q999"), q_chunks):
+            acc[k].append(torch.cat(qv_list) if len(qv_list) > 1 else (qv_list[0] if qv_list else torch.empty(0, dtype=torch.float64)))
         acc["mean"].append(mean)
         acc["std"].append(std)
-        docs, poss = top["doc"][p].long(), top["pos"][p].long()
-        peak = flat[start[docs] + poss]  # [K, f]
-        after = start[docs] + poss + 1  # the token after each firing; past its document's end, none
-        following = torch.where(after < start[docs + 1], flat[after.clamp_max(len(flat) - 1)].long(), -1)
         size = val.clamp_min(0)  # activation-weighted, so a pole's weak tail of top firings doesn't decide its side
         if "neg_lobe" in acc:
             if ov_ungated:
                 acc["neg_lobe"].append(torch.full((f,), float("nan"), dtype=torch.float64))
             else:
                 acc["neg_lobe"].append((size * (top["gate"][p] < 0) * lobed).sum(0).double() / size.sum(0).clamp_min(1e-9))
-        val_l, peak_l, foll_l = val.T.tolist(), peak.T.tolist(), following.T.tolist()
-        docs_l, poss_l = docs.T.tolist(), poss.T.tolist()
-        before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
         cur_m, nxt_m = [], []
-        for nn in range(f):
-            vr, pr, fr, dn, pn = val_l[nn], peak_l[nn], foll_l[nn], docs_l[nn], poss_l[nn]
-            fired = [j for j, v in enumerate(vr) if v > 0]
-            c = Counter(pr[j] for j in fired)
-            acc["peak_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
-            cur_m.append((c.most_common(1)[0][1] / len(fired)) if fired else 0.0)
-            f_nxt = [fr[j] for j in fired if fr[j] >= 0]
-            c = Counter(f_nxt)
-            acc["next_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
-            nxt_m.append((c.most_common(1)[0][1] / len(f_nxt)) if f_nxt else 0.0)
-            f5 = fired[:N_CONTEXTS]
-            ctx_n.append(len(f5))
-            for j in f5:
-                d0 = int(start_np[dn[j]])
-                d1 = int(start_np[dn[j] + 1])
-                pos = pn[j]
-                s0 = d0 + (pos - CONTEXT_BEFORE if pos > CONTEXT_BEFORE else 0)
-                e0 = d0 + pos
-                e1 = d0 + pos + 1 + CONTEXT_AFTER
-                if e1 > d1:
-                    e1 = d1
-                before_seqs.append(flat_np[s0:e0].tolist())
-                mid_toks.append(int(flat_np[e0]))
-                after_seqs.append(flat_np[e0 + 1:e1].tolist())
+        for c0 in range(0, f, POLE_CHUNK):
+            c1 = min(c0 + POLE_CHUNK, f)
+            val_c = val[:, c0:c1]
+            docs_c, poss_c = top["doc"][p, :, c0:c1].long(), top["pos"][p, :, c0:c1].long()
+            peak_c = flat[start[docs_c] + poss_c]  # [K, chunk]
+            after_c = start[docs_c] + poss_c + 1  # the token after each firing; past its document's end, none
+            foll_c = torch.where(after_c < start[docs_c + 1], flat[after_c.clamp_max(n_flat - 1)].long(), -1)
+            val_l, peak_l, foll_l = val_c.T.tolist(), peak_c.T.tolist(), foll_c.T.tolist()
+            docs_l, poss_l = docs_c.T.tolist(), poss_c.T.tolist()
+            before_seqs, after_seqs, mid_toks, ctx_n = [], [], [], []
+            for nn in range(c1 - c0):
+                vr, pr, fr, dn, pn = val_l[nn], peak_l[nn], foll_l[nn], docs_l[nn], poss_l[nn]
+                fired = [j for j, v in enumerate(vr) if v > 0]
+                c = Counter(pr[j] for j in fired)
+                acc["peak_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
+                cur_m.append((c.most_common(1)[0][1] / len(fired)) if fired else 0.0)
+                f_nxt = [fr[j] for j in fired if fr[j] >= 0]
+                c = Counter(f_nxt)
+                acc["next_tokens"].append(" | ".join(f"{dec_r(t)}×{k}" for t, k in c.most_common(5)))
+                nxt_m.append((c.most_common(1)[0][1] / len(f_nxt)) if f_nxt else 0.0)
+                f5 = fired[:N_CONTEXTS]
+                ctx_n.append(len(f5))
+                for j in f5:
+                    d0 = int(start_np[dn[j]])
+                    d1 = int(start_np[dn[j] + 1])
+                    pos = pn[j]
+                    s0 = d0 + (pos - CONTEXT_BEFORE if pos > CONTEXT_BEFORE else 0)
+                    e0 = d0 + pos
+                    e1 = d0 + pos + 1 + CONTEXT_AFTER
+                    if e1 > d1:
+                        e1 = d1
+                    before_seqs.append(flat_np[s0:e0].tolist())
+                    mid_toks.append(int(flat_np[e0]))
+                    after_seqs.append(flat_np[e0 + 1:e1].tolist())
+            b_dec = tok.batch_decode(before_seqs) if before_seqs else []
+            a_dec = tok.batch_decode(after_seqs) if after_seqs else []
+            idx = 0
+            for cnt in ctx_n:
+                acc["contexts"].append([
+                    f"{b_dec[idx + j]}⟦{dec(mid_toks[idx + j])}⟧{a_dec[idx + j]}".replace("\n", "⏎").replace("\r", "␍")
+                    for j in range(cnt)])
+                idx += cnt
         acc["cur_mode"].append(torch.tensor(cur_m, dtype=torch.float32))
         acc["next_mode"].append(torch.tensor(nxt_m, dtype=torch.float32))
-        b_dec = tok.batch_decode(before_seqs) if before_seqs else []
-        a_dec = tok.batch_decode(after_seqs) if after_seqs else []
-        idx = 0
-        for cnt in ctx_n:
-            acc["contexts"].append([
-                f"{b_dec[idx + j]}⟦{dec(mid_toks[idx + j])}⟧{a_dec[idx + j]}".replace("\n", "⏎").replace("\r", "␍")
-                for j in range(cnt)])
-            idx += cnt
     for k, v in acc.items():
         if k == "contexts":
             cols[k] = pa.array(v, pa.list_(pa.string()))
@@ -1686,8 +1866,8 @@ def expert_tables(saved: dict) -> None:
     """``experts/acts.parquet``, a row per (layer, expert) of a sparse model, from the pass that collects the heads (an
     expert is collected as a head is, at every layer). Its activation is the norm of its output, ``|ρ · W_down,e (act(g) ⊙
     u)|`` where the router chooses it (``ρ`` the routing weight) and 0 elsewhere, from position 1 as the neurons':
-    ``out_top`` (the median of its top ``TYPICAL`` documents' extremes), ``out_max``, ``rate`` (the share of positions
-    past ``out_top / 4``; ``rate_<slice>``), ``q50``-``q999``, ``mean``, ``std``; its top ``TOP`` documents by that norm
+    ``act_top`` (the median of its top ``TYPICAL`` documents' extremes), ``act_max``, ``rate`` (the share of positions
+    past ``act_top / 4``; ``rate_<slice>``), ``q50``-``q999``, ``mean``, ``std``; its top ``TOP`` documents by that norm
     (``top_doc``, ``top_pos``, ``top_val``, and ``top_weight``, the routing weight there; padded where fewer route to it),
     ``peak_tokens``, ``next_tokens`` and ``contexts`` there, ``cur_mode`` and ``next_mode`` (as a pole's). Its routing:
     ``routed`` (the share of positions routed to it; ``routed_<slice>``), ``weight`` (its mean routing weight there), and
@@ -1775,6 +1955,8 @@ def main() -> None:
                     help="processes writing the unit tables, one layer each (forked)")
     ap.add_argument("--layers", default=None,
                     help="a-b: the MLP neurons of these layers alone (default all); the group from layer 0 also collects the heads")
+    ap.add_argument("--mlp-layers", default=None,
+                    help="a-b: restrict only the mlp site to these layers while non-mlp sites (ov, qk, k, q) cover --layers (default all)")
     ap.add_argument("--site", default="mlp",
                     help="comma-separated sites (mlp, ov, qk, k, q): multiple sites share one forward pass, each writing its own state and tables")
     ap.add_argument("--tables", action="store_true",

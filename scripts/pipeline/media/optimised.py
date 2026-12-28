@@ -39,6 +39,7 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 from relp.adapters import decoder_stack
 
 from neuron_lens import device as dev_util
+from neuron_lens.data import metadata
 from neuron_lens.models import plans, registry
 from neuron_lens.data.catalog import MODEL, catalog_dir, with_hf_image_metadata, write_table
 from neuron_lens.data.media import images, processed, slot_token, sounds
@@ -63,6 +64,35 @@ def summarize(modality: str, path=None) -> None:
                                                  "raises": float((d["gain"] > 0).mean()), "beats_lens": float((d["gain"] > d["gain_lens"]).mean())}
                      for lo, hi in plans.bands(MODEL) if lo <= last for d in [t[(t.layer >= lo) & (t.layer <= hi)]]}
     out_path.write_text(json.dumps(out, indent=1) + "\n")
+
+
+def select_poles(t, per_layer: int):
+    """Per-layer selection of the ``per_layer`` poles with strongest reliable labels by ``|label_z|``."""
+    return t[t["sig"] & t["stable"]].sort_values("label_z", key=lambda s: s.abs(), ascending=False).head(per_layer)
+
+
+def perturb(x: torch.Tensor, r: torch.Tensor, modality: str) -> torch.Tensor:
+    """Add one slot pattern ``r`` (``[B, D]``) to every slot of ``x`` (``[B, slots(+pad), D]``) at scale ``EPS``."""
+    r = r[:, None]
+    if modality == "image":
+        y = x.clone()
+        y[:, :SLOTS] = (x[:, :SLOTS] + EPS["image"] * r / r.abs().amax(-1, keepdim=True).clamp_min(1e-12)).clamp(0, 1)
+        return y
+    rms = x.pow(2).mean(-1, keepdim=True).sqrt()
+    return x + EPS["audio"] * rms * r / r.pow(2).mean(-1, keepdim=True).clamp_min(1e-24).sqrt().clamp_min(1e-12)
+
+
+def init_w(r0: torch.Tensor, modality: str) -> tuple[torch.Tensor, float]:
+    """Initialize unconstrained optimisation parameter ``w`` from S-lens start ``r0``."""
+    scale = (r0.abs().amax(-1, keepdim=True) if modality == "image"
+             else r0.pow(2).mean(-1, keepdim=True).sqrt()).clamp_min(1e-12)
+    k = 1.0 if modality == "image" else 3.0
+    return (r0 / scale / k).clamp(-0.95, 0.95).atanh().clone().requires_grad_(True), k
+
+
+def normalize_wave(opt: torch.Tensor) -> torch.Tensor:
+    """Normalize audio waveform rows by per-row RMS with a zero-safe floor."""
+    return opt / opt.pow(2).mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
 
 
 def main() -> None:
@@ -91,7 +121,7 @@ def main() -> None:
     for L in layers:
         t = pq.read_table(catalog_dir() / "mlp_neurons" / modality / f"L{L:02d}.parquet",
                           columns=["layer", "unit", "pole", "label", "label_z", "sig", "stable", "read_S_basis"]).to_pandas()
-        t = t[t["sig"] & t["stable"]].sort_values("label_z", ascending=False).head(args.per_layer)
+        t = select_poles(t, args.per_layer)
         poles += [(int(r.layer), int(r.unit), int(r.pole), r.label, float(r.label_z)) for r in t.itertuples()]
         start.append(torch.tensor(np.stack(t["read_S_basis"].to_numpy())).float())
     basis = mt.released(f"{modality}/s-lens", "mid.pt")["basis"].float()
@@ -129,19 +159,10 @@ def main() -> None:
     def stack(batch):
         return {k: torch.cat([b[k] for b in batch]).to(dev) for k in batch[0]}
 
-    def perturb(x, r):  # x [B, slots(+pad), D], r [B, D]: one pattern in every slot, at ε
-        r = r[:, None]
-        if modality == "image":
-            y = x.clone()
-            y[:, :SLOTS] = (x[:, :SLOTS] + EPS["image"] * r / r.abs().amax(-1, keepdim=True)).clamp(0, 1)
-            return y
-        rms = x.pow(2).mean(-1, keepdim=True).sqrt()
-        return x + EPS["audio"] * rms * r / r.pow(2).mean(-1, keepdim=True).sqrt()
-
     def run(batch, r=None):
         inp = stack(batch)
         x = inp[key].float()
-        inp[key] = (perturb(x, r) if r is not None else x).to(torch.bfloat16)
+        inp[key] = (perturb(x, r, modality) if r is not None else x).to(torch.bfloat16)
         lm.model(**inp, use_cache=False)
         return acts(inp["input_ids"] == sid)
 
@@ -150,9 +171,7 @@ def main() -> None:
     for g0 in range(0, P, G):
         ps = list(range(g0, min(P, g0 + G)))
         r0 = r_lens[ps].to(dev)
-        scale = r0.abs().amax(-1, keepdim=True) if modality == "image" else r0.pow(2).mean(-1, keepdim=True).sqrt()
-        k = 1.0 if modality == "image" else 3.0
-        w = (r0 / scale / k).clamp(-0.95, 0.95).atanh().clone().requires_grad_(True)
+        w, k = init_w(r0, modality)
         adam = torch.optim.Adam([w], lr=0.1)
         for step in range(args.steps):
             pick = np.random.default_rng(step + g0).choice(len(fit), 2, replace=False)
@@ -195,14 +214,16 @@ def main() -> None:
     if modality == "image":
         cols["opt_png"] = pa.array(mt.pngs(opt.reshape(P, mt.SIDE, mt.SIDE, 3)), pa.struct([("bytes", pa.binary()), ("path", pa.string())]))
     else:
-        o = opt / opt.pow(2).mean(-1, keepdim=True).sqrt()
+        o = normalize_wave(opt)
         cols["opt_wave"] = pa.FixedSizeListArray.from_arrays(pa.array(o.half().flatten().numpy()), o.shape[1])
     tab = pa.table(cols)
     if modality == "image":
         tab = with_hf_image_metadata(tab, ("opt_png",))
     write_table(tab, Path(args.out) if args.out else catalog_dir() / "mlp_neurons" / f"{modality}_optimised.parquet")
-    if args.out is None and args.layers is None:
-        summarize(modality)
+    if args.out is None:
+        if args.layers is None:
+            summarize(modality)
+        metadata.write_manifest(MODEL)
     print(f"{modality}: {P} optimised reads; held-out gain median {gain.median():.3g} (S-lens read {gain_lens.median():.3g}), "
           f"past the S-lens read for {(gain > gain_lens).float().mean():.0%}, positive for {(gain > 0).float().mean():.0%} "
           f"[{time.perf_counter() - t0:.0f}s]", flush=True)

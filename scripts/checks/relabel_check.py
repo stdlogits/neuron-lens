@@ -32,7 +32,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from neuron_lens.models import plans
-from neuron_lens.data.catalog import HELD_OUT, MODEL, N_CONTEXTS, context, documents, neuron_table, tokenizer
+from neuron_lens.data.catalog import HELD_OUT, MODEL, N_CONTEXTS, context, documents, neuron_table, silent_floor, tokenizer
 from neuron_lens.paths import SUMMARY
 
 spec = importlib.util.spec_from_file_location("labels", Path(__file__).resolve().parent.parent / "pipeline" / "labels.py")
@@ -58,7 +58,8 @@ def firing_poles(flipped: bool, site: str) -> dict[int, list[dict]]:
         t = pq.read_table(path, columns=["layer", "unit", "pole", "act_top", "top_doc", "top_pos", "top_val", "neg_lobe"])
         lobe = [0.0 if (x is None or math.isnan(x)) else x for x in t.column("neg_lobe").to_pylist()]
         top = t.column("act_top").to_pylist()
-        rows = [t.slice(i, 1).to_pylist()[0] for i, (a, b) in enumerate(zip(lobe, top)) if (a > 0.5 or not flipped) and b >= labels.SILENT]
+        quiet = silent_floor(top, l, site=site)
+        rows = [t.slice(i, 1).to_pylist()[0] for i, (a, b) in enumerate(zip(lobe, top)) if (a > 0.5 or not flipped) and b >= quiet]
         rows = [r for r in rows if r["top_val"][HELD_OUT - 1] > 0]
         if len(rows) >= 3:
             out[l] = rows

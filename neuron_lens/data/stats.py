@@ -5,7 +5,7 @@ import torch
 def bh(p: torch.Tensor) -> torch.Tensor:
     """Benjamini-Hochberg q-values of the p-values ``p``."""
     order = p.argsort()
-    ranked = p[order] * len(p) / torch.arange(1, len(p) + 1)
+    ranked = p[order] * len(p) / torch.arange(1, len(p) + 1, device=p.device, dtype=p.dtype)
     q = torch.empty_like(p)
     q[order] = ranked.flip(0).cummin(0).values.flip(0).clamp_max(1)
     return q
@@ -25,17 +25,30 @@ def _as_f64(x) -> torch.Tensor:
     return torch.as_tensor(x, dtype=torch.float64)
 
 
+def _as_rank_input(x) -> torch.Tensor:
+    if isinstance(x, torch.Tensor):
+        t = x if x.is_cuda else x.cpu()
+        return t if t.dtype in (torch.float32, torch.float64) else t.double()
+    return torch.as_tensor(x, dtype=torch.float64)
+
+
 def average_ranks(x) -> torch.Tensor:
-    """1D ``[N]`` or 2D ``[B, N]`` row-wise average midranks (1-based, fp64 on CUDA else CPU): ties share their mean rank."""
-    t = _as_f64(x)
+    """1D ``[N]`` or 2D ``[B, N]`` row-wise average midranks (1-based, fp64 on CUDA else CPU): ties share their mean rank.
+    Sorts ``float32`` inputs directly in ``float32`` (halving sort memory/time) and ``float64`` inputs in ``float64``."""
+    t = _as_rank_input(x)
     if t.ndim == 1:
         n = len(t)
         if n == 0:
             return torch.empty(0, dtype=torch.float64, device=t.device)
         vals, order = torch.sort(t)
-        lo = torch.searchsorted(vals, vals, right=False)
-        hi = torch.searchsorted(vals, vals, right=True) - 1
-        mid = 0.5 * (lo + hi).double() + 1.0
+        use_i32 = n < (1 << 30)
+        lo = torch.searchsorted(vals, vals, right=False, out_int32=use_i32)
+        hi = torch.searchsorted(vals, vals, right=True, out_int32=use_i32)
+        del vals
+        lo.add_(hi)
+        del hi
+        mid = lo.double().mul_(0.5).add_(0.5)
+        del lo
         ranks = torch.empty(n, dtype=torch.float64, device=t.device)
         ranks[order] = mid
         return ranks
@@ -45,9 +58,14 @@ def average_ranks(x) -> torch.Tensor:
     if B == 0 or n == 0:
         return torch.empty((B, n), dtype=torch.float64, device=t.device)
     vals, order = torch.sort(t, dim=1)
-    lo = torch.searchsorted(vals, vals, right=False)
-    hi = torch.searchsorted(vals, vals, right=True) - 1
-    mid = 0.5 * (lo + hi).double() + 1.0
+    use_i32 = n < (1 << 30)
+    lo = torch.searchsorted(vals, vals, right=False, out_int32=use_i32)
+    hi = torch.searchsorted(vals, vals, right=True, out_int32=use_i32)
+    del vals
+    lo.add_(hi)
+    del hi
+    mid = lo.double().mul_(0.5).add_(0.5)
+    del lo
     ranks = torch.empty((B, n), dtype=torch.float64, device=t.device)
     ranks.scatter_(1, order, mid)
     return ranks

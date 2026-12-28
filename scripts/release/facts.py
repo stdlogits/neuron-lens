@@ -189,7 +189,17 @@ def provenance(
     weights = [float(w) for w in (acc["weights"] if isinstance(acc, dict) else acc.weights)]
     sh = split_half if split_half is not None else acc.split_half(target)
     weighted = weights != [float(n) for n in n_docs]
-    config = {"estimator": "relp", "rules": RULES, "lens": meta["lens"], "target": target,
+    fam = registry.family(meta["model"])
+    rules = dict(RULES)
+    if fam == "sprout-1.1":
+        rules |= {
+            "deltanet_o_norm": "true derivative; norm(o)·sigmoid(g) uses true product rule; g_proj reads input norm's true derivative",
+            "bar_routers": "true derivative (key RMSNorm and softmax over BAR cells)",
+            "qk_silu": "act(x) as (act(x)/x)·dx on Q and K before norms",
+            "bilinear_qk": "true derivative through per-head bilinear B_h (bTGA/bGDN)",
+            "scores_norm": "un-normed mixing/routing controls (attn_gate, DeltaNet a/b, g_proj) read their input norm's true derivative, feature paths the LN rule",
+        }
+    config = {"estimator": "relp", "rules": rules, "lens": meta["lens"], "target": target,
               "positions": f"summed over offsets, seeded at positions [{SKIP_FIRST}, T-1)",
               "documents": "weighted by valid positions (per-position means)" if weighted else "equal weight (per-document means)",
               **({"seq_lens": meta["seq_lens"]} if meta.get("seq_lens") else {}),
@@ -457,11 +467,14 @@ def plan_text(m: str) -> str:
         write += ("; an OV neuron's value and gate are read through the S-lens at every depth" if a >= p.layers - 1 else
                   f"; an OV neuron's value and gate are read through the S-lens through L{a} and the R-lens after, "
                   f"the value's S read beside its R read from L{max(p.late, a + 1)}")
-    heads = ("a head's weight reads average its gate out and name what it does at its firings barely above chance "
-             "(findings §31), so its labels rest on its contexts, drivers and attention scores"
-             if gated else
-             f"a head's output reads with `{p.heads_early_read}` through L{p.heads_early} and `ov_R` after, and from "
-             f"L{p.heads_late} its query reads what its position is about to say (`qk_self_R`)")
+    if gated:
+        heads = ("a head's weight reads average its gate out and name what it does at its firings barely above chance "
+                 "(findings §31), so its labels rest on its contexts, drivers and attention scores")
+    else:
+        head_ov = ("a head's output reads with `ov_R` at every depth"
+                   if p.heads_early_read == "ov_R" else
+                   f"a head's output reads with `{p.heads_early_read}` through L{p.heads_early} and `ov_R` after")
+        heads = f"{head_ov}, and from L{p.heads_late} its query reads what its position is about to say (`qk_self_R`)"
     return f"{inp}; {write}; {heads}"
 
 
