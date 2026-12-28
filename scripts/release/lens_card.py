@@ -325,10 +325,11 @@ Unlike standard transformers whose attention channels are rotationally arbitrary
 Sprout 1.1's output gates, `QK-SiLU`, and bilinear QK give **every mixer channel a natural privileged neuron basis**:
 
 - **`sprout-1.1-btga-bgdn-{pico,nano,micro}`:** per-head bilinear QK (`qᵀ B_h k`) on every layer (both bTGA and bGDN)
-  decouples keys and queries into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside
+  splits the fused QK channels into independent natural **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside
   natural **OV** neurons (`ov_neurons`) across all 16 layers — every sublayer decomposes natively into neurons.
-- **`sprout-1.1-tga-micro` (898M):** natural **OV** neurons on all 16 layers, natural **QK** neurons (`qk_neurons`) on
-  its 12 Gated DeltaNet layers, and natural **K** and **Q** neurons on its 4 unsplit Token-Gated Attention layers.
+- **`sprout-1.1-tga-micro` (898M):** natural **OV** neurons and natural fused **QK** neurons (`qk_neurons`) across all
+  16 layers (12 Gated DeltaNet + 4 plain Token-Gated Attention, where `QK-SiLU` pairs Q and K channels 1-to-1; the
+  purpose of `btga-bgdn`'s bilinear `B_h` is to split them).
 - **BAR routing:** each sublayer reads a learned softmax mixture over prior cell summaries and writes into its cell's
   accumulator via learned `attn_gain` / `mlp_gain`; a final `readout_router` produces the residual entering the final
   norm. Accordingly, the R-lens ends at the readout router's output (`n − 1 = 15`, covering all 16 layers) and records

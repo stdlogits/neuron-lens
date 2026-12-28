@@ -256,10 +256,10 @@ def conventions_text(fam: str, f: dict) -> str:
                                   "slice is plain `User:` / `Assistant:` turns.",
                        "sprout-1.1": " All variants use Block Attention Residuals (BAR, cell size 4) with learned per-layer "
                                      "branch gains and a final readout router; `sprout-1.1-btga-bgdn-{pico,nano,micro}` add "
-                                     "per-head bilinear QK matrices `B_h` on every layer, giving natural `k_neurons` and "
-                                     "`q_neurons` on all 16 layers, while `sprout-1.1-tga-micro` has natural "
-                                     "`k_neurons`/`q_neurons` on its 4 TGA layers and `qk_neurons` on its 12 DeltaNet "
-                                     "layers. Neither variant needs ICA bases."}.get(fam, ""))
+                                     "per-head bilinear QK matrices `B_h` on every layer to split Q and K into natural "
+                                     "`k_neurons` and `q_neurons` on all 16 layers, while `sprout-1.1-tga-micro` keeps fused "
+                                     "natural `qk_neurons` on all 16 layers (12 Gated DeltaNet + 4 plain TGA). Neither "
+                                     "variant needs ICA bases."}.get(fam, ""))
     if fam == "gemma-4":
         out.append("- **Gemma 4.** An MLP neuron's write is what reaches the residual, `s · γ_post ⊙ W_down[:, n]` (its MLP output "
                    "passes a post-feedforward RMSNorm, whose scale the lenses hold constant, and the layer's output is scaled "
@@ -516,7 +516,7 @@ what the `+` key side wrote (§34), so a QK neuron has a `+` and a `−` pole. I
 `firings` use long format (`4f` rows/layer, keyed `(site, layer, unit, pole)` + `side: "k" | "q"`, `head`, `channel`)
 with unified unprefixed column names (`side="k"` rows first, then `side="q"`); `labels` and `lineage` stay one row per
 slot pole (`2f` rows/layer, without `side`). A QK neuron has no fixed write: its slot is filled by its context, so what
-it writes comes from its firings. Full-attention layers have none.
+it writes comes from its firings.{" On `sprout-1.1-tga-micro`, the 4 plain Token-Gated Attention layers also carry fused natural QK neurons (`QK-SiLU` pairs Q and K channels 1-to-1, without a convolution so `lag = −1, tap = NaN`, and with first-order softmax writes and OV feeds); on other families, full-attention layers have none." if fam == "sprout-1.1" else " Full-attention layers have none."}
 
 - **`reads`:** `read_R`, `read_S` (each with `_z`) for each `side` (`"k"` or `"q"`): the side's row of the mixer's input
   projection, with the convolution's taps summed (a token held over the window), on the pole's sign, read {read_loc}.
@@ -547,12 +547,12 @@ def kq_neurons_text(fam: str, f: dict) -> str:
     is_bar = fam == "sprout-1.1"
     if is_bar:
         intro = (
-            "Sprout 1.1's bilinear and Token-Gated Attention layers carry natural per-channel **K** and **Q** neurons "
-            "(`k-neurons-<table>`, `q-neurons-<table>`, keyed `(site, layer, unit, pole)` with `head` and `channel`; "
-            "no ICA basis needed). In `sprout-1.1-btga-bgdn-{pico,nano,micro}`, per-head bilinear QK matrices `B_h` "
-            "decouple keys and queries on **all 16 layers** (12 bGDN — summing the 4-tap causal `conv1d` like QK "
-            "neurons — + 4 bTGA); in `sprout-1.1-tga-micro`, natural K and Q neurons cover the 4 TGA layers while "
-            "the 12 Gated DeltaNet layers carry `qk_neurons`."
+            "Sprout 1.1's bilinear variants (`sprout-1.1-btga-bgdn-{pico,nano,micro}`) add per-head bilinear QK "
+            "matrices `B_h` on **all 16 layers** (12 bGDN — summing the 4-tap causal `conv1d` like QK neurons — + "
+            "4 bTGA) specifically to split plain TGA/GDN's fused QK channels into independent natural per-channel "
+            "**K** and **Q** neurons (`k-neurons-<table>`, `q-neurons-<table>`, keyed `(site, layer, unit, pole)` "
+            "with `head` and `channel`; no ICA basis needed). By contrast, `sprout-1.1-tga-micro` has fused natural "
+            "`qk_neurons` across all 16 layers (12 GDN + 4 plain TGA)."
         )
         read_loc = (
             "at layer `L`'s mixer input (`attn_router` output) through `r-lens/in.pt` as a vector in the metric "
@@ -993,8 +993,10 @@ with a controlled bilinear-vs-standard QK comparison at the `micro` width:
   per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) across all 16 layers alongside natural **OV** neurons
   (`ov_neurons`) and SwiGLU MLP neurons — every sublayer decomposes natively into neurons, with no ICA bases needed.
 - **`btga-bgdn-micro` vs `tga-micro`:** `sprout-1.1-tga-micro` shares the `micro` width (`d = 1536`, 898M) and BAR
-  routing, combining natural **OV** neurons on all 16 layers with natural **QK** neurons (`qk_neurons`) on its 12 Gated
-  DeltaNet layers and natural **K** and **Q** neurons (`k_neurons`, `q_neurons`) on its 4 unsplit TGA layers.
+  routing without bilinear `B_h`: plain TGA's `QK-SiLU` fuses Q and K channels 1-to-1 just like standard Gated
+  DeltaNet, giving natural **OV** neurons and natural fused **QK** neurons (`qk_neurons`) across all 16 layers (12 GDN
+  + 4 plain TGA) and no separate `k_neurons`/`q_neurons`. Adding `B_h` in `btga-bgdn` splits those fused QK channels
+  into independent **K** and **Q** neurons.
 """
     return ""
 

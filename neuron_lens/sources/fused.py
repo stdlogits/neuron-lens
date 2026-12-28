@@ -613,6 +613,7 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
             bs_kq = b_kq[5]["bs"][m] if has_kq_m else []
             bs_hd = b_hd[5]["bs"][m] if has_hd_m else []
             ov_needs_kq = has_ov_m and (m in ov["src"].kq_layers)
+            ov_needs_tga_qk = has_ov_m and (not is_dn) and (m in getattr(ov["src"], "qk_layers", ()))
 
             with fp32_layer(stack, m, mixer_parts(lay)):
                 prep = None
@@ -636,6 +637,18 @@ def run_fused(docs: list[torch.Tensor], batch_docs: int, stack, dev, *,
                             xn_prep = _normed(_input_norm(lay), y_u)[0]
                             la = anatomy.module(lay, anatomy.parts(lay).mixer)
                             prep = kq_neurons.attend_bgdn(la, xn_prep) if is_bgdn else qk_neurons.unrolled(la, xn_prep)
+                elif has_qk_m or ov_needs_tga_qk:
+                    bs_u = sorted(set(bs_qk) | (set(bs_ov) if has_ov_m else set()) | set(bs_hd))
+                    if bs_u:
+                        all_u = len(bs_u) == B and bs_u[0] == 0 and bs_u[-1] == B - 1
+                        y_m = cap["y", m]
+                        if all_u:
+                            y_u = y_m
+                        else:
+                            bs_ut = torch.tensor(bs_u, device=dev)
+                            y_u = y_m[bs_ut]
+                        xn_prep = _normed(_input_norm(lay), y_u)[0]
+                        prep = qk_neurons.tga_attend(attention(lay), xn_prep)
                 elif has_kq_m or ov_needs_kq:
                     bs_u = sorted(set(bs_kq) | (set(bs_ov) if has_ov_m else set()) | set(bs_hd))
                     if bs_u:

@@ -60,9 +60,10 @@ OV neurons, which feed the MLP neurons.
 invariant under `k → A k`, `q → A⁻ᵀ q`). Per-head block-split RoPE/NoPE (or shifted/unshifted half-keys on Daughter)
 `logcosh` FastICA bases fitted separately on keys and queries (`kq-basis.pt` via `scripts/pipeline/fit_bases.py --sides
 k,q`, `neuron_lens/units/kq.py`, backed by `rslens.ica`) define **synthetic K and Q neurons** (`k_neurons/`,
-`q_neurons/`), oriented by positive skew and ordered by split-half stability. On Sprout 1.1 (`btga-bgdn-{pico,nano,micro}`
-across all 16 layers; `tga-micro` on its 4 TGA layers), per-head bilinear QK matrices `B_h` and `QK-SiLU` decouple keys
-and queries into **natural K and Q neurons** with no ICA fit needed.
+`q_neurons/`), oriented by positive skew and ordered by split-half stability. On Sprout 1.1 `btga-bgdn-{pico,nano,micro}`
+(across all 16 layers), per-head bilinear QK matrices `B_h` and `QK-SiLU` split plain TGA/GDN's fused QK channels into
+**natural K and Q neurons** with no ICA fit needed; `tga-micro` keeps fused **natural QK neurons** on all 16 layers
+(12 DeltaNet + 4 plain TGA).
 
 **Tokens.** Each kept token's embedding and unembedding rows, read end to end (`tokens/reads.parquet`, §28), plus the
 inverted `token → units` index across all sites (`tokens/units.parquet`).
@@ -370,8 +371,8 @@ exact drivers, the delta rule continued from the memory and convolution state ea
 `pipeline/fit_bases.py --sides k,q,ov` fits per-head `logcosh` FastICA bases (`rslens.ica`) on softmax attention keys,
 queries, and ungated pre-`o_proj` outputs (`kq-basis.pt` and `ov-basis.pt`), block-splitting rotary RoPE coordinates
 from free NoPE coordinates (or shifted/unshifted half-keys on Daughter) so rotary pairs never mix with non-rotary ones.
-On Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` all 16 layers; `tga-micro` 4 TGA layers), natural per-channel K and Q units
-need no ICA fit. `pipeline/reads.py --parts k,q` reads each K and Q neuron pole's row through both lenses (`read_R`,
+On Sprout 1.1 `btga-bgdn-{pico,nano,micro}` (all 16 layers), natural per-channel K and Q units need no ICA fit (while
+`tga-micro` has fused natural QK neurons on all 16 layers, 12 DeltaNet + 4 plain TGA). `pipeline/reads.py --parts k,q` reads each K and Q neuron pole's row through both lenses (`read_R`,
 `read_S`, `_z`), recording basis statistics (`live`, `stability`, `kurtosis`, `skew`, `rotary`) plus `beta` on K
 neurons (the mean query's pull on the channel). `pipeline/activations.py --site k,q` collects activation statistics,
 `pipeline/drivers.py` exact drivers, and `pipeline/firings.py --parts kq` firing-averaged reads (`write_R`/`write_S` via
@@ -930,9 +931,11 @@ hybrids interleaving 12 Gated DeltaNet layers 3:1 with 4 NoPE Token-Gated Attent
   (`d = 1536`, 903M). Per-head bilinear QK matrices (`qᵀ B_h k`) on every layer (both bTGA and bGDN) decouple keys and
   queries into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) across all 16 layers alongside
   natural **OV** neurons (`ov_neurons`) and SwiGLU MLP neurons, with no ICA bases needed.
-- **Controlled bilinear comparison (`tga-micro`, `d = 1536`, 898M):** shares the `micro` width and BAR routing, pairing
-  natural **OV** and **QK** neurons (`qk_neurons`) on its 12 Gated DeltaNet layers with natural **OV**, **K**, and **Q**
-  neurons (`k_neurons`, `q_neurons`) on its 4 unsplit TGA layers.
+- **Controlled bilinear comparison (`tga-micro`, `d = 1536`, 898M):** shares the `micro` width and BAR routing without
+  bilinear QK matrices `B_h`. Plain TGA's `QK-SiLU` fuses each query channel 1-to-1 with its key channel just as
+  standard Gated DeltaNet does, giving natural **OV** neurons (`ov_neurons`) and natural fused **QK** neurons
+  (`qk_neurons`) across all 16 layers (12 GDN + 4 plain TGA, with `lag = −1, tap = NaN` and first-order softmax writes
+  on the 4 TGA layers) and no `k_neurons`/`q_neurons`. The comparison isolates the effect of splitting Q and K with `B_h`.
 - **BAR lenses and routing:** each sublayer reads a learned softmax mixture over prior cell summaries (`attn_router`,
   `mlp_router`) and writes into its cell accumulator via learned `attn_gain`/`mlp_gain`; a final `readout_router`
   produces the residual entering the final norm. Accordingly, the R-lens runs to the `readout_router`'s output across

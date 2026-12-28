@@ -72,19 +72,20 @@ SIDES = ("k", "q")
 
 
 def layers(model_id: str) -> list[int]:
-    """The layers with K and Q neurons: every softmax attention layer plus bilinear GDN layers (whose ``B_h``
-    decouples keys and queries into separate natural bases)."""
-    return [l for l, g in enumerate(geometry.layout(model_id)) if (not g.deltanet) or g.bilinear]
+    """The layers with separate K and Q neurons: bilinear bTGA/bGDN layers (whose ``B_h`` decouples keys and queries
+    into natural separate bases) and non-TGA softmax attention layers (fitted with ICA bases). Plain non-bilinear TGA
+    layers fuse Q and K channels 1-to-1 and belong to ``qk_neurons``."""
+    return [l for l, g in enumerate(geometry.layout(model_id)) if ((not g.deltanet) and not g.qk_silu) or g.bilinear]
 
 
 def natural(model_id: str, layer: int) -> bool:
-    """Whether layer ``layer`` has natural K and Q channel bases (no ICA fit needed: Sprout TGA/bTGA/bGDN)."""
+    """Whether layer ``layer`` has natural separate K and Q channel bases (no ICA fit needed: bilinear bTGA/bGDN)."""
     g = geometry.layout(model_id)[layer]
-    return bool(g.qk_silu or g.bilinear)
+    return bool(g.bilinear)
 
 
 def fitted_layers(model_id: str) -> list[int]:
-    """K/Q layers that require fitted ICA bases (excludes natural TGA/bTGA/bGDN layers)."""
+    """K/Q layers that require fitted ICA bases (excludes natural bilinear bTGA/bGDN layers)."""
     return [l for l in layers(model_id) if not natural(model_id, l)]
 
 

@@ -136,20 +136,22 @@ publishes the lenses and the v4.0 catalog on the Hugging Face Hub, two repos per
   (pattern, QK reads, the gate's shared direction), and every table an MLP neuron has, an OV neuron has under
   `ov_neurons/`, with the stages' `--site ov` or `--parts ov`. All inter-unit links into and out of OV neurons
   (`weight`, `context_driven`, `context_through`, `context_feed`, `context_with`) live in unified `graph/L*.parquet`.
-- **QK neurons** (`units/qk.py`, findings §34): in a standard Gated DeltaNet layer, unit `n = h · d_k + c` is key head
-  `h`'s channel `c`, a memory slot its key writes (`β̄ k̂_c`) and its query reads (`q̂_c` times the slot's size). Its
-  poles are by sign, each with a key side and a query side (a `−` read mostly retrieves the `+` key's content negated).
+- **QK neurons** (`units/qk.py`, findings §34): in a standard Gated DeltaNet layer or plain (non-bilinear) Token-Gated
+  Attention layer (`sprout-1.1-tga-micro` all 16 layers), unit `n = h · d_k + c` is key head `h`'s channel `c`, a fused
+  QK unit whose key (`β̄ k̂_c` on DeltaNet, `k̂_c` on TGA) and query (`q̂_c` times slot size on DeltaNet, `q̂_c` on TGA)
+  pair 1-to-1. Its poles are by sign, each with a key side and a query side (on DeltaNet a `−` read mostly retrieves
+  the `+` key's content negated; on plain TGA `lag = −1, tap = NaN` and writes/OV feeds use first-order softmax splits).
   In v4.0, `qk_neurons/{acts,drivers,reads,firings}` use long format (`4f` rows/layer with `side = "k" | "q"` and
   unified unprefixed column names, `side="k"` first then `side="q"`), while `labels` and `lineage` stay one row per
   slot pole (`2f` rows/layer, without `side`), with `--site qk`, `--parts qk` or `drivers.py --only qk`. Its read rows
-  are fixed; its write is the slot's content, filled in context, so its write reads come from firings (`firings.py`),
-  each query read split over the positions that wrote its slot (`src_*` in `firings`) and the OV neurons it feeds
+  are fixed; its write is filled in context, so its write reads come from firings (`firings.py`), each query read split
+  over the positions that wrote its slot / attended keys (`src_*` in `firings`) and the OV neurons it feeds
   (`context_feed` and `context_through` in `graph/L*.parquet`). It has no weight edges out. A list of QK neuron poles
   numbers them `layer · 2W + n` (`+ W` for the `−` pole); sided rows, the key and query side of each pole, are
   `qk.rows`.
-- **K and Q neurons** (`units/kq.py`): natural per-channel key and query units on Sprout 1.1 (all 16 layers on
-  `sprout-1.1-btga-bgdn-{pico,nano,micro}` via per-head bilinear QK matrices `B_h`; the 4 TGA layers on
-  `sprout-1.1-tga-micro`), and per-head block-split RoPE/NoPE (or shifted/unshifted on Daughter) `logcosh` FastICA bases
+- **K and Q neurons** (`units/kq.py`): natural per-channel key and query units on Sprout 1.1 `btga-bgdn-{pico,nano,micro}`
+  (all 16 layers via per-head bilinear QK matrices `B_h`, which split plain TGA/GDN's fused QK channels into separate K
+  and Q neurons), and per-head block-split RoPE/NoPE (or shifted/unshifted on Daughter) `logcosh` FastICA bases
   (`kq-basis.pt` via `fit_bases.py`) on softmax attention layers of other families. Stored under `k_neurons/` and
   `q_neurons/` keyed `(site, layer, unit, pole)` with `head` and `channel`; `firings` holds `match_*` positions and
   contexts, while `bilinear_M` K↔Q pairings, `context_match` matches, and `context_feed`/`context_through` into OV
@@ -170,7 +172,7 @@ publishes the lenses and the v4.0 catalog on the Hugging Face Hub, two repos per
   `manifest.json` makes every model folder self-describing.
 - **Sprout 1.1 & Daughter (EIM1):** Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` 266M–903M and `tga-micro` 898M) uses
   16-layer Block Attention Residuals (BAR, cell size 4, `r-lens/{lens,mid,in,attn}.pt`, `sigmoid` output gates, natural
-  K/Q and OV channels). Daughter (`Sauers/daughter-eim1`, 639K, 2 layers, shifted half-keys, ungated ReLU, frozen 128-feature
+  OV + split K/Q channels on `btga-bgdn-*`, natural OV + fused QK channels on all 16 layers of `tga-micro`). Daughter (`Sauers/daughter-eim1`, 639K, 2 layers, shifted half-keys, ungated ReLU, frozen 128-feature
   descriptors, output copy head + `copy-lens/lens.pt`) is evaluated in `fp32` on 128-character generated Chinese poems
   (`free`, `prompted`, `dialogue`) and labelled with Gemini 4 Neon.
 - **Heads** sit in a grid of `geometry.max_heads` a layer, and head tables list the heads that exist. A DeltaNet layer's

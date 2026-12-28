@@ -478,7 +478,9 @@ def cards_qk_layer(layer: int) -> int:
     rows = {s: ts[s].select(["act_top", "lag", ctx[s]] + [b + "_ids" for b in [*reads[s], "card_write_R"]]).to_pylist()
             for s in "kq"}
     quiet = {s: silent_floor(ts[s].column("act_top").to_pylist(), layer, site="qk") for s in "kq"}
-    what = {"k": "key, where the slot is written", "q": "query, where the slot is read"}
+    is_dn = geometry.layout(MODEL)[layer].deltanet
+    what = ({"k": "key, where the slot is written", "q": "query, where the slot is read"} if is_dn
+            else {"k": "key", "q": "query"})
     toks = lambda s, r, b: [dec(i) for i in r[b + "_ids"] if i >= 0 and i not in hub[s][b]]
     shown = lambda s, r, b: (grouped(toks(s, r, b)[:SHOW])[0] or "(only the layer's hub tokens)") if max(r[b + "_ids"]) >= 0 \
         else "(empty)"
@@ -490,7 +492,8 @@ def cards_qk_layer(layer: int) -> int:
                 for s in "kq":
                     r = rows[s][idx]
                     lag = r["lag"]
-                    lines.append(f"{what[s]} ({'at its own token' if lag == 0 else f'mostly from the token {lag} back'}):")
+                    lag_txt = "" if lag < 0 else f" ({'at its own token' if lag == 0 else f'mostly from the token {lag} back'})"
+                    lines.append(f"{what[s]}{lag_txt}:")
                     lines += [f"{READ[f'{s}_{b}']}: " + shown(s, r, b) for b in [*reads[s], "card_write_R"]]
                     lines += context_lines(r[ctx[s]], r["act_top"] < quiet[s])
             fh.write(json.dumps({"layer": layer, "unit": n, "card": "\n".join(lines)}, ensure_ascii=False) + "\n")

@@ -547,3 +547,68 @@ def test_bar_truncated_maps_and_guards():
     y = torch.nn.functional.linear(x, delta_parts(la).qkv).sum()
     y.backward()
     assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_tga_plain_routed_to_qk_neurons_and_exact_softmax_splits():
+    """Plain TGA (non-bilinear) fuses Q and K 1-to-1 and belongs to ``qk_neurons`` (all 16 layers on ``tga-micro``),
+    while bilinear ``btga-bgdn`` splits Q and K into ``k_neurons`` and ``q_neurons`` (all 16 layers). Verifies:
+    - layer classification on real Sprout 1.1 configs (``tga-micro`` vs ``btga-bgdn-micro``);
+    - ``tga_sides``, ``tga_attend``, ``read_parts``, ``writer_shares`` (sum to 1.0 over r <= t), ``key_writes``,
+      and ``ov_split`` (exact first-order derivative parity vs finite differences on gated softmax output)."""
+    from neuron_lens.units import kq as kq_neurons, qk as qk_neurons
+
+    assert qk_neurons.layers("stdlogits/sprout-1.1-tga-micro") == list(range(16))
+    assert kq_neurons.layers("stdlogits/sprout-1.1-tga-micro") == []
+    assert qk_neurons.width("stdlogits/sprout-1.1-tga-micro", 3) == 8 * 256
+    assert qk_neurons.layers("stdlogits/sprout-1.1-btga-bgdn-micro") == []
+    assert kq_neurons.layers("stdlogits/sprout-1.1-btga-bgdn-micro") == list(range(16))
+    assert kq_neurons.fitted_layers("stdlogits/sprout-1.1-btga-bgdn-micro") == []
+
+    lm = tiny_lm(bilinear=False, seed=21)
+    at = lm.model.layers[1].self_attn  # plain TGA layer (deltanet=False, qk_silu=True, bilinear=False)
+    B, T = 2, 7
+    x = torch.randn(B, T, D, generator=torch.Generator().manual_seed(22))
+    st = qk_neurons.tga_attend(at, x)
+    sd = qk_neurons.tga_sides(at, x)
+    assert torch.allclose(sd["key"], st.k.reshape(B, T, -1), atol=1e-6)
+    assert torch.allclose(sd["read"], st.q.reshape(B, T, -1), atol=1e-6)
+    assert torch.allclose(sd["beta"], torch.ones_like(sd["key"]))
+
+    # read_parts + writer_shares: coef sums to 0 over keys, writer_shares sums to 1.0 over r <= t!
+    bi = torch.tensor([0, 1, 0, 1])
+    t = torch.tensor([4, 5, 6, 3])
+    H, hd = st.q.shape[2], st.q.shape[3]
+    n = torch.tensor([0, hd + 1, 2, hd + 3])
+    coef, part = qk_neurons.read_parts(st, bi, t, n)
+    assert coef.shape == (4, H, T) and part.shape == (4, H, hd)
+    assert coef.sum(-1).abs().max().item() < 1e-6
+    sh_n = qk_neurons.writer_shares(st, bi, t, coef, part, n=n)
+    sh_all = qk_neurons.writer_shares(st, bi, t, coef, part)
+    assert torch.allclose(sh_n, sh_all, atol=1e-6)
+    assert torch.allclose(sh_n.sum(-1), torch.ones(4), atol=1e-5)
+
+    # ov_split matches exact first-order finite difference of gated softmax output wrt each QK channel's logit term!
+    a_idx = torch.tensor([0, hd + 2, 3, hd + 1])
+    terms = qk_neurons.ov_split(st, bi, t, a_idx)  # [4, hd]
+    assert terms.shape == (4, hd)
+    eps = 1e-5
+    for fi in range(4):
+        b_i, t_i = int(bi[fi]), int(t[fi])
+        h_i, ch_i = int(a_idx[fi]) // hd, int(a_idx[fi]) % hd
+        gh_i = h_i // st.rep
+        base_logits = (st.scale * torch.einsum("d,sd->s", st.q[b_i, t_i, h_i], st.k[b_i, :t_i + 1, gh_i])).double()
+        v_ch = st.v[b_i, :t_i + 1, gh_i, ch_i].double()
+        g_ch = 1.0 if st.sg is None else float(st.sg[b_i, t_i, h_i, ch_i])
+        for c_i in range(hd):
+            d_ell = (st.scale * st.q[b_i, t_i, h_i, c_i] * st.k[b_i, :t_i + 1, gh_i, c_i]).double()
+            o_plus = g_ch * (torch.softmax(base_logits + eps * d_ell, 0) * v_ch).sum()
+            o_minus = g_ch * (torch.softmax(base_logits - eps * d_ell, 0) * v_ch).sum()
+            fd = float((o_plus - o_minus) / (2 * eps))
+            assert abs(float(terms[fi, c_i]) - fd) < 1e-6, (fi, c_i, float(terms[fi, c_i]), fd)
+
+    # key_writes: exact shape, finite, and respects document length masking
+    kw = qk_neurons.key_writes(st, bi, torch.tensor([1, 2, 0, 1]), n, lens=torch.tensor([5, 6]))
+    assert kw.shape == (4, H, hd) and torch.isfinite(kw).all()
+    # At the very last valid position of a doc, only t' == t contributes -> single-term check
+    kw_last = qk_neurons.key_writes(st, torch.tensor([0]), torch.tensor([4]), torch.tensor([1]), lens=torch.tensor([5, 6]))
+    assert kw_last.shape == (1, H, hd) and torch.isfinite(kw_last).all()

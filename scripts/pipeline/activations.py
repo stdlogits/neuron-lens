@@ -1100,21 +1100,25 @@ class Collector:
                     lambda m, x, l=l: self.neuron(l, grid(x[0])))]
 
     def qk_hooks(self, l: int, layer):
-        """The QK neurons' two sides from the DeltaNet mixer's input (``qk_neurons.sides``: the delta rule run
-        exactly in fp32), each padded to the grid's width ``W`` (``qk_neurons.width``), the key sides then the query
-        sides; the stashed ``gate`` is the key side's ``β̄`` and the query side's ``q̂_c``."""
+        """The QK neurons' two sides from the mixer's input: for DeltaNet, ``qk_neurons.sides`` (the delta rule run
+        exactly in fp32); for plain TGA, ``qk_neurons.tga_sides`` (``k̂`` and ``q̂`` after ``QK-SiLU`` and q/k norms).
+        Each padded to the grid's width ``W`` (``qk_neurons.width``), the key sides then the query sides."""
         W = self.f // 2
         pad = W - qk_neurons.width(MODEL, l)
         grid = (lambda x: x) if not pad else (lambda x: torch.nn.functional.pad(x, (0, pad)))
+        is_dn = anatomy.parts(layer).deltanet
 
         def run(m, args, kwargs, out):
-            prep = self.shared_dn.pop((l, "qk"), None) if self.shared_dn is not None else None
+            prep = self.shared_dn.pop((l, "qk"), None) if (is_dn and self.shared_dn is not None) else None
             if self.mode not in ("main", "first"):
                 return
-            if self.mode == "main" and prep is not None:
-                s = _qk_sides_from_prep(prep)
+            if is_dn:
+                if self.mode == "main" and prep is not None:
+                    s = _qk_sides_from_prep(prep)
+                else:
+                    s = qk_neurons.sides(m, kwargs.get("hidden_states", args[0] if args else None))
             else:
-                s = qk_neurons.sides(m, kwargs.get("hidden_states", args[0] if args else None))
+                s = qk_neurons.tga_sides(m, kwargs.get("hidden_states", args[0] if args else None))
             if self.mode == "main":
                 self.stash["gate", l] = torch.cat([grid(s["beta"]), grid(s["qc"])], -1)
             self.neuron(l, torch.cat([grid(s["key"]), grid(s["read"])], -1))

@@ -89,14 +89,17 @@ class QKSources(OVSources):
         self.write = {l: torch.zeros(4 * QW, d) for l in layers}  # per layer and row, the writes' sum
         self.wcard = {l: torch.zeros(4 * QW, d) for l in layers}  # ... over the first N_CONTEXTS firings, the cards'
         self.docs, self.buf, self.wbuf = None, [], []
+        self._tga_read: dict[int, dict[str, torch.Tensor]] = {}
         self.sc = torch.cat([torch.ones(1, device=dev), self.flow.scalars.cumprod(0)])
 
     def prepare(self, m: int, bs: list[int], cap: dict):
         lay = self.flow.layers[m]
         y_m = cap["y", m]
         y_b = y_m if (len(bs) == y_m.shape[0] and bs[0] == 0 and bs[-1] == len(bs) - 1) else y_m[bs]
-        return qk_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer),
-                                   _normed(_input_norm(lay), y_b)[0])
+        xn = _normed(_input_norm(lay), y_b)[0]
+        if geometry.layout(MODEL)[m].deltanet:
+            return qk_neurons.unrolled(anatomy.module(lay, anatomy.parts(lay).mixer), xn)
+        return qk_neurons.tga_attend(attention(lay), xn)
 
     def groups(self, m: int, bs: list[int], at: torch.Tensor, fb: torch.Tensor, cap: dict, lens: list[int]):
         """The batch's documents at once (a document at a time, the per-document launches were most of the pass's time):
@@ -110,16 +113,34 @@ class QKSources(OVSources):
             yield torch.searchsorted(b, fb[at]), at, y, self.input_scale(y, m)
 
     def doc_reads(self, m: int, prep, bi: torch.Tensor, j: torch.Tensor, t: torch.Tensor, y: torch.Tensor, inv: torch.Tensor) -> dict:
-        """Per firing (its document ``bi`` among ``y``'s, ``[B, T, d]``), its side's channel of the convolution as a read of
-        the residual at the window's positions: ``{"x": (r [F, d], w [F, T], own [F], wt [F])}``, the weights summing the
-        reads to the side's SiLU output."""
+        """Per firing (its document ``bi`` among ``y``'s, ``[B, T, d]``), its side's channel as a read of the residual:
+        for DeltaNet, through the K-tap convolution; for plain TGA, a 1-hot RelP read at its own position with
+        ``q_silu_d``/``k_silu_d`` and ``q_norm``/``k_norm`` scales held."""
+        side, n = (j // self.QW) % 2, j % self.QW
+        F_ = len(j)
+        if not isinstance(prep, qk_neurons.Unrolled):
+            if m not in self._tga_read:
+                rr = qk_neurons.read_rows(MODEL, m, self.dev)
+                self._tga_read[m] = {"k": rr["k"].detach().float(), "q": rr["q"].detach().float()}
+            r_m = self._tga_read[m]
+            is_q = side == 1
+            r = torch.where(is_q[:, None], r_m["q"][n], r_m["k"][n])
+            r = r - r.mean(-1, keepdim=True) if self.flow.centred else r
+            hd = prep.k.shape[-1]
+            gh, c = n // hd, n % hd
+            hq = gh * prep.rep
+            pre = torch.where(is_q, prep.q[bi, t, hq, c], prep.k[bi, t, gh, c])
+            side_rms = lambda x, h: 1.0 if x is None else (x[bi, t, h, 0] if x.dim() == 4 else x[bi, t, 0])  # noqa: E731
+            rms = torch.where(is_q, side_rms(prep.rq, hq), side_rms(prep.rk, gh))
+            if prep.q_silu_d is not None:
+                rms = rms * torch.where(is_q, prep.q_silu_d[bi, t, hq, c], prep.k_silu_d[bi, t, gh, c])
+            sg = torch.where(pre < 0, -1.0, 1.0)
+            return {"x": (r, (t[:, None], (inv[bi, t, 0] * rms * sg)[:, None]), torch.zeros(F_, device=self.dev), pre.abs())}
         lay = self.flow.layers[m]
         mix = anatomy.module(lay, anatomy.parts(lay).mixer)
         ln = _input_norm(lay)
         gamma = 1.0 if ln is None else norm_weight(ln).float()
-        side, n = (j // self.QW) % 2, j % self.QW
         col = torch.where(side == 0, mix.key_dim + n, n)  # the convolution's channels: queries, keys, values
-        F_ = len(j)
         c = prep.c[bi, t, col]
         sv = torch.sigmoid(c)  # SiLU's ratio, held
         cw = mix.conv1d.weight.squeeze(1)[col].float()  # [F, K]

@@ -55,9 +55,15 @@ from relp.rules import delta_parts
 from neuron_lens.models import geometry, projections
 
 
+def is_qk_layer(g: geometry.Layer) -> bool:
+    """Whether layer ``g`` has natural fused QK neurons: unsplit Gated DeltaNet or plain (non-bilinear) TGA."""
+    return bool((g.deltanet or g.qk_silu) and not g.bilinear)
+
+
 def layers(model_id: str) -> list[int]:
-    """The layers with QK neurons: unsplit Gated DeltaNet layers (bilinear GDN layers use separate K and Q neurons)."""
-    return [l for l, g in enumerate(geometry.layout(model_id)) if g.deltanet and not g.bilinear]
+    """The layers with QK neurons: unsplit Gated DeltaNet layers and plain TGA layers (bilinear bTGA/bGDN layers
+    split keys and queries into separate K and Q neurons)."""
+    return [l for l, g in enumerate(geometry.layout(model_id)) if is_qk_layer(g)]
 
 
 @functools.cache
@@ -68,8 +74,8 @@ def width(model_id: str, layer: int | None = None) -> int:
     geo = geometry.layout(model_id)
     if layer is not None:
         g = geo[layer]
-        return g.kv_heads * g.kd if (g.deltanet and not g.bilinear) else 0
-    return max((g.kv_heads * g.kd for g in geo if g.deltanet and not g.bilinear), default=0)
+        return g.kv_heads * g.kd if is_qk_layer(g) else 0
+    return max((g.kv_heads * g.kd for g in geo if is_qk_layer(g)), default=0)
 
 
 def head_channel(model_id: str, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -88,15 +94,19 @@ def rows(model_id: str, layer: int) -> torch.Tensor:
 
 def read_rows(model_id: str, layer: int, dev="cpu") -> dict:
     """Layer ``layer``'s QK neurons' rows, covectors at the mixer's input, fp32: ``k`` and ``q`` ``[n, d]``, each side's
-    projection row times its convolution's taps summed (a token held over the window, as the heads' QK reads take them,
-    ``projections.qk``) and the input norm's scale; ``k_lag``, ``q_lag`` ``[n]``, the lag of each side's largest tap (0 the
-    position itself), and ``k_tap``, ``q_tap``, that tap's share of the taps' summed size."""
+    projection row times its convolution's taps summed (DeltaNet) or direct projection row (plain TGA) and the input
+    norm's scale; ``k_lag``, ``q_lag`` ``[n]`` (−1 on plain TGA without conv1d), and ``k_tap``, ``q_tap`` (NaN on TGA)."""
     geo = geometry.layout(model_id)[layer]
     r = projections.qk(model_id, geo, dev)
     rep = geo.q_heads // geo.kv_heads
     out = {"k": r["Wk"], "q": r["Wq"].view(geo.kv_heads, rep, geo.kd, -1)[:, 0].flatten(0, 1)}
-    taps = projections._delta_rows(model_id, geo, dev)["taps"]
     n = width(model_id, layer)
+    if not geo.deltanet:
+        neg1 = torch.full((n,), -1, dtype=torch.long, device=dev)
+        nan = torch.full((n,), float("nan"), dtype=torch.float32, device=dev)
+        out |= {"k_lag": neg1, "q_lag": neg1.clone(), "k_tap": nan, "q_tap": nan.clone()}
+        return out
+    taps = projections._delta_rows(model_id, geo, dev)["taps"]
     for side, rows in (("q", taps[:n]), ("k", taps[n:2 * n])):
         lag = rows.abs().argmax(-1)
         out[f"{side}_lag"] = lag
@@ -151,6 +161,45 @@ def unrolled(la, x: torch.Tensor) -> Unrolled:
                     q_raw=qn if B_f is not None else None, rq=rq, rk=rk, B=B_f)
 
 
+def tga_attend(at, x: torch.Tensor):
+    """Plain TGA softmax mixer ``at``'s parts over documents ``x`` ``[B, T, d]`` (post-input-norm), returning a
+    ``kq.State`` with identity channel basis (no ICA needed)."""
+    from neuron_lens.units import kq as kq_neurons
+    hd = at.head_dim
+    G = at.k_proj.weight.shape[0] // hd
+    H = at.q_proj.weight.shape[0] // hd
+    if getattr(at, "q_proj", None) is not None and H == 2 * G and getattr(at, "o_gate", None) is None and getattr(at, "g_proj", None) is None:
+        H = H // 2
+    b_id = {"k": kq_neurons._identity_basis(G, hd, x.device), "q": kq_neurons._identity_basis(H, hd, x.device)}
+    return kq_neurons.attend(at, x, b_id, need_ov=True)
+
+
+def tga_sides(at, x: torch.Tensor) -> dict:
+    """Plain TGA softmax mixer ``at``'s fused QK neuron activations over ``x`` ``[B, T, d]`` (post-input-norm) in fp32:
+    ``key`` = ``k̂`` and ``read`` = ``q̂`` ``[B, T, G·hd]`` after ``QK-SiLU`` and ``k_norm``/``q_norm`` (with ``beta`` = 1
+    and ``qc`` = ``q̂`` for schema compatibility with DeltaNet QK neurons)."""
+    from relp.adapters import norm_to_spec
+    from relp.layers.norms import _qk_normed_spec
+    B, T, _ = x.shape
+    hd = at.head_dim
+    xf = x.float()
+    lin = lambda mod: F.linear(xf, mod.weight.float(), None if mod.bias is None else mod.bias.float())  # noqa: E731
+    k = lin(at.k_proj).view(B, T, -1, hd)
+    qp = lin(at.q_proj)
+    G = k.shape[2]
+    q = qp.view(B, T, -1, hd)
+    if q.shape[2] == 2 * G and getattr(at, "o_gate", None) is None and getattr(at, "g_proj", None) is None:
+        q = qp.view(B, T, G, 2 * hd)[..., :hd]
+    if getattr(at, "qk_silu", False):
+        q, k = F.silu(q), F.silu(k)
+    qn = _qk_normed_spec(norm_to_spec(getattr(at, "q_norm", None)), q, torch.float32)[0].float()
+    kn = _qk_normed_spec(norm_to_spec(getattr(at, "k_norm", None)), k, torch.float32)[0].float()
+    if qn.shape[2] > G:
+        qn = qn.view(B, T, G, qn.shape[2] // G, hd)[:, :, :, 0]
+    kf, qf = kn.reshape(B, T, -1), qn.reshape(B, T, -1)
+    return {"key": kf, "read": qf, "beta": torch.ones_like(kf), "qc": qf}
+
+
 def _batch_idx(b: int | torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     """Normalize document index ``b`` (scalar or ``[F]``) to a ``[F]`` long tensor on ``t.device`` without syncing."""
     if not torch.is_tensor(b) or b.dim() == 0:
@@ -158,14 +207,42 @@ def _batch_idx(b: int | torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     return b.long()
 
 
-def read_parts(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def read_parts(un, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Reads by QK neurons ``n`` ``[F]`` at positions ``t`` of document ``b`` (one, or one per firing ``[F]``): ``coef``
-    ``[F, Hv, T]``, each writer ``r``'s ``q̂_{t,c} Γ_tr k̂_{r,c}`` on the key head's value heads (0 on the others), and
-    ``part`` ``[F, Hv, dv]``, the QK neuron's term in each OV neuron's activation there (0 off its value
-    heads)."""
+    ``[F, Hv, T]``, each writer ``r``'s weight on the key head's value heads (DeltaNet exact ``q̂_{t,c} Γ_tr k̂_{r,c}`` or
+    plain TGA first-order softmax ``scale · q̂_{t,c} p_{tr} (k̂_{r,c} − k̄_{t,c})``), and ``part`` ``[F, Hv, dv]``, the QK
+    neuron's term in each OV neuron's activation there (0 off its value heads)."""
     b = _batch_idx(b, t)
+    F_, dev = len(t), t.device
+    if not isinstance(un, Unrolled):
+        H, T = un.p.shape[1], un.p.shape[2]
+        dk, dv, rep = un.k.shape[-1], un.v.shape[-1], un.rep
+        if F_ == 0:
+            return un.q.new_empty(0, H, T), un.q.new_empty(0, H, dv)
+        gh, c = n // dk, n % dk
+        vs = gh[:, None] * rep + torch.arange(rep, device=dev)  # [F, rep]
+        b2 = b[:, None]
+        p = un.p[b2, vs, t[:, None], :]  # [F, rep, T]
+        q_val = un.q[b2, t[:, None], vs, c[:, None]]  # [F, rep]
+        k_all = un.k[b, :, gh, c]  # [F, T]
+        k_bar = (p * k_all[:, None, :]).sum(-1, keepdim=True)  # [F, rep, 1]
+        coef_rep = un.scale * q_val[:, :, None] * p * (k_all[:, None, :] - k_bar)  # [F, rep, T]
+        part_rep = coef_rep.new_empty(F_, rep, dv)
+        chunk = max(1, (16 * 2**20) // max(1, rep * T * dv))
+        for s0 in range(0, F_, chunk):
+            s1 = min(s0 + chunk, F_)
+            v_sel = un.v[b[s0:s1], :, gh[s0:s1], :]  # [c, T, dv]
+            part_rep[s0:s1] = torch.einsum("fvr,frj->fvj", coef_rep[s0:s1], v_sel)
+        if un.sg is not None:
+            part_rep = part_rep * un.sg[b2, t[:, None], vs]
+        fi = torch.arange(F_, device=dev)[:, None]
+        coef = un.q.new_zeros(F_, H, T)
+        part = un.q.new_zeros(F_, H, dv)
+        coef[fi, vs] = coef_rep
+        part[fi, vs] = part_rep
+        return coef, part
     Hv, T, dv = un.u.shape[1:]
-    F_, dev, rep = len(t), t.device, un.rep
+    rep = un.rep
     if F_ == 0:
         return un.q.new_empty(0, Hv, T), un.q.new_empty(0, Hv, dv)
     vs = (n // un.dk)[:, None] * rep + torch.arange(rep, device=dev)  # [F, rep]
@@ -189,7 +266,7 @@ def read_parts(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Te
     return coef, part
 
 
-def writer_shares(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, coef: torch.Tensor, part: torch.Tensor,
+def writer_shares(un, b: int | torch.Tensor, t: torch.Tensor, coef: torch.Tensor, part: torch.Tensor,
                   *, n: torch.Tensor | None = None) -> torch.Tensor:
     """``[F, T]``: each writer's exact share of a read (``read_parts``, document ``b`` as there), its term projected on
     the read's part over the part's squared norm; they sum to 1 over ``r ≤ t``."""
@@ -197,6 +274,36 @@ def writer_shares(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, coef: to
     F_, dev = len(t), t.device
     if F_ == 0:
         return coef.new_empty(0, coef.shape[-1])
+    if not isinstance(un, Unrolled):
+        H, T = un.p.shape[1], un.p.shape[2]
+        dk, dv, rep = un.k.shape[-1], un.v.shape[-1], un.rep
+        num = coef.new_empty(F_, T)
+        if n is not None:
+            gh = n // dk
+            vs = gh[:, None] * rep + torch.arange(rep, device=dev)
+            fi = torch.arange(F_, device=dev)[:, None]
+            b2 = b[:, None]
+            gp_rep = part[fi, vs] if un.sg is None else (un.sg[b2, t[:, None], vs] * part[fi, vs])
+            coef_rep = coef[fi, vs]  # [F, rep, T]
+            chunk = max(1, (16 * 2**20) // max(1, rep * T * dv))
+            for s0 in range(0, F_, chunk):
+                s1 = min(s0 + chunk, F_)
+                v_sel = un.v[b[s0:s1], :, gh[s0:s1], :]  # [c, T, dv]
+                p_sel = un.p[b2[s0:s1], vs[s0:s1], t[s0:s1, None], :]  # [c, rep, T]
+                v_bar = torch.einsum("fvr,frj->fvj", p_sel, v_sel)  # [c, rep, dv]
+                y_c = torch.einsum("frj,fvj->fvr", v_sel, gp_rep[s0:s1]) - (v_bar * gp_rep[s0:s1]).sum(-1, keepdim=True)
+                num[s0:s1] = (coef_rep[s0:s1] * y_c).sum(1)
+        else:
+            gp = part if un.sg is None else (un.sg[b, t] * part)  # [F, H, dv]
+            chunk = max(1, (16 * 2**20) // max(1, H * T * dv))
+            for s0 in range(0, F_, chunk):
+                s1 = min(s0 + chunk, F_)
+                v_sel = un.v[b[s0:s1]].repeat_interleave(rep, dim=2) if rep > 1 else un.v[b[s0:s1]]  # [c, T, H, dv]
+                p_sel = un.p[b[s0:s1], :, t[s0:s1], :]  # [c, H, T]
+                v_bar = torch.einsum("fhr,frhj->fhj", p_sel, v_sel)
+                y_c = torch.einsum("frhj,fhj->fhr", v_sel, gp[s0:s1]) - (v_bar * gp[s0:s1]).sum(-1, keepdim=True)
+                num[s0:s1] = (coef[s0:s1] * y_c).sum(1)
+        return num / part.pow(2).sum((1, 2)).clamp_min(1e-30)[:, None]
     Hv, T, dv = un.u.shape[1:]
     num = coef.new_empty(F_, T)
     if n is not None:
@@ -223,14 +330,25 @@ def writer_shares(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, coef: to
     return num / part.pow(2).sum((1, 2)).clamp_min(1e-30)[:, None]
 
 
-def ov_split(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+def ov_split(un, b: int | torch.Tensor, t: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
     """``[F, d_k]``: OV neurons ``a`` ``[F]`` (``v · dv + j``) at positions ``t`` of document ``b`` (one, or one per
-    firing ``[F]``), each split exactly over its key head's QK neurons, ``q̂_{t,c} S_t[c, j] gate_j``; the terms sum to
-    its activation."""
+    firing ``[F]``), each split over its key head's QK neurons (exact ``q̂_{t,c} S_t[c, j] gate_j`` on DeltaNet;
+    first-order softmax ``gate_j · scale · q̂_{t,c} Σ_s p_{ts} k̂_{s,c} (v_{s,j} − v̄_{t,j})`` on plain TGA)."""
+    b = _batch_idx(b, t)
+    if not isinstance(un, Unrolled):
+        dv = un.v.shape[-1]
+        v, j = a // dv, a % dv
+        h = v // un.rep
+        p = un.p[b, v, t, :]  # [F, T]
+        v_j = un.v[b, :, h, j]  # [F, T]
+        v_bar = (p * v_j).sum(-1, keepdim=True)  # [F, 1]
+        w_s = p * (v_j - v_bar)  # [F, T]
+        k_all = un.k[b, :, h, :]  # [F, T, dk]
+        out = un.scale * un.q[b, t, v, :] * torch.einsum("fr,frc->fc", w_s, k_all)
+        return out if un.sg is None else out * un.sg[b, t, v, j][:, None]
     dv, T = un.u.shape[-1], un.gc.shape[-1]
     v, j = a // dv, a % dv
     h = v // un.rep
-    b = _batch_idx(b, t)
     G = un.gc[b, v]  # [F, T]
     late = torch.arange(T, device=t.device)[None] > t[:, None]
     gam = (G.gather(1, t[:, None]) - G).masked_fill(late, float("-inf")).exp()  # Γ_tr
@@ -240,15 +358,52 @@ def ov_split(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, a: torch.Tens
     return un.q[b[:, None], t[:, None], c[:, 0]] * S * un.gate[b, t, v, j][:, None]
 
 
-def key_writes(un: Unrolled, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor,
+def key_writes(un, b: int | torch.Tensor, t: torch.Tensor, n: torch.Tensor,
                lens: torch.Tensor | None = None) -> torch.Tensor:
     """``[F, Hv, dv]``: what keys ``n`` ``[F]`` at positions ``t`` of document ``b`` (one, or one per firing ``[F]``)
-    write, as the document's reads of their slots take it: ``k̂_{t,c} u_t`` passed to the output projection by every
-    later read, ``Σ_{t' ≥ t} q̂_{t',c} Γ_{t't} k̂_{t,c} u_t ⊙ gate_{t'}`` (0 off the key head's value heads, and masked
-    past each document's real length ``lens`` when provided), each read's term in its OV neurons' activations, exactly."""
+    write, as the document's reads of their slots take it (exact delta-rule sum on DeltaNet; first-order softmax
+    OV push summed over later queries ``t' ≥ t`` on plain TGA)."""
     b = _batch_idx(b, t)
+    F_, dev = len(t), t.device
+    if not isinstance(un, Unrolled):
+        H, T = un.p.shape[1], un.p.shape[2]
+        dk, dv, rep = un.k.shape[-1], un.v.shape[-1], un.rep
+        if F_ == 0:
+            return un.q.new_empty(0, H, dv)
+        gh, c = n // dk, n % dk
+        vs = gh[:, None] * rep + torch.arange(rep, device=dev)  # [F, rep]
+        b2 = b[:, None]
+        ar = torch.arange(T, device=dev)[None]
+        drop = ar < t[:, None]  # [F, T]
+        if lens is not None:
+            drop = drop | (ar >= lens[b][:, None])
+        out_rep = un.q.new_empty(F_, rep, dv)
+        chunk = max(1, (16 * 2**20) // max(1, rep * T * max(T, dv)))
+        for s0 in range(0, F_, chunk):
+            s1 = min(s0 + chunk, F_)
+            bs_c, vs_c, gh_c, c_c, t_c = b[s0:s1], vs[s0:s1], gh[s0:s1], c[s0:s1], t[s0:s1]
+            b2_c = bs_c[:, None]
+            p_all = un.p[b2_c, vs_c]  # [c, rep, T', T_k]
+            k_all = un.k[bs_c, :, gh_c, c_c]  # [c, T_k]
+            k_bar = torch.einsum("fvtr,fr->fvt", p_all, k_all)  # [c, rep, T']
+            k_s = un.k[bs_c, t_c, gh_c, c_c][:, None, None]  # [c, 1, 1]
+            p_ts = p_all.gather(3, t_c[:, None, None, None].expand(-1, rep, T, 1)).squeeze(-1)  # [c, rep, T']
+            q_all = un.q.permute(0, 2, 1, 3)[b2_c, vs_c].gather(3, c_c[:, None, None, None].expand(-1, rep, T, 1)).squeeze(-1)  # [c, rep, T']
+            dp = (un.scale * q_all * p_ts * (k_s - k_bar)).masked_fill(drop[s0:s1, None, :], 0.0)  # [c, rep, T']
+            v_all = un.v[bs_c, :, gh_c, :]  # [c, T_k, dv]
+            v_s = un.v[bs_c, t_c, gh_c, :]  # [c, dv]
+            v_bar = torch.einsum("fvtr,frj->fvtj", p_all, v_all)  # [c, rep, T', dv]
+            if un.sg is not None:
+                g_all = un.sg.permute(0, 2, 1, 3)[b2_c, vs_c]  # [c, rep, T', dv]
+                dp_g = dp[..., None] * g_all
+            else:
+                dp_g = dp[..., None]
+            out_rep[s0:s1] = (dp_g * (v_s[:, None, None, :] - v_bar)).sum(2)
+        out = un.q.new_zeros(F_, H, dv)
+        out[torch.arange(F_, device=dev)[:, None], vs] = out_rep
+        return out
     Hv, T, dv = un.u.shape[1:]
-    F_, dev, rep = len(t), t.device, un.rep
+    rep = un.rep
     if F_ == 0:
         return un.q.new_empty(0, Hv, dv)
     vs = (n // un.dk)[:, None] * rep + torch.arange(rep, device=dev)  # [F, rep]

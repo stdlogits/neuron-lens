@@ -296,6 +296,7 @@ class OVSources(HeadSources):
         self.channels = ("v",) if all(ov_neurons.fitted(MODEL, l) for l in layers) else ("v", "g")
         self.W = W = self.flow.ov_width
         self.QW = qk_neurons.width(MODEL)  # 0 without QK neurons
+        self.qk_layers = set(qk_neurons.layers(MODEL))
         self.by_qk = defaultdict(list)  # per layer: (rows, QK neuron pole ids, shares)
         self.kq = kq_neurons.built(MODEL)
         self.kq_layers = set(kq_neurons.layers(MODEL)) if self.kq else set()
@@ -333,7 +334,14 @@ class OVSources(HeadSources):
             y_b = y_m if (len(bs) == y_m.shape[0] and bs[0] == 0 and bs[-1] == len(bs) - 1) else y_m[bs]
             xn = _normed(_input_norm(lay), y_b)[0]
             return kq_neurons.attend_bgdn(la, xn) if g.bilinear else qk_neurons.unrolled(la, xn)
-        return self.attend(m, bs, cap) if m in self.kq_layers else None
+        if m in self.kq_layers:
+            return self.attend(m, bs, cap)
+        if m in getattr(self, "qk_layers", ()):
+            y_m = cap["y", m]
+            y_b = y_m if (len(bs) == y_m.shape[0] and bs[0] == 0 and bs[-1] == len(bs) - 1) else y_m[bs]
+            xn = _normed(_input_norm(lay), y_b)[0]
+            return qk_neurons.tga_attend(attention(lay), xn)
+        return None
 
     def attend(self, m: int, bs: list[int], cap: dict) -> kq_neurons.State:
         """``kq_neurons.attend`` over a batch's documents ``bs`` at softmax layer ``m``."""
@@ -467,15 +475,25 @@ class OVSources(HeadSources):
             self.buf.append((self.by_q[m], rows, *_prune_top(iq, qp / den)))
             self.buf.append((self.by_k[m], rows, *_prune_top(torch.cat([ik, ik + self.KW], 1), kp.flatten(1) / den)))
             return
-        if not isinstance(prep, kq_neurons.State):
+        if isinstance(prep, qk_neurons.Unrolled) or m in getattr(self, "qk_layers", ()):
             if F_ <= chunk:
                 terms = qk_neurons.ov_split(prep, bi, t, a)  # [F, dk]
             else:
                 terms = torch.cat([qk_neurons.ov_split(prep, bi[s:s + chunk], t[s:s + chunk], a[s:s + chunk])
                                    for s in range(0, F_, chunk)])
-            share = terms / terms.sum(1, keepdim=True)
-            n = (a // prep.u.shape[-1] // prep.rep * prep.dk)[:, None] + torch.arange(prep.dk, device=dev)
-            qs = prep.q[bi[:, None], t[:, None], n]
+            if isinstance(prep, qk_neurons.Unrolled):
+                share = terms / terms.sum(1, keepdim=True)
+                n = (a // prep.u.shape[-1] // prep.rep * prep.dk)[:, None] + torch.arange(prep.dk, device=dev)
+                qs = prep.q[bi[:, None], t[:, None], n]
+            else:
+                hd = prep.o.shape[-1]
+                h, ch = a // hd, a % hd
+                sgn = torch.where(prep.o[bi, t, h, ch] < 0, -1.0, 1.0)[:, None]
+                ts = terms * sgn
+                share = ts / ts.clamp_min(0).sum(1, keepdim=True).clamp_min(1e-30)
+                dk = prep.k.shape[-1]
+                n = (h // prep.rep * dk)[:, None] + torch.arange(dk, device=dev)
+                qs = prep.q[bi, t, h]
             self.buf.append((self.by_qk[m], rows, *_prune_top(m * 2 * self.QW + n + self.QW * (qs < 0), share)))
             return
         hd = prep.o.shape[-1]
@@ -1427,7 +1445,8 @@ class OVSources(HeadSources):
         neurons over them to first order (``read_into``, over a layer's firings at once), without the sources."""
         per, dev = self.per_layer, self.dev
         self.docs = docs
-        through = torch.tensor([(g.deltanet and self.QW > 0) or l in self.kq_layers for l, g in enumerate(geometry.layout(MODEL))])
+        qk_l = getattr(self, "qk_layers", set(qk_neurons.layers(MODEL)))
+        through = torch.tensor([l in qk_l or l in self.kq_layers for l in range(len(geometry.layout(MODEL)))])
         keep = (self.doc < len(docs)) & (self.rank < N_CONTEXTS) & through[self.row // per]
         doc, pos, row = self.doc[keep].long(), self.pos[keep].long(), self.row[keep].long()
         needed = sorted((row // per).unique().tolist())

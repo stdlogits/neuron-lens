@@ -192,7 +192,7 @@ def cards(args) -> None:
     N, T = ids.shape
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(dev).eval().requires_grad_(False)
     stack = decoder_stack(lm)
-    deltanet = qk_neurons.layers(MODEL)
+    deltanet = [l for l in qk_neurons.layers(MODEL) if geometry.layout(MODEL)[l].deltanet]
     card_layers = sorted({deltanet[round(i * (len(deltanet) - 1) / max(1, args.layers - 1))] for i in range(args.layers)})
     la0 = stack.layers[deltanet[0]].linear_attn
     nk, dk, rep = la0.num_k_heads, la0.head_k_dim, la0.num_v_heads // la0.num_k_heads

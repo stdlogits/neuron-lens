@@ -72,8 +72,9 @@ ABOUT = {"qwen3": "Qwen's Qwen3 family, post-trained and base (Qwen released den
                      "(2 layers, 2 shifted-key attention heads and 128 ReLU neurons a layer, frozen 128-feature descriptors, and an output copy head)",
          "sprout-1.1": "Standard Logits' Sprout 1.1 suite — 16-layer Block Attention Residual (BAR) hybrids built for "
                        "interpretability so that every mixer channel is a natural privileged neuron (no ICA bases "
-                       "needed): `btga-bgdn-{pico,nano,micro}` (266M–903M) have natural OV, K, and Q neurons on all "
-                       "16 layers, and `tga-micro` (898M) has natural OV + QK (12 DeltaNet layers) and K/Q (4 TGA layers) neurons"}
+                       "needed): `btga-bgdn-{pico,nano,micro}` (266M–903M) split Q and K with bilinear `B_h` into "
+                       "natural OV, K, and Q neurons on all 16 layers, while `tga-micro` (898M) has natural OV and "
+                       "fused QK neurons on all 16 layers (12 GDN + 4 plain TGA)"}
 ACTIVATION = {"qwen3": "SiLU", "qwen3.5": "SiLU", "gemma-4": "GELU-tanh", "olmo-3": "SiLU", "olmo-hybrid": "SiLU",
               "olmicro": "SiLU", "pythia": "GELU", "daughter": "ReLU", "sprout-1.1": "SiLU"}
 MODEL_LICENSE: dict[str, str | None] = {

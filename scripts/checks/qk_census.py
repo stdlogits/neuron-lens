@@ -45,7 +45,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from neuron_lens import device as dev_util
 from neuron_lens.estimator import lenses, metric
-from neuron_lens.models import registry
+from neuron_lens.models import geometry, registry
 from neuron_lens.units import qk as qk_neurons
 from neuron_lens.data.catalog import MODEL
 from neuron_lens.data.corpus import lens_docs
@@ -100,7 +100,7 @@ def census(args) -> dict:
     dev = args.device
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(dev).eval().requires_grad_(False)
     stack = decoder_stack(lm)
-    LAYERS = qk_neurons.layers(MODEL)
+    LAYERS = [l for l in qk_neurons.layers(MODEL) if geometry.layout(MODEL)[l].deltanet]
     keep, unembed, gamma, _null, emb = reads08.readout(dev)
     V = max(len(tok), int(keep.max()) + 1, stack.config.vocab_size)
     kidx = torch.full((V,), -1)

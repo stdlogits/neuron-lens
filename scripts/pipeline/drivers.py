@@ -640,13 +640,18 @@ def main() -> None:
     shared_gdn_proj: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     def qk_hook(l: int, *, share_gdn_qk: bool = False):
+        is_dn = geo[l].deltanet
+
         def hook(m, a, kw):
             x = a[0] if a else kw["hidden_states"]
             if cur.get("prefix"):
-                prefix_q[l] = qk_neurons.sides(m, x, final=True)["state"]
+                if is_dn:
+                    prefix_q[l] = qk_neurons.sides(m, x, final=True)["state"]
                 return
             w = qk_neurons.width(MODEL, l)
-            if share_gdn_qk:
+            if not is_dn:
+                s = qk_neurons.tga_sides(m, x)
+            elif share_gdn_qk:
                 s, proj = _qk_sides_with_proj(m, x, state=prefix_q[l])
                 shared_gdn_proj[l] = proj
             else:
@@ -719,7 +724,7 @@ def main() -> None:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_hook(
                     delta_hook(l, share_bgdn_kq=share_bgdn, share_gdn_qk=share_gdn_qk), with_kwargs=True
                 )
-            if l in ql:
+            if l in ql and geo[l].deltanet:
                 anatomy.module(m, anatomy.parts(m).mixer).register_forward_pre_hook(
                     qk_hook(l, share_gdn_qk=share_gdn_qk), with_kwargs=True
                 )
@@ -744,6 +749,8 @@ def main() -> None:
                 anatomy.module(m, p.out).register_forward_pre_hook(out_hook(l))
             if heads and not p.deltanet:
                 attention(m).register_forward_hook(attention_hook(l))
+            if l in ql and not geo[l].deltanet:
+                anatomy.module(m, p.mixer).register_forward_pre_hook(qk_hook(l), with_kwargs=True)
             if l in kl and not geo[l].deltanet:
                 at = attention(m)
                 hd_l = geo[l].head_dim

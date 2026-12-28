@@ -14,7 +14,7 @@ and labels them in words. Its 4.0 release covers nine families:
 | Olmo Hybrid | 7B: the base, Instruct-SFT, Instruct-DPO, Think-SFT | [`stdlogits/rs-lenses-olmo-hybrid`](https://huggingface.co/stdlogits/rs-lenses-olmo-hybrid) | [`stdlogits/neuron-lens-olmo-hybrid`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmo-hybrid) |
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | [`stdlogits/rs-lenses-olmicro`](https://huggingface.co/stdlogits/rs-lenses-olmicro) | [`stdlogits/neuron-lens-olmicro`](https://huggingface.co/datasets/stdlogits/neuron-lens-olmicro) |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B (and 12B) | [`stdlogits/rs-lenses-pythia`](https://huggingface.co/stdlogits/rs-lenses-pythia) | [`stdlogits/neuron-lens-pythia`](https://huggingface.co/datasets/stdlogits/neuron-lens-pythia) |
-| Sprout 1.1 | **Built for interpretability** — 16-layer BAR hybrids with natural privileged neurons throughout (no ICA needed): `btga-bgdn-{pico,nano,micro}` (266M–903M) have natural **OV**, **K**, and **Q** neurons on all 16 layers; `tga-micro` (898M) has natural **OV** + **QK** (DeltaNet) and **K**/**Q** (TGA) neurons | [`stdlogits/rs-lenses-sprout-1.1`](https://huggingface.co/stdlogits/rs-lenses-sprout-1.1) | [`stdlogits/neuron-lens-sprout-1.1`](https://huggingface.co/datasets/stdlogits/neuron-lens-sprout-1.1) |
+| Sprout 1.1 | **Built for interpretability** — 16-layer BAR hybrids with natural privileged neurons throughout (no ICA needed): `btga-bgdn-{pico,nano,micro}` (266M–903M) split Q and K with bilinear `B_h` into natural **OV**, **K**, and **Q** neurons on all 16 layers; `tga-micro` (898M) has natural **OV** and fused **QK** neurons on all 16 layers (12 GDN + 4 plain TGA) | [`stdlogits/rs-lenses-sprout-1.1`](https://huggingface.co/stdlogits/rs-lenses-sprout-1.1) | [`stdlogits/neuron-lens-sprout-1.1`](https://huggingface.co/datasets/stdlogits/neuron-lens-sprout-1.1) |
 | Daughter (EIM1) | 639K character-level Chinese poetry transformer (2 layers, shifted half-keys, copy head) | [`stdlogits/rs-lenses-daughter`](https://huggingface.co/stdlogits/rs-lenses-daughter) | [`stdlogits/neuron-lens-daughter`](https://huggingface.co/datasets/stdlogits/neuron-lens-daughter) |
 
 Qwen3's repos are the 2.x release's `stdlogits/rs-lenses` and `stdlogits/neuron-lens`, renamed; cards under the old
@@ -30,7 +30,7 @@ through using it.
 |---|---|
 | What does neuron N of layer L (or head H) in one of the models above do? | Its page, `https://neuron-lens.com/<model>/L<layer>/mlp<neuron>` (an MLP neuron; `ov<neuron>`, `qk<neuron>`, `k<neuron>`, `q<neuron>` for mixer units) or `…/h<head>`: labels with the labeller's confidence, beside the evidence they came from. From an assistant, the MCP tool `get_unit`. |
 | Which neurons respond to a concept, a language or a behaviour? | The explorer's search (labels, reads and firing tokens, any language), `tokens/units.parquet`, or the MCP tool `search_units`. |
-| Which model in the catalog is the most natively interpretable end-to-end? | **Sprout 1.1** (`stdlogits/neuron-lens-sprout-1.1`): designed for interpretability so every mixer channel is a natural privileged unit (no ICA bases needed) — natural **OV**, **K**, and **Q** neurons on every layer of `btga-bgdn-{pico,nano,micro}` (266M–903M), and natural **OV** + **QK** (DeltaNet) / **K**/**Q** (TGA) neurons on `tga-micro` (898M), alongside SwiGLU MLP neurons. |
+| Which model in the catalog is the most natively interpretable end-to-end? | **Sprout 1.1** (`stdlogits/neuron-lens-sprout-1.1`): designed for interpretability so every mixer channel is a natural privileged unit (no ICA bases needed) — natural **OV**, **K**, and **Q** neurons on every layer of `btga-bgdn-{pico,nano,micro}` (266M–903M, splitting Q and K via bilinear `B_h`), and natural **OV** + fused **QK** neurons on every layer of `tga-micro` (898M), alongside SwiGLU MLP neurons. |
 | What does an attention head's output, key or query channel do? | OV neurons (`ov_neurons/`, gated channels or per-head synthetic ICA bases via `ov-basis.pt`; [§31](findings/ov-neurons.md#31-ov-neurons-a-gate-makes-a-heads-channels-units)), Gated DeltaNet QK neurons (`qk_neurons/`; [§34](findings/qk-neurons.md#34-qk-neurons-a-gated-deltanets-key-and-query-channels-are-units)), and K/Q neurons (`k_neurons/`, `q_neurons/`, natural on Sprout 1.1 or fitted block-split RoPE/NoPE ICA bases via `kq-basis.pt`; [design.md](design.md)). |
 | What does a token lead the model to say, or which inputs make it say a token? | The catalog's `tokens/reads.parquet` (every kept token's embedding and unembedding rows read end to end, [§28](findings/tokens.md#28-token-rows-read-end-to-end)) and `tokens/units.parquet` (inverted `token → units` index across all sites). |
 | How do I trace circuits between units? | The unified inter-unit circuit graph `graph/L*.parquet` (weight edges, bilinear `M` K↔Q pairings, in-context RelP drivers, K/Q/QK → OV read-through and feeds, K↔Q matches, and co-firing lift) joined with `units.parquet`. |
@@ -53,10 +53,11 @@ the pipeline doesn't read yet (below).
   - **OV neurons (`ov_neurons/`):** each output channel of a gated mixer (Qwen3.5, Olmicro, Sprout 1.1, and Olmo
     Hybrid's DeltaNet layers), plus per-head synthetic `logcosh` FastICA OV channels (`ov-basis.pt`) on ungated softmax
     attention layers (including Olmo Hybrid's attention layers, Daughter, and non-DeltaNet families).
-  - **QK neurons (`qk_neurons/`):** a Gated DeltaNet layer's key/query memory slots (long format with `side = "k" | "q"`
-    rows in `acts`, `drivers`, `reads`, and `firings`; slot-level rows in `labels` and `lineage`).
-  - **K and Q neurons (`k_neurons/`, `q_neurons/`):** natural per-channel key and query units on Sprout 1.1 (all 16
-    layers of `btga-bgdn-{pico,nano,micro}`, the 4 TGA layers of `tga-micro`), and per-head block-split RoPE/NoPE
+  - **QK neurons (`qk_neurons/`):** fused key/query channels on Gated DeltaNet layers and plain (non-bilinear) TGA
+    layers (`tga-micro` all 16 layers; long format with `side = "k" | "q"` rows in `acts`, `drivers`, `reads`, and
+    `firings`; slot-level rows in `labels` and `lineage`).
+  - **K and Q neurons (`k_neurons/`, `q_neurons/`):** natural per-channel key and query units on Sprout 1.1
+    `btga-bgdn-{pico,nano,micro}` (all 16 layers via bilinear QK `B_h`), and per-head block-split RoPE/NoPE
     FastICA bases (`kq-basis.pt`) on softmax attention layers of other families.
   - **Experts (`experts/`):** each sparse MoE layer's experts (Qwen3-30B-A3B, Qwen3.5-35B-A3B).
 - **Three readings of each unit.** From the weights alone, through two Jacobian lenses; from activations over about 15M
