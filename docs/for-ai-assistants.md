@@ -106,8 +106,8 @@ Measured on Qwen3-8B (README, Findings):
 - **The lenses:** `<model>/r-lens/lens.pt` (`J[L]`: layer `L`'s output to the penultimate layer's output),
   `<model>/r-lens/mid.pt`, `<model>/s-lens/{mid,out}.pt` (`K[L]`) and `<model>/scale.pt` in the family's lens repo;
   README, "Using the release", reads an MLP neuron's write and its input drivers with them.
-  [Drowse](https://github.com/stdlogits/drowse) holds whole-model R-lenses only, so the R-lens of record doesn't load
-  there.
+  [Drowse](https://github.com/stdlogits/drowse.ai)'s Python edition holds whole-model R-lenses only, so the R-lens of
+  record doesn't load there.
 - **A local copy:** `python -m neuron_lens.data.catalog show 8 344 +`, `head 20 17`, or `search 'Bible|圣经'`.
 
 ## Running it on another model

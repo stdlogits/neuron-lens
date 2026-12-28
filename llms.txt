@@ -22,5 +22,5 @@ Use it to find out what a neuron or attention head does, find the units behind a
 
 ## Optional
 
-- [Drowse](https://github.com/stdlogits/drowse): activation steering and trait monitoring that loads these lenses
+- [Drowse](https://github.com/stdlogits/drowse.ai): activation steering, probes, and R- and S-lens readouts in the browser
 - [CITATION.cff](https://raw.githubusercontent.com/stdlogits/neuron-lens/main/CITATION.cff)

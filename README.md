@@ -623,8 +623,8 @@ tokens.query("token_str == ' Paris'")[["write_R_z_str", "read_S_z_str"]]
 ```
 
 Browse a local copy with `python -m neuron_lens.data.catalog show 8 344 +`, `head 20 17` or `search 'Bible|圣经'`.
-[Drowse](https://github.com/stdlogits/drowse) holds whole-model R-lenses only, so the R-lens of record doesn't load
-there; `scripts/pipeline/export_rlens.py` exports a whole-model fit to a Drowse home.
+[Drowse](https://github.com/stdlogits/drowse.ai)'s Python edition holds whole-model R-lenses only, so the R-lens of
+record doesn't load there; `scripts/pipeline/export_rlens.py` exports a whole-model fit to a Drowse home.
 
 For Gemma 4 12B, with this package installed (`neuron_lens.models.weights.tensors` reads only the named weights from the
 checkpoint, so no model is loaded), read an MLP neuron's write:

@@ -905,8 +905,8 @@ Lenses:
   [LessWrong](https://www.lesswrong.com/posts/nc9dHfcB22JdMzGbr/j-lens-jacobian-filtering-enables-more-faithful-workspace))
   filters noisy gradients; ω-J-lenses (Ostrow et al. 2026, [arXiv:2610.31955](https://arxiv.org/abs/2610.31955))
   give a theory of what the J-lens finds.
-- [Drowse](https://github.com/stdlogits/drowse): the lens implementation this estimator is tested
-  against, which loads the released lenses and the exported R-lenses.
+- [Drowse](https://github.com/stdlogits/drowse.ai)'s Python edition: the lens implementation this estimator is
+  tested against, which loads the released lenses and the exported R-lenses.
 
 Rules for gated, mixture and recurrent layers (Qwen3.5):
 - AttnLRP (Achtibat et al. 2024, [arXiv:2402.05602](https://arxiv.org/abs/2402.05602)) and its
