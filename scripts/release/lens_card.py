@@ -316,17 +316,19 @@ lens maps push tangents through it as through softmax attention's pattern. Its v
 - **Base models only,** with no BOS token; AI2's training checkpoints are not fitted here.
 """
     if fam == "sprout-1.1":
-        return """## Block Attention Residuals (BAR), bTGA and bGDN
+        return """## Built for interpretability: BAR, bTGA and bGDN
 
-Sprout 1.1 is a suite of 16-layer Block Attention Residual (BAR) hybrids (cell size 4, 12 Gated DeltaNet layers
-interleaved 3:1 with 4 NoPE Token-Gated Attention layers, trained with `QK-SiLU` and sigmoid output gates) across the
-`pico` (`d = 768`, 266M), `nano` (`d = 1152`, 538M), and `micro` (`d = 1536`, 903M) widths:
+Sprout 1.1 is an **interpretable-by-design** suite of 16-layer Block Attention Residual (BAR) hybrids (cell size 4,
+12 Gated DeltaNet layers interleaved 3:1 with 4 NoPE Token-Gated Attention layers, trained with `QK-SiLU` and sigmoid
+output gates) across the `pico` (`d = 768`, 266M), `nano` (`d = 1152`, 538M), and `micro` (`d = 1536`, 903M) widths.
+Unlike standard transformers whose attention channels are rotationally arbitrary (requiring synthetic ICA bases),
+Sprout 1.1's output gates, `QK-SiLU`, and bilinear QK give **every mixer channel a natural privileged neuron basis**:
 
-- **`sprout-1.1-btga-bgdn-{pico,nano,micro}`:** bilinear QK (`qᵀ B_h k`) on every layer (both bTGA and bGDN),
-  decoupling keys and queries into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside
-  natural **OV** neurons.
-- **`sprout-1.1-tga-micro` (898M):** unsplit TGA (natural **K** and **Q** neurons on the 4 softmax layers) paired with
-  standard Gated DeltaNet (natural **QK** neurons on the 12 DeltaNet layers).
+- **`sprout-1.1-btga-bgdn-{pico,nano,micro}`:** per-head bilinear QK (`qᵀ B_h k`) on every layer (both bTGA and bGDN)
+  decouples keys and queries into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) alongside
+  natural **OV** neurons (`ov_neurons`) across all 16 layers — every sublayer decomposes natively into neurons.
+- **`sprout-1.1-tga-micro` (898M):** natural **OV** neurons on all 16 layers, natural **QK** neurons (`qk_neurons`) on
+  its 12 Gated DeltaNet layers, and natural **K** and **Q** neurons on its 4 unsplit Token-Gated Attention layers.
 - **BAR routing:** each sublayer reads a learned softmax mixture over prior cell summaries and writes into its cell's
   accumulator via learned `attn_gain` / `mlp_gain`; a final `readout_router` produces the residual entering the final
   norm. Accordingly, the R-lens ends at the readout router's output (`n − 1 = 15`, covering all 16 layers) and records

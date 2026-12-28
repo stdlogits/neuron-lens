@@ -922,16 +922,17 @@ softmax attention layers carry checkpoint-specific synthetic ICA OV and K/Q base
 ## Sprout 1.1
 
 Sprout 1.1 (`stdlogits/sprout-1.1`, registered with `transformers` Auto classes via `sprout-lm[hf]` on `import
-neuron_lens`, MIT) is a suite of four 16-layer Block Attention Residual (BAR, cell size 4) hybrids interleaving 12 Gated
-DeltaNet layers 3:1 with 4 NoPE Token-Gated Attention layers, all with `QK-SiLU` and `sigmoid` output gates:
+neuron_lens`, MIT) is an **interpretable-by-design** suite of four 16-layer Block Attention Residual (BAR, cell size 4)
+hybrids interleaving 12 Gated DeltaNet layers 3:1 with 4 NoPE Token-Gated Attention layers, all with `QK-SiLU` and
+`sigmoid` output gates so that every mixer channel is a natural privileged unit with no ICA bases needed:
 
 - **Width ladder (`btga-bgdn-{pico,nano,micro}`):** `pico` (`d = 768`, 266M), `nano` (`d = 1152`, 538M), and `micro`
   (`d = 1536`, 903M). Per-head bilinear QK matrices (`qᵀ B_h k`) on every layer (both bTGA and bGDN) decouple keys and
-  queries into natural per-channel `k_neurons` and `q_neurons` across all 16 layers alongside natural `ov_neurons`, with
-  no ICA bases needed.
-- **Controlled bilinear comparison (`tga-micro`, `d = 1536`, 898M):** shares the `micro` width and BAR routing, keeping
-  natural `k_neurons` and `q_neurons` on its 4 unsplit TGA layers while using standard Gated DeltaNet (`qk_neurons`) on
-  its 12 DeltaNet layers.
+  queries into natural per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) across all 16 layers alongside
+  natural **OV** neurons (`ov_neurons`) and SwiGLU MLP neurons, with no ICA bases needed.
+- **Controlled bilinear comparison (`tga-micro`, `d = 1536`, 898M):** shares the `micro` width and BAR routing, pairing
+  natural **OV** and **QK** neurons (`qk_neurons`) on its 12 Gated DeltaNet layers with natural **OV**, **K**, and **Q**
+  neurons (`k_neurons`, `q_neurons`) on its 4 unsplit TGA layers.
 - **BAR lenses and routing:** each sublayer reads a learned softmax mixture over prior cell summaries (`attn_router`,
   `mlp_router`) and writes into its cell accumulator via learned `attn_gain`/`mlp_gain`; a final `readout_router`
   produces the residual entering the final norm. Accordingly, the R-lens runs to the `readout_router`'s output across

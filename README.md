@@ -6,9 +6,9 @@ tokens of real text; and from the exact tokens that drive them. Two models are r
 [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) (442,368 neurons, 1,152 heads) and
 [Gemma 4 12B](https://huggingface.co/google/gemma-4-12B) (737,280 neurons, 768 heads), which also takes images and sound.
 The rest of Qwen3 and Qwen3.5, OLMo 3 7B and its post-training checkpoints, Olmo Hybrid, Olmicro, Pythia, Sprout 1.1
-(16-layer BAR hybrids), and Daughter (EIM1) run through the same stages, to see what changes with size, architecture and
-training. The result is a public v4.0 catalog, the lenses that produced it, and measurements of how far each way of
-reading goes.
+(interpretable-by-design 16-layer BAR hybrids whose mixer channels are natural OV, QK, K, and Q neurons), and Daughter
+(EIM1) run through the same stages, to see what changes with size, architecture and training. The result is a public
+v4.0 catalog, the lenses that produced it, and measurements of how far each way of reading goes.
 
 Use it to find out what a neuron or attention head does, find the units behind a concept or a behaviour, label neurons
 automatically, read a direction from the weights without running the model, or run the same pipeline on another model.
@@ -57,7 +57,7 @@ automatically, read a direction from the weights without running the model, or r
 | Olmicro | 275M, 450M, 810M, 1.4B, 2.7B (base models) | each its own: every MLP neuron, OV neuron, QK neuron and head |
 | Olmo Hybrid | 7B: the base ([Olmo-Hybrid-7B](https://huggingface.co/allenai/Olmo-Hybrid-7B)), Instruct-SFT, Instruct-DPO, Think-SFT | Instruct-DPO's, which the others take |
 | Pythia | 14M, 70M, 160M, 410M, 1B, 1.4B, 2.8B, 6.9B, 12B | none |
-| Sprout 1.1 | `btga-bgdn-{pico,nano,micro}` (266M, 538M, 903M) and `tga-micro` (898M), 16-layer BAR hybrids | every MLP, OV, QK, K, Q neuron and head |
+| Sprout 1.1 | **Built for interpretability** — 16-layer BAR hybrids where every mixer channel is a natural privileged neuron (no ICA needed): `btga-bgdn-{pico,nano,micro}` (266M, 538M, 903M) have natural **OV**, **K**, and **Q** neurons on all 16 layers; `tga-micro` (898M) has natural **OV** + **QK** (DeltaNet) and **K**/**Q** (TGA) neurons | every MLP, OV, QK, K, Q neuron and head |
 | Daughter (EIM1) | 639K character-level Chinese poetry transformer (2 layers, shifted half-keys, copy head) | every MLP, synthetic OV, K, Q neuron and head (by Gemini 4 Neon) |
 
 The labels are Claude Haiku 5.5's (Gemini 4 Neon for Daughter).
@@ -206,9 +206,12 @@ each read over the positions that wrote the slot.
 
 **K and Q neurons.** Softmax attention layers lack a canonical key/query basis on standard transformers, so per-head
 block-split RoPE/NoPE `logcosh` FastICA bases (`kq-basis.pt`, or shifted/unshifted halves on Daughter) define synthetic
-**K** and **Q** neurons (`k_neurons/`, `q_neurons/`). On Sprout 1.1 (`btga-bgdn-{pico,nano,micro}` across all 16 layers;
-`tga-micro` on its 4 TGA layers), per-head bilinear QK and QK-SiLU make K and Q channels natural units with no ICA basis
-needed. Ungated softmax attention layers likewise receive per-head synthetic ICA OV bases (`ov-basis.pt`).
+**K** and **Q** neurons (`k_neurons/`, `q_neurons/`). **Sprout 1.1** is designed specifically for interpretability so
+that every mixer channel is a natural privileged unit with no ICA basis needed: `btga-bgdn-{pico,nano,micro}` have
+natural **OV**, **K**, and **Q** neurons across all 16 layers (via sigmoid output gates, `QK-SiLU`, and per-head
+bilinear QK), while `tga-micro` pairs natural **OV** and **QK** neurons on its 12 DeltaNet layers with natural **OV**,
+**K**, and **Q** neurons on its 4 TGA layers. Ungated softmax attention layers on other families likewise receive
+per-head synthetic ICA OV bases (`ov-basis.pt`).
 
 **Tokens.** Every S-lens's map from the embeddings to the penultimate layer, where the R-lens ends (or the final readout
 on BAR models and Daughter), is its model's token map up to the last block. Each kept token's embedding row is read

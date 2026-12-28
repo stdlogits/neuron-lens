@@ -983,16 +983,18 @@ Olmicro's base models from {sizes[0]} to {sizes[-1]}, catalogued and labelled al
         return """
 ## The Sprout 1.1 ladder and variants
 
-Sprout 1.1 pairs a width ladder of 16-layer Block Attention Residual (BAR, cell size 4) hybrids — 12 Gated DeltaNet
-layers interleaved 3:1 with 4 NoPE Token-Gated Attention layers, all with `QK-SiLU` and `sigmoid` output gates — with a
-controlled bilinear-vs-standard QK comparison at the `micro` width:
+Sprout 1.1 is **designed for interpretability**: a width ladder of 16-layer Block Attention Residual (BAR, cell size 4)
+hybrids — 12 Gated DeltaNet layers interleaved 3:1 with 4 NoPE Token-Gated Attention layers, all with `QK-SiLU` and
+`sigmoid` output gates — where every mixer channel has a natural privileged neuron basis (no ICA bases needed), paired
+with a controlled bilinear-vs-standard QK comparison at the `micro` width:
 
 - **Width ladder (`btga-bgdn-{pico,nano,micro}`):** `pico` (`d = 768`, 266M), `nano` (`d = 1152`, 538M), and `micro`
   (`d = 1536`, 903M). Per-head bilinear QK matrices (`qᵀ B_h k`) on every layer decouple keys and queries into natural
-  per-channel `k_neurons` and `q_neurons` across all 16 layers alongside natural `ov_neurons`, with no ICA bases needed.
+  per-channel **K** and **Q** neurons (`k_neurons`, `q_neurons`) across all 16 layers alongside natural **OV** neurons
+  (`ov_neurons`) and SwiGLU MLP neurons — every sublayer decomposes natively into neurons, with no ICA bases needed.
 - **`btga-bgdn-micro` vs `tga-micro`:** `sprout-1.1-tga-micro` shares the `micro` width (`d = 1536`, 898M) and BAR
-  routing, keeping natural `k_neurons` and `q_neurons` on its 4 unsplit TGA layers while using standard Gated DeltaNet
-  (`qk_neurons`) on its 12 DeltaNet layers.
+  routing, combining natural **OV** neurons on all 16 layers with natural **QK** neurons (`qk_neurons`) on its 12 Gated
+  DeltaNet layers and natural **K** and **Q** neurons (`k_neurons`, `q_neurons`) on its 4 unsplit TGA layers.
 """
     return ""
 
