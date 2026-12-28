@@ -214,7 +214,7 @@ def media_docs(args, proc) -> list[dict]:
     return docs
 
 
-def media_doc(args, model, proc, doc: dict, acc: Accumulator, half: int, basis) -> int:
+def media_doc(args, model, proc, doc: dict, acc: Accumulator, half: int, basis, fp8: bool = False) -> int:
     """One image or audio document into ``acc``; returns its length. The rows before the first
     slot carry nothing (``first``); the S-lens also drops the text after the slots, which never
     reaches them (attention is causal outside an image's block)."""
@@ -234,11 +234,11 @@ def media_doc(args, model, proc, doc: dict, acc: Accumulator, half: int, basis) 
         rows = slots[first:T - 1]
         s_lens_doc(model, ids[:T], acc, half, dim_batch=args.dim_batch, basis=basis, source_rows=rows,
                    target_rows=rows, embeds=emb[:T], block=None if block is None else block[:T], first=first,
-                   rules=args.rules)
+                   rules=args.rules, fp8=fp8)
     else:
         rows = slots[first:len(ids) - 1]
         r_lens_doc(model, ids, acc, half, dim_batch=args.dim_batch, seed_rows=torch.ones_like(rows),
-                   read_rows=rows, embeds=emb, block=block, first=first, rules=args.rules)
+                   read_rows=rows, embeds=emb, block=block, first=first, rules=args.rules, fp8=fp8)
     return len(ids)
 
 
@@ -405,7 +405,7 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
                     )
                 length = len(rows[i])
             else:
-                length = media_doc(args, model, tok, docs[i], acc, i % 2, basis)
+                length = media_doc(args, model, tok, docs[i], acc, i % 2, basis, fp8=use_fp8)
             dev_util.synchronize(device)
             next_doc = i + 1
             if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:

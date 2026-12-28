@@ -1913,6 +1913,10 @@ def test_r7_ops_work_gb_formula_gemma4_ple_and_sparse_acts_batch():
         assert "367.0 + 96.0" in src, name
     assert "vocab_size_per_layer_input" in fit_sh and "hidden_size_per_layer_input" in fit_sh
     assert "--offload {keep}" not in mg_sh  # multi_gpu_queue delegates exact offload to fit_queue.sh
+    # Execute multi_gpu_queue.sh --all Python LPT block directly (catches missing imports on uncached models)
+    mg_py = mg_sh[mg_sh.index("<<'EOF'\n") + 8:mg_sh.index("\nEOF\n)", mg_sh.index("<<'EOF'\n"))]
+    mg_out = subprocess.check_output(["python", "-c", mg_py], text=True).strip().splitlines()
+    assert len(mg_out) >= 45 and mg_out[0].startswith("Qwen/Qwen3.5-35B-A3B:")
 
     for path in ("scripts/ops/fit_queue.sh", "scripts/ops/multi_gpu_queue.sh", "scripts/ops/catalog_queue.sh"):
         subprocess.run(["bash", "-n", path], check=True)

@@ -70,6 +70,7 @@ def main():
     ap.add_argument("--media", default=str(MEDIA), help="directory of the exemplar files")
     args = ap.parse_args()
     dev, t0 = args.device, time.perf_counter()
+    dev_util.enable_tf32(dev)
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).eval().requires_grad_(False)
     model = decoder_stack(lm).to(dev)
     tok = AutoTokenizer.from_pretrained(MODEL)

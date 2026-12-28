@@ -170,6 +170,7 @@ def main() -> None:
     args = ap.parse_args()
     layers = LAYERS if args.layers is None else range(int(args.layers.split("-")[0]), int(args.layers.split("-")[1]) + 1)
     dev, modality = args.device, args.modality
+    dev_util.enable_tf32(dev)
     t0 = time.perf_counter()
     import importlib.util
     spec = importlib.util.spec_from_file_location("media_tables", str(Path(__file__).with_name("tables.py")))

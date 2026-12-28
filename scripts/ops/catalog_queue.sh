@@ -192,7 +192,8 @@ lm, stack = anatomy.skeleton(m)
 mlp_w = int(experts.stack_width(stack))
 hd_dt = registry.half_dtype(tc)
 bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
-par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
+rbs = int(getattr(tc, "routing_block_size", 0) or 0)
+par_mult = ((n + rbs - 1) // rbs + 3) if rbs else (2 if getattr(tc, "use_parallel_residual", False) else 1)
 t_bytes = 4 if hd_dt != torch.bfloat16 else 2
 layer_ids = {id(p) for lay in stack.layers for p in lay.parameters()}
 layer_params = sum(p.numel() for lay in stack.layers for p in lay.parameters())

@@ -50,27 +50,12 @@ for fam, models in FAMILY_MODELS.items():
             continue
         p = Path(f"data/summary/release_{registry.stem(m)}.json")
         d = json.loads(p.read_text()) if p.exists() else {}
-        vocab = 151936
-        tied = False
-        bpe = 2
-        par_mult = 1
-        t_bytes = 2
-        ple_v = 0
-        ple_d = 0
         ml = m.lower()
         if "layers" in d and "d_model" in d:
             L = int(d["layers"])
             dm = int(d["d_model"])
             mlp = int(d.get("mlp_neurons") or 0)
             is_moe = "a3b" in ml or "experts" in d
-            if "gemma-4" in ml:
-                vocab, tied = 262144, True
-                if "e2b" in ml or "e4b" in ml:
-                    ple_v, ple_d = 262144, 256
-            elif "qwen3.5" in ml:
-                vocab = 248320
-            elif "pythia" in ml:
-                par_mult, t_bytes = 2, 4
         else:
             cfg = registry.text_config(m)
             L = int(cfg.num_hidden_layers)
@@ -79,14 +64,6 @@ for fam, models in FAMILY_MODELS.items():
             exp_w = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
             sh_w = int(getattr(cfg, "shared_expert_intermediate_size", 0) or 0)
             mlp = (n_exp * exp_w + sh_w) if n_exp else int(getattr(cfg, "intermediate_size", 0) or 0)
-            vocab = int(getattr(cfg, "vocab_size", 151936) or 151936)
-            tied = bool(getattr(cfg, "tie_word_embeddings", False))
-            hd_dt = registry.half_dtype(cfg)
-            bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
-            par_mult = 2 if getattr(cfg, "use_parallel_residual", False) else 1
-            t_bytes = 4 if hd_dt != torch.bfloat16 else 2
-            ple_v = int(getattr(cfg, "vocab_size_per_layer_input", 0) or 0)
-            ple_d = int(getattr(cfg, "hidden_size_per_layer_input", 0) or 0)
             is_moe = "a3b" in ml or n_exp > 0
         is_sprout = "sprout" in ml
         is_hybrid = any(x in ml for x in ("qwen3.5", "hybrid", "olmicro"))

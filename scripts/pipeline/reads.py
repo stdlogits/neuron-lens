@@ -1512,7 +1512,7 @@ def experts_reads(layers: list[int], dev) -> None:
                         mean_s, std_s = _linear_stats(csn.T, emb, floor=1e-12)
                         cs_sh = sg @ Km
                         cs_sh = cs_sh / cs_sh.norm(dim=1, keepdim=True).clamp_min(1e-30)
-                        sc_sh = (cs_sh.half() @ emb.T).float()
+                        sc_sh = (cs_sh.to(emb.dtype) @ emb.T).float()
                         zs_s = (sc_sh - mean_s) / std_s
                         for sign, tag in ((1, ""), (-1, "_neg")):
                             top = (sc_sh if sign == 1 else -sc_sh).topk(TOP, dim=1)

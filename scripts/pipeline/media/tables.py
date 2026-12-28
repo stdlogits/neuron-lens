@@ -170,6 +170,7 @@ def main() -> None:
     ap.add_argument("--device", default=dev_util.default())
     args = ap.parse_args()
     dev = args.device
+    dev_util.enable_tf32(dev)
     keep, v = kept(), vocab()
     nm = projections.names(MODEL)
     head = tensors(MODEL, sorted({nm["unembed"], nm["norm"]}))

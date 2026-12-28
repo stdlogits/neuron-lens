@@ -296,6 +296,7 @@ def main():
     ap.add_argument("--partial", action="store_true", help="go on when a source failed or stalled")
     args = ap.parse_args()
     dev = args.device
+    dev_util.enable_tf32(dev)
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).to(dev).eval().requires_grad_(False)
     model = decoder_stack(lm)
     proc = AutoProcessor.from_pretrained(MODEL)
