@@ -1819,5 +1819,70 @@ def test_edges_in_context_batch_cap(monkeypatch):
     assert eic._batch_size("cuda", False, 12288) == 32
 
 
+def test_corpus_rows_batched_matches_single_row(tmp_path):
+    """Verify ``corpus._rows`` batches at 2048 rows and matches single-row tokenization across empty lines,
+    JSONL rows, raw text lines, character capping, and ``seq_len`` truncation."""
+    import json
+    from neuron_lens.data import corpus
+
+    seq_len = 12
+    long_text = "word " * 1000  # exceeds DOC_CHARS=4000 and seq_len=12
+    lines = ["", "   "]
+    for i in range(2055):
+        if i == 0:
+            lines.append(json.dumps({"text": long_text}))
+        elif i == 2047:
+            lines.append("")
+            lines.append(f"raw boundary line {i} with extra tokens " + "x " * 20)
+            lines.append("   \t  ")
+        elif i % 3 == 0:
+            lines.append(json.dumps({"text": f"json row {i} payload " + ("tok " * (i % 15))}))
+        else:
+            lines.append(f"raw row {i} payload " + ("tok " * (i % 15)))
+    lines.append("")
+
+    p = tmp_path / "sample.jsonl"
+    p.write_text("\n".join(lines), encoding="utf-8")
+
+    def encode_one(s: str) -> list[int]:
+        return [len(s)] + [ord(c) for c in s[:30]]
+
+    class SingleTok:
+        def __call__(self, text):
+            assert isinstance(text, str)
+            return {"input_ids": encode_one(text)}
+
+    class BatchTok:
+        """Mimics transformers v5 tokenizers (``batch_decode`` without legacy ``batch_encode_plus``)."""
+        def __init__(self):
+            self.batch_sizes = []
+
+        def batch_decode(self, seqs):
+            return ["" for _ in seqs]
+
+        def __call__(self, texts):
+            assert isinstance(texts, list)
+            self.batch_sizes.append(len(texts))
+            return {"input_ids": [encode_one(t) for t in texts]}
+
+    single = list(corpus._rows(p, SingleTok(), seq_len))
+    btok = BatchTok()
+    batched = list(corpus._rows(p, btok, seq_len))
+
+    assert len(single) == 2055
+    assert batched == single
+    assert btok.batch_sizes == [2048, 7]
+    # First row exceeded DOC_CHARS and seq_len: length cap applied before encoding, token cap after
+    assert single[0][0] == corpus.DOC_CHARS
+    assert len(single[0]) == seq_len
+
+
+def test_catalog_queue_bash_syntax():
+    import subprocess
+    res = subprocess.run(["bash", "-n", "scripts/ops/catalog_queue.sh"], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+
 
 

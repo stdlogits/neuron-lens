@@ -344,6 +344,8 @@ for i in "${!specs[@]}"; do
         FIRINGS_BATCH=8
     elif [ "$VRAM_GB" -lt 100 ] && { [ "$sparse" = 1 ] || [[ "$s" == gemma-4-12b* ]] || { [ "$d" -ge 5120 ] && [ "$n" -ge 60 ]; }; }; then
         FIRINGS_BATCH=16
+    elif [ "$VRAM_GB" -ge 70 ] && [ "$sparse" = 0 ] && [ "$d" -le 2048 ] && [ "$n" -le 32 ]; then
+        FIRINGS_BATCH=64
     else
         FIRINGS_BATCH=32
     fi

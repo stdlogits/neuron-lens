@@ -35,6 +35,19 @@ from neuron_lens.sources.stream import (
 )
 
 
+def _proj_by_head(f: torch.Tensor, h: torch.Tensor, Wo_h: torch.Tensor) -> torch.Tensor:
+    """Project per-head vectors ``f`` ``[F, C]`` through ``Wo_h`` ``[d, n_h, C]`` at head indices ``h`` ``[F]``
+    using chunked ``bmm`` (zero GPU→CPU syncs, bounded transient scratch)."""
+    F_, d = len(h), Wo_h.shape[0]
+    Wo_T = Wo_h.permute(1, 2, 0).contiguous()  # [n_h, C, d]
+    out = torch.empty(F_, d, device=f.device, dtype=f.dtype)
+    chunk = max(1, min(64, (40 * 2**20) // max(1, Wo_T.shape[1] * d)))
+    for s in range(0, F_, chunk):
+        e = min(s + chunk, F_)
+        out[s:e] = torch.bmm(f[s:e, None], Wo_T[h[s:e]]).squeeze(1)
+    return out
+
+
 class QKSources(OVSources):
     """The ``qk_neurons/sources`` tables (``17_firings.py --parts qk``): what drives each QK neuron pole's two
     sides at their first ``N_CONTEXTS`` top firings (``neuron_lens.qk_neurons``), each side through its own input
@@ -391,9 +404,7 @@ class KQSources(OVSources):
                     f = kq_neurons.bgdn_q_feeds(prep, b_, t_, h, c_ch)  # [F, rep * dv]
                 else:
                     f = kq_neurons.bgdn_k_feeds(prep, b_, t_, h, c_ch, lens=lens).flatten(1)
-                for hi in h.unique().tolist():
-                    sel = h == hi
-                    vec[at[sel]] = f[sel] @ Wo_h[:, hi].T
+                vec[at] = _proj_by_head(f, h, Wo_h)
                 if ov_neurons.has_ov(MODEL, m):
                     sp = keep_rank[at]
                     if sp.any():
@@ -418,9 +429,7 @@ class KQSources(OVSources):
             h = u // hd
             if side:
                 f = kq_neurons.q_feeds(prep, b_, t_, h, u % hd)  # [F, hd]
-                for hi in h.unique().tolist():
-                    sel = h == hi
-                    vec[at[sel]] = f[sel] @ Wo_q[:, hi].T
+                vec[at] = _proj_by_head(f, h, Wo_q)
                 if ov_neurons.has_ov(MODEL, m):
                     sp = keep_rank[at]
                     if sp.any():
@@ -431,9 +440,7 @@ class KQSources(OVSources):
                                          p2 / p2.sum(1, keepdim=True).clamp_min(1e-30)))
             else:
                 f = kq_neurons.k_feeds(prep, b_, t_, h, u % hd, lens=lens).flatten(1)  # [F, rep · hd]
-                for gi in h.unique().tolist():
-                    sel = h == gi
-                    vec[at[sel]] = f[sel] @ Wo_k[:, gi].T
+                vec[at] = _proj_by_head(f, h, Wo_k)
                 if ov_neurons.has_ov(MODEL, m):
                     sp = keep_rank[at]
                     if sp.any():
@@ -612,9 +619,13 @@ class KQSources(OVSources):
             self.count.index_add_(0, rows_c, torch.ones(Fs))
             wid, wl = s["with"]
             n_w, j_w = (wl > 0).nonzero(as_tuple=True)
-            for m in Ms[n_w].unique().tolist():
-                at_m = Ms[n_w] == m
-                self.sparse["with"][m].append((Fr_s[n_w][at_m].cpu(), wid[n_w, j_w][at_m].int().cpu()))
+            if len(n_w):
+                m_w = Ms[n_w].cpu()
+                r_w = Fr_s[n_w].cpu()
+                i_w = wid[n_w, j_w].int().cpu()
+                for m in m_w.unique().tolist():
+                    at_m = m_w == m
+                    self.sparse["with"][m].append((r_w[at_m], i_w[at_m]))
             if i // batch_docs % 50 == 0 or i + batch_docs >= len(uniq):
                 print(f"{time.strftime('%H:%M:%S')} {self.what} sources: {min(i + batch_docs, len(uniq))}/{len(uniq)} documents, "
                       f"{hi} firings, {time.perf_counter() - t0:.0f}s", flush=True)

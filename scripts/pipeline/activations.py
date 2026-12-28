@@ -1575,12 +1575,17 @@ def main() -> None:
     if args.detach:
         detach(__file__, f"activations_{MODEL.split('/')[-1].lower()}.log")
         return
-    if args.table_workers > 1:
-        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # avoid spawning Rust rayon pool before fork on macOS
     global ACTS
     if args.docs is not None:
         ACTS = ACTS.with_name(f"{ACTS.stem}-smoke{args.docs}.pt")
-    docs = act_docs(tokenizer(), SEQ, NEURON_FROM + 8, args.docs)
+    tok_par = os.environ.get("TOKENIZERS_PARALLELISM")
+    if tok_par is None:
+        os.environ["TOKENIZERS_PARALLELISM"] = "true"
+    try:
+        docs = act_docs(tokenizer(), SEQ, NEURON_FROM + 8, args.docs)
+    finally:
+        if tok_par is None:
+            os.environ["TOKENIZERS_PARALLELISM"] = "false"  # avoid tokenizers fork warnings/deadlocks in table workers
     all_saved = collect(args, docs)
     if args.docs is not None and not args.tables:  # the tables are the catalog's; a partial pass must not replace them
         print(f"smoke test done: {ACTS.name} saved, tables not written", flush=True)

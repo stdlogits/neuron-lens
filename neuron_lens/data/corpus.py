@@ -36,7 +36,7 @@ def batch(docs) -> tuple:
 
 def _rows(path: Path, tok, seq_len: int):
     chars = max(DOC_CHARS, 8 * seq_len)  # long documents keep enough text for seq_len tokens
-    batched = hasattr(tok, "batch_encode_plus")
+    batched = hasattr(tok, "batch_encode_plus") or hasattr(tok, "batch_decode")
     buf: list[str] = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -48,7 +48,7 @@ def _rows(path: Path, tok, seq_len: int):
                 yield tok(text)["input_ids"][:seq_len]
                 continue
             buf.append(text)
-            if len(buf) >= 256:
+            if len(buf) >= 2048:
                 for ids in tok(buf)["input_ids"]:
                     yield ids[:seq_len]
                 buf.clear()
