@@ -82,11 +82,14 @@ vocab = int(getattr(tc, "vocab_size", 0) or 0)
 tied = bool(getattr(tc, "tie_word_embeddings", False))
 hd_dt = registry.half_dtype(tc)
 bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
-par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
+rbs = int(getattr(tc, "routing_block_size", 0) or 0)
+is_bar = bool(rbs)
+par_mult = ((L + rbs - 1) // rbs + 3) if is_bar else (2 if getattr(tc, "use_parallel_residual", False) else 1)
 t_bytes = 4 if hd_dt != torch.bfloat16 else 2
 ple_v = int(getattr(tc, "vocab_size_per_layer_input", 0) or 0)
 ple_d = int(getattr(tc, "hidden_size_per_layer_input", 0) or 0)
-layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
+mlp_mult = 2 if getattr(tc, "model_type", "") in ("gpt_neox", "daughter") else 3
+layer_gb = L * (mlp_mult * d * mlp + 4 * d * d) * bpe / (1 << 30)
 non_layer_gb = (vocab * d * (1 if tied else 2) + ple_v * ple_d * L) * bpe / (1 << 30)
 w_gb = layer_gb + non_layer_gb
 work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
@@ -99,7 +102,6 @@ else:
     gpu_w = w_gb if vram_gb > 0 else 0.0
     offload_gb = 0.0 if vram_gb > 0 else w_gb
 budget = max(0.0, 0.85 * vram_gb - gpu_w - work_gb) if vram_gb > 0 else 0.0
-is_bar = bool(getattr(tc, "routing_block_size", 0))
 r_targets = 4 if is_bar else 2
 r_layers = L if is_bar else max(1, L - 1)
 accs = [
@@ -133,7 +135,8 @@ L = int(tc.num_hidden_layers)
 d = int(tc.hidden_size)
 hd_dt = registry.half_dtype(tc)
 bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
-par_mult = 2 if getattr(tc, "use_parallel_residual", False) else 1
+rbs = int(getattr(tc, "routing_block_size", 0) or 0)
+par_mult = ((L + rbs - 1) // rbs + 3) if rbs else (2 if getattr(tc, "use_parallel_residual", False) else 1)
 t_bytes = 4 if hd_dt != torch.bfloat16 else 2
 work_gb = float(sys.argv[4]) if sys.argv[4] else (((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0)
 n_exp = int(getattr(tc, "num_experts", 0) or 0)
@@ -144,7 +147,8 @@ vocab = int(getattr(tc, "vocab_size", 0) or 0)
 tied = bool(getattr(tc, "tie_word_embeddings", False))
 ple_v = int(getattr(tc, "vocab_size_per_layer_input", 0) or 0)
 ple_d = int(getattr(tc, "hidden_size_per_layer_input", 0) or 0)
-layer_gb = L * (3 * d * mlp + 4 * d * d) * bpe / (1 << 30)
+mlp_mult = 2 if getattr(tc, "model_type", "") in ("gpt_neox", "daughter") else 3
+layer_gb = L * (mlp_mult * d * mlp + 4 * d * d) * bpe / (1 << 30)
 non_layer_gb = (vocab * d * (1 if tied else 2) + ple_v * ple_d * L) * bpe / (1 << 30)
 total_gb = layer_gb + non_layer_gb
 if L > 1 and layer_gb > 0 and (total_gb + work_gb) > vram_gb:

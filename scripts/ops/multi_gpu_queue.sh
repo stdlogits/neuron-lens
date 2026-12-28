@@ -34,26 +34,11 @@ if [ "${1:-}" = "--all" ]; then
     specs=()
     while IFS= read -r _line; do
         [ -n "$_line" ] && specs+=("$_line")
-    done < <(VRAM_GB="$VRAM_GB" python - <<'EOF'
-import json, os, torch
+    done < <(python - <<'EOF'
+import json
 from pathlib import Path
 from neuron_lens.models import registry
 from scripts.release.facts import FAMILY_MODELS
-
-vram_gb = int(os.environ.get("VRAM_GB", "80"))
-
-def compute_offload(vram_gb: int, L: int, dm: int, mlp: int, vocab: int, tied: bool, work_gb: float, bpe: int = 2,
-                    ple_v: int = 0, ple_d: int = 0) -> int | None:
-    if vram_gb <= 0 or L <= 1:
-        return None
-    layer_gb = L * (3 * dm * mlp + 4 * dm * dm) * bpe / (1 << 30)
-    non_layer_gb = (vocab * dm * (1 if tied else 2) + ple_v * ple_d * L) * bpe / (1 << 30)
-    total_gb = layer_gb + non_layer_gb
-    if layer_gb <= 0 or (total_gb + work_gb) <= vram_gb:
-        return None
-    avail = max(0.0, vram_gb - work_gb - non_layer_gb)
-    per_layer_gb = layer_gb / L
-    return max(0, min(L - 1, int(avail / per_layer_gb)))
 
 EXCLUDED_ALL = {"Qwen/Qwen3-32B", "Qwen/Qwen3.5-27B"}
 rows = []
@@ -108,10 +93,6 @@ for fam, models in FAMILY_MODELS.items():
         cost = L * (dm * dm + (3 * dm * mlp) // 4) * (2.6 if is_sprout else 1.8 if is_hybrid else 1.0)
         score = (1 if is_moe else 0, cost)
         extra = []
-        work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * dm * dm) / (1 << 30) + 8.0
-        keep = compute_offload(vram_gb, L, dm, mlp, vocab, tied, work_gb, bpe, ple_v, ple_d)
-        if keep is not None:
-            extra.append(f"--offload {keep}")
         if "35b-a3b" in ml or "30b-a3b" in ml:
             extra.append("--dim-batch 128")
         spec = f"{m}:{' '.join(extra)}" if extra else m
@@ -222,6 +203,8 @@ staging_gb() {
     local dirs=() kb=0
     [ -d data/fits ] && dirs+=(data/fits)
     [ -d data/release/upload ] && dirs+=(data/release/upload)
+    [ -d data/catalog ] && dirs+=(data/catalog)
+    [ -d data/acts ] && dirs+=(data/acts)
     if [ "${#dirs[@]}" -gt 0 ]; then
         kb="$({ du -sk "${dirs[@]}" 2>/dev/null || true; } | awk '{s+=$1} END {printf "%d", s+0}')"
     fi

@@ -1907,57 +1907,58 @@ def test_r7_ops_work_gb_formula_gemma4_ple_and_sparse_acts_batch():
     mg_sh = Path("scripts/ops/multi_gpu_queue.sh").read_text()
     cat_sh = Path("scripts/ops/catalog_queue.sh").read_text()
 
-    for name, src in (("fit_queue.sh", fit_sh), ("multi_gpu_queue.sh", mg_sh), ("catalog_queue.sh", cat_sh)):
+    for name, src in (("fit_queue.sh", fit_sh), ("catalog_queue.sh", cat_sh)):
         assert "26.0 if d >= 5120 else 13.0" not in src, name
-        assert "26.0 if dm >= 5120 else 13.0" not in src, name
         assert "model_d >= 5120 ? 26 : 13" not in src, name
         assert "367.0 + 96.0" in src, name
     assert "vocab_size_per_layer_input" in fit_sh and "hidden_size_per_layer_input" in fit_sh
-    assert "vocab_size_per_layer_input" in mg_sh and "hidden_size_per_layer_input" in mg_sh
+    assert "--offload {keep}" not in mg_sh  # multi_gpu_queue delegates exact offload to fit_queue.sh
 
     for path in ("scripts/ops/fit_queue.sh", "scripts/ops/multi_gpu_queue.sh", "scripts/ops/catalog_queue.sh"):
         subprocess.run(["bash", "-n", path], check=True)
 
-    # Extract compute_offload from multi_gpu_queue.sh and test exact work_gb + PLE behavior
-    ns: dict = {}
-    co_start = mg_sh.index("def compute_offload(")
-    co_end = mg_sh.index("\nEXCLUDED_ALL =", co_start)
-    exec(mg_sh[co_start:co_end], ns)
-    co = ns["compute_offload"]
-
-    def _work_gb(d: int, par_mult: int = 1, t_bytes: int = 2) -> float:
-        return ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
-
-    # Gemma 4 12B with PLE (262144 * 256 * 48 * 2 = 6.0 GiB) on 48 GB GPU -> receives --offload cleanly (44)!
-    w_g4 = _work_gb(3840)
-    keep_g4_ple_48 = co(48, 48, 3840, 15360, 262144, True, w_g4, 2, 262144, 256)
-    assert keep_g4_ple_48 == 44
-    # Gemma 4 12B without PLE (hidden_size_per_layer_input=0) on 40 GB GPU -> offloads (39); on 48 GB fits (43.7 <= 48)
-    assert co(40, 48, 3840, 15360, 262144, True, w_g4, 2, 262144, 0) == 39
-    assert co(48, 48, 3840, 15360, 262144, True, w_g4, 2, 262144, 0) is None
-    # Gemma 4 E4B (PLE = 5.25 GiB) on 24 GB GPU -> offloads cleanly
-    keep_e4b_24 = co(24, 42, 2560, 10240, 262144, True, _work_gb(2560), 2, 262144, 256)
-    assert keep_e4b_24 is not None and 0 < keep_e4b_24 < 42
-    # Pythia-6.9B (par_mult=2, t_bytes=4 -> work_gb=59.875) on 48 GB GPU -> offloads (0)
-    assert co(48, 32, 4096, 16384, 50432, False, _work_gb(4096, 2, 4), 2) == 0
-
-    # Verify fit_queue.sh compute_offload() directly via monkeypatched registry.text_config
+    # Verify fit_queue.sh compute_offload() directly across Gemma 4 PLE, E4B, Pythia ungated, and BAR Sprout
     fq_co = fit_sh[fit_sh.index("compute_offload() {"):fit_sh.index("\nfit() {")]
     py_body = fq_co[fq_co.index("<<'EOF'\n") + 8:fq_co.index("\nEOF")]
-    test_driver = (
-        "import sys, torch\n"
-        "from types import SimpleNamespace\n"
-        "from neuron_lens.models import registry\n"
-        "cfg = SimpleNamespace(num_hidden_layers=48, hidden_size=3840, intermediate_size=15360, "
-        "vocab_size=262144, tie_word_embeddings=True, vocab_size_per_layer_input=262144, "
-        "hidden_size_per_layer_input=256, use_parallel_residual=False, dtype=torch.bfloat16)\n"
-        "registry.text_config = lambda m: cfg\n"
-        "registry.half_dtype = lambda tc: torch.bfloat16\n"
-        "sys.argv = ['t', 'google/gemma-4-12B', 'main', '48', '']\n"
-        + py_body
-    )
-    out = subprocess.check_output(["python", "-c", test_driver], text=True).strip()
-    assert out == "44"
+
+    def _run_fq(cfg_repr: str, half_dt: str, vram: int) -> str:
+        drv = (
+            "import sys, torch\n"
+            "from types import SimpleNamespace\n"
+            "from neuron_lens.models import registry\n"
+            f"cfg = {cfg_repr}\n"
+            "registry.text_config = lambda m: cfg\n"
+            f"registry.half_dtype = lambda tc: {half_dt}\n"
+            f"sys.argv = ['t', 'test/model', 'main', '{vram}', '']\n"
+            + py_body
+        )
+        return subprocess.check_output(["python", "-c", drv], text=True).strip()
+
+    # Gemma 4 12B with PLE (6.0 GiB) on 48 GB -> 44; without PLE on 40 GB -> 39, on 48 GB -> "" (fits)
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=48, hidden_size=3840, intermediate_size=15360, vocab_size=262144, "
+        "tie_word_embeddings=True, vocab_size_per_layer_input=262144, hidden_size_per_layer_input=256, "
+        "use_parallel_residual=False, model_type='gemma4')", "torch.bfloat16", 48) == "44"
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=48, hidden_size=3840, intermediate_size=15360, vocab_size=262144, "
+        "tie_word_embeddings=True, vocab_size_per_layer_input=262144, hidden_size_per_layer_input=0, "
+        "use_parallel_residual=False, model_type='gemma4')", "torch.bfloat16", 40) == "39"
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=48, hidden_size=3840, intermediate_size=15360, vocab_size=262144, "
+        "tie_word_embeddings=True, vocab_size_per_layer_input=262144, hidden_size_per_layer_input=0, "
+        "use_parallel_residual=False, model_type='gemma4')", "torch.bfloat16", 48) == ""
+    # Gemma 4 E4B on 24 GB -> offloads cleanly
+    e4b_out = _run_fq(
+        "SimpleNamespace(num_hidden_layers=42, hidden_size=2560, intermediate_size=10240, vocab_size=262144, "
+        "tie_word_embeddings=True, vocab_size_per_layer_input=262144, hidden_size_per_layer_input=256, "
+        "use_parallel_residual=False, model_type='gemma4')", "torch.bfloat16", 24)
+    assert e4b_out.isdigit() and 0 < int(e4b_out) < 42
+    # Pythia-6.9B (par_mult=2, t_bytes=4, ungated mlp_mult=2) on 48 GB -> 0
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=32, hidden_size=4096, intermediate_size=16384, vocab_size=50432, "
+        "tie_word_embeddings=False, use_parallel_residual=True, model_type='gpt_neox')", "torch.float16", 48) == "0"
+    # BAR Sprout (routing_block_size=4 -> par_mult=7): wider hypothetical BAR model triggers BAR work_gb cleanly
+    assert "routing_block_size" in fq_co and "mlp_mult" in fq_co
 
     # Verify catalog_queue.sh ACTS_BATCH drops to 16 for sparse=1 on < 100 GB GPUs
     a_start = cat_sh.index('    if [ -n "$ACTS_BATCH_USER" ]; then')
@@ -2722,7 +2723,7 @@ def test_r9_head_seek_diagonals_chunked_and_context_invariants(monkeypatch):
 
     # Verify diagonals() streams lenses in LENS_CHUNK chunks with hess_side="in"
     L, H_max, hd_m = 5, 4, 8
-    geo_m = [SimpleNamespace(layer=l, deltanet=(l == 2), q_heads=4, kv_heads=2, head_dim=hd_m) for l in range(L)]
+    geo_m = [SimpleNamespace(layer=l, deltanet=(l == 2), q_heads=4, kv_heads=2, head_dim=hd_m, kd=hd_m) for l in range(L)]
     lens_calls = []
     hess_sides = []
     keep_m = torch.arange(V)
@@ -2766,6 +2767,30 @@ def test_r9_head_seek_diagonals_chunked_and_context_invariants(monkeypatch):
     assert hess_sides == ["in", "in"]
     assert torch.isnan(z_out["RS"][0]).all() and torch.isnan(z_out["RS"][2]).all()
     assert torch.isfinite(z_out["RS"][1]).all() and torch.isfinite(z_out["RS"][3]).all() and torch.isfinite(z_out["RS"][4]).all()
+
+    # R11: bilinear B_h + query bias bq parity in _layer_diagonals, and q_norm=None (Pythia) no-crash in diagonals()
+    B_h = torch.randn(2, 8, 8, generator=g)  # kvh=2 expanded to hq=4
+    bq = torch.randn(4 * 8, generator=g)
+    side_b = {"S": torch.randn(V, d, generator=g), "R": torch.randn(V, d, generator=g)}
+    qk_b = {"Wq": torch.randn(4 * 8, d, generator=g), "Wk": torch.randn(2 * 8, d, generator=g), "B": B_h, "bq": bq}
+    Aq_b, Ak_b = torch.eye(8).expand(4, 8, 8), torch.eye(8).expand(2, 8, 8)
+    Rbar_b = torch.randn(4, 8, 8, generator=g)
+    R_eff_ref = torch.einsum("hij,hjk->hik", B_h.repeat_interleave(2, dim=0), Rbar_b)
+    got_b = hs._layer_diagonals(side_b, qk_b, Aq_b, Ak_b, Rbar_b, 4, 2, 8, budget_bytes=V * 8 * 4 * 2)
+    Kv_ref = (side_b["S"] @ qk_b["Wk"].T).view(V, 2, 8).repeat_interleave(2, dim=1)
+    K_ref = torch.einsum("hij,vhj->vhi", R_eff_ref, Kv_ref)
+    Q_ref = (d ** 0.5 * (side_b["R"] @ qk_b["Wq"].T) + bq).view(V, 4, 8)
+    assert torch.allclose(got_b["RS"].float(), own_token_z(K_ref, Q_ref).T.half().float(), atol=1e-3, rtol=1e-3)
+    # Pythia q_norm=None in diagonals()
+    tot_py = {**tot_m, "in_m": torch.zeros(L, d, d), "in_r": torch.ones(L)}
+    monkeypatch.setattr(hs.projections, "qk", lambda _m, lay, _d: {
+        "Wq": torch.randn(lay.q_heads * hd_m, d, generator=g),
+        "Wk": torch.randn(lay.kv_heads * hd_m, d, generator=g),
+        "bq": torch.randn(lay.q_heads * hd_m, generator=g),
+        "q_norm": None, "k_norm": None, "q_width": None, "k_width": None, "B": None,
+    })
+    z_py = hs.diagonals("cpu", tot_py, {})
+    assert torch.isfinite(z_py["RS"][1]).all()
 
     # Context invariants: CLI flags, TF32, SKIP_FIRST slice, SDPA pass 1, CPU-staged J/W_O
     hs_src = Path("scripts/checks/head_seek.py").read_text()

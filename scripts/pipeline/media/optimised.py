@@ -192,9 +192,10 @@ def main() -> None:
 
     lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).to(dev).eval()
     lm.requires_grad_(False)
-    vram_gb = dev_util.total_memory(dev) / 2**30
+    vram_gb = (dev_util.total_memory(dev) or 0) / 2**30
     G = args.group if args.group is not None else (16 if (vram_gb == 0 or vram_gb >= 70) else 8 if vram_gb >= 56 else 4)
-    if 0 < vram_gb <= 50 and hasattr(lm, "gradient_checkpointing_enable"):
+    use_ckpt = 0 < vram_gb <= 50 and hasattr(lm, "gradient_checkpointing_enable")
+    if use_ckpt:
         lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model = decoder_stack(lm)
     proc = AutoProcessor.from_pretrained(MODEL)
@@ -213,28 +214,33 @@ def main() -> None:
         return cap.run(lambda: lm.model(**inp, use_cache=False), inp["input_ids"] == sid)
 
     opt = torch.zeros_like(r_lens)
-    for g0 in range(0, P, G):
-        ps = list(range(g0, min(P, g0 + G)))
-        group_poles = [(poles[i][0], poles[i][1], poles[i][2]) for i in ps]
-        g = len(ps)
-        r0 = r_lens[ps].to(dev)
-        w, k = init_w(r0, modality)
-        adam = torch.optim.Adam([w], lr=0.1)
-        own = torch.arange(g, device=dev).repeat(2)
-        rows = torch.arange(2 * g, device=dev)
-        with GroupCapture(model.layers, group_poles, dev) as cap:
-            for step in range(args.steps):
-                pick = np.random.default_rng(step + g0).choice(len(fit), 2, replace=False)
-                batch = [fit[j] for j in pick for _ in ps]
-                with torch.enable_grad():
-                    m = run(cap, batch, (k * torch.tanh(w)).repeat(2, 1))  # [2·g, g]
-                    loss = -m[rows, own].mean()
-                    adam.zero_grad()
-                    loss.backward()
-                adam.step()
-        opt[ps] = (k * torch.tanh(w)).detach().cpu()
-        if g0 // G % 10 == 0:
-            print(f"{time.strftime('%H:%M:%S')} {modality}: optimised {g0 + len(ps)}/{P} [{time.perf_counter() - t0:.0f}s]", flush=True)
+    if use_ckpt:
+        lm.train()  # GradientCheckpointingLayer only checkpoints when training=True (Gemma 4 dropout=0)
+    try:
+        for g0 in range(0, P, G):
+            ps = list(range(g0, min(P, g0 + G)))
+            group_poles = [(poles[i][0], poles[i][1], poles[i][2]) for i in ps]
+            g = len(ps)
+            r0 = r_lens[ps].to(dev)
+            w, k = init_w(r0, modality)
+            adam = torch.optim.Adam([w], lr=0.1)
+            own = torch.arange(g, device=dev).repeat(2)
+            rows = torch.arange(2 * g, device=dev)
+            with GroupCapture(model.layers, group_poles, dev) as cap:
+                for step in range(args.steps):
+                    pick = np.random.default_rng(step + g0).choice(len(fit), 2, replace=False)
+                    batch = [fit[j] for j in pick for _ in ps]
+                    with torch.enable_grad():
+                        m = run(cap, batch, (k * torch.tanh(w)).repeat(2, 1))  # [2·g, g]
+                        loss = -m[rows, own].mean()
+                        adam.zero_grad()
+                        loss.backward()
+                    adam.step()
+            opt[ps] = (k * torch.tanh(w)).detach().cpu()
+            if g0 // G % 10 == 0:
+                print(f"{time.strftime('%H:%M:%S')} {modality}: optimised {g0 + len(ps)}/{P} [{time.perf_counter() - t0:.0f}s]", flush=True)
+    finally:
+        lm.eval()
 
     # Held out: each pole's gain from its optimised read and from its S-lens read.
     gain, gain_lens, base = (torch.zeros(P) for _ in range(3))

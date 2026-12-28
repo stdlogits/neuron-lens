@@ -248,8 +248,12 @@ def compute_stats(
                 r["sig"].append(tz[0].cpu())  # thresholded below, per layer
                 if s == "mean":  # held out: label chosen on even documents, scored on odd ones
                     top_e = (p * ze).nan_to_num(float("-inf")).argmax(0)  # [k]
-                    pos = member_odd_dev[:, top_e]  # [n_odd, k]
-                    r["auroc_heldout"].append(auroc_rows(p * A_odd, pos).float().cpu())
+                    au_parts = []
+                    for j0 in range(0, A_odd.shape[1], 2048):
+                        j1 = min(j0 + 2048, A_odd.shape[1])
+                        pos = member_odd_dev[:, top_e[j0:j1]]  # [n_odd, <=2048]
+                        au_parts.append(auroc_rows(p * A_odd[:, j0:j1], pos).float().cpu())
+                    r["auroc_heldout"].append(torch.cat(au_parts, 0))
         for p, r in res.items():
             cat = {k: torch.cat(v, 0) for k, v in r.items() if v}
             top_z = cat["sig"].reshape(L, f)
@@ -311,9 +315,11 @@ def main():
         return model.layers[i].mlp.down_proj.register_forward_pre_hook(f_)
     hooks = [hook(i) for i in range(L)]
     try:
+        modalities = [m for m in args.modalities.split(",") if m]
         with ThreadPoolExecutor(args.workers) as pool:  # the processors are CPU work the GPU would wait for
-            for modality in args.modalities.split(","):
+            for mi, modality in enumerate(modalities):
                 t1 = time.perf_counter()
+                SHORT.clear()
                 docs_all = (image_collection if modality == "image" else audio_collection)(args.scale)
                 if SHORT and not args.partial:
                     sys.exit(f"{modality}: sources missing from the pool (--partial to go on without them):\n" + "\n".join(SHORT))
@@ -371,10 +377,17 @@ def main():
                         buf.clear()
                         if start // args.batch % 100 == 0:
                             print(f"  {start + B}/{n} [{time.perf_counter() - t1:.0f}s]", flush=True)
-                    # Free raw media pool and staging RAM before running the statistics pass.
+                    # Free raw media pool and staging RAM before running the statistics pass; on the last
+                    # modality also free the 24.5 GiB model from VRAM so compute_stats runs with full headroom.
                     del items
                     for store in stores.values():
                         store.finish_writes()
+                    if mi == len(modalities) - 1:
+                        for h in hooks:
+                            h.remove()
+                        hooks.clear()
+                        del lm, model
+                        dev_util.empty_cache(dev)
                     gc.collect()
                     out = {"model": MODEL, "modality": modality, "labels": names, "label_docs": member.sum(0).tolist(),
                            "doc_labels": labels, "doc_source": doc_source, "doc_caption": doc_caption,

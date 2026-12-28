@@ -70,8 +70,8 @@ def main():
     ap.add_argument("--media", default=str(MEDIA), help="directory of the exemplar files")
     args = ap.parse_args()
     dev, t0 = args.device, time.perf_counter()
-    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).to(dev).eval().requires_grad_(False)
-    model = decoder_stack(lm)
+    lm = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16).eval().requires_grad_(False)
+    model = decoder_stack(lm).to(dev)
     tok = AutoTokenizer.from_pretrained(MODEL)
     L, f = len(model.layers), model.layers[0].mlp.down_proj.weight.shape[1]
     E_cpu = model.embed_tokens.weight.float().cpu()
@@ -104,7 +104,7 @@ def main():
                 am[r, :len(s)] = 1
                 lab[r, len(p):len(p) + len(tids[b0 + r])] = 1
             with torch.no_grad():
-                model(input_ids=ids.to(dev), attention_mask=am.to(dev))
+                model(input_ids=ids.to(dev), attention_mask=am.to(dev), use_cache=False)
             m = (lab / lab.sum(1, keepdim=True)).to(dev)
             fire[b0:b0 + len(seqs)] = torch.cat([(buf[i].float() * m[..., None]).sum(1) for i in range(L)], 1).half().cpu()
         mod_data[modality] = (ex, texts, pos_of, tids, fire)
@@ -118,8 +118,8 @@ def main():
     del lm, model
     dev_util.empty_cache(dev)
     # Hoist lens conditioning once across both modalities.
-    K_mid = lenses.conditioned_lens(MODEL, "S_mid", args.s_fit)
-    J_out = lenses.conditioned_lens(MODEL, "R_out", args.r_fit)
+    K_mid = lenses.conditioned_lens(MODEL, "S_mid", args.s_fit, device=dev)
+    J_out = lenses.conditioned_lens(MODEL, "R_out", args.r_fit, device=dev)
     K_of = lambda l: K_mid[l].float()
     J_of = lambda l: J_out[l].float() if l < len(J_out) else torch.eye(K_mid.shape[-1])
     report, per_pole = {}, {}

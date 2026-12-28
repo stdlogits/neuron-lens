@@ -1475,7 +1475,7 @@ def test_r4_checks_cards_and_docs_fixes(monkeypatch):
     head_seek = (ROOT / "scripts/checks/head_seek.py").read_text()
     assert "off / off.sum" not in head_seek
     assert "layer_rope_attn_scale(MODEL, layer)" in head_seek
-    assert "if Rbar is not None else Kv" in head_seek
+    assert "if R_eff is not None else Kv" in head_seek
 
     kq_pairs = (ROOT / "scripts/checks/kq_pairs.py").read_text()
     assert "off / off.sum" not in kq_pairs

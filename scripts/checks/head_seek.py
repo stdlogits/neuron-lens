@@ -60,11 +60,11 @@ EXAMPLES = {registry.QWEN: ((32, 9), (33, 21), (27, 7), (31, 30), (28, 23), (29,
 
 
 def unembed(dev, rows=None) -> torch.Tensor:
-    """``W_U diag(γ_f)``, over ``rows`` (all tokens if None)."""
+    """``W_U diag(γ_f)``, over ``rows`` (all tokens if None), centred when the model centres the residual."""
     nm = projections.names(MODEL)
     head = tensors(MODEL, [nm["unembed"], nm["norm"]])
     W = head[nm["unembed"]] if rows is None else head[nm["unembed"]][rows]
-    return W.float() * projections.final_scale(MODEL)
+    return geometry.centre(W.float() * projections.final_scale(MODEL), MODEL)
 
 
 def _head_chunk(hq: int, V: int, hd: int, budget_bytes: int = _HEAD_CHUNK_BYTES) -> int:
@@ -89,7 +89,14 @@ def _layer_diagonals(
     h_chunk = _head_chunk(hq, V, hd, budget_bytes)
     if h_chunk >= kv_rep:
         h_chunk = (h_chunk // kv_rep) * kv_rep
-    Wq, Wk = qk["Wq"], qk["Wk"]
+    Wq, Wk, bq = qk["Wq"], qk["Wk"], qk.get("bq")
+    B_h = qk.get("B")
+    R_eff = Rbar
+    if B_h is not None:
+        B_h = B_h.to(side["S"].device)
+        if B_h.shape[0] != hq:
+            B_h = B_h.repeat_interleave(hq // B_h.shape[0], dim=0)
+        R_eff = torch.einsum("hij,hjk->hik", B_h, Rbar) if Rbar is not None else B_h
     out = {name: torch.empty((hq, V), dtype=torch.float16) for name in READS}
     for k_side in ("S", "R"):
         names = [name for name in READS if name[1] == k_side]
@@ -111,11 +118,13 @@ def _layer_diagonals(
             else:
                 idx = torch.arange(h0, h1, device=kv_cache.device) // kv_rep - g0
                 Kv = kv_cache[:, idx, :]
-            K = torch.einsum("hij,vhj->vhi", Rbar[h0:h1], Kv) if Rbar is not None else Kv  # R̄ K
+            K = torch.einsum("hij,vhj->vhi", R_eff[h0:h1], Kv) if R_eff is not None else Kv  # B_h R̄ K
             del Kv
             for name in names:
                 Wq_blk = Wq[h0 * hd:h1 * hd]
-                Q = torch.einsum("hij,vhj->vhi", Aq[h0:h1], (side[name[0]] @ Wq_blk.T).view(V, h1 - h0, hd))
+                x = side[name[0]]
+                q_lin = x @ Wq_blk.T if bq is None else x.shape[-1] ** 0.5 * (x @ Wq_blk.T) + bq[h0 * hd:h1 * hd]
+                Q = torch.einsum("hij,vhj->vhi", Aq[h0:h1], q_lin.view(V, h1 - h0, hd))
                 out[name][h0:h1] = own_token_z(K, Q).T.half().cpu()
                 del Q
             del K
@@ -148,24 +157,34 @@ def diagonals(dev, tot: dict, extra: dict) -> dict:
         _, R_in_si = lenses.attn_in_hess(MODEL, "R", R_FIT, layers=chunk, hess_side="in")
         for ci, layer in enumerate(chunk):
             lay = geo[layer]
-            hq, kvh, hd = lay.q_heads, lay.kv_heads, lay.head_dim
+            hq, kvh, kd = lay.q_heads, lay.kv_heads, lay.kd
             qk = projections.qk(MODEL, lay, dev)
-            Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer, :hq].float().to(dev),
-                                 tot["q_m"][layer, :hq, :hd, :hd].float().to(dev),
-                                 float(tot["n_q"]), qk["q_width"])
-            Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
-                                 tot["k_m"][layer, :kvh, :hd, :hd].float().to(dev), float(tot["n_k"]), qk["k_width"])
+            An = None
+            if qk["q_norm"] is None:
+                Aq = torch.eye(kd, device=dev).expand(hq, kd, kd)
+                Ak = torch.eye(kd, device=dev).expand(kvh, kd, kd)
+                if "in_m" in tot and "in_r" in tot:
+                    d_in = E.shape[1]
+                    An = torch.eye(d_in, device=dev) - tot["in_m"][layer].float().to(dev) / (d_in * float(tot["in_r"][layer]))
+            else:
+                Aq = norm_derivative(qk["q_norm"], tot["q_r"][layer, :hq].float().to(dev),
+                                     tot["q_m"][layer, :hq, :kd, :kd].float().to(dev),
+                                     float(tot["n_q"]), qk["q_width"])
+                Ak = norm_derivative(qk["k_norm"], tot["k_r"][layer, :kvh].float().to(dev),
+                                     tot["k_m"][layer, :kvh, :kd, :kd].float().to(dev), float(tot["n_k"]), qk["k_width"])
             off = tot["offset"][layer, :hq].float().to(dev)
             inv = geometry.layer_inv_freq(extra["inv_freq"], MODEL, layer) if extra.get("inv_freq") is not None else None
-            Rbar = (rope_mean(off, inv.to(dev), hd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
+            Rbar = (rope_mean(off, inv.to(dev), kd, attn_scale=geometry.layer_rope_attn_scale(MODEL, layer))
                     if inv is not None else None)
             s2 = metric.s2(MODEL, "in", layer, dev)  # as 08_reads.py: the R side a covector, as a vector through read_metric
             Jl = J_in_raw[ci].to(dev)
             G = metric.read_metric(MODEL, Jl, s2, R_in_si[ci].to(dev))
-            unit = lambda X: X / X.norm(dim=1, keepdim=True)
+            unit = lambda X: (lambda C: C / C.norm(dim=1, keepdim=True).clamp_min(1e-30))(geometry.centre(X, MODEL))
             side = {"S": unit(E @ K_in[ci].to(dev).T), "R": unit(metric.to_vector(Wu @ Jl, G))}
-            del Jl, G, s2
-            got = _layer_diagonals(side, qk, Aq, Ak, Rbar, hq, kvh, hd)
+            if An is not None:
+                side = {k: v @ An for k, v in side.items()}
+            del Jl, G, s2, An
+            got = _layer_diagonals(side, qk, Aq, Ak, Rbar, hq, kvh, kd)
             for name in READS:
                 z[name][layer, :hq] = got[name]
             del side, qk, Aq, Ak, Rbar, got

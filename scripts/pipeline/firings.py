@@ -1539,7 +1539,15 @@ def fused_firings(args, lo: int, hi: int, docs: list[torch.Tensor], active: set[
 
     t0 = time.perf_counter()
     dev_util.reset_peak_memory(dev)
-    run_fused(docs, args.source_batch, stack, dev, ov=ov_spec, qk=qk_spec, kq=kq_spec, heads=head_spec)
+    try:
+        run_fused(docs, args.source_batch, stack, dev, ov=ov_spec, qk=qk_spec, kq=kq_spec, heads=head_spec)
+    finally:
+        for sp_ in (ov_spec, qk_spec, head_spec):
+            if sp_ is not None:
+                sp_["acc"].close()
+        if kq_spec is not None:
+            for a_ in kq_spec["accs"].values():
+                a_.close()
     peak = dev_util.memory_report(dev)
     if kq_spec is not None:
         kq_spec["matcher"].finalize()
