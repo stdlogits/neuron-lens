@@ -198,6 +198,7 @@ else
     [ "$_omp" -lt 1 ] && _omp=1
     export OMP_NUM_THREADS="$_omp"
 fi
+export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-$OMP_NUM_THREADS}"
 if [ -z "${HOST_RAM_PER_GPU_GB:-}" ]; then
     _total_ram_gb="$(awk '/MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )))"
     _ngpu_ram="${#gpu_list[@]}"

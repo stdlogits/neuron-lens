@@ -267,11 +267,8 @@ def s2(model_id: str, point: str, layer: int, dev="cpu") -> torch.Tensor:
     ``out``, layer ``layer``'s output, ``in[layer + 1]``)."""
     if point == "out":
         point, layer = "in", layer + 1
-    S, L, L_inv = _build_factors(model_id, point, layer)
-    out = S.to(dev)
-    if out is not S:
-        out._metric_pack = (L.to(dev), L_inv.to(dev))
-    return out
+    S, _, _ = _build_factors(model_id, point, layer)
+    return to(S, dev)
 
 
 @functools.cache

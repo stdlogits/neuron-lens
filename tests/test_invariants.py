@@ -307,7 +307,7 @@ def test_full_covariance_metric_invariants():
     A = torch.randn(d, d)
     cov = A @ A.T / d + 0.1 * torch.eye(d)
     S, L, L_inv = metric.from_cov(cov, gamma)
-    S._metric_pack = (L, L_inv)
+    S._metric_pack = (int(S._version), L, L_inv)
     assert torch.allclose(L @ L.T, S, atol=1e-4)
     assert torch.allclose(L_inv @ L, torch.eye(d), atol=1e-4)
     c = torch.randn(5, d)
@@ -321,7 +321,7 @@ def test_full_covariance_metric_invariants():
     cov_k = K[:, None] * cov * K[None, :]
     S_k, L_k, Li_k = metric.from_cov(cov_k, gamma / K)
     S_k_raw = S_k.clone()  # without _metric_pack: tests scale-covariant _unpack fallback
-    S_k._metric_pack = (L_k, Li_k)
+    S_k._metric_pack = (int(S_k._version), L_k, Li_k)
     for Sk in (S_k, S_k_raw):
         assert torch.allclose(metric.cov_norm(c / K, Sk), metric.cov_norm(c, S), rtol=1e-3, atol=1e-4)
         assert torch.allclose(metric.vec_norm(v * K, Sk), metric.vec_norm(v, S), rtol=1e-3, atol=1e-4)

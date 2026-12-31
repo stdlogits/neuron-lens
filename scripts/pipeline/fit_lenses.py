@@ -260,11 +260,22 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
                 par_mult = (n + rbs - 1) // rbs + 3
             else:
                 par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
-            t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
+            t_bytes = (
+                2
+                if (
+                    weight_dtype == torch.bfloat16
+                    or (
+                        weight_dtype == torch.float16
+                        and (torch.device(device).type != "cuda" or torch.cuda.is_bf16_supported())
+                    )
+                )
+                else 4
+            )
+            sweep_bytes = par_mult * d * n_max * d * t_bytes
             hess_scratch = (2 * min(n_max, DEFAULT_MAX_POSITIONS) * d * d * t_bytes) if want_hess else 0
-            work_bytes = par_mult * d * n_max * d * t_bytes + hess_scratch + (8 << 30)
+            work_bytes = sweep_bytes + hess_scratch + (8 << 30)
             acc_bytes = 2 * len(args.targets) * n * d * d * 4
-            acc_device = "cpu" if (mem and (used + acc_bytes + work_bytes) > int(mem * 0.85)) else device
+            acc_device = "cpu" if (mem and (used + acc_bytes + work_bytes + sweep_bytes) > int(mem * 0.72)) else device
     else:
         acc_device = args.acc_device
     basis = None
@@ -323,11 +334,22 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
                 par_mult = (n + rbs - 1) // rbs + 3
             else:
                 par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
-            t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
+            t_bytes = (
+                2
+                if (
+                    weight_dtype == torch.bfloat16
+                    or (
+                        weight_dtype == torch.float16
+                        and (torch.device(device).type != "cuda" or torch.cuda.is_bf16_supported())
+                    )
+                )
+                else 4
+            )
+            sweep_bytes = par_mult * d * n_max * d * t_bytes
             hess_scratch = 2 * min(n_max, DEFAULT_MAX_POSITIONS) * d * d * t_bytes
-            work_bytes = par_mult * d * n_max * d * t_bytes + hess_scratch + (8 << 30)
+            work_bytes = sweep_bytes + hess_scratch + (8 << 30)
             hess_bytes = 4 * len(args.targets) * n * d * d * 4
-            hess_dev = "cpu" if (acc_device == "cpu" or (mem and (used + hess_bytes + work_bytes) > int(mem * 0.85))) else device
+            hess_dev = "cpu" if (acc_device == "cpu" or (mem and (used + hess_bytes + work_bytes + sweep_bytes) > int(mem * 0.72))) else device
         else:
             hess_dev = args.acc_device
         if hess_path.exists():
@@ -448,11 +470,22 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
         par_mult = (n + rbs - 1) // rbs + 3
     else:
         par_mult = 2 if any(getattr(l, "use_parallel_residual", False) for l in model.layers) else 1
-    t_bytes = 2 if weight_dtype == torch.bfloat16 else 4
+    t_bytes = (
+        2
+        if (
+            weight_dtype == torch.bfloat16
+            or (
+                weight_dtype == torch.float16
+                and (torch.device(device).type != "cuda" or torch.cuda.is_bf16_supported())
+            )
+        )
+        else 4
+    )
     want_r_hess = "R" in args.lenses
     want_s_hess = "S" in args.lenses
+    sweep_bytes = par_mult * d * n_max * d * t_bytes
     hess_scratch = (2 * min(n_max, DEFAULT_MAX_POSITIONS) * d * d * t_bytes) if (want_r_hess or want_s_hess) else 0
-    work_bytes = par_mult * d * n_max * d * t_bytes + hess_scratch + (8 << 30)
+    work_bytes = sweep_bytes + hess_scratch + (8 << 30)
     target_map = BAR_TARGETS if args.is_bar else TARGETS
     acc_size = lambda ln: (
         2 * (2 * n + 1) if ln == "cov"
@@ -470,7 +503,7 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
         "cov" in args.lenses
         and (
             args.offload is not None
-            or (args.acc_device == "auto" and mem > 0 and (used + total_acc_bytes + work_bytes) > int(mem * 0.85))
+            or (args.acc_device == "auto" and mem > 0 and (used + total_acc_bytes + work_bytes + sweep_bytes) > int(mem * 0.72))
         )
     )
 
@@ -530,7 +563,8 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     if not rem_lenses:
         return
 
-    gpu_budget = (int(mem * 0.85) - used - work_bytes) if mem else 0
+    # Keep generous headroom for untiled sweeps + R->S m_cache; CPU accumulators overlap via rslens's async D2H ring.
+    gpu_budget = (int(mem * 0.72) - used - work_bytes - sweep_bytes) if mem else 0
 
     def pick_acc_dev(lens_name: str, nl: int) -> str:
         nonlocal gpu_budget

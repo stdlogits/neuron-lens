@@ -88,10 +88,10 @@ def test_p02_ram_plan_32b_and_35b_moe_stay_within_ram():
     sf_8b_64, fg_8b_64, fu_8b_64 = _run_catalog_ram_plan(36, 4096, 12288, 0, 0, 14000, 2400, 80, 64)
     assert sf_8b_64 == 1 and fg_8b_64 < 36 and fu_8b_64 < 36
 
-    # Pythia-6.9B (fp16 parallel: par_mult=2, t_bytes=4) on 80 GB VRAM, 80 GB/GPU host RAM:
-    # bf16 non-parallel would keep accs on GPU (split_fit=0), while fp16 parallel pushes accs to CPU (split_fit=1)!
-    sf_bf, _, _ = _run_catalog_ram_plan(32, 4096, 16384, 0, 0, 12500, 800, 80, 80, par_mult=1, t_bytes=2)
-    sf_py, _, _ = _run_catalog_ram_plan(32, 4096, 16384, 0, 0, 12500, 800, 80, 80, par_mult=2, t_bytes=4)
+    # Parallel fp32-tangent (par_mult=2, t_bytes=4) vs non-parallel bf16 (par_mult=1, t_bytes=2) on 100 GB VRAM, 85 GB/GPU host RAM:
+    # non-parallel keeps R+S on GPU within the 55% host RAM cap (split_fit=0), while parallel pushes all accs to CPU (split_fit=1)!
+    sf_bf, _, _ = _run_catalog_ram_plan(32, 4096, 16384, 0, 0, 12500, 800, 100, 85, par_mult=1, t_bytes=2)
+    sf_py, _, _ = _run_catalog_ram_plan(32, 4096, 16384, 0, 0, 12500, 800, 100, 85, par_mult=2, t_bytes=4)
     assert sf_bf == 0 and sf_py == 1
 
 
@@ -1957,9 +1957,19 @@ def test_r7_ops_work_gb_formula_gemma4_ple_and_sparse_acts_batch():
         "tie_word_embeddings=True, vocab_size_per_layer_input=262144, hidden_size_per_layer_input=256, "
         "use_parallel_residual=False, model_type='gemma4')", "torch.bfloat16", 24)
     assert e4b_out.isdigit() and 0 < int(e4b_out) < 42
-    # Pythia-6.9B (par_mult=2, t_bytes=4, ungated mlp_mult=2) on 48 GB -> 0
+    # Pythia-6.9B (par_mult=2, bf16-tangent t_bytes=2, ungated mlp_mult=2): fits on 48 GB, offloads on 40 GB;
+    # Pythia-12B (par_mult=2, t_bytes=2) fits on 80 GB and offloads to 0 on 48 GB.
     assert _run_fq(
         "SimpleNamespace(num_hidden_layers=32, hidden_size=4096, intermediate_size=16384, vocab_size=50432, "
+        "tie_word_embeddings=False, use_parallel_residual=True, model_type='gpt_neox')", "torch.float16", 48) == ""
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=32, hidden_size=4096, intermediate_size=16384, vocab_size=50432, "
+        "tie_word_embeddings=False, use_parallel_residual=True, model_type='gpt_neox')", "torch.float16", 40) == "14"
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=36, hidden_size=5120, intermediate_size=20480, vocab_size=50688, "
+        "tie_word_embeddings=False, use_parallel_residual=True, model_type='gpt_neox')", "torch.float16", 80) == ""
+    assert _run_fq(
+        "SimpleNamespace(num_hidden_layers=36, hidden_size=5120, intermediate_size=20480, vocab_size=50688, "
         "tie_word_embeddings=False, use_parallel_residual=True, model_type='gpt_neox')", "torch.float16", 48) == "0"
     # BAR Sprout (routing_block_size=4 -> par_mult=7): wider hypothetical BAR model triggers BAR work_gb cleanly
     assert "routing_block_size" in fq_co and "mlp_mult" in fq_co

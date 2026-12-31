@@ -95,7 +95,7 @@ def _nbytes(obj) -> int:
         n = obj.numel() * obj.element_size()
         pack = getattr(obj, "_metric_pack", None)
         if pack is not None:
-            n += sum(t.numel() * t.element_size() for t in pack)
+            n += sum(t.numel() * t.element_size() for t in pack if isinstance(t, torch.Tensor))
         return n
     if isinstance(obj, dict):
         return sum(_nbytes(v) for v in obj.values())
@@ -110,7 +110,7 @@ def _on_device_bytes(obj, dev: torch.device) -> int:
         n = obj.numel() * obj.element_size() if obj.device.type == dev.type else 0
         pack = getattr(obj, "_metric_pack", None)
         if pack is not None:
-            n += sum(t.numel() * t.element_size() for t in pack if t.device.type == dev.type)
+            n += sum(t.numel() * t.element_size() for t in pack if isinstance(t, torch.Tensor) and t.device.type == dev.type)
         return n
     if isinstance(obj, dict):
         return sum(_on_device_bytes(v, dev) for v in obj.values())

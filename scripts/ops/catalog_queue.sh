@@ -194,7 +194,7 @@ hd_dt = registry.half_dtype(tc)
 bpe = 2 if hd_dt in (torch.float16, torch.bfloat16) else 4
 rbs = int(getattr(tc, "routing_block_size", 0) or 0)
 par_mult = ((n + rbs - 1) // rbs + 3) if rbs else (2 if getattr(tc, "use_parallel_residual", False) else 1)
-t_bytes = 4 if hd_dt != torch.bfloat16 else 2
+t_bytes = 2 if hd_dt in (torch.bfloat16, torch.float16) else 4
 layer_ids = {id(p) for lay in stack.layers for p in lay.parameters()}
 layer_params = sum(p.numel() for lay in stack.layers for p in lay.parameters())
 seen = set(layer_ids)
@@ -251,6 +251,7 @@ def balance(n_layers: int, lpg: int) -> int:
     return (n_layers + n_g - 1) // n_g
 
 # 1. fit_lenses --lens cov,R,S host RAM estimate
+sweep_gb = (par_mult * 367.0 * t_bytes * d * d) / (1 << 30)
 work_gb = ((par_mult * 367.0 + 96.0) * t_bytes * d * d) / (1 << 30) + 8.0
 if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + work_gb) > vram_gb:
     avail = max(0.0, vram_gb - work_gb - non_layer_gb)
@@ -260,7 +261,7 @@ if vram_gb > 0 and L > 1 and layer_gb > 0 and (w_gb + work_gb) > vram_gb:
 else:
     gpu_w = w_gb if vram_gb > 0 else 0.0
     fit_offload_gb = 0.0 if vram_gb > 0 else w_gb
-budget = max(0.0, 0.85 * vram_gb - gpu_w - work_gb) if vram_gb > 0 else 0.0
+budget = max(0.0, 0.72 * vram_gb - gpu_w - work_gb - sweep_gb) if vram_gb > 0 else 0.0
 r_targets = 4 if is_bar else 2
 r_layers = L if is_bar else max(1, L - 1)
 accs = [
