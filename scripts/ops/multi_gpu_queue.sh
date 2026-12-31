@@ -7,6 +7,7 @@
 #
 # Usage:
 #   FIT="cov R S" FRESH=1 UPLOAD=1 DROP=1 bash scripts/ops/multi_gpu_queue.sh --all
+#   FIT="cov R S" FRESH=1 UPLOAD=1 DROP=1 bash scripts/ops/multi_gpu_queue.sh --families olmicro,olmo-3,olmo-hybrid,pythia
 #   FIT="cov R S" FRESH=1 GPUS="0 1 2 3" bash scripts/ops/multi_gpu_queue.sh Qwen/Qwen3-8B google/gemma-4-12B ...
 #
 # Before launching GPU workers, ensures data/corpus/dclm.jsonl (when FIT is set) and every queued model's chat slice
@@ -29,20 +30,33 @@ stem() { tr '[:upper:]' '[:lower:]' <<< "${1##*/}"; }
 _nv_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -dc '0-9' || true)"
 VRAM_GB="${VRAM_GB:-$(( ${_nv_mib:-81920} / 1024 ))}"
 
-if [ "${1:-}" = "--all" ]; then
-    shift
+if [ "${1:-}" = "--all" ] || [ "${1:-}" = "--families" ]; then
+    FAMILIES_FILTER=""
+    if [ "$1" = "--families" ]; then
+        [ $# -ge 2 ] || { echo "usage: $0 --families <fam1,fam2,...>" >&2; exit 1; }
+        FAMILIES_FILTER="$2"
+        shift 2
+    else
+        shift
+    fi
     specs=()
     while IFS= read -r _line; do
         [ -n "$_line" ] && specs+=("$_line")
-    done < <(python - <<'EOF'
-import json
+    done < <(FAMILIES_FILTER="$FAMILIES_FILTER" python - <<'EOF'
+import json, os
 from pathlib import Path
 from neuron_lens.models import registry
 from scripts.release.facts import FAMILY_MODELS
 
 EXCLUDED_ALL = {"Qwen/Qwen3-32B", "Qwen/Qwen3.5-27B"}
+want_fams = {x.strip() for x in os.environ.get("FAMILIES_FILTER", "").split(",") if x.strip()}
+unknown = want_fams - set(FAMILY_MODELS)
+if unknown:
+    raise SystemExit(f"unknown families: {sorted(unknown)} (known: {sorted(FAMILY_MODELS)})")
 rows = []
 for fam, models in FAMILY_MODELS.items():
+    if want_fams and fam not in want_fams:
+        continue
     if fam == "daughter":
         continue
     for m in models:
@@ -81,7 +95,7 @@ EOF
 elif [ $# -gt 0 ]; then
     specs=("$@")
 else
-    echo "usage: $0 --all | <model[:fit_flags]> ..." >&2
+    echo "usage: $0 --all | --families <fam1,fam2,...> | <model[:fit_flags]> ..." >&2
     exit 1
 fi
 
@@ -114,11 +128,13 @@ if [ "${#todo[@]}" -eq 0 ]; then
 fi
 specs=("${todo[@]}")
 
-# Ensure lens corpus exists before workers start FIT.
+# Ensure lens corpus and shared activation slices exist (in parallel) before GPU workers start.
+_shared_pids=()
 if [ -n "${FIT:-}" ]; then
     if [ ! -s data/corpus/dclm.jsonl ] || [ "$(wc -l < data/corpus/dclm.jsonl)" -lt 1000 ]; then
         echo "$(date '+%F %T') building data/corpus/dclm.jsonl (1000 docs)"
-        python scripts/pipeline/lens_corpus.py --docs 1000
+        python scripts/pipeline/lens_corpus.py --docs 1000 &
+        _shared_pids+=($!)
     fi
 fi
 
@@ -130,10 +146,25 @@ if [ "${PREBUILD_INPUTS:-1}" = 1 ]; then
         [ -s "$file" ] && [ "$(wc -l < "$file")" -ge "$n" ] || \
             NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/pipeline/act_corpus.py --docs "$name=$n"
     }
+    if [ -s data/corpus/dclm.provenance.json ]; then
+        build_shared dclm 40000 data/corpus/act-dclm.jsonl &
+        _shared_pids+=($!)
+    fi
+    build_shared zh 8000 data/corpus/act-zh.jsonl &
+    _shared_pids+=($!)
+    build_shared code 8000 data/corpus/act-code.jsonl &
+    _shared_pids+=($!)
+fi
+_shared_ok=1
+for _pid in "${_shared_pids[@]}"; do
+    wait "$_pid" || _shared_ok=0
+done
+[ "$_shared_ok" = 1 ] || { echo "FAILED building shared corpora" >&2; exit 1; }
+if [ "${PREBUILD_INPUTS:-1}" = 1 ]; then
     build_shared dclm 40000 data/corpus/act-dclm.jsonl
-    build_shared zh 8000 data/corpus/act-zh.jsonl
-    build_shared code 8000 data/corpus/act-code.jsonl
-    prep_jobs="${PREP_JOBS:-8}"
+    _nproc_prep="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
+    _def_prep=$(( _nproc_prep < 12 ? _nproc_prep : 12 ))
+    prep_jobs="${PREP_JOBS:-$_def_prep}"
     echo "$(date '+%F %T') checking chat slices & token counts for ${#specs[@]} models (jobs=$prep_jobs)"
     printf '%s\n' "${specs[@]}" | cut -d: -f1 | xargs -P "$prep_jobs" -I{} bash -c '
         m="$1"

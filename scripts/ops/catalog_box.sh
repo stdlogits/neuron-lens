@@ -54,11 +54,45 @@ export PATH="$HOME/.local/bin:$PATH"
 UV=uv
 [ -d .venv ] || $UV venv --python 3.13 .venv
 source .venv/bin/activate
-$UV pip install --quiet ${TORCH_ARGS:---torch-backend auto} -e '.[media]' ninja setuptools wheel
-# The fla extra: HF's forward passes through Gated DeltaNet (Qwen3.5's catalog stages) take flash-linear-attention's
+_pkg='.'
+[ "${MEDIA:-0}" = 1 ] && _pkg='.[media]'
+$UV pip install --quiet ${TORCH_ARGS:---torch-backend auto} -e "$_pkg" ninja setuptools wheel
+hf auth whoami > /dev/null || { echo "log in first (hf auth login, or export HF_TOKEN): Gemma 4 is gated"; exit 1; }
+
+mkdir -p logs
+# Stream the 4 shared corpora in parallel while fla + causal-conv1d install/compile (neither imports fla).
+_corpus_pids=()
+_build_shared() {
+    local name="$1" n="$2" file="$3"
+    [ -s "$file" ] && [ "$(wc -l < "$file")" -ge "$n" ] || \
+        NEURON_LENS_MODEL=Qwen/Qwen3-8B python scripts/pipeline/act_corpus.py --docs "$name=$n" >> "logs/corpus_$name.log" 2>&1
+}
+(
+    if [ ! -s data/corpus/dclm.jsonl ] || [ "$(wc -l < data/corpus/dclm.jsonl)" -lt 1000 ]; then
+        python scripts/pipeline/lens_corpus.py --docs 1000 >> logs/corpus_lens.log 2>&1
+    fi
+) &
+_corpus_pids+=($!)
+if [ -s data/corpus/dclm.provenance.json ]; then
+    _build_shared dclm 40000 data/corpus/act-dclm.jsonl &
+    _corpus_pids+=($!)
+fi
+_build_shared zh 8000 data/corpus/act-zh.jsonl &
+_corpus_pids+=($!)
+_build_shared code 8000 data/corpus/act-code.jsonl &
+_corpus_pids+=($!)
+
+# The fla extra: HF's forward passes through Gated DeltaNet (Qwen3.5, Olmo Hybrid, Olmicro) take flash-linear-attention's
 # kernels and causal-conv1d's convolution when they are installed, torch's slower paths otherwise (the fits run
 # relp/kernels/cuda.py either way). causal-conv1d compiles against the torch above, so it builds unisolated, with nvcc.
 # Prefer stdlogits/flash-linear-attention (patches) when git credentials reach it, else fall back to upstream PyPI.
+if [ -z "${MAX_JOBS:-}" ]; then
+    _nproc="$(nproc 2>/dev/null || echo 8)"
+    _ram_gb="$(awk '/MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo 64)"
+    _ram_jobs=$(( _ram_gb / 4 ))
+    [ "$_ram_jobs" -lt 4 ] && _ram_jobs=4
+    export MAX_JOBS=$(( _nproc < _ram_jobs ? _nproc : _ram_jobs ))
+fi
 FLA_REF="${FLA_REF:-patches}"
 FLA_PKG=""
 for _url in ${FLA_REPO:+"$FLA_REPO"} \
@@ -71,33 +105,48 @@ for _url in ${FLA_REPO:+"$FLA_REPO"} \
     fi
 done
 if [ -n "$FLA_PKG" ]; then
-    echo "fla: installing $FLA_PKG"
+    echo "fla: installing $FLA_PKG (MAX_JOBS=$MAX_JOBS)"
     $UV pip install --quiet --no-build-isolation-package causal-conv1d "$FLA_PKG" "causal-conv1d>=1.5.0"
 else
-    echo "fla: fork unreachable, installing upstream"
-    $UV pip install --quiet --no-build-isolation-package causal-conv1d -e '.[media,fla]'
+    echo "fla: fork unreachable, installing upstream (MAX_JOBS=$MAX_JOBS)"
+    _fla_pkg='.[fla]'
+    [ "${MEDIA:-0}" = 1 ] && _fla_pkg='.[media,fla]'
+    $UV pip install --quiet --no-build-isolation-package causal-conv1d -e "$_fla_pkg"
 fi
+$UV cache clean > /dev/null 2>&1 || true
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch; assert torch.cuda.is_available(), 'no CUDA'; print('torch', torch.__version__, 'cuda', torch.version.cuda, torch.cuda.get_device_properties(0).total_memory >> 30, 'GiB')"
-hf auth whoami > /dev/null || { echo "log in first (hf auth login, or export HF_TOKEN): Gemma 4 is gated"; exit 1; }
 
-MODELS="${MODELS:-Qwen/Qwen3-8B google/gemma-4-12B}"
-mkdir -p logs
-# Lens fitting corpus (1000 DCLM docs, stratified 128/256/384): required whenever FIT is set.
-[ -s data/corpus/dclm.jsonl ] && [ "$(wc -l < data/corpus/dclm.jsonl)" -ge 1000 ] || \
-    python scripts/pipeline/lens_corpus.py --docs 1000
-build() {  # a slice's file, unless it is already complete
-    local model="$1" name="$2" n="$3" file="$4"
-    [ -s "$file" ] && [ "$(wc -l < "$file")" -ge "$n" ] || NEURON_LENS_MODEL="$model" python scripts/pipeline/act_corpus.py --docs "$name=$n"
-}
-build Qwen/Qwen3-8B dclm 40000 data/corpus/act-dclm.jsonl  # the shared slices (the model renders only the chat slice)
-build Qwen/Qwen3-8B zh 8000 data/corpus/act-zh.jsonl
-build Qwen/Qwen3-8B code 8000 data/corpus/act-code.jsonl
-for model in $MODELS; do
-    stem="$(tr '[:upper:]' '[:lower:]' <<< "${model##*/}")"
-    build "$model" chat 8000 "data/corpus/act-chat-$stem.jsonl"
-    [ -s "data/token_counts-$stem.pt" ] || NEURON_LENS_MODEL="$model" python scripts/pipeline/token_counts.py
+_corpus_ok=1
+for _pid in "${_corpus_pids[@]}"; do
+    wait "$_pid" || _corpus_ok=0
 done
+[ "$_corpus_ok" = 1 ] || { echo "FAILED shared corpus build: see logs/corpus_*.log" >&2; exit 1; }
+_build_shared dclm 40000 data/corpus/act-dclm.jsonl
+
+if [ -z "${MODELS+x}" ]; then
+    if [ "${SETUP_ONLY:-0}" = 1 ]; then
+        MODELS=""
+    else
+        MODELS="Qwen/Qwen3-8B google/gemma-4-12B"
+    fi
+fi
+if [ -n "$MODELS" ]; then
+    _prep_jobs="${PREP_JOBS:-12}"
+    printf '%s\n' $MODELS | xargs -P "$_prep_jobs" -I{} bash -c '
+        m="$1"
+        s="$(tr "[:upper:]" "[:lower:]" <<< "${m##*/}")"
+        if [[ "$s" != *daughter* ]]; then
+            f="data/corpus/act-chat-$s.jsonl"
+            { [ -s "$f" ] && [ "$(wc -l < "$f")" -ge 8000 ]; } || \
+                NEURON_LENS_MODEL="$m" python scripts/pipeline/act_corpus.py --docs chat=8000 >> "logs/inputs_$s.log" 2>&1 || \
+                { echo "FAILED inputs (chat) $m: see logs/inputs_$s.log" >&2; exit 1; }
+        fi
+        [ -s "data/token_counts-$s.pt" ] || \
+            NEURON_LENS_MODEL="$m" python scripts/pipeline/token_counts.py >> "logs/inputs_$s.log" 2>&1 || \
+            { echo "FAILED inputs (counts) $m: see logs/inputs_$s.log" >&2; exit 1; }
+    ' _ {}
+fi
 
 [ "${SETUP_ONLY:-0}" = 1 ] && { echo "setup done"; exit 0; }
 setsid nohup bash scripts/ops/catalog_queue.sh $MODELS >> logs/catalog_queue.log 2>&1 < /dev/null &

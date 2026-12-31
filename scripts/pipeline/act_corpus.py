@@ -53,11 +53,13 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", default="dclm=4000,zh=1000,code=1000,chat=1000")
     args = ap.parse_args()
-    tok = AutoTokenizer.from_pretrained(chat_model(MODEL))  # it renders the chat slice
+    tok = None
     CORPUS_DIR.mkdir(parents=True, exist_ok=True)
     for item in args.docs.split(","):
         name, n = item.split("=")
         n = int(n)
+        if name == "chat" and tok is None:
+            tok = AutoTokenizer.from_pretrained(chat_model(MODEL))  # it renders the chat slice
         repo, config, split = SOURCES[name]
         recorded = act_file(name).with_name(act_file(name).name.replace(".jsonl", ".provenance.json"))
         if recorded.exists():  # the rows the catalog was built from
