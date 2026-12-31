@@ -56,7 +56,43 @@ UV=uv
 source .venv/bin/activate
 _pkg='.'
 [ "${MEDIA:-0}" = 1 ] && _pkg='.[media]'
-$UV pip install --quiet ${TORCH_ARGS:---torch-backend auto} -e "$_pkg" ninja setuptools wheel
+# Resolve newest stable CUDA torch <= driver CUDA directly from download.pytorch.org/whl/
+# (uv --torch-backend auto caps at its compiled-in table and misses newer indexes like cu135).
+TORCH_INDEX_ARGS=()
+TORCH_SPEC=()
+TORCH_VER=""
+TORCH_BACKEND=""
+CONSTRAINT_ARGS=()
+if [ -n "${TORCH_ARGS:-}" ]; then
+    read -ra TORCH_INDEX_ARGS <<< "$TORCH_ARGS"
+elif _resolved="$(python scripts/ops/torch_target.py 2>/dev/null)"; then
+    read -r TORCH_VER TORCH_BACKEND _drv_cuda <<< "$_resolved"
+    echo "torch: resolved torch==$TORCH_VER ($TORCH_BACKEND, driver CUDA $_drv_cuda)"
+    TORCH_INDEX_ARGS=(
+        --index https://pypi.org/simple
+        --default-index "https://download.pytorch.org/whl/$TORCH_BACKEND"
+        --index-strategy unsafe-first-match
+    )
+    TORCH_SPEC=("torch==$TORCH_VER")
+    printf 'torch==%s\n' "$TORCH_VER" > .venv/constraints.txt
+    CONSTRAINT_ARGS=(-c .venv/constraints.txt)
+else
+    TORCH_INDEX_ARGS=(--torch-backend auto)
+fi
+$UV pip install --quiet "${TORCH_INDEX_ARGS[@]}" "${TORCH_SPEC[@]}" -e "$_pkg" ninja setuptools wheel
+if [ -z "$TORCH_VER" ]; then
+    TORCH_VER="$(python -c 'import torch; print(torch.__version__)' 2>/dev/null || true)"
+    if [[ "$TORCH_VER" == *+cu* ]]; then
+        TORCH_BACKEND="${TORCH_VER##*+}"
+        printf 'torch==%s\n' "$TORCH_VER" > .venv/constraints.txt
+        CONSTRAINT_ARGS=(-c .venv/constraints.txt)
+        TORCH_INDEX_ARGS=(
+            --index https://pypi.org/simple
+            --default-index "https://download.pytorch.org/whl/$TORCH_BACKEND"
+            --index-strategy unsafe-first-match
+        )
+    fi
+fi
 hf auth whoami > /dev/null || { echo "log in first (hf auth login, or export HF_TOKEN): Gemma 4 is gated"; exit 1; }
 
 mkdir -p logs
@@ -84,8 +120,8 @@ _corpus_pids+=($!)
 
 # The fla extra: HF's forward passes through Gated DeltaNet (Qwen3.5, Olmo Hybrid, Olmicro) take flash-linear-attention's
 # kernels and causal-conv1d's convolution when they are installed, torch's slower paths otherwise (the fits run
-# relp/kernels/cuda.py either way). causal-conv1d compiles against the torch above, so it builds unisolated, with nvcc.
-# Prefer stdlogits/flash-linear-attention (patches) when git credentials reach it, else fall back to upstream PyPI.
+# relp/kernels/cuda.py either way). Upstream causal-conv1d wheels stop at torch 2.10 and setup.py hardcodes 9 SM arches;
+# build a single-SM wheel against the exact cuda-toolkit wheel matching installed torch (no system nvcc required/mismatched).
 if [ -z "${MAX_JOBS:-}" ]; then
     _nproc="$(nproc 2>/dev/null || echo 8)"
     _ram_gb="$(awk '/MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo 64)"
@@ -104,15 +140,86 @@ for _url in ${FLA_REPO:+"$FLA_REPO"} \
         break
     fi
 done
-if [ -n "$FLA_PKG" ]; then
-    echo "fla: installing $FLA_PKG (MAX_JOBS=$MAX_JOBS)"
-    $UV pip install --quiet --no-build-isolation-package causal-conv1d "$FLA_PKG" "causal-conv1d>=1.5.0"
-else
-    echo "fla: fork unreachable, installing upstream (MAX_JOBS=$MAX_JOBS)"
-    _fla_pkg='.[fla]'
-    [ "${MEDIA:-0}" = 1 ] && _fla_pkg='.[media,fla]'
-    $UV pip install --quiet --no-build-isolation-package causal-conv1d -e "$_fla_pkg"
+build_causal_conv1d_wheel() {  # builds single-SM causal-conv1d wheel into $1
+    local out_dir="$1" cap toolkit url tmp src cuda rc
+    cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -dc '0-9' || true)"
+    [ -n "$cap" ] || return 1
+    toolkit="$(python -c 'from importlib.metadata import version; print(version("cuda-toolkit"))' 2>/dev/null || true)"
+    url="$(python - "${CAUSAL_CONV1D:-}" <<'EOF'
+import json, sys, urllib.request
+ver = sys.argv[1]
+ep = f"https://pypi.org/pypi/causal-conv1d/{ver}/json" if ver else "https://pypi.org/pypi/causal-conv1d/json"
+with urllib.request.urlopen(ep, timeout=15) as r:
+    d = json.load(r)
+print(next(u["url"] for u in d["urls"] if u["packagetype"] == "sdist"))
+EOF
+)" || return 1
+    mkdir -p "$HOME/.cache" "$out_dir" || return 1
+    tmp="$(mktemp -d "$HOME/.cache/causal-conv1d.XXXXXX")" || return 1
+    # Explicit `|| exit` throughout (bash ignores `set -e` when a function is called inside `if`).
+    (
+        curl -fsSL --retry 2 "$url" -o "$tmp/sdist.tar.gz" || exit
+        tar -xzf "$tmp/sdist.tar.gz" -C "$tmp" || exit
+        src="$(echo "$tmp"/causal_conv1d-*)"
+        [ -d "$src" ] || exit 1
+        python - "$src/setup.py" "$cap" <<'EOF' || exit
+import re, sys
+path, cap = sys.argv[1:]
+text = open(path).read()
+text, n = re.subn(r'cc_flag\.append\("(-gencode|arch=compute_\d+,code=sm_\d+)"\)', "pass", text)
+text, m = re.subn(r"cc_flag = \[\]", f'cc_flag = ["-gencode", "arch=compute_{cap},code=sm_{cap}"]', text)
+if n and m == 1:
+    open(path, "w").write(text)
+EOF
+        if [ -n "$toolkit" ] && [ -n "$TORCH_VER" ] && [ -n "$TORCH_BACKEND" ]; then
+            # Throwaway build venv on ~/.cache (hardlinks torch from uv cache) with exact matching nvcc from cuda-toolkit.
+            $UV venv -q -p "$(command -v python)" "$tmp/venv" || exit
+            $UV pip install -q -p "$tmp/venv" "${TORCH_INDEX_ARGS[@]}" \
+                "torch==$TORCH_VER" "cuda-toolkit[crt,nvcc,nvvm]==$toolkit" \
+                setuptools wheel ninja packaging numpy || exit
+            cuda="$(echo "$tmp"/venv/lib/python3.*/site-packages/nvidia/cu[0-9]*)"
+            [ -x "$cuda/bin/nvcc" ] || { echo "no nvcc in cuda-toolkit $toolkit wheels" >&2; exit 1; }
+            ln -sf "$(basename "$cuda"/lib/libcudart.so.*)" "$cuda/lib/libcudart.so" || exit
+            [ -e "$cuda/lib64" ] || ln -s lib "$cuda/lib64" || exit
+            CUDA_HOME="$cuda" PATH="$tmp/venv/bin:$PATH" CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+                $UV build -q --wheel --no-build-isolation -p "$tmp/venv/bin/python" --out-dir "$out_dir" "$src" || exit
+        else
+            CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+                $UV build -q --wheel --no-build-isolation -p "$(command -v python)" --out-dir "$out_dir" "$src" || exit
+        fi
+    )
+    rc=$?
+    rm -rf "$tmp"
+    return "$rc"
+}
+
+_cc1d_pkgs=()
+_cc1d_dir=""
+if ! python -c 'import torch, causal_conv1d_cuda' > /dev/null 2>&1; then
+    _cc1d_dir="$(mktemp -d "${TMPDIR:-/tmp}/cc1d-wheel.XXXXXX")"
+    echo "causal-conv1d: building single-SM wheel (MAX_JOBS=$MAX_JOBS)"
+    if build_causal_conv1d_wheel "$_cc1d_dir"; then
+        _cc1d_whl="$(ls "$_cc1d_dir"/causal_conv1d-*.whl 2>/dev/null | head -n1 || true)"
+        if [ -n "$_cc1d_whl" ]; then
+            _cc1d_pkgs=("$_cc1d_whl")
+        else
+            _cc1d_pkgs=("causal-conv1d>=1.5.0")
+        fi
+    else
+        echo "causal-conv1d: single-SM helper failed, falling back to uv pip build"
+        _cc1d_pkgs=("causal-conv1d>=1.5.0")
+    fi
 fi
+if [ -n "$FLA_PKG" ]; then
+    echo "fla: installing $FLA_PKG"
+    $UV pip install --quiet "${CONSTRAINT_ARGS[@]}" "${TORCH_INDEX_ARGS[@]}" \
+        --no-build-isolation-package causal-conv1d "$FLA_PKG" "${_cc1d_pkgs[@]}"
+else
+    echo "fla: fork unreachable, installing upstream"
+    $UV pip install --quiet "${CONSTRAINT_ARGS[@]}" "${TORCH_INDEX_ARGS[@]}" \
+        --no-build-isolation-package causal-conv1d "flash-linear-attention>=0.6.0" "${_cc1d_pkgs[@]}"
+fi
+[ -n "$_cc1d_dir" ] && rm -rf "$_cc1d_dir"
 $UV cache clean > /dev/null 2>&1 || true
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch; assert torch.cuda.is_available(), 'no CUDA'; print('torch', torch.__version__, 'cuda', torch.version.cuda, torch.cuda.get_device_properties(0).total_memory >> 30, 'GiB')"

@@ -54,7 +54,19 @@ command -v uv > /dev/null || python3 -m pip install --user --quiet uv
 UV="$(command -v uv || echo "python3 -m uv")"
 $UV venv --python 3.13 .venv
 source .venv/bin/activate
-$UV pip install --quiet --torch-backend auto -e . pytest
+if [ -n "${TORCH_ARGS:-}" ]; then
+    read -ra _torch_idx <<< "$TORCH_ARGS"
+    _torch_spec=()
+elif _resolved="$(python scripts/ops/torch_target.py 2>/dev/null)"; then
+    read -r _tver _tback _dcu <<< "$_resolved"
+    echo "torch: resolved torch==$_tver ($_tback, driver CUDA $_dcu)"
+    _torch_idx=(--index https://pypi.org/simple --default-index "https://download.pytorch.org/whl/$_tback" --index-strategy unsafe-first-match)
+    _torch_spec=("torch==$_tver")
+else
+    _torch_idx=(--torch-backend auto)
+    _torch_spec=()
+fi
+$UV pip install --quiet "${_torch_idx[@]}" "${_torch_spec[@]}" -e . pytest
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch; assert torch.cuda.is_available(), 'no CUDA'; x = torch.randn(4096, 4096, device='cuda', dtype=torch.bfloat16); print('torch', torch.__version__, 'cuda', torch.version.cuda, (x @ x).float().norm().item() > 0)"
 
