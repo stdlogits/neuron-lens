@@ -26,21 +26,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 _priv=()
 [ "$(id -u)" -ne 0 ] && command -v sudo > /dev/null && _priv=(sudo)
-# Disable preinstalled Vast.ai web portals, quick-tunnels, and Jupyter (leaves sshd alone).
-if [ -d /opt/portal-aio ] || [ -f /etc/supervisor/conf.d/instance_portal.conf ]; then
-    _svcs=(instance_portal tunnel_manager caddy jupyter syncthing tensorboard)
-    command -v supervisorctl > /dev/null && "${_priv[@]}" supervisorctl stop "${_svcs[@]}" > /dev/null 2>&1 || true
-    for _s in "${_svcs[@]}"; do
-        if [ -f "/etc/supervisor/conf.d/${_s}.conf" ]; then
-            "${_priv[@]}" mkdir -p /etc/supervisor/conf.d.disabled
-            "${_priv[@]}" mv -f "/etc/supervisor/conf.d/${_s}.conf" "/etc/supervisor/conf.d.disabled/${_s}.conf" || true
-        fi
-    done
-    command -v supervisorctl > /dev/null && { "${_priv[@]}" supervisorctl reread > /dev/null 2>&1 || true; "${_priv[@]}" supervisorctl update > /dev/null 2>&1 || true; }
-    "${_priv[@]}" pkill -TERM -f '/opt/[p]ortal-aio/|[j]upyter-(notebook|lab)|[i]pykernel_launcher' 2>/dev/null || true
-    sleep 1
-    "${_priv[@]}" pkill -KILL -f '/opt/[p]ortal-aio/tunnel_manager/cloudflared|[j]upyter-(notebook|lab)|[i]pykernel_launcher' 2>/dev/null || true
-fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 
@@ -52,8 +37,15 @@ fi
 command -v uv > /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 UV=uv
-[ -d .venv ] || $UV venv --python 3.13 .venv
-source .venv/bin/activate
+if [ -d .venv ]; then
+    source .venv/bin/activate
+elif [ -z "${VIRTUAL_ENV:-}" ] && [ -d "$HOME/.venv" ]; then
+    source "$HOME/.venv/bin/activate"
+elif [ -z "${VIRTUAL_ENV:-}" ]; then
+    $UV venv --python 3.13 .venv
+    source .venv/bin/activate
+fi
+_VENV_DIR="${VIRTUAL_ENV:-.venv}"
 _pkg='.'
 [ "${MEDIA:-0}" = 1 ] && _pkg='.[media]'
 # Resolve newest stable CUDA torch <= driver CUDA directly from download.pytorch.org/whl/
@@ -74,8 +66,8 @@ elif _resolved="$(python scripts/ops/torch_target.py 2>/dev/null)"; then
         --index-strategy unsafe-first-match
     )
     TORCH_SPEC=("torch==$TORCH_VER")
-    printf 'torch==%s\n' "$TORCH_VER" > .venv/constraints.txt
-    CONSTRAINT_ARGS=(-c .venv/constraints.txt)
+    printf 'torch==%s\n' "$TORCH_VER" > "$_VENV_DIR/constraints.txt"
+    CONSTRAINT_ARGS=(-c "$_VENV_DIR/constraints.txt")
 else
     TORCH_INDEX_ARGS=(--torch-backend auto)
 fi

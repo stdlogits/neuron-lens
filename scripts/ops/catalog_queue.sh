@@ -37,7 +37,11 @@
 #   FIT=R setsid nohup bash scripts/ops/catalog_queue.sh Qwen/Qwen3-0.6B Qwen/Qwen3-1.7B >> logs/catalog_queue.log 2>&1 &
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-source .venv/bin/activate
+if [ -d .venv ]; then
+    source .venv/bin/activate
+elif [ -z "${VIRTUAL_ENV:-}" ] && [ -d "$HOME/.venv" ]; then
+    source "$HOME/.venv/bin/activate"
+fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"  # plain HTTP to the Hub: xet's client stalled at ~100 KB/s on GPU boxes where HTTP ran at 20+ MB/s
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # large models fill the GPU
 mkdir -p logs logs/upload_active

@@ -18,7 +18,11 @@
 # weights warm on disk. Resume after interruption by re-running; already-done stages and uploaded models are skipped.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source .venv/bin/activate
+if [ -d .venv ]; then
+    source .venv/bin/activate
+elif [ -z "${VIRTUAL_ENV:-}" ] && [ -d "$HOME/.venv" ]; then
+    source "$HOME/.venv/bin/activate"
+fi
 _USER_OMP="${OMP_NUM_THREADS-}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" PYTHONUNBUFFERED=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 mkdir -p logs logs/upload_active
