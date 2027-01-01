@@ -44,6 +44,7 @@ A training checkpoint is a ``--revision`` of the model's repo (Pythia's ``step0`
 """
 import argparse
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import gc
 import os
 from pathlib import Path
@@ -93,9 +94,26 @@ def parse_seq_lens(spec: str | None, default: tuple[int, ...]) -> tuple[int, ...
     return vals
 
 
-def _cpu_state(a):
+def _cpu_state(a, *, clone: bool = False):
+    if clone:
+        return a.state(device="cpu")
     sample = next(iter(a.sums.values()))
     return a.state() if sample.device.type == "cpu" else a.state(device="cpu")
+
+
+def _acc_nbytes(a) -> int:
+    return sum(int(t.numel()) * int(t.element_size()) for t in a.sums.values())
+
+
+def _avail_host_ram_bytes() -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
 
 
 def _scale_docs_offload(model, docs: list, halves: list[int], acc, first: int, batch_docs: int, on_batch=None) -> None:
@@ -136,7 +154,9 @@ def _paired_atomic_save(items: list[tuple[object | Callable[[], dict], Path]]) -
     so paired files (e.g. ``r-*.pt`` and ``hess-*.pt``) shrink their crash/preemption mismatch window to <1 ms.
     Each payload may be a zero-arg callable so snapshots are materialized one at a time and freed immediately."""
     staged: list[tuple[Path, Path]] = []
-    for obj_or_fn, path in items:
+    for idx in range(len(items)):
+        obj_or_fn, path = items[idx]
+        items[idx] = (None, path)  # drop list reference so pre-materialized payloads free right after writing
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -151,6 +171,53 @@ def _paired_atomic_save(items: list[tuple[object | Callable[[], dict], Path]]) -
         staged.append((tmp, path))
     for tmp, path in staged:
         os.replace(tmp, path)
+
+
+class _AsyncCheckpointSaver:
+    """Offloads periodic checkpoint disk writes + fsync to a single background CPU thread when host RAM has
+    headroom for an isolated CPU snapshot, falling back to synchronous streaming saves otherwise."""
+
+    def __init__(self) -> None:
+        self._pool: ThreadPoolExecutor | None = None
+        self._fut: Future[None] | None = None
+
+    def wait(self) -> None:
+        if self._fut is not None:
+            fut, self._fut = self._fut, None
+            fut.result()
+
+    def save(
+        self,
+        items: list[tuple[Callable[[bool], dict], Path]],
+        *,
+        snap_bytes: int,
+        label: str = "",
+        async_ok: bool = True,
+    ) -> None:
+        self.wait()
+        need_bytes = snap_bytes + max(16 << 30, snap_bytes // 2)
+        if async_ok and _avail_host_ram_bytes() >= need_bytes:
+            materialized: list[tuple[object, Path]] = [(fn(True), path) for fn, path in items]
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
+
+            def _run() -> None:
+                t0 = time.perf_counter()
+                _paired_atomic_save(materialized)
+                if label:
+                    print(f"{time.strftime('%H:%M:%S')} [save] {label} written in {time.perf_counter() - t0:.1f}s", flush=True)
+
+            self._fut = self._pool.submit(_run)
+            return
+        _paired_atomic_save([(lambda fn=fn: fn(False), path) for fn, path in items])
+
+    def close(self) -> None:
+        try:
+            self.wait()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
 
 
 def out_path(args, lens: str | None = None, n_layers: int | None = None):
@@ -376,65 +443,74 @@ def fit(args, model, tok, device: str, dtype, weight_dtype) -> None:
             h_layers = {t: target_layers(args.lens, t, n, bar=args.is_bar) for t in args.targets}
             acc_hess = HessianAccumulator(h_layers, d, device=hess_dev)
 
-    def save():
-        def _r_payload():
-            state = _cpu_state(acc)
+    saver = _AsyncCheckpointSaver()
+
+    def save(*, async_ok: bool = False):
+        cur_next = next_doc
+
+        def _r_payload(clone: bool) -> dict:
+            state = _cpu_state(acc, clone=clone)
             if basis is not None:
                 state = {**state, "basis": basis}
-            return {"meta": meta, "state": state, "next_doc": next_doc}
+            return {"meta": meta, "state": state, "next_doc": cur_next}
 
+        items: list[tuple[Callable[[bool], dict], Path]] = []
+        snap_bytes = _acc_nbytes(acc)
         if acc_hess is not None and hess_path is not None and hess_meta is not None:
-            _paired_atomic_save([
-                (lambda: {"meta": hess_meta, "state": _cpu_state(acc_hess), "next_doc": next_doc}, hess_path),
-                (_r_payload, path),
-            ])
-        else:
-            atomic_save(_r_payload(), path)
+            snap_bytes += _acc_nbytes(acc_hess)
+            items.append((lambda clone: {"meta": hess_meta, "state": _cpu_state(acc_hess, clone=clone), "next_doc": cur_next}, hess_path))
+        items.append((_r_payload, path))
+        saver.save(items, snap_bytes=snap_bytes, label=f"{path.stem} doc {cur_next}/{len(rows)}", async_ok=async_ok)
 
     mine = [i for i in range(next_doc, len(rows)) if i % args.n_shards == args.shard]
     saved_at = time.monotonic()
-    if args.lens == "cov":
-        t0 = time.perf_counter()
-        tok_budget = (4096 if args.offload is not None else 8192) if dev_util.is_accel(device) else 2048
-        scale_batch = max(1, tok_budget // max(args.seq_lens))
-
-        def on_batch(done_count: int, n_toks: int) -> None:
-            nonlocal next_doc, saved_at
-            next_doc = mine[done_count - 1] + 1
-            if done_count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-                save()
-                saved_at = time.monotonic()
-            print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
-                  f"in {time.perf_counter() - t0:.1f}s", flush=True)
-
-        _scale_docs_offload(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
-                            batch_docs=scale_batch, on_batch=on_batch)
-    else:
-        use_fp8 = dtype == "fp8"
-        sweep_target = from_module(model) if (docs is None and args.offload is None) else model
-        for count, i in enumerate(mine, 1):
+    try:
+        if args.lens == "cov":
             t0 = time.perf_counter()
-            if docs is None:
-                if args.lens == "R":
-                    r_lens_doc(
-                        sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
-                        fp8=use_fp8, acc_hess=acc_hess,
-                    )
+            tok_budget = (4096 if args.offload is not None else 8192) if dev_util.is_accel(device) else 2048
+            scale_batch = max(1, tok_budget // max(args.seq_lens))
+
+            def on_batch(done_count: int, n_toks: int) -> None:
+                nonlocal next_doc, saved_at
+                next_doc = mine[done_count - 1] + 1
+                is_last = done_count == len(mine)
+                if is_last or time.monotonic() - saved_at > 60 * args.save_minutes:
+                    save(async_ok=not is_last)
+                    saved_at = time.monotonic()
+                print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {next_doc}/{len(rows)} "
+                      f"in {time.perf_counter() - t0:.1f}s", flush=True)
+
+            _scale_docs_offload(model, [rows[i] for i in mine], [i % 2 for i in mine], acc, SKIP_FIRST,
+                                batch_docs=scale_batch, on_batch=on_batch)
+        else:
+            use_fp8 = dtype == "fp8"
+            sweep_target = from_module(model) if (docs is None and args.offload is None) else model
+            for count, i in enumerate(mine, 1):
+                t0 = time.perf_counter()
+                if docs is None:
+                    if args.lens == "R":
+                        r_lens_doc(
+                            sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                            fp8=use_fp8, acc_hess=acc_hess,
+                        )
+                    else:
+                        s_lens_doc(
+                            sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
+                            fp8=use_fp8, acc_hess=acc_hess, **({"source": args.source} if args.source else {}),
+                        )
+                    length = len(rows[i])
                 else:
-                    s_lens_doc(
-                        sweep_target, torch.tensor(rows[i]), acc, i % 2, dim_batch=args.dim_batch,
-                        fp8=use_fp8, acc_hess=acc_hess, **({"source": args.source} if args.source else {}),
-                    )
-                length = len(rows[i])
-            else:
-                length = media_doc(args, model, tok, docs[i], acc, i % 2, basis, fp8=use_fp8)
-            dev_util.synchronize(device)
-            next_doc = i + 1
-            if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-                save()
-                saved_at = time.monotonic()
-            print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {i + 1}/{len(rows)} "
-                  f"({length} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
+                    length = media_doc(args, model, tok, docs[i], acc, i % 2, basis, fp8=use_fp8)
+                dev_util.synchronize(device)
+                next_doc = i + 1
+                is_last = count == len(mine)
+                if is_last or time.monotonic() - saved_at > 60 * args.save_minutes:
+                    save(async_ok=not is_last)
+                    saved_at = time.monotonic()
+                print(f"{time.strftime('%H:%M:%S')} {path.stem} doc {i + 1}/{len(rows)} "
+                      f"({length} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
+    finally:
+        saver.close()
     for target in args.targets:
         split = acc.split_half(target)
         print(f"split-half {target} by layer (‖even − odd‖ / ‖mean‖): "
@@ -641,20 +717,27 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
             h_acc, h_next = HessianAccumulator(h_layers, d, device=h_dev), 0
         hess_jobs[h_key] = {"side": side, "path": h_path, "meta": h_meta, "acc": h_acc, "next_doc": h_next, "targets": h_targets}
 
-    def save_all(touched: set[str]):
-        paired_done: set[str] = set()
+    saver = _AsyncCheckpointSaver()
+    model_stem = args.model.split("/")[-1].lower()
+
+    def save_all(touched: set[str], *, async_ok: bool = False):
+        items: list[tuple[Callable[[bool], dict], Path]] = []
+        snap_bytes = 0
+        max_doc = 0
+        ordered: list[str] = []
         for side in ("R", "S"):
             h_key = f"hess_{side.lower()}"
             if side in touched and h_key in touched:
-                j, hj = jobs[side], hess_jobs[h_key]
-                _paired_atomic_save([
-                    (lambda hj=hj: {"meta": hj["meta"], "state": _cpu_state(hj["acc"]), "next_doc": hj["next_doc"]}, hj["path"]),
-                    (lambda j=j: {"meta": j["meta"], "state": _cpu_state(j["acc"]), "next_doc": j["next_doc"]}, j["path"]),
-                ])
-                paired_done.update((side, h_key))
-        for name in touched - paired_done:
+                ordered.extend((h_key, side))
+        for name in sorted(touched - set(ordered)):
+            ordered.append(name)
+        for name in ordered:
             j = hess_jobs[name] if name in hess_jobs else jobs[name]
-            atomic_save({"meta": j["meta"], "state": _cpu_state(j["acc"]), "next_doc": j["next_doc"]}, j["path"])
+            nd = int(j["next_doc"])
+            max_doc = max(max_doc, nd)
+            snap_bytes += _acc_nbytes(j["acc"])
+            items.append((lambda clone, j=j, nd=nd: {"meta": j["meta"], "state": _cpu_state(j["acc"], clone=clone), "next_doc": nd}, j["path"]))
+        saver.save(items, snap_bytes=snap_bytes, label=f"{model_stem} doc {max_doc}/{len(rows)}", async_ok=async_ok)
 
     use_fp8 = dtype == "fp8"
     sweep_target = model if args.offload is not None else from_module(model)
@@ -663,40 +746,44 @@ def fit_joint(args, model, tok, device: str, dtype, weight_dtype) -> None:
     saved_at = time.monotonic()
     dirty: set[str] = set()
     tag = "+".join([*rem_lenses, *hess_jobs.keys()])
-    for count, i in enumerate(mine, 1):
-        need = {name for name, j in jobs.items() if i >= j["next_doc"]}
-        if not need:
-            continue
-        need_r_hess = ("R" in need) and ("hess_r" in hess_jobs) and (i >= hess_jobs["hess_r"]["next_doc"])
-        need_s_hess = ("S" in need) and ("hess_s" in hess_jobs) and (i >= hess_jobs["hess_s"]["next_doc"])
-        t0 = time.perf_counter()
-        joint_doc(
-            sweep_target, torch.tensor(rows[i]), i % 2,
-            acc_r=jobs["R"]["acc"] if "R" in need else None,
-            acc_s=jobs["S"]["acc"] if "S" in need else None,
-            acc_cov=jobs["cov"]["acc"] if "cov" in need else None,
-            acc_r_hess=hess_jobs["hess_r"]["acc"] if need_r_hess else None,
-            acc_s_hess=hess_jobs["hess_s"]["acc"] if need_s_hess else None,
-            r_layers=r_layers, dim_batch=args.dim_batch, source=args.source, fp8=use_fp8,
-        )
-        dev_util.synchronize(device)
-        for name in need:
-            jobs[name]["next_doc"] = i + 1
-        dirty |= need
-        if need_r_hess:
-            hess_jobs["hess_r"]["next_doc"] = i + 1
-            dirty.add("hess_r")
-        if need_s_hess:
-            hess_jobs["hess_s"]["next_doc"] = i + 1
-            dirty.add("hess_s")
-        if count == len(mine) or time.monotonic() - saved_at > 60 * args.save_minutes:
-            save_all(dirty)
-            dirty.clear()
-            saved_at = time.monotonic()
-        print(f"{time.strftime('%H:%M:%S')} [{tag}] {args.model.split('/')[-1].lower()} doc {i + 1}/{len(rows)} "
-              f"({len(rows[i])} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
-    if dirty:
-        save_all(dirty)
+    try:
+        for count, i in enumerate(mine, 1):
+            need = {name for name, j in jobs.items() if i >= j["next_doc"]}
+            if not need:
+                continue
+            need_r_hess = ("R" in need) and ("hess_r" in hess_jobs) and (i >= hess_jobs["hess_r"]["next_doc"])
+            need_s_hess = ("S" in need) and ("hess_s" in hess_jobs) and (i >= hess_jobs["hess_s"]["next_doc"])
+            t0 = time.perf_counter()
+            joint_doc(
+                sweep_target, torch.tensor(rows[i]), i % 2,
+                acc_r=jobs["R"]["acc"] if "R" in need else None,
+                acc_s=jobs["S"]["acc"] if "S" in need else None,
+                acc_cov=jobs["cov"]["acc"] if "cov" in need else None,
+                acc_r_hess=hess_jobs["hess_r"]["acc"] if need_r_hess else None,
+                acc_s_hess=hess_jobs["hess_s"]["acc"] if need_s_hess else None,
+                r_layers=r_layers, dim_batch=args.dim_batch, source=args.source, fp8=use_fp8,
+            )
+            dev_util.synchronize(device)
+            for name in need:
+                jobs[name]["next_doc"] = i + 1
+            dirty |= need
+            if need_r_hess:
+                hess_jobs["hess_r"]["next_doc"] = i + 1
+                dirty.add("hess_r")
+            if need_s_hess:
+                hess_jobs["hess_s"]["next_doc"] = i + 1
+                dirty.add("hess_s")
+            is_last = count == len(mine)
+            if is_last or time.monotonic() - saved_at > 60 * args.save_minutes:
+                save_all(dirty, async_ok=not is_last)
+                dirty.clear()
+                saved_at = time.monotonic()
+            print(f"{time.strftime('%H:%M:%S')} [{tag}] {model_stem} doc {i + 1}/{len(rows)} "
+                  f"({len(rows[i])} tokens) in {time.perf_counter() - t0:.1f}s", flush=True)
+        if dirty:
+            save_all(dirty, async_ok=False)
+    finally:
+        saver.close()
     for name, j in jobs.items():
         for target in j["targets"]:
             split = j["acc"].split_half(target)

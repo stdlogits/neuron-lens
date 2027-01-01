@@ -3209,6 +3209,71 @@ def test_r9_expert_accumulator_compact_tap_parity(monkeypatch):
         assert torch.equal(means_compact[site], means_full[site]), f"mismatch on site {site}"
 
 
+def test_fit_lenses_async_checkpoint_saver_isolation_and_fallback(tmp_path, monkeypatch):
+    import threading
+    from rslens.transport import Accumulator
+
+    fl = _load_script("fit_lenses_async_mod", "scripts/pipeline/fit_lenses.py")
+    acc = Accumulator({"out": 2}, 4, device="cpu")
+    acc.sums[("out", 0)].fill_(1.5)
+    acc.n_docs[0] = 1
+    acc.weights[0] = 10.0
+
+    # 1. Async path when host RAM headroom is ample: mutating acc immediately must not corrupt snapshot.
+    started = threading.Event()
+    release = threading.Event()
+    orig_save = fl._paired_atomic_save
+
+    def _gated_save(items):
+        started.set()
+        release.wait(timeout=5.0)
+        return orig_save(items)
+
+    monkeypatch.setattr(fl, "_avail_host_ram_bytes", lambda: 128 << 30)
+    monkeypatch.setattr(fl, "_paired_atomic_save", _gated_save)
+
+    p1 = tmp_path / "r-test.pt"
+    saver = fl._AsyncCheckpointSaver()
+    try:
+        saver.save(
+            [(lambda clone: {"state": fl._cpu_state(acc, clone=clone), "next_doc": 1}, p1)],
+            snap_bytes=fl._acc_nbytes(acc),
+            label="test doc 1/2",
+            async_ok=True,
+        )
+        assert started.wait(timeout=2.0)
+        # Mutate live accumulator while background save is still blocked
+        acc.sums[("out", 0)].fill_(99.0)
+        acc.n_docs[0] = 2
+        release.set()
+        saver.wait()
+    finally:
+        saver.close()
+
+    loaded = torch.load(p1, weights_only=False)
+    assert loaded["next_doc"] == 1
+    assert torch.allclose(loaded["state"]["sums"][("out", 0)], torch.full_like(acc.sums[("out", 0)], 1.5))
+
+    # 2. Low-RAM fallback runs synchronously and still saves latest state cleanly.
+    monkeypatch.setattr(fl, "_paired_atomic_save", orig_save)
+    monkeypatch.setattr(fl, "_avail_host_ram_bytes", lambda: 1 << 30)
+    p2 = tmp_path / "r-sync.pt"
+    saver2 = fl._AsyncCheckpointSaver()
+    try:
+        saver2.save(
+            [(lambda clone: {"state": fl._cpu_state(acc, clone=clone), "next_doc": 2}, p2)],
+            snap_bytes=fl._acc_nbytes(acc),
+            async_ok=True,
+        )
+        assert saver2._fut is None
+    finally:
+        saver2.close()
+    loaded2 = torch.load(p2, weights_only=False)
+    assert loaded2["next_doc"] == 2
+    assert torch.allclose(loaded2["state"]["sums"][("out", 0)], torch.full_like(acc.sums[("out", 0)], 99.0))
+
+
+
 
 
 
