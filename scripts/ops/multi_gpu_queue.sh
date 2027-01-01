@@ -2,8 +2,8 @@
 # Dynamic LPT (longest-processing-time-first) multi-GPU work-stealing queue across all GPUs on a box.
 # Sorts models largest-first (MoEs -> 12B/14B -> 7B/9B -> medium -> small) so big models start immediately
 # and small models backfill the tail, keeping every GPU busy right to the end.
-# Note: Sauers/daughter-eim1 (CPU-only custom/daughter/reads.py flow, ~1 min) and the two large dense models
-# (Qwen/Qwen3-32B, Qwen/Qwen3.5-27B) are excluded from --all; pass them explicitly if needed.
+# Note: Sauers/daughter-eim1 (CPU-only custom/daughter/reads.py flow, ~1 min) and the large dense models
+# (Qwen/Qwen3-32B, Qwen/Qwen3.5-27B, EleutherAI/pythia-12b) are excluded from --all/--families; pass them explicitly if needed.
 #
 # Usage:
 #   FIT="cov R S" FRESH=1 UPLOAD=1 DROP=1 bash scripts/ops/multi_gpu_queue.sh --all
@@ -48,7 +48,7 @@ from pathlib import Path
 from neuron_lens.models import registry
 from scripts.release.facts import FAMILY_MODELS
 
-EXCLUDED_ALL = {"Qwen/Qwen3-32B", "Qwen/Qwen3.5-27B"}
+EXCLUDED_ALL = {"Qwen/Qwen3-32B", "Qwen/Qwen3.5-27B", "EleutherAI/pythia-12b"}
 want_fams = {x.strip() for x in os.environ.get("FAMILIES_FILTER", "").split(",") if x.strip()}
 unknown = want_fams - set(FAMILY_MODELS)
 if unknown:
